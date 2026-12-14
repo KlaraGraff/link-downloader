@@ -14,7 +14,7 @@ permissions:
 jobs:
   build:
     name: macOS ARM64 打包
-    runs-on: macos-14
+    runs-on: macos-15   # Apple 芯片；macos-14 镜像已停用
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
