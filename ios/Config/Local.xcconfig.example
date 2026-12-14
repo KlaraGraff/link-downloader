@@ -1,0 +1,6 @@
+// Copy this file to Local.xcconfig (gitignored) to override Bundle ID and signing team locally.
+// Local.xcconfig is optionally included at the end of Base.xcconfig.
+
+// PRODUCT_BUNDLE_IDENTIFIER = com.example.linkdownloader
+// DEVELOPMENT_TEAM = YOURTEAMID
+// CODE_SIGN_STYLE = Automatic
