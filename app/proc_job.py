@@ -189,13 +189,13 @@ def run_ffmpeg(cmd, cwd=None, should_stop=None):
             raise RuntimeError(err.read().decode('utf-8', 'replace').strip()[-300:] or f'ffmpeg 退出码 {p.returncode}')
 
 
-def stay_awake():
-    """告诉系统「还在干活」：重新计「多久不用就睡眠」的时间。下载、录直播、合并时隔一会儿叫一次，电脑就不会下到一半
-    自己睡着（屏幕照常会关）；没有数据在传了就不再叫，该睡还是会睡。"""
+def stay_awake(active=True):
+    """告诉系统「还在干活」：下载、录直播、合并期间阻止空闲睡眠（屏幕照常会关）；
+    不再需要时传 active=False 释放（Windows 单次重置空闲计时，无需显式释放）。"""
     if MAC:
         from . import mac
-        mac.stay_awake()
-    elif os.name == 'nt':
+        mac.stay_awake(active)
+    elif active and os.name == 'nt':
         ctypes.windll.kernel32.SetThreadExecutionState(1)        # ES_SYSTEM_REQUIRED
 
 

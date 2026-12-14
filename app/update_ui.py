@@ -23,7 +23,7 @@ from PySide6.QtCore import QObject, QRectF, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPainter
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
-from . import APP_NAME, APP_VERSION, app_update, icons, proc_job, ui
+from . import APP_NAME, APP_VERSION, DISPLAY_VERSION, app_update, icons, proc_job, ui
 from .config import DATA, ROOT
 from .theme import c
 
@@ -114,7 +114,7 @@ class UpdateHint(ui._HoverButton):
     def set_version(self, version):
         self.version = version
         self.setText(f'新版本 {version} · 查看')        # 文字是自己画的；这里设上是给读屏软件 / 界面自动化用的
-        self.setToolTip(f'{APP_NAME} 有新版本 {version}（当前 {APP_VERSION}），点这里查看更新内容')
+        self.setToolTip(f'{APP_NAME} 有新版本 {version}（当前 {DISPLAY_VERSION}），点这里查看更新内容')
         self.update()
 
     def set_collapsed(self, on):
@@ -203,7 +203,7 @@ class UpdateDialog(ui.Dialog):
         self._busy = False
         self.title.setWordWrap(False)
         self.head.insertWidget(0, ui.Spark(30))
-        bits = [f'当前 {APP_VERSION}']
+        bits = [f'当前 {DISPLAY_VERSION}']
         if fmt_date(rel.get('published')):
             bits.append(f'发布于 {fmt_date(rel["published"])}')
         if rel.get('size'):

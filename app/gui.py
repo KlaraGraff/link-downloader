@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from . import (
     collection, comments, explain, help_guide,
-    APP_NAME, APP_VERSION, avatar, bilibili, browser, core, core_update, greetings, icons, osutil, pan, proc_job, runtime_update,
+    APP_NAME, APP_VERSION, DISPLAY_VERSION, avatar, bilibili, browser, core, core_update, greetings, icons, osutil, pan, proc_job, runtime_update,
     logsafe, task_store, theme, ui,
 )
 from .bili_dialog import BiliLoginDialog
@@ -882,6 +882,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._render_queue = []          # 等着画内容的解析卡片（一次加入很多链接时分批画）
         self._greet_checked = 0.0
         self._awake_at = 0.0            # 上次告诉系统「还在下载，先别睡眠」的时间
+        self._awake_on = False
+        self._awake_busy_at = 0.0
         self.page = 'parse'
         self.fresh = False               # 点了「解析新链接」：显示首页，之前的结果暂时收起
         self.settings_panel = None
@@ -947,7 +949,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._app_checked = self._core_checked = 0.0     # 上次检查软件 / 解析内核新版本的时间
         if self.settings.check_core_update:
             QTimer.singleShot(8000, self._check_core_update)
-        if self.settings.check_app_update and not MAC:      # Mac 移植版：原项目没有 Mac 安装包，查到了也装不了
+        if self.settings.check_app_update:
             QTimer.singleShot(5000, self._check_app_update)
         if not self.settings.tour_shown:          # 第一次打开：新手引导（只出现一次，可以跳过）
             from .help_ui import show_tour
@@ -3822,15 +3824,15 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._app_checked = time.time()
 
         def work():
-            if clean:
+            if clean and not MAC:
                 update_ui.clean_downloads()
             try:
-                rel = app_update.check('windows', proxy=proxy)
+                rel = app_update.check('macos' if MAC else 'windows', proxy=proxy)
             except Exception as e:  # noqa: BLE001
                 self.bridge.log.emit('info', f'检查软件新版本失败：{e}')
                 return
             if rel and rel['version'] != self.settings.skip_app_version:
-                self.bridge.log.emit('info', f'软件有新版本 {rel["version"]}（当前 {APP_VERSION}）')
+                self.bridge.log.emit('info', f'软件有新版本 {rel["version"]}（当前 {DISPLAY_VERSION}）')
                 self.bridge.app_update.emit(rel)
         threading.Thread(target=work, daemon=True).start()
 
@@ -4264,9 +4266,17 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         paused += pc['paused']
         speed += self.pan.total_speed or 0
         now = time.monotonic()
-        if now - self._awake_at > 20 and (speed or any(t.status == core.MERGING for t in running)):
-            self._awake_at = now
-            proc_job.stay_awake()
+        busy = bool(speed or any(t.status == core.MERGING for t in running))
+        if busy:
+            self._awake_busy_at = now
+            if not self._awake_on or now - self._awake_at > 20:
+                self._awake_at = now
+                self._awake_on = True
+                proc_job.stay_awake(True)
+        elif self._awake_on and (not n_run or now - self._awake_busy_at > 30):
+            self._awake_on = False
+            self._awake_at = 0.0
+            proc_job.stay_awake(False)
         if self.tray:
             tip = APP_NAME + (f'\n下载中 {n_run} 个' + (f' · {fmt_speed(speed)}' if speed else '') +
                               (f' · 等待 {queued} 个' if queued else '') if n_run + queued else '')
@@ -4332,6 +4342,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                     sys.modules[name].shutdown()
                 except Exception as e:  # noqa: BLE001
                     log.warning('关闭内置浏览器失败: %s', e)
+        if self._awake_on:
+            self._awake_on = False
+            proc_job.stay_awake(False)
         self.hotkey.unregister()
         if self.tray:
             self.tray.hide()

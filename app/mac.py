@@ -200,18 +200,59 @@ def watch(pid, program):
 
 
 _awake = None
+_awake_want = False
+_awake_lock = threading.Lock()
 
 
-def stay_awake(seconds=60):
-    """这段时间里不要因为没人用就睡眠（屏幕照常会关）。上一次的还没到时间就续上新的。"""
-    global _awake
-    old = _awake
-    _awake = subprocess.Popen(['/usr/bin/caffeinate', '-i', '-t', str(seconds), '-w', str(os.getpid())],
-                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if old is not None:
-        if old.poll() is None:
-            old.terminate()
-        old.wait()
+def _reap(proc):
+    """在后台线程里等子进程退出，避免阻塞界面线程、也不留僵尸进程。"""
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    except OSError:
+        pass
+
+
+def _stop_proc(proc):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    threading.Thread(target=_reap, args=(proc,), daemon=True).start()
+
+
+def stay_awake(active=True):
+    """下载等干活期间保持一个长驻 caffeinate 阻止空闲睡眠（屏幕照常会关），不忙时释放。
+    全程不阻塞调用线程（不在界面线程里 wait()）。"""
+    global _awake, _awake_want
+    if not active:
+        with _awake_lock:
+            _awake_want = False
+            old, _awake = _awake, None
+        _stop_proc(old)
+        return
+    with _awake_lock:
+        _awake_want = True
+        if _awake is not None and _awake.poll() is None:
+            return
+    proc = subprocess.Popen(
+        ['/usr/bin/caffeinate', '-i', '-w', str(os.getpid())],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    to_stop = None
+    with _awake_lock:
+        if not _awake_want or (_awake is not None and _awake.poll() is None):
+            to_stop = proc
+        else:
+            _awake = proc
+    _stop_proc(to_stop)
 
 
 # ---------------------------------------------------------------- 只开一个

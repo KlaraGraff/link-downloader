@@ -7,6 +7,8 @@ PY=.venv/bin/python
 GO=${GO:-go}
 NAME=链接解析下载器
 VER=$(sed -n "s/^APP_VERSION = '\(.*\)'/\1/p" app/__init__.py)
+MAC_REL=$(sed -n "s/^MAC_RELEASE = \([0-9][0-9]*\).*/\1/p" app/__init__.py)
+[ -n "$VER" ] && [ -n "$MAC_REL" ] || { echo "无法从 app/__init__.py 读取版本号"; exit 1; }
 ARCH=$(uname -m)
 
 for f in "$PY" ffmpeg/ffmpeg ffmpeg/ffprobe; do
@@ -52,7 +54,7 @@ echo "生成 DMG …"
 mkdir -p build/dmg
 ditto "dist/$NAME.app" "build/dmg/$NAME.app"
 ln -s /Applications build/dmg/Applications
-DMG="dist/LinkDownloader-$VER-macos-$ARCH.dmg"
+DMG="dist/LinkDownloader-$VER-mac.$MAC_REL-macos-$ARCH.dmg"
 hdiutil create -quiet -volname "$NAME" -srcfolder build/dmg -fs HFS+ -format UDZO -ov "$DMG"
 rm -rf build
 echo "完成：$DMG"
