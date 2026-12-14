@@ -30,3 +30,11 @@
 测试：`.venv/bin/python tools/test_mac.py`（移植部分，会短暂打开浏览器窗口），另外两个测试见开发说明。
 
 移植用到的系统接口都在 `app/mac.py` 和 `app/osutil.py`。
+
+## 签名和公证（有 Apple 开发者账号时）
+
+1. 在「钥匙串访问」中安装 `Developer ID Application` 证书，可用 `security find-identity -v -p codesigning` 查看完整证书名称
+2. 首次公证前存一次凭据（按提示输入 App 专用密码）：`xcrun notarytool store-credentials linkdownloader-notary --apple-id <你的AppleID> --team-id <TEAMID>`
+3. 按上面步骤运行 `./打包-mac.sh`，生成 `dist/链接解析下载器.app`
+4. 执行签名和公证：`SIGN_ID='Developer ID Application: …' scripts/sign_and_notarize.sh`（如自定义了凭据名，可加 `NOTARY_PROFILE=<名称>`）
+5. 生成的 `dist/LinkDownloader-<版本>-macos-arm64.dmg` 已附带公证票据，双击打开不会再弹出 Gatekeeper 拦截提示

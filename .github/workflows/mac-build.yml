@@ -1,0 +1,81 @@
+# 打包非官方 macOS 版（Apple 芯片，未签名 DMG）：手动触发，或推送 v*-mac.* 标签时自动发布 Release
+name: 打包 macOS 版
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [apple]   # 每次推送都出一个 DMG（不发布）
+    tags:
+      - 'v*-mac.*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: macOS ARM64 打包
+    runs-on: macos-14
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-mac.txt
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+
+      # 打包-mac.sh 使用 .venv/bin/python；平台相关依赖由依赖文件内的环境标记处理
+      - name: 创建虚拟环境并安装 Python 依赖
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt -r requirements-mac.txt pyinstaller
+
+      # 下载带 libass 滤镜的静态 arm64 ffmpeg 和 ffprobe（用于弹幕版视频压制）
+      - name: 下载静态版 ffmpeg 和 ffprobe
+        run: |
+          mkdir -p ffmpeg
+          curl -fsSL https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip -o ffmpeg.zip
+          curl -fsSL https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip -o ffprobe.zip
+          unzip -o ffmpeg.zip -d ffmpeg
+          unzip -o ffprobe.zip -d ffmpeg
+          rm -f ffmpeg.zip ffprobe.zip
+          chmod +x ffmpeg/ffmpeg ffmpeg/ffprobe
+          ./ffmpeg/ffmpeg -version
+
+      - name: 运行 Python 核心离线测试
+        run: .venv/bin/python tools/test_core_offline.py
+
+      - name: 运行网盘引擎测试（Go）
+        working-directory: pan
+        run: go test -tags nowebtorrent,purego_utp ./...
+
+      - name: 打包 .app 与 DMG
+        run: bash ./打包-mac.sh
+
+      - name: 上传 DMG 构建产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinkDownloader-macos-arm64
+          path: dist/*.dmg
+          if-no-files-found: error
+
+      # 仅推送标签触发时创建 GitHub Release 并附带 DMG
+      - name: 发布 GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          printf '%s\n' '非官方 macOS 版（Apple 芯片，macOS 15+），基于 MoyerZhang-Claude/link-downloader 和 look00002a-web 的 Mac 移植，GPL-3.0，源代码即本仓库；未签名时首次打开需到 系统设置 → 隐私与安全性 → 仍要打开。' > "$NOTES_FILE"
+          gh release create "$GITHUB_REF_NAME" dist/*.dmg \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --notes-file "$NOTES_FILE"

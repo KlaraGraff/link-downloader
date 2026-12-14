@@ -1,0 +1,154 @@
+#!/bin/bash
+# 使用 Apple Developer ID 对 macOS 版进行签名、重新打包 DMG、公证并装订票据
+# 用法：SIGN_ID='Developer ID Application: 名称 (TEAMID)' scripts/sign_and_notarize.sh [dist/链接解析下载器.app]
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+ENTITLEMENTS="$ROOT_DIR/scripts/entitlements.plist"
+
+SIGN_ID="${SIGN_ID:-}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-linkdownloader-notary}"
+
+if [ -z "$SIGN_ID" ]; then
+    echo "缺少环境变量 SIGN_ID（Developer ID Application 签名证书名称）。"
+    echo ""
+    echo "1. 查看本机可用的代码签名证书："
+    echo "   security find-identity -v -p codesigning"
+    echo ""
+    echo "2. 首次公证前，在钥匙串中保存公证凭据（会提示输入 App 专用密码）："
+    echo "   xcrun notarytool store-credentials linkdownloader-notary --apple-id <email> --team-id <TEAMID>"
+    echo ""
+    echo "3. 设置 SIGN_ID 后重新运行本脚本："
+    echo "   SIGN_ID='Developer ID Application: 名称 (TEAMID)' scripts/sign_and_notarize.sh"
+    exit 1
+fi
+
+if [ $# -ge 1 ]; then
+    case "$1" in
+        /*) APP_PATH="$1" ;;
+        *)
+            if [ -e "$1" ]; then
+                APP_PATH="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+            else
+                APP_PATH="$ROOT_DIR/$1"
+            fi
+            ;;
+    esac
+else
+    APP_PATH="$ROOT_DIR/dist/链接解析下载器.app"
+fi
+APP_PATH="${APP_PATH%/}"
+
+cd "$ROOT_DIR"
+
+if [ ! -d "$APP_PATH/Contents" ]; then
+    echo "找不到应用包：${APP_PATH}（请先运行 ./打包-mac.sh）"
+    exit 1
+fi
+
+if [ ! -f "$ENTITLEMENTS" ]; then
+    echo "找不到权限配置文件：${ENTITLEMENTS}"
+    exit 1
+fi
+
+VER=$(sed -n "s/^APP_VERSION = '\(.*\)'/\1/p" app/__init__.py)
+if [ -z "$VER" ]; then
+    echo "无法从 app/__init__.py 读取版本号"
+    exit 1
+fi
+ARCH=$(uname -m)
+APP_NAME=$(basename "$APP_PATH")
+VOL_NAME="${APP_NAME%.app}"
+
+TMP_DIR=$(mktemp -d)
+cleanup() {
+    rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
+
+sign_item() {
+    codesign --force --timestamp --options runtime \
+        --entitlements "$ENTITLEMENTS" \
+        --sign "$SIGN_ID" \
+        "$1"
+}
+
+echo "由内向外签名 Mach-O 与动态库 …"
+while IFS= read -r -d '' f; do
+    should_sign=0
+    case "$f" in
+        *.dylib|*.so)
+            should_sign=1
+            ;;
+        *)
+            file_desc=$(file -b -- "$f" 2>/dev/null || true)
+            case "$file_desc" in
+                *Mach-O*) should_sign=1 ;;
+            esac
+            ;;
+    esac
+    if [ "$should_sign" -eq 1 ]; then
+        sign_item "$f"
+    fi
+done < <(find "$APP_PATH/Contents" -depth -type f -print0)
+
+# 若包含嵌套的 framework 或子应用包，按由深到浅顺序逐一签名
+while IFS= read -r -d '' bundle; do
+    case "$bundle" in
+        *.framework)
+            if [ -f "$bundle/Resources/Info.plist" ] \
+                || [ -f "$bundle/Versions/Current/Resources/Info.plist" ] \
+                || [ -f "$bundle/Versions/A/Resources/Info.plist" ]; then
+                sign_item "$bundle"
+            fi
+            ;;
+        *.app|*.xpc)
+            if [ -f "$bundle/Contents/Info.plist" ]; then
+                sign_item "$bundle"
+            fi
+            ;;
+    esac
+done < <(find "$APP_PATH/Contents" -depth -type d \( -name '*.framework' -o -name '*.app' -o -name '*.xpc' \) -print0)
+
+echo "签名应用包：${APP_PATH} …"
+sign_item "$APP_PATH"
+
+echo "校验应用签名 …"
+codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
+echo "重新生成 DMG …"
+mkdir -p dist "$TMP_DIR/dmg"
+ditto "$APP_PATH" "$TMP_DIR/dmg/$APP_NAME"
+ln -s /Applications "$TMP_DIR/dmg/Applications"
+DMG="dist/LinkDownloader-$VER-macos-$ARCH.dmg"
+hdiutil create -quiet -volname "$VOL_NAME" -srcfolder "$TMP_DIR/dmg" -fs HFS+ -format UDZO -ov "$DMG"
+
+echo "签名 DMG …"
+codesign --timestamp --sign "$SIGN_ID" "$DMG"
+
+echo "提交 Apple 公证（使用钥匙串凭据：${NOTARY_PROFILE}）…"
+NOTARY_OUT="$TMP_DIR/notary.log"
+set +e
+xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1 | tee "$NOTARY_OUT"
+NOTARY_RC=${PIPESTATUS[0]}
+set -e
+
+SUBMISSION_ID=$(awk '/^[[:space:]]*id:[[:space:]]*/ { id=$2 } END { print id }' "$NOTARY_OUT")
+NOTARY_STATUS=$(awk '/^[[:space:]]*status:[[:space:]]*/ { st=$2 } END { print st }' "$NOTARY_OUT")
+
+if [ "$NOTARY_RC" -ne 0 ] || [ "$NOTARY_STATUS" != "Accepted" ]; then
+    echo ""
+    echo "公证失败（退出码：${NOTARY_RC}，状态：${NOTARY_STATUS:-未知}）。"
+    echo "运行以下命令查看 Apple 公证详细日志："
+    echo "  xcrun notarytool log ${SUBMISSION_ID:-<id>} --keychain-profile \"$NOTARY_PROFILE\""
+    exit 1
+fi
+
+echo "装订公证票据到 DMG …"
+xcrun stapler staple "$DMG"
+
+echo "校验 Gatekeeper 签名评估 …"
+spctl -a -t open --context context:primary-signature -vv "$DMG"
+
+echo "完成：$DMG"
