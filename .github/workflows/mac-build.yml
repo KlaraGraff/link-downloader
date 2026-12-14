@@ -4,7 +4,7 @@ name: 打包 macOS 版
 on:
   workflow_dispatch:
   push:
-    branches: [apple]   # 每次推送都出一个 DMG（不发布）
+    # 构建和测试都在本机做；这里只在推送发布标签时打包并发布 Release
     tags:
       - 'v*-mac.*'
 

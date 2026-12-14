@@ -35,6 +35,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app import comments, core, fastdl, ffdl, fragfix, gdrive, help_guide, page_sniff, task_store  # noqa: E402
 
+_EXE = '' if sys.platform == 'darwin' else '.exe'        # macOS 移植版：自带程序没有 .exe 后缀
+
 
 # ---------------------------------------------------------------- 工具
 
@@ -1971,7 +1973,7 @@ class XGifTest(unittest.TestCase):
 
     def test_fix_ctts(self):
         from app import extractors
-        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg.exe')
+        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg' + _EXE)
         if not os.path.isfile(ff):
             self.skipTest('没有 ffmpeg')
         path = os.path.join(_TMP, 'x.mp4')
@@ -1999,7 +2001,7 @@ class XGifTest(unittest.TestCase):
 
     def test_make_gif(self):
         from app import gif, proc_job
-        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg.exe')
+        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg' + _EXE)
         if not os.path.isfile(ff):
             self.skipTest('没有 ffmpeg')
         src, dst = os.path.join(_TMP, 'g.mp4'), os.path.join(_TMP, 'g.gif')
@@ -2289,7 +2291,7 @@ class ClipTest(unittest.TestCase):
 
     def test_mp4_start(self):
         from app import clip
-        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg.exe')
+        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg' + _EXE)
         if not os.path.isfile(ff):
             self.skipTest('没有 ffmpeg')
         d = tempfile.mkdtemp(dir=_TMP)
@@ -3611,13 +3613,13 @@ class EmbedSubsTest(unittest.TestCase):
     FF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg')
 
     def setUp(self):
-        if not os.path.isfile(os.path.join(self.FF, 'ffmpeg.exe')):
+        if not os.path.isfile(os.path.join(self.FF, 'ffmpeg' + _EXE)):
             self.skipTest('没有 ffmpeg')
         self.dir = tempfile.mkdtemp(dir=_TMP)
         self.logs = []
 
     def ff(self, *args):
-        subprocess.run([os.path.join(self.FF, 'ffmpeg.exe'), '-v', 'error', '-y', *args], check=True, cwd=self.dir)
+        subprocess.run([os.path.join(self.FF, 'ffmpeg' + _EXE), '-v', 'error', '-y', *args], check=True, cwd=self.dir)
 
     def make(self, name='片 [1080p].mp4', codec=('libx264', 'aac')):
         """和真下载的一样：先有视频，再把封面放进去（封面只有 MP4 有）"""
@@ -3639,7 +3641,7 @@ class EmbedSubsTest(unittest.TestCase):
         return path
 
     def streams(self, path):
-        out = subprocess.run([os.path.join(self.FF, 'ffprobe.exe'), '-v', 'error', '-show_streams', '-of', 'json', path],
+        out = subprocess.run([os.path.join(self.FF, 'ffprobe' + _EXE), '-v', 'error', '-show_streams', '-of', 'json', path],
                              capture_output=True, check=True).stdout
         return json.loads(out)['streams']
 
@@ -3647,7 +3649,7 @@ class EmbedSubsTest(unittest.TestCase):
         return [x for x in self.streams(path) if x['codec_type'] == 'subtitle']
 
     def md5(self, path):
-        return subprocess.run([os.path.join(self.FF, 'ffmpeg.exe'), '-v', 'error', '-i', path, '-map', '0:v:0', '-map', '0:a', '-c', 'copy',
+        return subprocess.run([os.path.join(self.FF, 'ffmpeg' + _EXE), '-v', 'error', '-i', path, '-map', '0:v:0', '-map', '0:a', '-c', 'copy',
                                '-f', 'streamhash', '-hash', 'md5', '-'], capture_output=True, check=True).stdout
 
     def embed(self, video, langs, autos=(), burned=''):
@@ -5348,7 +5350,7 @@ while not quit.is_set() and not (mode == 'done' and n == 10):
         self.assertLess(time.monotonic() - t0, 6)
 
 
-_FFMPEG = os.path.join(core.ffmpeg_dir() or '', 'ffmpeg.exe')
+_FFMPEG = os.path.join(core.ffmpeg_dir() or '', 'ffmpeg' + _EXE)
 
 
 @unittest.skipUnless(importlib.util.find_spec('yt_dlp') and os.path.isfile(_FFMPEG), '要用到自带的 ffmpeg')

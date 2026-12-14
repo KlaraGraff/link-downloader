@@ -1,10 +1,10 @@
 # Mac 版说明（非官方移植）
 
-在 [MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader) 2.8.1 的基础上移植，2026 年 12 月修改。原作者不提供 Mac 版支持，Mac 上的问题请不要去原项目反馈。许可证仍是 GPL-3.0：把打包好的软件发给别人时，要同时提供这份修改过的源代码，保留原作者署名。
+在 [MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader) 2.8.1 的基础上移植，2026 年 12 月修改。Mac 移植由 [look00002a-web](https://github.com/look00002a-web/link-downloader) 完成，现在由 [KlaraGraff/link-downloader](https://github.com/KlaraGraff/link-downloader) 维护和发布。原作者不提供 Mac 版支持，Mac 上的问题请不要去原项目反馈。许可证仍是 GPL-3.0：把打包好的软件发给别人时，要同时提供这份修改过的源代码，保留原作者署名。
 
 ## 安装
 
-需要 Apple 芯片、macOS 15 或更新。到 [发布页](https://github.com/look00002a-web/link-downloader/releases) 下载 DMG，打开后把「链接解析下载器」拖进「应用程序」。
+需要 Apple 芯片、macOS 15 或更新。到 [发布页](https://github.com/KlaraGraff/link-downloader/releases) 下载 DMG，打开后把「链接解析下载器」拖进「应用程序」。
 
 软件没有苹果的开发者签名，从网上下载或别人发来的会被拦住：系统设置 → 隐私与安全性 → 点「仍要打开」。
 
