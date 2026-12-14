@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_NAME, APP_VERSION, avatar, bilibili, core_update, hotkey, osutil, pan, theme, ui
+from . import APP_NAME, DISPLAY_VERSION, avatar, bilibili, core_update, hotkey, osutil, pan, theme, ui
 from .config import (
     BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DANMAKU_AREAS, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
     SUBFOLDER_MODES, has_legacy_data, import_legacy,
@@ -925,7 +925,7 @@ class SettingsPanel(ui.Overlay):
         if pending:
             self.core_desc.setText(f'新版本 {pending} 已下载，重启软件后生效。')
             self.update_btn.setText('立即重启')
-        self.about_ver.setText(f'版本 {APP_VERSION} · 解析内核 yt-dlp {ver}')
+        self.about_ver.setText(f'版本 {DISPLAY_VERSION} · 解析内核 yt-dlp {ver}')
         self._refresh_deno()
 
     def core_downloaded(self, new):
@@ -1170,11 +1170,11 @@ class SettingsPanel(ui.Overlay):
     def _app_update_rows(self, lay):
         self.app_check_btn = _btn('检查更新', self._check_app)
         if MAC:
-            title = f'当前版本 {APP_VERSION}（Mac 移植版）'
+            title = f'当前版本 {DISPLAY_VERSION}（Mac 移植版）'
             desc = ('这是按 GPL-3.0 维护的非官方 Mac 版，新版本发布在 GitHub。'
                     '有新版本时可在浏览器打开下载页获取 DMG 安装，设置和历史记录都会保留')
         else:
-            title = f'当前版本 {APP_VERSION}'
+            title = f'当前版本 {DISPLAY_VERSION}'
             desc = ('新版本发布在 GitHub。用安装包装的可以在软件里直接下载并安装；'
                     '免安装版下载新的压缩包，解压成一个新的文件夹来用。设置和历史记录都会保留')
         self.app_update_row = self._row(lay, title, desc, self.app_check_btn)
@@ -1222,11 +1222,11 @@ class SettingsPanel(ui.Overlay):
         elif rel:
             self._app_rel = rel
             self.app_check_btn.setText('查看更新')
-            self.app_update_row.title.setText(f'有新版本 {rel["version"]}（当前 {APP_VERSION}）')
+            self.app_update_row.title.setText(f'有新版本 {rel["version"]}（当前 {DISPLAY_VERSION}）')
             self.win.show_update(rel)
         else:
             self.app_check_btn.setText('检查更新')
-            self.app_update_row.title.setText(f'当前版本 {APP_VERSION} · 已经是最新版')
+            self.app_update_row.title.setText(f'当前版本 {DISPLAY_VERSION} · 已经是最新版')
 
     def _import_legacy(self):
         """2.1 之前的版本把数据放在程序文件夹里：选那个文件夹，把设置、历史、登录信息、头像搬过来。"""

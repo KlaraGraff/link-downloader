@@ -53,7 +53,8 @@ if [ ! -f "$ENTITLEMENTS" ]; then
 fi
 
 VER=$(sed -n "s/^APP_VERSION = '\(.*\)'/\1/p" app/__init__.py)
-if [ -z "$VER" ]; then
+MAC_REL=$(sed -n "s/^MAC_RELEASE = \([0-9][0-9]*\).*/\1/p" app/__init__.py)
+if [ -z "$VER" ] || [ -z "$MAC_REL" ]; then
     echo "无法从 app/__init__.py 读取版本号"
     exit 1
 fi
@@ -121,7 +122,7 @@ echo "重新生成 DMG …"
 mkdir -p dist "$TMP_DIR/dmg"
 ditto "$APP_PATH" "$TMP_DIR/dmg/$APP_NAME"
 ln -s /Applications "$TMP_DIR/dmg/Applications"
-DMG="dist/LinkDownloader-$VER-macos-$ARCH.dmg"
+DMG="dist/LinkDownloader-$VER-mac.$MAC_REL-macos-$ARCH.dmg"
 hdiutil create -quiet -volname "$VOL_NAME" -srcfolder "$TMP_DIR/dmg" -fs HFS+ -format UDZO -ov "$DMG"
 
 echo "签名 DMG …"

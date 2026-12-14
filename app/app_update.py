@@ -29,7 +29,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import APP_VERSION
+from . import APP_VERSION, MAC_RELEASE
 
 _UPSTREAM_REPO = 'MoyerZhang-Claude/link-downloader'
 _MAC_REPO = 'KlaraGraff/link-downloader'
@@ -60,6 +60,12 @@ def _repo(platform=None):
     if platform in ('windows', 'android'):
         return _UPSTREAM_REPO
     return _MAC_REPO if sys.platform == 'darwin' else _UPSTREAM_REPO
+
+
+def current_version(platform=None):
+    if platform == 'macos' or (platform is None and sys.platform == 'darwin'):
+        return f'{APP_VERSION}-mac.{MAC_RELEASE}'
+    return APP_VERSION
 
 
 def _norm(v):
@@ -125,12 +131,14 @@ def parse_notes(body, platform):
     return [{'title': '', 'items': plain}] if plain else []
 
 
-def parse_release(data, platform, current=APP_VERSION):
+def parse_release(data, platform, current=None):
     """从 GitHub API 返回的发布信息里找这个平台比 current 新的版本。没有新版返回 None。
     返回 {'version', 'page', 'download', 'notes', 'sections', 'published', 'size', 'digest', 'name', 'mirror', 'mirror_zip'}：
     sections 是分好组的更新内容（见 parse_notes），published 发布时间（ISO 格式），
     size 安装包字节数，digest 安装包的 sha256（GitHub 给的，没有就是空），name 安装包文件名，
     mirror 镜像上同一个安装包的地址，mirror_zip 镜像上免安装版的地址（这次发布没有免安装版就是空）。"""
+    if current is None:
+        current = current_version(platform)
     rx = _ASSET[platform]
     tag = (data.get('tag_name') or '').strip().lstrip('vV') if platform == 'macos' else ''
     best, asset = None, None
@@ -168,7 +176,7 @@ def _opener(proxy=''):
     return urllib.request.build_opener()
 
 
-def check(platform, current=APP_VERSION, timeout=10, proxy=''):
+def check(platform, current=None, timeout=10, proxy=''):
     """联网检查。有新版返回 dict（见 parse_release），没有返回 None；网络错误会抛异常，调用方自己决定要不要提示。"""
     api = f'https://api.github.com/repos/{_repo(platform)}/releases/latest'
     req = urllib.request.Request(api, headers={'User-Agent': 'LinkDownloader-update-check',

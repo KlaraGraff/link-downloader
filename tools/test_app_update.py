@@ -128,6 +128,24 @@ class MacUpdate(unittest.TestCase):
         self.assertIsNone(app_update.parse_release(mac_release('v2.8.1-mac.2', '2.8.1'), 'macos', '2.9.0-mac.1'))
         self.assertGreater(app_update._norm('2.8.1-mac.1'), app_update._norm('2.8-mac.2'))
 
+    def test_default_current_version_uses_mac_release(self):
+        """不传 current 时：macOS 用 APP_VERSION-mac.MAC_RELEASE，同版本不提示、mac.2 提示；Windows/Android 保持 APP_VERSION。"""
+        with mock.patch.object(app_update, 'APP_VERSION', '2.8.1'), mock.patch.object(app_update, 'MAC_RELEASE', 1):
+            self.assertEqual(app_update.current_version('macos'), '2.8.1-mac.1')
+            self.assertEqual(app_update.current_version('windows'), '2.8.1')
+            self.assertEqual(app_update.current_version('android'), '2.8.1')
+            # 同版本（无论 DMG 名带不带 -mac.1）：不提示更新
+            self.assertIsNone(app_update.parse_release(mac_release('v2.8.1-mac.1', '2.8.1-mac.1'), 'macos'))
+            self.assertIsNone(app_update.parse_release(mac_release('v2.8.1-mac.1', '2.8.1'), 'macos'))
+            # 更新的 mac.2：提示更新，并匹配带 -mac.2 的 DMG 文件名
+            rel = app_update.parse_release(mac_release('v2.8.1-mac.2', '2.8.1-mac.2'), 'macos')
+            self.assertIsNotNone(rel)
+            self.assertEqual(rel['version'], '2.8.1-mac.2')
+            self.assertEqual(rel['name'], 'LinkDownloader-2.8.1-mac.2-macos-arm64.dmg')
+            # Windows/Android 默认仍与 APP_VERSION 比较（同为 2.8.1 不提示，2.8.2 提示）
+            self.assertIsNone(app_update.parse_release(release(version='2.8.1'), 'windows'))
+            self.assertEqual(app_update.parse_release(release(version='2.8.2'), 'windows')['version'], '2.8.2')
+
     def test_repo_selection(self):
         with mock.patch.object(sys, 'platform', 'darwin'):
             self.assertEqual(app_update._repo(), 'KlaraGraff/link-downloader')

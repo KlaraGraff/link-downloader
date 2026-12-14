@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from . import (
     collection, comments, explain, help_guide,
-    APP_NAME, APP_VERSION, avatar, bilibili, browser, core, core_update, greetings, icons, osutil, pan, proc_job, runtime_update,
+    APP_NAME, APP_VERSION, DISPLAY_VERSION, avatar, bilibili, browser, core, core_update, greetings, icons, osutil, pan, proc_job, runtime_update,
     logsafe, task_store, theme, ui,
 )
 from .bili_dialog import BiliLoginDialog
@@ -3832,7 +3832,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                 self.bridge.log.emit('info', f'检查软件新版本失败：{e}')
                 return
             if rel and rel['version'] != self.settings.skip_app_version:
-                self.bridge.log.emit('info', f'软件有新版本 {rel["version"]}（当前 {APP_VERSION}）')
+                self.bridge.log.emit('info', f'软件有新版本 {rel["version"]}（当前 {DISPLAY_VERSION}）')
                 self.bridge.app_update.emit(rel)
         threading.Thread(target=work, daemon=True).start()
 
