@@ -92,7 +92,9 @@ ios/
     sync_python.sh            构建阶段：复制 app/ 共用模块（清单和安卓 syncPythonCore 一样）、
                               android_bridge.py、ios_bridge.py；pip 装纯 Python 包到 app_packages；
                               生成 _bundled.py（yt-dlp 版本号）；compileall 预编译 .pyc
-    build_pan.sh              生成 pan/mobile（见 5.2）→ gomobile bind → Build/Pan.xcframework
+    build_pan.sh              复制 pan/ 到 Build/pan、生成 mobile 包（见 5.2）→ gomobile bind → Build/Pan.xcframework
+  PanBridge/                  mobile.go（Start / Send / Stop）、remux/（TS → MP4），构建时复制进 Build/pan
+  Build/                      构建产物（不进 Git）：Python.xcframework、Pan.xcframework、pan 副本、python 资源
   LinkDownloader/             App 本体
     App/                      @main、AppDelegate（后台会话事件、BGTask 注册）、场景、深链接
     DesignSystem/             颜色、字体（复用 app/fonts 的 VD 字体，OFL）、Motion.swift、侧边栏容器、Toast
@@ -126,7 +128,7 @@ ios/
 
 ```
 python/lib/python3.13/          标准库（只读）
-python/app/                     ios_bridge.py、android_bridge.py、app/ 共用模块、_bundled.py
+python/src/                     加进 sys.path：ios_bridge.py、android_bridge.py、app/（共用模块包，含构建时生成的 _bundled.py）
 python/app_packages/            yt-dlp、yt-dlp-ejs、requests、urllib3、idna、charset-normalizer、certifi、segno
 ```
 
@@ -175,17 +177,20 @@ Python 调 Swift 走内置模块 `_ldhost.call(kind, json) -> str`（`PyImport_A
   ```
 
   内部用两条 `io.Pipe` 代替标准输入输出，协议和 `pan/cmd/pan-engine/main.go` 开头写的完全一样。
-- `pan/mobile` 由 `ios/Scripts/build_pan.sh` **在构建时生成**（`ios/spikes/gomobile/prepare.py` 的正式版）：复制 `cmd/pan-engine` 的源码，命令行参数改成函数参数，`os.Stdin/os.Stdout` 换成管道，`os.Exit` 换成 `runtime.Goexit`；找不到要替换的代码就报错停下（上游改了 main.go 时能马上发现）。`pan/mobile` 加进 `.gitignore`。这样不用动上游的 `cmd/pan-engine`。
-- 编译：`gomobile bind -target ios,iossimulator -iosversion 17.0 -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o ios/Build/Pan.xcframework ./mobile`（和安卓同样的 tags）。
+- `mobile` 包由 `ios/Scripts/build_pan.sh` **在构建时生成**（`ios/spikes/gomobile/prepare.py` 的正式版），上游的 `pan/` 一个字都不动：
+  1. 把 `pan/` 复制到 `ios/Build/pan/`（`ios/Build/` 不进 Git）；
+  2. 在副本里生成 `mobile/`：复制 `cmd/pan-engine` 的源码，命令行参数改成函数参数，`os.Stdin/os.Stdout` 换成管道，`os.Exit` 换成 `runtime.Goexit`，再放进手写的 `mobile.go`（在 `ios/PanBridge/`）；找不到要替换的代码就报错停下（上游改了 main.go 时能马上发现）；
+  3. 在副本里 `go get golang.org/x/mobile/bind github.com/bluenviron/mediacommon/v2@v2.10.1`（只改副本的 go.mod），然后 bind。
+- 编译（在 `ios/Build/pan/` 里）：`gomobile bind -target ios,iossimulator -iosversion 17.0 -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o ../Pan.xcframework ./mobile ./mobile/remux`（和安卓同样的 tags；两个包进同一个 framework）。
 - 账号加密密钥：和安卓一样 64 位十六进制，Swift 生成后放钥匙串，`Start` 时传入（替代 `PAN_ENGINE_KEY` 环境变量）。
 - Swift 端 `PanEngine`（照 `PanEngine.kt` 翻译）：`actor` 持有请求 id → `CheckedContinuation` 的表；`OnLine` 在 Go 的线程上进来，丢给一个串行队列解析 JSON，事件（`tasks`、`progress`、`addProgress`、`listProgress`、`tgScanProgress`、`captcha`）合并后每秒最多 4 次推给界面（引擎自己已经按 50 ms 合并过一次）。
-- 同一个 xcframework 里再放一个小包 `pan/mobile/remux`（也是生成或放在 `ios/` 再复制进去）：`RemuxTS(in, out string) error`，用 mediacommon 读 TS、写 MP4（5.4）。
+- 同一个 xcframework 里再放一个小包 `mobile/remux`（源码在 `ios/PanBridge/remux/`，构建时复制进副本）：`RemuxTS(in, out string) error`，用 mediacommon 读 TS、写 MP4（5.4）。
 
 ### 5.3 YouTube JS 验证（JavaScriptCore）
 
 - 照安卓的 `AndroidV8JCP` 在 `ios_bridge.py` 里注册一个 yt-dlp 的 JS 验证提供者（`EJSBaseJCP` 子类，优先级 1000），`_run_js_runtime(stdin)` → `_Js.evaluate(android_bridge.v8_script(stdin))`。`v8_script` 已经补好了 `console.log` 和 `structuredClone`，JavaScriptCore 直接能用。
 - Swift 端 `JSRunner`：一个专用串行队列 + 一个 `JSVirtualMachine` / `JSContext`，每次执行完丢掉 context（脚本 2–3 MB，常驻占内存）。设超时（`JSContextGroupSetExecutionTimeLimit`，120 秒）。
-- **App 里的 JavaScriptCore 没有 JIT**（没有 `dynamic-codesigning` 权限），只有解释器，慢很多。实测见第 12 节。yt-dlp 会缓存预处理过的播放器脚本（`preprocessed_player`），同一个播放器版本第二次起很快。第一次仍太慢时，退到隐藏的 `WKWebView` 的 `callAsyncJavaScript`（网页进程有 JIT），代价是要在主线程创建网页组件。
+- **App 里的 JavaScriptCore 没有 JIT**（没有 `dynamic-codesigning` 权限），只有解释器。实测（第 12 节）无 JIT 首次约 3 秒、之后 0.13 秒，够用：yt-dlp 会缓存预处理过的播放器脚本（`preprocessed_player`），同一个播放器版本第二次起很快。只有真机上首次超过 10 秒时，才加后备：隐藏的 `WKWebView` 的 `callAsyncJavaScript`（网页进程有 JIT），代价是要在主线程创建网页组件。
 
 ### 5.4 合并、转封装和其它媒体处理（MediaKit）
 
@@ -351,12 +356,70 @@ Caches/tmp                                Python 的 TMPDIR；Nuke 的缩略图�
 | 验证 | 结果 | 在哪里跑的 |
 | --- | --- | --- |
 | AVFoundation 能打开哪些文件、能不能直通合并 | **iOS 模拟器（iOS 27.2）**：H.264、H.265、AV1 的 MP4，AAC 的 M4A，fMP4（DASH）都能打开；**MPEG-TS、WebM 打不开**（`-11828 Cannot Open`）。直通合并成功：H.264 + AAC、H.265 + AAC、AV1 + AAC、fMP4 视频 + fMP4 音频、VP9(MP4) + Opus(MP4)。AV1 在模拟器里 `isPlayable = false`（没有解码器），真机看硬件。macOS 27.3 上 TS 能打开，所以**不能拿 Mac 的结果代替 iOS** | 本机，`ios/spikes/avfoundation/` |
-| gomobile bind 网盘引擎 | 见下方 CI 结果 | GitHub Actions `iOS 可行性验证` |
-| iOS 版 CPython 3.13 里导入 yt-dlp 和共用模块、解析链接 | 见下方 CI 结果 | 同上，iOS 模拟器 |
-| YouTube JS 验证在无 JIT 的 JavaScriptCore 上的耗时 | 见下方 CI 结果 | 同上，macOS 上用 `JSC_useJIT=false` 模拟 |
+| gomobile bind 网盘引擎，在模拟器里调用 | **待本机验证**（GitHub 的 macOS 机器排队 55 分钟没轮到，已取消）。命令和判定见 12.1 | 本机 |
+| iOS 版 CPython 3.13 里导入 yt-dlp 和共用模块、解析链接 | **待本机验证**（同上）。命令和判定见 12.2 | 本机，iOS 模拟器 |
+| YouTube JS 验证在无 JIT 的 JavaScriptCore 上的耗时 | **能用**。播放器 6a2b8527（3083 KB），脚本和安卓给 V8 的完全一样，n 参数解出正确结果。GitHub 的 M1 虚拟机上：**无 JIT 首次 3.02 秒、缓存了预处理播放器后 0.13 秒**；有 JIT 0.93 秒 / 0.16 秒。iPhone（A15 起）单核和 M1 相近，预计首次 3–6 秒；WKWebView 后备可以先不做，M6 真机实测超过 10 秒再加 | GitHub Actions `jsc`，macOS 上用 `JSC_useJIT=false` 模拟 App 里的解释器 |
 | TS → MP4（mediacommon） | 没有跑（本机网络太慢，装不了 Go 依赖）；库本身有完整测试，M5 的验收用 `ios/spikes/remux/samples/h264_aac.ts` | — |
 
-<!-- CI 结果在下面补充 -->
+### 12.1 待本机验证：gomobile bind 网盘引擎
+
+要 Go 1.27（`pan/go.mod`）、Xcode、iOS 模拟器。在仓库根目录：
+
+```sh
+python3 ios/spikes/gomobile/prepare.py .        # 生成 pan/mobile（会改工作区，最后要还原）
+cd pan
+go install golang.org/x/mobile/cmd/gomobile@latest golang.org/x/mobile/cmd/gobind@latest
+go get golang.org/x/mobile/bind
+go vet -tags nowebtorrent,purego_utp ./mobile
+gomobile bind -target ios,iossimulator -iosversion 16.0 -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" \
+  -o ../build/Pan.xcframework ./mobile
+cd ..
+ls build/Pan.xcframework; du -sh build/Pan.xcframework
+SIM=$(ls -d build/Pan.xcframework/*simulator*)
+xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios16.0-simulator -F "$SIM" -framework Pan \
+  ios/spikes/gomobile/smoke.swift -o build/pan_smoke
+xcrun simctl list devices available | grep iPhone      # 挑一台 Shutdown 的；别用别人正在用的（Booted）
+DEV=<上一步挑的 UDID>
+xcrun simctl boot "$DEV"; xcrun simctl bootstatus "$DEV" -b
+xcrun simctl spawn "$DEV" "$PWD/build/pan_smoke"
+xcrun simctl shutdown "$DEV"
+git checkout pan/go.mod pan/go.sum && rm -rf pan/mobile build    # 还原
+```
+
+- **通过**：`gomobile bind` 成功；`Pan.xcframework` 里有 `ios-arm64` 和 `ios-arm64_x86_64-simulator` 两个目录；`pan_smoke` 打印 `SMOKE PASS: engine answered ping and listTasks`。记下 bind 用时和 xcframework 大小，写回上面的表。
+- **不通过**：bind 编译出错 → 记下是哪个包（重点看 `modernc.org/*`、`anacrolix/*`、`pion/*` 在 `GOOS=ios` 下的问题），能用 build tag 去掉的写进 5.2，去不掉的写进第 14 节；`SMOKE FAIL` 或崩溃 → 记下输出，看是不是 `engineMain` 一启动就 `fatal`（数据目录、加密密钥）。
+
+### 12.2 待本机验证：iOS 版 CPython 3.13 + yt-dlp + 共用模块
+
+要 Python 3.13（如 `uv python install 3.13`，下面写成 `python3.13`）、Xcode、iOS 模拟器。在仓库根目录：
+
+```sh
+mkdir -p build/pyios && cd build/pyios
+curl -L -o support.tgz https://github.com/beeware/Python-Apple-support/releases/download/3.13-b19/Python-3.13-iOS-support.b19.tar.gz
+mkdir support && tar -xzf support.tgz -C support
+ls support support/Python.xcframework
+# testbed：support 里有 testbed/ 就用 support/testbed；没有就从 CPython 3.13 分支取
+git clone --depth 1 --branch 3.13 --filter=blob:none --sparse https://github.com/python/cpython cpy
+(cd cpy && git sparse-checkout set iOS/testbed)
+python3.13 cpy/iOS/testbed clone --framework support/Python.xcframework \
+  --app ../../ios/spikes/python/spike --app ../../app tb
+python3.13 -m pip install --target tb/iOSTestbed/app_packages --only-binary=:all: --platform any \
+  --python-version 3.13 --implementation py "yt-dlp==2026.12.12" "yt-dlp-ejs==0.9.0" requests segno certifi
+python3.13 tb run --simulator 'iPhone 17e' -- spike 2>&1 | tee run.log | grep SPIKE
+cd ../.. && rm -rf build                # 还原
+```
+
+`--simulator` 填本机有的、没被别人占用的机型。`tb run` 会用 `xcodebuild test` 编译并启动 testbed，第一次要几分钟。
+
+- **通过**：`SPIKE python 3.13… sys.platform = ios`；`ssl`、`sqlite3`、`lzma`、`ctypes`、`requests`、`segno` 都是 `import ok`；`SPIKE yt_dlp 2026.12.12`；`SPIKE extractors` 数量上千；29 个 `SPIKE app ok`，没有 `app FAIL`；`SPIKE core.new_ydl ok`、`SPIKE history.db ok`；`https://www.bilibili.com/video/BV1GJ411x7h7` 是 `parse ok`；最后有 `SPIKE done`。`subprocess FAIL` 是预期的（iOS 不能开子进程）；YouTube 那条失败也可以接受（这里没有 JS 验证，模拟器的网络可能被拦）。记下 yt-dlp 导入和登记提取器的秒数，写回上面的表（决定 `preload()` 要不要提前）。
+- **不通过**：某个 `app FAIL` → 记下模块和错误，判断是在 `ios_bridge.py` 里打补丁（推荐，不改上游）还是不同步这个模块；`yt_dlp` 或 `ssl` / `sqlite3` 导入失败 → Python.xcframework 的二进制模块没装好，先查 testbed 的输出，问题写进第 14 节；testbed 跑不起来 → 记下 `xcodebuild` 的报错。
+
+### 12.3 重跑另外两项
+
+- AVFoundation：`bash ios/spikes/avfoundation/gen_samples.sh <目录>`（要 Homebrew 的 ffmpeg），再按 `ios/spikes/avfoundation/merge_spike.swift` 开头的注释编译成模拟器程序，`xcrun simctl spawn` 运行。
+- JavaScriptCore：装好 `yt-dlp==2026.12.12` 和 `yt-dlp-ejs==0.9.0` 后 `python3 ios/spikes/jsc/jsc_timing.py`（要能连 YouTube）。
+
+`.github/workflows/ios-spike.yml` 也能跑这些验证（推到 `ios` 且改了 `ios/spikes/` 时触发），但免费账号的 macOS 机器经常排队很久，以本机结果为准。
 
 ## 13. 里程碑（按顺序做）
 
@@ -396,6 +459,7 @@ Caches/tmp                                Python 的 TMPDIR；Nuke 的缩略图�
 
 **技术风险**
 
+- **gomobile bind 和 iOS 版 Python 还没实测**（12.1、12.2，交给本机执行）。M1 / M9 开工前必须先跑。退路：bind 失败时，用 `GOOS=ios go build -buildmode=c-archive` 自己编两个平台的静态库，再用 `xcodebuild -create-xcframework` 合成（gomobile 只是替我们做了这一步）；个别依赖在 iOS 上编不过时，用 build tag 去掉对应功能（比如 BT）。共用模块导入失败时，在 `ios_bridge.py` 里打补丁，不改上游。
 - `BGContinuedProcessingTask` 是 iOS 26 的新接口，论坛反馈有锁屏暂停、过期不可预测的问题；所以第 2 层（URLSession）必须做。
 - JavaScriptCore 没有 JIT，第一次解 YouTube 验证可能要十几秒以上（看第 12 节的实测）；内存峰值也要在真机上看。
 - 后台交接只覆盖直链；HLS 为主的网站在后台会停。
