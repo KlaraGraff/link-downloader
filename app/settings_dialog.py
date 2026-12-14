@@ -1164,20 +1164,20 @@ class SettingsPanel(ui.Overlay):
                   _btn('复制群号', lambda: copy_qq(self.win.notify)), tip=False)
         self._row(lay, '新手帮助', '每个功能怎么用、常见问题', _btn('打开', lambda: self.show_page('help')))
         self._section(lay, '软件更新')
-        if MAC:
-            from .app_update import RELEASES_PAGE
-            self._row(lay, f'当前版本 {APP_VERSION}（Mac 移植版）', '这是按 GPL-3.0 从原项目移植的非官方 Mac 版，原作者不提供支持。'
-                      '解析内核和 YouTube 组件照常自动更新；软件本身没有自动更新，原项目出了新版本要重新打包',
-                      _btn('看原项目的新版本', lambda: QDesktopServices.openUrl(QUrl(RELEASES_PAGE))))
-        else:
-            self._app_update_rows(lay)
+        self._app_update_rows(lay)
         self._about_data(lay)
 
     def _app_update_rows(self, lay):
         self.app_check_btn = _btn('检查更新', self._check_app)
-        self.app_update_row = self._row(lay, f'当前版本 {APP_VERSION}', '新版本发布在 GitHub。用安装包装的可以在软件里直接下载并安装；'
-                                        '免安装版下载新的压缩包，解压成一个新的文件夹来用。设置和历史记录都会保留',
-                                        self.app_check_btn)
+        if MAC:
+            title = f'当前版本 {APP_VERSION}（Mac 移植版）'
+            desc = ('这是按 GPL-3.0 维护的非官方 Mac 版，新版本发布在 GitHub。'
+                    '有新版本时可在浏览器打开下载页获取 DMG 安装，设置和历史记录都会保留')
+        else:
+            title = f'当前版本 {APP_VERSION}'
+            desc = ('新版本发布在 GitHub。用安装包装的可以在软件里直接下载并安装；'
+                    '免安装版下载新的压缩包，解压成一个新的文件夹来用。设置和历史记录都会保留')
+        self.app_update_row = self._row(lay, title, desc, self.app_check_btn)
         self._row(lay, '启动时检查软件新版本', '有新版本时在侧边栏左下角提示，可以选择跳过某个版本', self._toggle('check_app_update'))
 
     def _about_data(self, lay):
@@ -1209,7 +1209,7 @@ class SettingsPanel(ui.Overlay):
 
         def work():
             try:
-                self._sig.app_done.emit(app_update.check('windows', proxy=proxy), '')
+                self._sig.app_done.emit(app_update.check('macos' if MAC else 'windows', proxy=proxy), '')
             except Exception as e:  # noqa: BLE001
                 self._sig.app_done.emit(None, str(e))
         threading.Thread(target=work, daemon=True).start()

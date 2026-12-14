@@ -83,6 +83,131 @@ class ParseRelease(unittest.TestCase):
         self.assertEqual(app_update.parse_release(data, 'windows', '2.4.1')['mirror_zip'], '')
 
 
+def mac_release(tag='v2.8.1-mac.2', dmg_ver='2.8.1', body=NOTES, digest='sha256:' + 'cd' * 32, html_url='https://github.com/KlaraGraff/link-downloader/releases/tag/v2.8.1-mac.2'):
+    def asset(name, size):
+        return {'name': name, 'size': size, 'browser_download_url': f'https://example.invalid/{name}', 'digest': digest}
+    return {
+        'tag_name': tag,
+        'html_url': html_url,
+        'published_at': '2026-11-12T08:00:00Z',
+        'body': body,
+        'assets': [
+            asset(f'LinkDownloader-{dmg_ver}-macos-arm64.dmg', 300),
+            asset(f'LinkDownloader-{dmg_ver}-macos-x86_64.dmg', 301),
+            asset('LinkDownloader-9.9.9-windows-setup.exe', 100),
+            asset('notes.txt', 1),
+        ],
+    }
+
+
+class MacUpdate(unittest.TestCase):
+    def test_asset_match_and_no_mirror(self):
+        rel = app_update.parse_release(mac_release(), 'macos', '2.8.1-mac.1')
+        self.assertIsNotNone(rel)
+        self.assertEqual(rel['version'], '2.8.1-mac.2')
+        self.assertEqual(rel['name'], 'LinkDownloader-2.8.1-macos-arm64.dmg')
+        self.assertTrue(rel['download'].endswith('-macos-arm64.dmg'))
+        self.assertEqual((rel['mirror'], rel['mirror_zip']), ('', ''))
+        # 没有 arm64 dmg 时不提示更新
+        no_dmg = mac_release()
+        no_dmg['assets'] = [a for a in no_dmg['assets'] if 'arm64.dmg' not in a['name']]
+        self.assertIsNone(app_update.parse_release(no_dmg, 'macos', '1.0.0'))
+        # 文件名本身带 -mac.N 时也能匹配
+        direct = mac_release(tag='', dmg_ver='2.8.1-mac.3')
+        self.assertEqual(app_update.parse_release(direct, 'macos', '2.8.1-mac.2')['version'], '2.8.1-mac.3')
+
+    def test_version_compare_with_mac_suffix(self):
+        self.assertEqual(app_update.parse_release(mac_release('v2.8.1-mac.2', '2.8.1'), 'macos', '2.8.1-mac.1')['version'], '2.8.1-mac.2')
+        self.assertEqual(app_update.parse_release(mac_release('v2.8.1-mac.2', '2.8.1'), 'macos', 'v2.8.1-mac.1')['version'], '2.8.1-mac.2')
+        self.assertEqual(app_update.parse_release(mac_release('v2.8.1-mac.10', '2.8.1'), 'macos', '2.8.1-mac.2')['version'], '2.8.1-mac.10')
+        self.assertEqual(app_update.parse_release(mac_release('v2.9.0-mac.1', '2.9.0'), 'macos', '2.8.1-mac.1')['version'], '2.9.0-mac.1')
+        self.assertEqual(app_update.parse_release(mac_release('v2.9.0-mac.1', '2.9.0'), 'macos', '2.8.1-mac.2')['version'], '2.9.0-mac.1')
+        self.assertEqual(app_update.parse_release(mac_release('v2.8.1-mac.1', '2.8.1'), 'macos', '2.8.1')['version'], '2.8.1-mac.1')
+        self.assertIsNone(app_update.parse_release(mac_release('v2.8.1-mac.1', '2.8.1'), 'macos', '2.8.1-mac.1'))
+        self.assertIsNone(app_update.parse_release(mac_release('v2.8.1-mac.1', '2.8.1'), 'macos', '2.8.1-mac.2'))
+        self.assertIsNone(app_update.parse_release(mac_release('v2.8.1-mac.2', '2.8.1'), 'macos', '2.9.0-mac.1'))
+        self.assertGreater(app_update._norm('2.8.1-mac.1'), app_update._norm('2.8-mac.2'))
+
+    def test_repo_selection(self):
+        with mock.patch.object(sys, 'platform', 'darwin'):
+            self.assertEqual(app_update._repo(), 'KlaraGraff/link-downloader')
+        with mock.patch.object(sys, 'platform', 'win32'):
+            self.assertEqual(app_update._repo(), 'MoyerZhang-Claude/link-downloader')
+        if sys.platform == 'darwin':
+            self.assertEqual(app_update.REPO, 'KlaraGraff/link-downloader')
+            self.assertEqual(app_update.RELEASES_PAGE, 'https://github.com/KlaraGraff/link-downloader/releases/latest')
+            self.assertEqual(app_update._API, 'https://api.github.com/repos/KlaraGraff/link-downloader/releases/latest')
+        # 缺少 html_url 时按平台回落到对应仓库的发布页
+        self.assertEqual(
+            app_update.parse_release(mac_release(html_url=''), 'macos', '2.8.1-mac.1')['page'],
+            'https://github.com/KlaraGraff/link-downloader/releases/latest',
+        )
+        win_no_url = release()
+        win_no_url['html_url'] = ''
+        self.assertEqual(
+            app_update.parse_release(win_no_url, 'windows', '2.4.1')['page'],
+            'https://github.com/MoyerZhang-Claude/link-downloader/releases/latest',
+        )
+        # check() 按平台请求对应的 GitHub API 地址
+        seen_urls = []
+
+        class _Resp:
+            def __init__(self, payload):
+                self._data = json.dumps(payload).encode('utf-8')
+
+            def read(self):
+                return self._data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _FakeOpener:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def open(self, req, timeout=10):
+                seen_urls.append(req.full_url)
+                return _Resp(self.payload)
+
+        with mock.patch.object(app_update, '_opener', return_value=_FakeOpener(mac_release())):
+            rel = app_update.check('macos', current='2.8.1-mac.1')
+        self.assertEqual(rel['version'], '2.8.1-mac.2')
+        with mock.patch.object(app_update, '_opener', return_value=_FakeOpener(release())):
+            win_rel = app_update.check('windows', current='2.4.1')
+        self.assertEqual(win_rel['version'], '9.9.9')
+        self.assertEqual(seen_urls, [
+            'https://api.github.com/repos/KlaraGraff/link-downloader/releases/latest',
+            'https://api.github.com/repos/MoyerZhang-Claude/link-downloader/releases/latest',
+        ])
+
+    def test_macos_notes_tags(self):
+        body = (
+            '## 更新内容\n'
+            '### 新功能\n'
+            '- 通用功能\n'
+            '- [Mac 版] 苹果芯片支持\n'
+            '- [macOS] 钥匙串加密\n'
+            '- [Mac] 原生标题栏\n'
+            '- [Windows] 仅 Windows\n'
+            '- [安卓版] 仅安卓\n'
+        )
+        self.assertEqual(
+            app_update.parse_notes(body, 'macos'),
+            [{'title': '新功能', 'items': ['通用功能', '苹果芯片支持', '钥匙串加密', '原生标题栏']}],
+        )
+        self.assertEqual(
+            app_update.parse_notes(body, 'windows'),
+            [{'title': '新功能', 'items': ['通用功能', '仅 Windows']}],
+        )
+        self.assertEqual(
+            app_update.parse_notes(body, 'android'),
+            [{'title': '新功能', 'items': ['通用功能', '仅安卓']}],
+        )
+
+
 class ParseNotes(unittest.TestCase):
     def test_groups_in_fixed_order_and_platform_filter(self):
         got = app_update.parse_notes(NOTES, 'windows')

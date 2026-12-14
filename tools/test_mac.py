@@ -93,6 +93,24 @@ class Mac(unittest.TestCase):
         self.assertTrue(three.primary)
         three.close()
 
+    def test_stay_awake(self):
+        """只启一个长驻 caffeinate，重复调用不重建；停止时不阻塞调用线程且进程干净退出"""
+        try:
+            mac.stay_awake(True)
+            first = mac._awake
+            self.assertIsNotNone(first)
+            self.assertTrue(alive(first.pid))
+            mac.stay_awake(True)
+            self.assertIs(mac._awake, first)
+            t0 = time.monotonic()
+            mac.stay_awake(False)
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertIsNone(mac._awake)
+            self.assertTrue(wait_for(lambda: not alive(first.pid), 5))
+            mac.stay_awake(False)
+        finally:
+            mac.stay_awake(False)
+
     def test_wording(self):
         for title, text in [e for _g, es in help_guide.groups('pc') for e in es]:
             if title.startswith('Windows'):
