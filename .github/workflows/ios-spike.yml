@@ -6,8 +6,8 @@ name: iOS 可行性验证
 on:
   workflow_dispatch:
   push:
-    branches: [ios-spike]
-    paths: ['ios/spikes/**', '.github/workflows/ios-spike.yml']
+    branches: [ios, ios-spike]
+    paths: ['ios/spikes/**']        # 只有改了验证脚本才重跑（macOS 机器排队久）
 
 permissions:
   contents: read
