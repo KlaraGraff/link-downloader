@@ -13,11 +13,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_NAME, APP_VERSION, avatar, bilibili, core_update, hotkey, pan, theme, ui
+from . import APP_NAME, APP_VERSION, avatar, bilibili, core_update, hotkey, osutil, pan, theme, ui
 from .config import (
     BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DANMAKU_AREAS, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
     SUBFOLDER_MODES, has_legacy_data, import_legacy,
 )
+from .osutil import MAC, wording
 from .ui import Combo, HLine, IconButton, NavItem, Segmented, Toggle
 
 PAGES = [('general', '常规', 'settings'), ('fonts', '字体', 'type'), ('download', '下载', 'download'), ('danmaku', '字幕与弹幕', 'subtitles'),
@@ -26,7 +27,7 @@ PAGES = [('general', '常规', 'settings'), ('fonts', '字体', 'type'), ('downl
 
 
 def _label(text, name, wrap=False):
-    lab = QLabel(text)
+    lab = QLabel(wording(text))
     lab.setObjectName(name)
     lab.setWordWrap(wrap)
     return lab
@@ -70,17 +71,18 @@ class _Desc(QLabel):
         super().__init__()
         self.setObjectName('rowDesc')
         self.setWordWrap(True)
-        self._tip, self._status, self._solo = tip or '', status or '', False
+        self._tip, self._status, self._solo = wording(tip or ''), wording(status or ''), False
         self.title = None
         _Desc.every.add(self)
         self._apply(first=True)
 
     def set_tip(self, text):
-        self._tip = text or ''
+        self._tip = wording(text or '')
         self._apply()
 
     def set_status(self, text, error=False, solo=False):
         """solo：有这段状态时不显示说明（操作的结果、错误：这时候说明已经不重要了）。"""
+        text = wording(text)
         self._status, self._solo = text or '', bool(text) and (solo or error)
         name = 'metaError' if error and text else 'rowDesc'
         if self.objectName() != name:
@@ -322,7 +324,7 @@ class SettingsPanel(ui.Overlay):
         self._section(lay, '后台与快捷键')
         self._row(lay, '关闭窗口时缩小到托盘', '下载在后台继续；右键托盘图标选「退出」才会真正退出', self._toggle('close_to_tray'))
         self.hotkey_edit = QLineEdit(self.s.hotkey)
-        self.hotkey_edit.setPlaceholderText('例如 Ctrl+Alt+D')
+        self.hotkey_edit.setPlaceholderText(wording('例如 Ctrl+Alt+D'))
         self.hotkey_edit.setFixedWidth(180)
         self.hotkey_edit.editingFinished.connect(self._set_hotkey)
         self.hotkey_desc = self._row(lay, '全局快捷键', '在任何地方复制视频链接后按下，软件会弹出来并开始解析；留空 = 不使用',
@@ -347,8 +349,8 @@ class SettingsPanel(ui.Overlay):
         latin = [f for f in fams if not f.startswith('@')]
         self._row(lay, '英文字体', '界面里的英文和数字用这个字体；中文不受影响。可以选电脑上已经安装的任何字体',
                   self._font_combo('font_latin', [('', '默认（VDSans，开源）')] + [(f, f) for f in latin], 260))
-        self._row(lay, '中文字体', '界面里的中文用这个字体', self._font_combo('font_cjk', [('', '默认（微软雅黑）')] +
-                                                                [(f, f) for f in cjk if f != 'Microsoft YaHei UI'], 260))
+        self._row(lay, '中文字体', '界面里的中文用这个字体', self._font_combo('font_cjk', [('', wording('默认（微软雅黑）'))] +
+                                                                [(f, f) for f in cjk if f != theme.DEFAULT_SANS], 260))
         self._row(lay, '标题字体', '首页问候语、页面标题等用的衬线字体（英文部分）',
                   self._font_combo('font_serif', [('', '默认（VDSerif，开源）')] + [(f, f) for f in latin], 260))
         self._section(lay, '预览')
@@ -871,7 +873,7 @@ class SettingsPanel(ui.Overlay):
     def _open_cookie_dir(self):
         from . import core
         os.makedirs(core.COOKIE_DIR, exist_ok=True)
-        os.startfile(core.COOKIE_DIR)
+        osutil.open_path(core.COOKIE_DIR)
 
     def _sync_cookie_widgets(self):
         mode = self.cookie_mode.currentData()
@@ -1162,15 +1164,27 @@ class SettingsPanel(ui.Overlay):
                   _btn('复制群号', lambda: copy_qq(self.win.notify)), tip=False)
         self._row(lay, '新手帮助', '每个功能怎么用、常见问题', _btn('打开', lambda: self.show_page('help')))
         self._section(lay, '软件更新')
+        if MAC:
+            from .app_update import RELEASES_PAGE
+            self._row(lay, f'当前版本 {APP_VERSION}（Mac 移植版）', '这是按 GPL-3.0 从原项目移植的非官方 Mac 版，原作者不提供支持。'
+                      '解析内核和 YouTube 组件照常自动更新；软件本身没有自动更新，原项目出了新版本要重新打包',
+                      _btn('看原项目的新版本', lambda: QDesktopServices.openUrl(QUrl(RELEASES_PAGE))))
+        else:
+            self._app_update_rows(lay)
+        self._about_data(lay)
+
+    def _app_update_rows(self, lay):
         self.app_check_btn = _btn('检查更新', self._check_app)
         self.app_update_row = self._row(lay, f'当前版本 {APP_VERSION}', '新版本发布在 GitHub。用安装包装的可以在软件里直接下载并安装；'
                                         '免安装版下载新的压缩包，解压成一个新的文件夹来用。设置和历史记录都会保留',
                                         self.app_check_btn)
         self._row(lay, '启动时检查软件新版本', '有新版本时在侧边栏左下角提示，可以选择跳过某个版本', self._toggle('check_app_update'))
+
+    def _about_data(self, lay):
         self._section(lay, '数据')
         box = QHBoxLayout()
         box.setSpacing(6)
-        box.addWidget(_btn('打开', lambda: os.startfile(DATA)))
+        box.addWidget(_btn('打开', lambda: osutil.open_path(DATA)))
         box.addWidget(_btn('导入旧版数据…', self._import_legacy))
         self._row(lay, '数据文件夹', '设置、历史记录、登录信息、头像和日志都在这里，卸载或升级软件不会丢：', box, status=DATA)
         lay.addSpacing(18)
@@ -1178,7 +1192,7 @@ class SettingsPanel(ui.Overlay):
         h.setSpacing(8)
         from .gui import GITHUB_URL
         h.addWidget(_btn('GitHub 项目主页', lambda: QDesktopServices.openUrl(QUrl(GITHUB_URL)), 'primary'))
-        h.addWidget(_btn('打开程序文件夹', lambda: os.startfile(ROOT)))
+        h.addWidget(_btn('打开程序文件夹', lambda: osutil.open_path(ROOT)))
         h.addStretch(1)
         lay.addLayout(h)
 

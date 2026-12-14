@@ -12,6 +12,8 @@
 import json
 import re
 
+from .osutil import MAC, wording
+
 QQ_GROUP = '1139904997'
 QQ_TEXT = f'还有问题？加 QQ 交流群 {QQ_GROUP}，和其他用户、作者一起交流'
 GITHUB = 'https://github.com/MoyerZhang-Claude/link-downloader'
@@ -606,6 +608,10 @@ FAQ = [
                '· 装过别人重新打包的版本（比如蓝奏云上的修改版）：先卸载它再装，签名不同不能覆盖安装。\n'
                '· 纯血鸿蒙（HarmonyOS NEXT）不能安装安卓的 APK，暂时用不了。'),
     dict(t='Windows 提示「已保护你的电脑」/ 杀毒软件拦截 / 打开就闪退',
+         mac=dict(t='macOS 提示「无法验证开发者」/ 打不开',
+                  pc='· 软件没有苹果的开发者签名。第一次打开被拦住时：系统设置 → 隐私与安全性，往下找到「链接解析下载器」，点「仍要打开」。\n'
+                     '· 弹出「想要使用钥匙串中的机密信息」：里面是加密登录信息用的密钥，点「始终允许」。重新打包或换了新版本会再问一次。\n'
+                     '· 这是非官方的 Mac 移植版，需要 Apple 芯片和 macOS 15 或更新的系统。'),
          pc='· 软件没有付费的代码签名，Windows 会提示「已保护你的电脑」：点「更多信息 → 仍要运行」。\n'
             '· 杀毒软件拦截：把软件的安装文件夹加入信任。软件开源，代码都在 GitHub 上。\n'
             '· 打开几秒就闪退：请装 2.7.1 或更新的版本（修了这个问题）；还不行，把数据目录 %APPDATA%\\VideoDownloader\\logs 里的日志发到 QQ 群或 GitHub。\n'
@@ -632,11 +638,14 @@ FAQ = [
 # ---------------------------------------------------------------- 读取
 
 def _text(e, platform):
-    return e.get(platform) or e.get('both') or ''
+    text = e.get(platform) or e.get('both') or ''
+    return wording(text) if platform == 'pc' else text         # macOS 版：换成 Mac 上的说法
 
 
 def items(entries, platform):
     """某一端能看到的条目：[(标题, 正文)]。platform：'pc' / 'phone'"""
+    if MAC and platform == 'pc':
+        entries = [{**e, **e['mac']} if 'mac' in e else e for e in entries]     # 整条换成 Mac 上的
     return [(e['t'], _text(e, platform)) for e in entries if _text(e, platform)]
 
 

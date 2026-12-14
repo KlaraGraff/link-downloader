@@ -1,0 +1,4 @@
+# 只有 macOS 版要的（和 requirements.txt 一起装）
+pyobjc-framework-Cocoa==13.1
+pyobjc-framework-Quartz==13.1
+pyobjc-framework-Security==13.1

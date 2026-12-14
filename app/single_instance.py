@@ -30,6 +30,11 @@ class SingleInstance:
         name = name or default_name()
         self._mutex = self._event = None
         self.primary = True
+        self._lock = None
+        if sys.platform == 'darwin':
+            from .mac import InstanceLock
+            self._lock = InstanceLock()
+            self.primary = self._lock.primary
         if sys.platform != 'win32':
             return
         self._kernel = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -64,9 +69,13 @@ class SingleInstance:
             raise
 
     def activation_requested(self):
+        if self._lock is not None:
+            return self._lock.activation_requested()
         return bool(self._event and self._kernel.WaitForSingleObject(self._event, 0) == 0)
 
     def close(self):
+        if self._lock is not None:
+            self._lock.close()
         if self._mutex:
             if self.primary:
                 self._kernel.ReleaseMutex(self._mutex)

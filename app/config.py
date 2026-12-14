@@ -4,6 +4,8 @@ import shutil
 import sys
 from dataclasses import asdict, dataclass, field, fields
 
+from .osutil import EXE, data_base
+
 
 def app_root():
     """程序所在目录：源码运行时为项目根目录，打包后为 exe 所在目录。只放程序文件（ffmpeg、网盘引擎等），不写数据。"""
@@ -13,9 +15,9 @@ def app_root():
 
 
 def data_root():
-    """用户数据目录 %APPDATA%\\VideoDownloader：设置、下载历史、未完成的任务、网站登录信息、头像、日志、内核更新。
+    """用户数据目录 %APPDATA%\\VideoDownloader（macOS：~/Library/Application Support/VideoDownloader）：设置、下载历史、未完成的任务、网站登录信息、头像、日志、内核更新。
     装在 Program Files 里也能写；卸载 / 升级软件不会丢。B站登录和网盘账号本来就在这里。"""
-    return os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'VideoDownloader')
+    return os.path.join(data_base(), 'VideoDownloader')
 
 
 ROOT = app_root()
@@ -247,6 +249,6 @@ class Settings:
 
 def ffmpeg_dir():
     for d in (os.path.join(ROOT, 'ffmpeg'), os.path.join(getattr(sys, '_MEIPASS', ROOT), 'ffmpeg')):
-        if os.path.isfile(os.path.join(d, 'ffmpeg.exe')):
+        if os.path.isfile(os.path.join(d, 'ffmpeg' + EXE)):
             return d
     return None

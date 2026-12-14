@@ -13,6 +13,9 @@ HOTKEY_ID = 0xB17E
 
 def parse(seq):
     """'Ctrl+Alt+D' → (修饰键, 虚拟键码)；格式不对返回 None。"""
+    if sys.platform == 'darwin':
+        from .mac import parse_hotkey
+        return parse_hotkey(seq)
     parts = [p.strip().lower() for p in (seq or '').replace(' ', '').split('+') if p.strip()]
     if len(parts) < 2:
         return None
@@ -53,7 +56,10 @@ class GlobalHotkey(QObject):
     def __init__(self, app, parent=None):
         super().__init__(parent)
         self.current = ''
-        self._filter = None
+        self._filter = self._mac = None
+        if sys.platform == 'darwin':
+            from .mac import HotKey
+            self._mac = HotKey(self.activated.emit)
         if sys.platform == 'win32':
             self._filter = _Filter(self)
             app.installNativeEventFilter(self._filter)
@@ -61,6 +67,9 @@ class GlobalHotkey(QObject):
     def register(self, seq):
         """注册（会先取消旧的）。返回 True / False（快捷键格式不对或已被其它程序占用）。"""
         self.unregister()
+        if self._mac is not None and seq and self._mac.register(seq):
+            self.current = seq
+            return True
         if sys.platform != 'win32' or not seq:
             return False
         parsed = parse(seq)
@@ -75,4 +84,6 @@ class GlobalHotkey(QObject):
     def unregister(self):
         if sys.platform == 'win32' and self.current:
             ctypes.windll.user32.UnregisterHotKey(None, HOTKEY_ID)
+        if self._mac is not None:
+            self._mac.unregister()
         self.current = ''

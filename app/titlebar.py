@@ -2,6 +2,8 @@
 
 做法：保留系统窗口边框（拖边缘改大小、贴边分屏、窗口阴影和动画都还在），只在 WM_NCCALCSIZE 里把顶部的标题栏去掉；
 WM_NCHITTEST 里告诉系统：顶部 TITLE_H 高度内的空白处是「标题栏」（可以拖动窗口、双击最大化），最上面几个像素可以拖动改高度。
+
+macOS：用系统自带的红黄绿按钮，让界面铺到标题栏下面（Qt 的 ExpandedClientAreaHint）；TITLE_H 内的空白处拖动窗口、双击缩放。
 """
 import ctypes
 import ctypes.wintypes as wt
@@ -9,13 +11,17 @@ import sys
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QAbstractButton, QAbstractSpinBox, QComboBox, QHBoxLayout, QLineEdit, QWidget
+from PySide6.QtWidgets import QAbstractButton, QAbstractSpinBox, QApplication, QComboBox, QHBoxLayout, QLineEdit, QWidget
 
 from .theme import c
 
 TITLE_H = 36            # 顶部可以拖动窗口的高度（逻辑像素）：和 Claude 桌面 App 主窗口的标题栏一样高
 BTN_W = 46
-CAPTION_W = BTN_W * 3   # 右上角三个窗口按钮占的宽度：放在标题栏这一行的页面按钮要让开这一段
+MAC = sys.platform == 'darwin'
+CAPTION_W = 0 if MAC else BTN_W * 3   # 右上角三个窗口按钮占的宽度：放在标题栏这一行的页面按钮要让开这一段
+# macOS 的红黄绿按钮在左上角：侧边栏的内容往下让开，收起来的侧边栏也不能比它们窄
+SIDE_TOP = 26 if MAC else 0
+SIDE_MIN_W = 78 if MAC else 0
 
 WM_NCCALCSIZE, WM_NCHITTEST = 0x0083, 0x0084
 WM_POWERBROADCAST, PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC = 0x0218, 0x0007, 0x0012
@@ -134,6 +140,11 @@ class Frameless(QObject):
         self.enabled = sys.platform == 'win32'
         self.buttons = None
         self.on_resume = None       # 电脑从睡眠 / 休眠中醒来时调用（WM_POWERBROADCAST，顺便在这里接）
+        if MAC:
+            win.setWindowFlag(Qt.ExpandedClientAreaHint, True)
+            win.setWindowFlag(Qt.NoTitleBarBackgroundHint, True)
+            win.setAttribute(Qt.WA_ContentsMarginsRespectsSafeArea, False)
+            QApplication.instance().installEventFilter(self)
         if not self.enabled:
             return
         self.u = _user32()
@@ -142,6 +153,12 @@ class Frameless(QObject):
 
     def apply(self):
         """窗口第一次显示后调用：让系统重新计算边框（去掉标题栏）"""
+        if MAC:
+            from .mac import hide_title
+            for w in self.win.findChildren(QWidget):        # 内容铺到窗口最顶上，不给标题栏留空
+                w.setAttribute(Qt.WA_ContentsMarginsRespectsSafeArea, False)
+            hide_title(self.win)
+            return
         if not self.enabled:
             return
         hwnd = int(self.win.winId())
@@ -149,7 +166,23 @@ class Frameless(QObject):
         self.u.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0020 | 0x0002 | 0x0001 | 0x0004 | 0x0010)
         self.buttons.sync()
 
+    def _mac_press(self, obj, ev):
+        """标题栏那一行的空白处：按住拖动窗口，双击缩放"""
+        if not isinstance(obj, QWidget) or obj.window() is not self.win or ev.button() != Qt.LeftButton:
+            return False
+        pos = self.win.mapFromGlobal(ev.globalPosition().toPoint())
+        if not 0 <= pos.y() < TITLE_H or _interactive(self.win.childAt(pos), self.win):
+            return False
+        if ev.type() == QEvent.MouseButtonDblClick:
+            self.win.showNormal() if self.win.isMaximized() else self.win.showMaximized()
+        elif self.win.windowHandle() is not None and not self.win.isFullScreen():
+            self.win.windowHandle().startSystemMove()
+        return True
+
     def eventFilter(self, obj, ev):
+        if MAC:
+            return (ev.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonDblClick)
+                    and self._mac_press(obj, ev))
         if obj is self.win and ev.type() in (QEvent.Resize, QEvent.WindowStateChange, QEvent.Show,
                                               QEvent.ActivationChange, QEvent.ChildAdded):
             if self.buttons is not None:

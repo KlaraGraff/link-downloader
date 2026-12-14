@@ -1,0 +1,162 @@
+"""macOS 移植部分的测试（只在 macOS 上跑）：.venv/bin/python tools/test_mac.py
+数据目录指到临时文件夹，钥匙串里用的也是另一把密钥，跑完删掉，不碰正式的数据。"""
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+if sys.platform != 'darwin':
+    sys.exit('只能在 macOS 上运行')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+_tmp = tempfile.TemporaryDirectory()
+os.environ['APPDATA'] = os.path.realpath(_tmp.name)
+
+from app import browser, danmaku, gdrive, help_guide, logsafe, mac, osutil, proc_job, secure_store  # noqa: E402
+from app.config import DATA, ffmpeg_dir  # noqa: E402
+
+
+def alive(pid):
+    out = subprocess.run(['/bin/ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
+    return bool(out) and not out.startswith('Z')
+
+
+def wait_for(cond, timeout):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.2)
+    return cond()
+
+
+class Mac(unittest.TestCase):
+    @classmethod
+    def tearDownClass(cls):
+        mac.forget_key()
+        _tmp.cleanup()
+
+    def test_encrypt(self):
+        self.assertNotEqual(mac._SERVICE, 'LinkDownloader')         # 测试不能用正式的密钥
+        blob = secure_store.protect('登录信息'.encode())
+        self.assertTrue(blob.startswith(secure_store.MAGIC))
+        self.assertNotIn('登录'.encode(), blob)
+        self.assertEqual(secure_store.unprotect(blob).decode(), '登录信息')
+        with self.assertRaises(ValueError):
+            secure_store.unprotect(blob[:-1] + bytes([blob[-1] ^ 1]))
+        key = mac.master_key()
+        mac._key = None                 # 重新从钥匙串读，还是同一把
+        self.assertEqual(mac.master_key(), key)
+        self.assertEqual(len(mac.engine_key()), 64)
+        self.assertNotEqual(mac.engine_key(), key.hex())
+
+    def test_hotkey(self):
+        self.assertEqual(mac.parse_hotkey('Ctrl+Alt+D'), (2, 0x1800))
+        self.assertEqual(mac.parse_hotkey('Cmd+Shift+1'), (18, 0x300))
+        for bad in ('D', 'Shift+D', 'Foo+D', 'Ctrl+', ''):
+            self.assertIsNone(mac.parse_hotkey(bad), bad)
+        h = mac.HotKey(lambda: None)
+        self.assertTrue(h.register('Ctrl+Alt+Shift+F11'))
+        h.unregister()
+
+    def test_watchdog(self):
+        """软件被强制结束时，它启动的子进程也要结束；用 detached() 启动的留下"""
+        code = ('import subprocess, sys, time\nfrom app import proc_job\nproc_job.install()\n'
+                'a = subprocess.Popen(["/bin/sleep", "60"])\n'
+                'with proc_job.detached():\n    b = subprocess.Popen(["/bin/sleep", "61"])\n'
+                'print(a.pid, b.pid, flush=True)\ntime.sleep(60)')
+        p = subprocess.Popen([sys.executable, '-c', code], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+        a, b = map(int, p.stdout.readline().split())
+        try:
+            self.assertTrue(alive(a) and alive(b))
+            p.kill()
+            p.wait()
+            self.assertTrue(wait_for(lambda: not alive(a), 8))
+            self.assertTrue(alive(b))
+        finally:
+            p.stdout.close()
+            os.kill(b, 9)
+
+    def test_instance(self):
+        one = mac.InstanceLock()
+        self.assertTrue(one.primary)
+        self.assertFalse(one.activation_requested())
+        two = mac.InstanceLock()
+        self.assertFalse(two.primary)
+        self.assertTrue(one.activation_requested())
+        self.assertFalse(one.activation_requested())
+        two.close()
+        one.close()
+        three = mac.InstanceLock()
+        self.assertTrue(three.primary)
+        three.close()
+
+    def test_wording(self):
+        for title, text in [e for _g, es in help_guide.groups('pc') for e in es]:
+            if title.startswith('Windows'):
+                continue
+            for word in ('资源管理器', '托盘', 'APPDATA', '当前 Windows', 'PotPlayer', 'Ctrl+V'):
+                self.assertNotIn(word, text, title)
+        self.assertIn('PikPak 的回收站', osutil.wording('放进 PikPak 的回收站'))
+        self.assertNotIn('someone', logsafe.redact('open /Users/someone/Downloads/a.mp4: failed'))
+
+    def test_trash(self):
+        path = os.path.join(DATA, '链接解析下载器-测试文件.txt')       # 会留在废纸篓里（空文件）
+        os.makedirs(DATA, exist_ok=True)
+        open(path, 'w').close()
+        self.assertTrue(gdrive.to_recycle_bin(path))
+        self.assertFalse(os.path.exists(path))
+
+    @unittest.skipUnless(ffmpeg_dir(), '没有 ffmpeg')
+    def test_danmaku(self):
+        """弹幕版要用 ffmpeg 的 ass 滤镜（Homebrew 默认的 ffmpeg 没有）"""
+        ff = os.path.join(ffmpeg_dir(), 'ffmpeg')
+        src, ass, out = (os.path.join(_tmp.name, n) for n in ('a.mp4', 'a.ass', 'b.mp4'))
+        subprocess.run([ff, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=black:s=640x360:d=2', src], check=True)
+        head = ('[Script Info]\nPlayResX: 640\nPlayResY: 360\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour\n'
+                f'Style: D,{danmaku.DANMAKU_FONT},60,&H00FFFFFF\n[Events]\nFormat: Start, End, Style, Text\n')
+        with open(ass, 'w', encoding='utf-8') as f:
+            f.write(head + 'Dialogue: 0:00:00.00,0:00:02.00,D,弹幕测试\n')
+        danmaku.burn(ff, src, ass, out, fps=30, duration=2)
+        luma = subprocess.run([ff, '-v', 'error', '-ss', '1', '-i', out, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+                              capture_output=True, check=True).stdout
+        self.assertGreater(sum(v > 200 for v in luma), 1000)        # 黑底上真的画出了白字
+
+    @unittest.skipUnless(browser.available(), '没有 Edge / Chrome / Brave')
+    def test_browser_window(self):
+        """最小化算开着；关掉窗口以后浏览器还在运行，也要看得出来"""
+        browser._plain_seen.clear()
+        b = browser.Browser(headless=False)
+        try:
+            self.assertTrue(wait_for(lambda: browser.plain_open() and browser._plain_seen, 20), '没看到浏览器窗口')
+            tab = b.pages()[0]['targetId']
+            win = b.cdp.call('Browser.getWindowForTarget', {'targetId': tab})['windowId']
+            b.cdp.call('Browser.setWindowBounds', {'windowId': win, 'bounds': {'windowState': 'minimized'}})
+            time.sleep(2)
+            self.assertTrue(browser.plain_open())
+            b.cdp.call('Target.closeTarget', {'targetId': tab})
+            self.assertTrue(wait_for(lambda: not browser.plain_open(), 5))
+            self.assertIsNone(b.proc.poll())
+        finally:
+            b.close()
+
+    @unittest.skipUnless(browser.available(), '没有 Edge / Chrome / Brave')
+    def test_browser(self):
+        """登录用的浏览器：窗口开着、关掉窗口（浏览器还在运行）、正常关闭、无界面读 Cookie"""
+        proc_job.install()
+        browser.open_plain('about:blank')
+        try:
+            self.assertTrue(browser.plain_open())
+            self.assertTrue(wait_for(lambda: browser.plain_open() and browser._plain_seen, 20), '没看到浏览器窗口')
+        finally:
+            browser.close_plain()
+        self.assertEqual(browser.profile_processes(), [])
+        self.assertFalse(browser.plain_open())
+        self.assertIsInstance(browser.read_cookies(), list)
+        self.assertEqual(browser.profile_processes(), [])
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

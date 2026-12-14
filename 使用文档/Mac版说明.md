@@ -1,0 +1,32 @@
+# Mac 版说明（非官方移植）
+
+在 [MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader) 2.8.1 的基础上移植，2026 年 12 月修改。原作者不提供 Mac 版支持，Mac 上的问题请不要去原项目反馈。许可证仍是 GPL-3.0：把打包好的软件发给别人时，要同时提供这份修改过的源代码，保留原作者署名。
+
+## 安装
+
+需要 Apple 芯片、macOS 15 或更新。到 [发布页](https://github.com/look00002a-web/link-downloader/releases) 下载 DMG，打开后把「链接解析下载器」拖进「应用程序」。
+
+软件没有苹果的开发者签名，从网上下载或别人发来的会被拦住：系统设置 → 隐私与安全性 → 点「仍要打开」。
+
+## 和 Windows 版不一样的地方
+
+| | Mac 版 |
+| --- | --- |
+| 数据文件夹 | `~/Library/Application Support/VideoDownloader` |
+| 登录信息 | AES-256-GCM 加密，密钥在系统钥匙串里（名字是 LinkDownloader）。和 Windows 版的数据不通用，要重新登录 |
+| 关闭窗口 | 收到右上角菜单栏，下载继续；点程序坞图标重新打开，⌘Q 退出 |
+| 全局快捷键 | 默认 Control + Option + D |
+| 网站登录 | 用电脑上的 Edge、Chrome 或 Brave（不支持 Safari） |
+| 软件更新 | 没有自动更新；解析内核（yt-dlp）和 YouTube 组件（Deno）照常在线更新 |
+| Telegram | 自己编译的没有内置 API 凭据，要在登录窗口里填，申请方法见 [开发说明](开发说明.md#telegram-的-api-凭据) |
+
+## 自己打包
+
+1. Python 3.13：`python3.13 -m venv .venv`，再 `.venv/bin/python -m pip install -r requirements.txt -r requirements-mac.txt`
+2. [Go](https://go.dev/dl/)，版本见 `pan/go.mod`
+3. 把 `ffmpeg`、`ffprobe` 放进 `ffmpeg/`。要带 libass 的静态版（Homebrew 默认的不带），用的是 [Martin Riedl 的 9.1 版](https://ffmpeg.martin-riedl.de/)
+4. 运行 `./打包-mac.sh`，结果在 `dist/`
+
+测试：`.venv/bin/python tools/test_mac.py`（移植部分，会短暂打开浏览器窗口），另外两个测试见开发说明。
+
+移植用到的系统接口都在 `app/mac.py` 和 `app/osutil.py`。

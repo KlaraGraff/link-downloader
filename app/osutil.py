@@ -1,0 +1,98 @@
+"""各系统不一样的小事都放在这里：数据放哪、程序文件名、打开文件、界面上的说法。
+
+macOS 移植版新增的文件。别的模块只调这里的函数，不自己判断系统；要用到 macOS 系统接口的在 mac.py。
+这个文件电脑版和安卓版共用，只能用标准库。
+"""
+import os
+import subprocess
+import sys
+
+WIN = os.name == 'nt'
+MAC = sys.platform == 'darwin'
+DESKTOP = WIN or MAC                # 有内置浏览器、Deno 等电脑版才有的功能
+EXE = '.exe' if WIN else ''         # 自带程序的文件名后缀
+
+
+def data_base():
+    """放用户数据的地方：Windows 是 %APPDATA%，macOS 是 ~/Library/Application Support。
+    设了环境变量 APPDATA 就用它（测试、想把数据放别处时用，三个系统都认）。"""
+    if os.environ.get('APPDATA'):
+        return os.environ['APPDATA']
+    home = os.path.expanduser('~')
+    return os.path.join(home, 'Library', 'Application Support') if MAC else home
+
+
+def open_path(path):
+    """用默认程序打开文件、文件夹或网址（相当于双击）"""
+    if not path:
+        return
+    if WIN:
+        os.startfile(path)
+    else:
+        path = os.fspath(path)
+        if not path.startswith(('http://', 'https://')):
+            path = os.path.abspath(path)        # 不会被当成 open 的参数
+        subprocess.Popen(['/usr/bin/open' if MAC else 'xdg-open', path],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def select_file(path):
+    """在资源管理器 / 访达里显示这个文件并选中它"""
+    if WIN:
+        subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
+    elif MAC:
+        subprocess.Popen(['/usr/bin/open', '-R', os.path.abspath(path)],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        open_path(os.path.dirname(path))
+
+
+# ---------------------------------------------------------------- 界面文字
+# 原文是照 Windows 写的。按顺序替换，长的在前面。
+# 「回收站」不能整个换掉：PikPak 的网盘里也有一个回收站。
+_MAC_WORDS = (
+    ('用 Windows 自带的加密保存在本机，只有当前 Windows 用户能解开', '加密保存在本机，密钥放在系统的「钥匙串」里，只有当前 Mac 用户能解开'),
+    ('用 Windows 自带的加密（只有当前 Windows 用户能解开）', '加密保存，密钥放在系统的「钥匙串」里（只有当前 Mac 用户能解开）'),
+    ('电脑上用 Windows 加密保存', '电脑上加密保存，密钥在系统的「钥匙串」里'),
+    ('只有当前 Windows 用户能解开', '只有当前 Mac 用户能解开'),
+    ('Windows 防火墙可能问要不要允许', 'macOS 可能问要不要允许'),
+    ('Windows 自带的「电影和电视」「媒体播放器」', 'macOS 自带的 QuickTime Player'),
+    ('Windows 自带的「媒体播放器」、VLC', 'IINA、VLC'),
+    ('Windows 自带的播放器要在字幕菜单里手动选这个文件', 'QuickTime Player 不支持外挂字幕'),
+    ('PotPlayer、VLC、MPC-HC', 'IINA、VLC'),
+    ('PotPlayer、VLC', 'IINA、VLC'),
+    ('PotPlayer', 'IINA'),
+    ('%APPDATA%\\VideoDownloader', '~/Library/Application Support/VideoDownloader'),
+    ('下载\\链接解析下载器', '下载/链接解析下载器'),
+    ('Windows 用户名', 'Mac 用户名'),
+    ('用 Windows 的系统代理', '用 macOS 的系统代理'),
+    ('跟随 Windows 的', '跟随 macOS 的'),
+    ('微软雅黑', '苹方'),
+    ('移到回收站（可以从回收站恢复）', '移到废纸篓（可以从废纸篓恢复）'),
+    ('资源管理器缩略图', '访达的缩略图'),
+    ('资源管理器', '访达'),
+    ('缩小到右下角托盘', '收起来，图标留在右上角菜单栏'),
+    ('缩小到托盘', '收到菜单栏'),
+    ('右键托盘图标选', '点菜单栏图标选'),
+    ('托盘菜单', '菜单栏图标'),
+    ('托盘图标', '菜单栏图标'),
+    ('托盘', '菜单栏'),
+    ('窗口右上角的关闭', '窗口左上角的关闭'),
+    ('Ctrl / Alt / Win', 'Ctrl / Option / Cmd'),
+    ('Ctrl+Alt+', 'Ctrl+Option+'),          # 全局快捷键：Mac 上就是 Control + Option
+    ('Ctrl+V', '⌘V'),
+    ('Ctrl+K', '⌘K'),
+    ('Ctrl+L', '⌘L'),
+    ('Ctrl+C', '⌘C'),
+    ('Ctrl+F', '⌘F'),
+    ('Ctrl+,', '⌘,'),
+)
+
+
+def wording(text):
+    """把照 Windows 写的说明换成这个系统的说法；不是 macOS 时原样返回。"""
+    if MAC and text:
+        for a, b in _MAC_WORDS:
+            if a in text:
+                text = text.replace(a, b)
+    return text
