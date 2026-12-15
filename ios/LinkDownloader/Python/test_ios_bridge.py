@@ -289,6 +289,34 @@ class IosBridgeUnitTests(unittest.TestCase):
             if prev is not None:
                 os.environ["LD_DISABLE_CORE_UPDATE"] = prev
 
+    def test_set_proxy_updates_env_and_android_bridge_settings(self) -> None:
+        keys = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
+        saved = {k: os.environ.get(k) for k in keys}
+        prev_proxy = ios_bridge._current_proxy
+        try:
+            raw = ios_bridge.dispatch("set_proxy", json.dumps({"proxy": "socks5://127.0.0.1:1080"}))
+            env = json.loads(raw)
+            self.assertTrue(env["ok"])
+            self.assertEqual(env["data"]["proxy"], "socks5://127.0.0.1:1080")
+            for k in keys:
+                self.assertEqual(os.environ.get(k), "socks5://127.0.0.1:1080")
+            self.assertEqual(ios_bridge._ensure_bridge()._settings().proxy, "socks5://127.0.0.1:1080")
+
+            raw_clear = ios_bridge.dispatch("set_proxy", json.dumps({"proxy": ""}))
+            env_clear = json.loads(raw_clear)
+            self.assertTrue(env_clear["ok"])
+            self.assertEqual(env_clear["data"]["proxy"], "")
+            for k in keys:
+                self.assertNotIn(k, os.environ)
+            self.assertEqual(ios_bridge._ensure_bridge()._settings().proxy, "")
+        finally:
+            ios_bridge._current_proxy = prev_proxy
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 import CoreKit
 import Foundation
 import Observation
+import PanKit
 import UIKit
 
 /// ViewModel contract for `SettingsView` (owned and completed by WO-07).
@@ -11,6 +12,7 @@ final class SettingsViewModel {
     private let coreUpdateService: any CoreUpdateService
     private let netGuard: any NetGuard
     private let preferencesStore: any PreferencesStore
+    private let panEngine: (any PanEngine)?
     let avatarDirectoryURL: URL
     let distribution: DistributionVariant
 
@@ -27,6 +29,7 @@ final class SettingsViewModel {
     var isUpdatingCore: Bool = false
     var statusMessage: String?
     var errorMessage: String?
+    var proxyErrorMessage: String?
 
     // Extended UI state for channels, avatar, and version checks.
     var selectedCoreChannel: CoreUpdateChannel = .stable
@@ -40,6 +43,7 @@ final class SettingsViewModel {
         coreUpdateService: any CoreUpdateService = FakeCoreUpdateService(),
         netGuard: any NetGuard = FakeNetGuard(),
         preferencesStore: any PreferencesStore = FakePreferencesStore(),
+        panEngine: (any PanEngine)? = nil,
         avatarDirectoryURL: URL? = nil,
         distribution: DistributionVariant = AppEnvironment.distribution
     ) {
@@ -47,6 +51,7 @@ final class SettingsViewModel {
         self.coreUpdateService = coreUpdateService
         self.netGuard = netGuard
         self.preferencesStore = preferencesStore
+        self.panEngine = panEngine
         self.avatarDirectoryURL = avatarDirectoryURL
             ?? StoragePaths.live().applicationSupport.appendingPathComponent("avatar", isDirectory: true)
         self.distribution = distribution
@@ -65,6 +70,30 @@ final class SettingsViewModel {
         await preferencesStore.save(preferences)
         await netGuard.setPolicy(preferences.meteredPolicy)
         await pythonRuntime.applyPreferences(preferences)
+    }
+
+    @discardableResult
+    func saveProxy(
+        _ rawProxy: String,
+        systemProxyProvider: @escaping @Sendable () -> String = ProxySyncService.readSystemProxy
+    ) async -> Bool {
+        if let validationError = ProxySyncService.validateManualProxy(rawProxy) {
+            proxyErrorMessage = validationError
+            return false
+        }
+        proxyErrorMessage = nil
+        let normalized = ProxySyncService.normalizeManualProxy(rawProxy)
+        preferences.proxyURL = normalized
+        await savePreferences()
+        await ProxySyncService.sync(
+            manualProxy: normalized,
+            preferencesStore: preferencesStore,
+            pythonRuntime: pythonRuntime,
+            panEngine: panEngine,
+            systemProxyProvider: systemProxyProvider
+        )
+        statusMessage = normalized.isEmpty ? "已恢复跟随系统代理" : "代理已保存并立即生效"
+        return true
     }
 
     func runRuntimeSelfCheck() async {

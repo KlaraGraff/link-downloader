@@ -232,6 +232,14 @@ public actor EmbeddedPythonRuntime: PythonRuntime {
         )
     }
 
+    public func setProxy(_ proxy: String) async {
+        guard isStarted else { return }
+        _ = try? await invokeTransport(
+            function: PythonBridgeFunction.setProxy,
+            argsJSON: Self.encodeArgs(["proxy": proxy])
+        )
+    }
+
     public func diagnostics() async -> RuntimeDiagnostics {
         guard isStarted else {
             return cachedDiagnostics

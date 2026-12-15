@@ -1097,6 +1097,22 @@ public struct AppPreferences: Sendable, Equatable, Codable {
     public var meteredPolicy: MeteredNetworkPolicy
     public var defaultDownloadFlags: DownloadFlags
     public var avatarFilename: String?
+    public var proxyURL: String
+
+    private enum CodingKeys: String, CodingKey {
+        case nickname
+        case themeRawValue
+        case oledDark
+        case codecPreference
+        case showHDR
+        case connectionsPerFile
+        case maxConcurrentDownloads
+        case saveDestination
+        case meteredPolicy
+        case defaultDownloadFlags
+        case avatarFilename
+        case proxyURL
+    }
 
     public init(
         nickname: String = "",
@@ -1109,7 +1125,8 @@ public struct AppPreferences: Sendable, Equatable, Codable {
         saveDestination: SaveDestination = .photos,
         meteredPolicy: MeteredNetworkPolicy = .ask,
         defaultDownloadFlags: DownloadFlags = DownloadFlags(subtitles: true),
-        avatarFilename: String? = nil
+        avatarFilename: String? = nil,
+        proxyURL: String = ""
     ) {
         self.nickname = nickname
         self.themeRawValue = themeRawValue
@@ -1122,6 +1139,25 @@ public struct AppPreferences: Sendable, Equatable, Codable {
         self.meteredPolicy = meteredPolicy
         self.defaultDownloadFlags = defaultDownloadFlags
         self.avatarFilename = avatarFilename
+        self.proxyURL = proxyURL
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            nickname: try container.decodeIfPresent(String.self, forKey: .nickname) ?? "",
+            themeRawValue: try container.decodeIfPresent(String.self, forKey: .themeRawValue) ?? "system",
+            oledDark: try container.decodeIfPresent(Bool.self, forKey: .oledDark) ?? false,
+            codecPreference: try container.decodeIfPresent(CodecPreference.self, forKey: .codecPreference) ?? .compat,
+            showHDR: try container.decodeIfPresent(Bool.self, forKey: .showHDR) ?? true,
+            connectionsPerFile: try container.decodeIfPresent(Int.self, forKey: .connectionsPerFile) ?? 8,
+            maxConcurrentDownloads: try container.decodeIfPresent(Int.self, forKey: .maxConcurrentDownloads) ?? 2,
+            saveDestination: try container.decodeIfPresent(SaveDestination.self, forKey: .saveDestination) ?? .photos,
+            meteredPolicy: try container.decodeIfPresent(MeteredNetworkPolicy.self, forKey: .meteredPolicy) ?? .ask,
+            defaultDownloadFlags: try container.decodeIfPresent(DownloadFlags.self, forKey: .defaultDownloadFlags) ?? DownloadFlags(subtitles: true),
+            avatarFilename: try container.decodeIfPresent(String.self, forKey: .avatarFilename),
+            proxyURL: try container.decodeIfPresent(String.self, forKey: .proxyURL) ?? ""
+        )
     }
 }
 

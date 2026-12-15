@@ -16,6 +16,7 @@ struct LinkDownloaderApp: App {
             RootView()
                 .environment(router)
                 .environment(environment)
+                .syncProxyLifecycle(environment: environment)
                 .onOpenURL { url in
                     router.handleIncomingURL(url)
                 }

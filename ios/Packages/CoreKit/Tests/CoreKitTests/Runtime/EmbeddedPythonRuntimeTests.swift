@@ -361,4 +361,31 @@ final class EmbeddedPythonRuntimeTests: XCTestCase {
         XCTAssertEqual(entry.fractionCompleted, 0.5, accuracy: 0.001)
         XCTAssertEqual(entry.stageLabel, "视频 1/2")
     }
+
+    func testSetProxyDispatchesBridgeFunctionWhenStarted() async throws {
+        let transport = MockPyHostTransport { fn, _ in
+            if fn == PythonBridgeFunction.initialize {
+                return "{\"ok\":true,\"data\":{\"pythonVersion\":\"3.13.3\",\"ytdlpVersion\":\"2026.12.12\",\"extractorCount\":0,\"preloadDurationMs\":0,\"isReady\":true}}"
+            }
+            return "{\"ok\":true,\"data\":{}}"
+        }
+        let runtime = EmbeddedPythonRuntime(
+            transport: transport,
+            paths: makeTempPaths(),
+            pythonHome: "/tmp/python"
+        )
+
+        // Calling before start is a safe no-op.
+        await runtime.setProxy("http://127.0.0.1:7890")
+        XCTAssertTrue(transport.stats.calls.isEmpty)
+
+        try await runtime.start()
+        await runtime.setProxy("socks5://127.0.0.1:1080")
+        await runtime.setProxy("")
+
+        let proxyCalls = transport.stats.calls.filter { $0.fn == PythonBridgeFunction.setProxy }
+        XCTAssertEqual(proxyCalls.count, 2)
+        XCTAssertTrue(proxyCalls[0].argsJSON.contains("socks5:\\/\\/127.0.0.1:1080") || proxyCalls[0].argsJSON.contains("socks5://127.0.0.1:1080"))
+        XCTAssertTrue(proxyCalls[1].argsJSON.contains("\"proxy\":\"\""))
+    }
 }

@@ -108,6 +108,14 @@ static bool cf_dict_get_string(CFDictionaryRef dict, CFStringRef key, char *out,
     return CFStringGetCString((CFStringRef)val, out, (CFIndex)outSize, kCFStringEncodingUTF8);
 }
 
+static void format_proxy_url(char *out, size_t outSize, const char *scheme, const char *host, int port) {
+    if (strchr(host, ':') != NULL && host[0] != '[') {
+        snprintf(out, outSize, "%s://[%s]:%d", scheme, host, port);
+    } else {
+        snprintf(out, outSize, "%s://%s:%d", scheme, host, port);
+    }
+}
+
 static void pyhost_apply_system_proxy(void) {
     CFDictionaryRef proxyDict = CFNetworkCopySystemProxySettings();
     if (!proxyDict) {
@@ -120,7 +128,7 @@ static void pyhost_apply_system_proxy(void) {
     if (cf_dict_get_bool(proxyDict, kCFNetworkProxiesHTTPEnable)) {
         int port = cf_dict_get_int(proxyDict, kCFNetworkProxiesHTTPPort);
         if (port > 0 && cf_dict_get_string(proxyDict, kCFNetworkProxiesHTTPProxy, host, sizeof(host)) && host[0] != '\0') {
-            snprintf(url, sizeof(url), "http://%s:%d", host, port);
+            format_proxy_url(url, sizeof(url), "http", host, port);
             setenv("HTTP_PROXY", url, 0);
             setenv("HTTPS_PROXY", url, 0);
             setenv("http_proxy", url, 0);
@@ -133,9 +141,24 @@ static void pyhost_apply_system_proxy(void) {
         int port = cf_dict_get_int(proxyDict, CFSTR("HTTPSPort"));
         memset(host, 0, sizeof(host));
         if (port > 0 && cf_dict_get_string(proxyDict, CFSTR("HTTPSProxy"), host, sizeof(host)) && host[0] != '\0') {
-            snprintf(url, sizeof(url), "http://%s:%d", host, port);
+            format_proxy_url(url, sizeof(url), "http", host, port);
             setenv("HTTPS_PROXY", url, 1);
             setenv("https_proxy", url, 1);
+        }
+    }
+
+    /* Check SOCKS5 proxy keys by string name (also macOS-only constants in CFProxySupport.h). */
+    if (cf_dict_get_bool(proxyDict, CFSTR("SOCKSEnable"))) {
+        int port = cf_dict_get_int(proxyDict, CFSTR("SOCKSPort"));
+        memset(host, 0, sizeof(host));
+        if (port > 0 && cf_dict_get_string(proxyDict, CFSTR("SOCKSProxy"), host, sizeof(host)) && host[0] != '\0') {
+            format_proxy_url(url, sizeof(url), "socks5", host, port);
+            setenv("ALL_PROXY", url, 0);
+            setenv("all_proxy", url, 0);
+            setenv("HTTP_PROXY", url, 0);
+            setenv("HTTPS_PROXY", url, 0);
+            setenv("http_proxy", url, 0);
+            setenv("https_proxy", url, 0);
         }
     }
 
