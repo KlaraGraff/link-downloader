@@ -300,7 +300,7 @@ private struct SidebarMenuView: View {
     }
 
     private var engineSubtitle: String {
-        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.8.1"
         if !env.isEngineReady {
             return "正在启动内核…"
         }

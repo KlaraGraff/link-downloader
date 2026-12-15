@@ -16,7 +16,7 @@ public struct LivePanEngineConfiguration: Sendable {
     public init(
         dataDir: String,
         downloadDir: String,
-        appVersion: String = "0.1.0",
+        appVersion: String = "2.8.1",
         keyHex: String = "",
         fastRequestTimeout: Duration = .seconds(5),
         defaultRequestTimeout: Duration = .seconds(30),
@@ -40,7 +40,7 @@ public struct LivePanEngineConfiguration: Sendable {
     public init(
         dataDir: String,
         downloadDir: String,
-        appVersion: String = "0.1.0",
+        appVersion: String = "2.8.1",
         keyHexProvider: @escaping @Sendable () -> String,
         fastRequestTimeout: Duration = .seconds(5),
         defaultRequestTimeout: Duration = .seconds(30),

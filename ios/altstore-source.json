@@ -21,11 +21,11 @@
       "category": "utilities",
       "versions": [
         {
-          "version": "0.1.0",
+          "version": "2.8.1",
           "buildVersion": "1",
           "date": "2026-12-15",
           "localizedDescription": "首个 iOS 非官方完整装配测试版：完成 Python 3.13 嵌入、原生 SwiftUI 全功能界面、AVFoundation 无损合并、GRDB 持久化队列、三层后台下载与侧载归档模板。",
-          "downloadURL": "https://github.com/KlaraGraff/link-downloader/releases/download/ios-v0.1.0/LinkDownloader-unsigned.ipa",
+          "downloadURL": "https://github.com/KlaraGraff/link-downloader/releases/download/ios-v2.8.1/LinkDownloader-unsigned.ipa",
           "size": 47814569,
           "minOSVersion": "17.0"
         }
@@ -42,7 +42,7 @@
   ],
   "news": [
     {
-      "identifier": "ios-v0.1.0-release-note",
+      "identifier": "ios-v2.8.1-release-note",
       "title": "iOS 非官方版侧载源已就绪",
       "caption": "支持 AltStore / SideStore 订阅更新（发布正式 tag 后自动更新版本号与安装包大小）",
       "date": "2026-12-15",

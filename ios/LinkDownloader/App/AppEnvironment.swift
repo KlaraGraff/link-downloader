@@ -65,7 +65,7 @@ final class AppEnvironment {
         paths: StoragePaths = .live(),
         pythonHome: String? = nil
     ) -> AppEnvironment {
-        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.8.1"
         let keychainStore = KeychainStore()
         let progressStore = LiveProgressStore()
         let preferencesStore = UserDefaultsPreferencesStore()
