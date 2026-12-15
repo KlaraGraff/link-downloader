@@ -353,13 +353,21 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
 
         pausingIDs.remove(taskID)
+        backgroundHandingOffIDs.remove(taskID)
         cancellingIDs.insert(taskID)
 
-        if runningHandles[taskID] != nil {
-            await pythonRuntime.cancelTask(taskID: taskID)
-            runningHandles[taskID]?.cancel()
-            // Worker will observe `cancellingIDs` and finalize `.cancelled` + cleanup.
-            return
+        if let handle = runningHandles[taskID] {
+            if current.status == .paused {
+                // Worker already transitioned to `.paused` and is finishing teardown;
+                // drain its slot so we finalize `.cancelled` and clean up work artifacts below.
+                await handle.value
+            } else {
+                await pythonRuntime.cancelTask(taskID: taskID)
+                await pythonRuntime.cancelParse(cardID: Self.resumeParseCardID(for: taskID))
+                handle.cancel()
+                // Worker will observe `cancellingIDs` and finalize `.cancelled` + cleanup.
+                return
+            }
         }
 
         await persistTransition(taskID: taskID, to: .cancelled, heldByNetwork: false, errorMessage: "已取消")
@@ -969,6 +977,12 @@ public actor LiveDownloadQueue: DownloadQueue {
             await persistTransition(taskID: taskID, to: .failed, errorMessage: message)
             await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
             await notifier.notifyDownloadFailed(taskID: taskID, title: initialRecord.title, error: message)
+        }
+
+        if cancellingIDs.contains(taskID), finalStatus == .paused {
+            finalStatus = .cancelled
+            wasBackgroundHandoff = false
+            await persistTransition(taskID: taskID, to: .cancelled, heldByNetwork: false, errorMessage: "已取消")
         }
 
         // Cleanup work directory strictly according to `DownloadStateMachine.preservesWorkDirectory`.
