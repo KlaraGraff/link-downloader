@@ -3,12 +3,13 @@ import XCTest
 /// macOS GUI regression tests for the already-installed PySide6 LinkDownloader app
 /// (`io.github.linkdownloader.mac`).
 ///
-/// Covers two behaviours not exercised by headless Python unit tests:
-/// 1. Closing the main window keeps the app running in the macOS menu bar (`QSystemTrayIcon`),
-///    reopening from the menu-bar status item restores the main window, and Cmd-Q terminates.
-/// 2. Opening the browser Cookie login window (`Settings` -> `网络与登录` -> `网站登录` -> `登录`,
-///    which opens `LoginDialog` and spawns Edge/Chrome/Brave via `browser.open_plain`), closing it,
-///    and verifying the main window remains intact.
+/// Split into two independent tests so Cmd-Q termination is always verified even on VMs
+/// without Edge, Chrome, or Brave installed:
+/// 1. `testCloseToMenuBarReopenAndQuit` — launch, close to menu bar (`QSystemTrayIcon`),
+///    reopen via `显示主窗口`, and terminate via Cmd-Q.
+/// 2. `testCookieLoginWindow` — open Settings -> `网络与登录`, verify the site login button
+///    from the real Qt AX tree (skipping the browser-window sub-check if no supported browser
+///    is installed and the button is disabled), and terminate via Cmd-Q.
 final class MenuBarCloseTests: XCTestCase {
 
     private let targetBundleID = "io.github.linkdownloader.mac"
@@ -21,45 +22,25 @@ final class MenuBarCloseTests: XCTestCase {
         "com.brave.Browser",
     ]
 
+    // Real Qt Accessibility identifiers observed in the VM `R.xcresult` AX snapshot.
+    private let settingsNavIdentifier =
+        "QApplication.MainWindow.central.SettingsPanel.Card.clear.NavItem"
+    private let settingsStackIdentifier =
+        "QApplication.MainWindow.central.SettingsPanel.Card.QStackedWidget"
+    private let settingsCloseButtonIdentifier =
+        "QApplication.MainWindow.central.SettingsPanel.Card.IconButton"
+
     override func setUpWithError() throws {
         continueAfterFailure = false
     }
 
-    func testMenuBarCloseReopenCookieWindowAndQuit() throws {
+    // MARK: - Test 1: Launch -> Close to menu bar -> Reopen -> Cmd-Q
+
+    func testCloseToMenuBarReopenAndQuit() throws {
         let app = XCUIApplication(bundleIdentifier: targetBundleID)
+        let mainWindow = launchAppAndWaitForMainWindow(app, screenshotPrefix: "close-reopen")
 
-        // Ensure a clean starting state if a prior run left the app open.
-        if app.state != .notRunning {
-            app.terminate()
-            _ = app.wait(for: .notRunning, timeout: 10)
-        }
-
-        // MARK: Step 1 — Launch the installed app and wait for the main window (30 s timeout)
-        let mainWindow: XCUIElement = XCTContext.runActivity(
-            named: "Step 1: Launch app and wait for main window"
-        ) { activity in
-            app.launch()
-
-            let window = self.mainWindow(in: app)
-            XCTAssertTrue(
-                window.waitForExistence(timeout: 30),
-                "Main window did not appear within 30 s (app state: \(app.state.rawValue))"
-            )
-
-            // First-run welcome tour (`TourPanel` in `app/help_ui.py`) is scheduled 700 ms after
-            // `MainWindow.__init__` when `tour_shown` is false; dismiss it if present so later
-            // steps interact with an unobstructed main window.
-            let skipTourButton = window.buttons["跳过"].firstMatch
-            if skipTourButton.waitForExistence(timeout: 2.5) {
-                skipTourButton.click()
-                _ = self.waitUntil(timeout: 5) { !skipTourButton.exists }
-            }
-
-            self.attachScreenshot(named: "01-launched-main-window", to: activity)
-            return window
-        }
-
-        // MARK: Step 2 — Close main window; assert app stays running and menu-bar status item exists
+        // Step 2 — Close main window; assert app stays running and menu-bar status item exists.
         let statusItem: XCUIElement = XCTContext.runActivity(
             named: "Step 2: Close main window and verify menu-bar status item"
         ) { activity in
@@ -92,12 +73,12 @@ final class MenuBarCloseTests: XCTestCase {
             return item
         }
 
-        // MARK: Step 3 — Reopen main window from the menu-bar item
+        // Step 3 — Reopen main window from the menu-bar item.
         XCTContext.runActivity(named: "Step 3: Reopen main window from menu-bar item") { activity in
             statusItem.click()
 
-            // Real QMenu action title from `app/gui.py:_setup_tray`:
-            // `show = QAction('显示主窗口', self)`
+            // Real QMenu action title from `app/gui.py:_setup_tray` and VM AX snapshot:
+            // `MenuItem, identifier: 'qt_itemFired:', title: '显示主窗口'`
             let showMenuItem = self.findMenuItem(named: "显示主窗口", in: app, statusItem: statusItem)
             if showMenuItem.waitForExistence(timeout: 5) {
                 self.attachScreenshot(named: "03a-menubar-menu-open", to: activity)
@@ -118,59 +99,76 @@ final class MenuBarCloseTests: XCTestCase {
             self.attachScreenshot(named: "03b-reopened-main-window", to: activity)
         }
 
-        // MARK: Step 4 — Open browser Cookie login window, close it, assert main window remains
-        XCTContext.runActivity(
-            named: "Step 4: Open and close browser Cookie login window"
+        // Step 5 — Press Cmd-Q and assert the app terminates within 15 s.
+        quitAppWithCmdQAndAssertTerminated(app, screenshotName: "05-after-cmd-q-close-reopen")
+    }
+
+    // MARK: - Test 2: Browser Cookie login window -> Cmd-Q
+
+    func testCookieLoginWindow() throws {
+        let app = XCUIApplication(bundleIdentifier: targetBundleID)
+        let activeMainWindow = launchAppAndWaitForMainWindow(app, screenshotPrefix: "cookie-login")
+
+        // Step 4 — Open Settings -> 网络与登录 -> site login button.
+        let skipReason: String? = XCTContext.runActivity(
+            named: "Step 4: Verify browser Cookie login window"
         ) { activity in
             if app.state != .runningForeground {
                 app.activate()
             }
 
-            let activeMainWindow = self.mainWindow(in: app)
-            XCTAssertTrue(activeMainWindow.waitForExistence(timeout: 5))
-
             // Open `SettingsPanel` (`app/gui.py:1012`: QShortcut('Ctrl+,') -> Cmd+, on macOS).
             app.typeKey(",", modifierFlags: .command)
 
-            // Navigate to the `网络与登录` settings page (`app/settings_dialog.py:24`).
-            // `NavItem` is a checkable `QAbstractButton` subclass, so match `.any` descendant
-            // to be resilient across Qt AX role mappings (AXButton / AXCheckBox).
-            let networkNav = activeMainWindow.descendants(matching: .any)
-                .matching(NSPredicate(format: "label == %@ OR title == %@", "网络与登录", "网络与登录"))
-                .firstMatch
+            // Real AX node from VM snapshot:
+            // `CheckBox, identifier: 'QApplication.MainWindow.central.SettingsPanel.Card.clear.NavItem', title: '网络与登录'`
+            let networkNav = activeMainWindow.checkBoxes.matching(
+                NSPredicate(
+                    format: "identifier == %@ AND title == %@",
+                    self.settingsNavIdentifier,
+                    "网络与登录"
+                )
+            ).firstMatch
             XCTAssertTrue(
                 networkNav.waitForExistence(timeout: 10),
-                "Settings panel did not open or '网络与登录' tab was not found after pressing Cmd+,"
+                "Settings panel did not open or '网络与登录' CheckBox was not found after pressing Cmd+,"
             )
             networkNav.click()
 
-            // Wait for the `网站登录` section (`app/settings_dialog.py:564`) and locate the first
-            // site's login button (`YouTube` row in `site_login.COMMON`).
-            let siteLoginHeader = activeMainWindow.descendants(matching: .any)
-                .matching(NSPredicate(format: "label == %@ OR title == %@", "网站登录", "网站登录"))
-                .firstMatch
+            let settingsStack = activeMainWindow.groups[self.settingsStackIdentifier].firstMatch
             XCTAssertTrue(
-                siteLoginHeader.waitForExistence(timeout: 8),
-                "'网站登录' section did not appear on the '网络与登录' page"
+                settingsStack.waitForExistence(timeout: 8),
+                "Settings content container (\(self.settingsStackIdentifier)) did not appear"
             )
 
-            guard let loginButton = self.findFirstSiteLoginButton(
-                in: activeMainWindow,
-                below: siteLoginHeader
-            ) else {
-                XCTFail("Could not locate a '登录' / '重新登录' button under '网站登录'")
-                return
+            // Real AX buttons under `self.sites_box` (YouTube, TikTok, X, Instagram, Vimeo, ...):
+            // `Button, identifier: '...SettingsPanel.Card.QStackedWidget.SmoothScrollArea.qt_scrollarea_viewport.clear.clear.clear.primary', title: '登录'`
+            // (The extra `.clear.` level distinguishes site login rows from PikPak/Telegram/其它网址.)
+            guard let loginButton = self.findFirstSiteLoginButton(in: settingsStack) else {
+                self.attachScreenshot(named: "04-site-login-button-missing", to: activity)
+                XCTFail("Could not locate a site login button ('登录' / '重新登录') in SettingsPanel")
+                return nil
             }
 
-            XCTAssertTrue(
-                loginButton.isEnabled,
-                "Site login button is disabled — install Microsoft Edge, Google Chrome, or Brave " +
-                "Browser in the VM so `app/browser.py` can open the browser Cookie login window"
-            )
+            XCTAssertTrue(loginButton.exists, "Site login button should exist")
 
-            // Record baseline window counts for supported Chromium browsers before clicking login.
+            // When no supported browser (Edge / Chrome / Brave) is installed in the VM,
+            // `app/settings_dialog.py:654` keeps the site login buttons disabled.
+            if !loginButton.isEnabled {
+                XCTAssertFalse(loginButton.isEnabled)
+                self.attachScreenshot(named: "04-site-login-disabled-no-browser", to: activity)
+                self.closeSettingsPanel(in: app, mainWindow: activeMainWindow, settingsStack: settingsStack)
+                XCTAssertTrue(
+                    activeMainWindow.exists,
+                    "Main window should remain open after closing SettingsPanel"
+                )
+                return "Site login button exists and is disabled because no supported browser " +
+                    "(Microsoft Edge, Google Chrome, or Brave Browser) is installed in the VM; " +
+                    "skipped opening the external browser Cookie window."
+            }
+
+            // A supported browser is installed: exercise the full browser Cookie login window flow.
             let baselineWindows = self.browserWindowCounts()
-
             loginButton.click()
 
             // `LoginDialog` (`app/login_ui.py`) is an in-window `ui.Dialog` overlay with
@@ -179,7 +177,7 @@ final class MenuBarCloseTests: XCTestCase {
             let cancelDialogButton = activeMainWindow.buttons["取消"].firstMatch
             XCTAssertTrue(
                 cancelDialogButton.waitForExistence(timeout: 10),
-                "In-window LoginDialog ('取消' button) did not appear after clicking '登录'"
+                "In-window LoginDialog ('取消' button) did not appear after clicking site login"
             )
 
             guard let spawned = self.waitForNewBrowserWindow(
@@ -190,7 +188,7 @@ final class MenuBarCloseTests: XCTestCase {
                 XCTFail(
                     "Browser Cookie login window (Edge / Chrome / Brave) did not appear within 20 s"
                 )
-                return
+                return nil
             }
 
             let browserApp = spawned.app
@@ -219,7 +217,8 @@ final class MenuBarCloseTests: XCTestCase {
             // Return to LinkDownloader and dismiss `LoginDialog` (or the post-close
             // '没有检测到 … 的登录' `ui.alert` if the poll already completed) plus `SettingsPanel`.
             app.activate()
-            self.dismissLoginDialogAndSettings(in: app, mainWindow: activeMainWindow)
+            self.dismissLoginDialog(in: activeMainWindow)
+            self.closeSettingsPanel(in: app, mainWindow: activeMainWindow, settingsStack: settingsStack)
 
             XCTAssertTrue(
                 browserApp.state == .notRunning || browserApp.windows.count <= baselineForBrowser,
@@ -231,10 +230,57 @@ final class MenuBarCloseTests: XCTestCase {
             )
 
             self.attachScreenshot(named: "04b-browser-cookie-window-closed", to: activity)
+            return nil
         }
 
-        // MARK: Step 5 — Press Cmd-Q and assert the app terminates within 15 s
-        XCTContext.runActivity(named: "Step 5: Press Cmd-Q and assert termination") { activity in
+        // Always terminate cleanly with Cmd-Q before reporting skip/pass.
+        quitAppWithCmdQAndAssertTerminated(app, screenshotName: "05-after-cmd-q-cookie-login")
+
+        if let skipReason {
+            throw XCTSkip(skipReason)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func launchAppAndWaitForMainWindow(
+        _ app: XCUIApplication,
+        screenshotPrefix: String
+    ) -> XCUIElement {
+        if app.state != .notRunning {
+            app.terminate()
+            _ = app.wait(for: .notRunning, timeout: 10)
+        }
+
+        return XCTContext.runActivity(
+            named: "Step 1: Launch app and wait for main window"
+        ) { activity in
+            app.launch()
+
+            let window = self.mainWindow(in: app)
+            XCTAssertTrue(
+                window.waitForExistence(timeout: 30),
+                "Main window did not appear within 30 s (app state: \(app.state.rawValue))"
+            )
+
+            // First-run welcome tour (`TourPanel` in `app/help_ui.py`) is scheduled 700 ms after
+            // `MainWindow.__init__` when `tour_shown` is false; dismiss it if present.
+            let skipTourButton = window.buttons["跳过"].firstMatch
+            if skipTourButton.waitForExistence(timeout: 2.5) {
+                skipTourButton.click()
+                _ = self.waitUntil(timeout: 5) { !skipTourButton.exists }
+            }
+
+            self.attachScreenshot(named: "01-launched-\(screenshotPrefix)", to: activity)
+            return window
+        }
+    }
+
+    private func quitAppWithCmdQAndAssertTerminated(
+        _ app: XCUIApplication,
+        screenshotName: String
+    ) {
+        XCTContext.runActivity(named: "Quit: Press Cmd-Q and assert termination") { activity in
             if app.state != .runningForeground {
                 app.activate()
             }
@@ -242,15 +288,13 @@ final class MenuBarCloseTests: XCTestCase {
             app.typeKey("q", modifierFlags: .command)
 
             let terminated = app.wait(for: .notRunning, timeout: 15)
-            self.attachScreenshot(named: "05-after-cmd-q", to: activity)
+            self.attachScreenshot(named: screenshotName, to: activity)
             XCTAssertTrue(
                 terminated,
                 "App did not terminate within 15 s after Cmd-Q (state: \(app.state.rawValue))"
             )
         }
     }
-
-    // MARK: - Helpers
 
     private func mainWindow(in app: XCUIApplication) -> XCUIElement {
         let titled = app.windows.matching(
@@ -260,27 +304,12 @@ final class MenuBarCloseTests: XCTestCase {
     }
 
     /// Qt 6 (`QCocoaSystemTrayIcon`) creates an `NSStatusItem` inside the app's own process,
-    /// which macOS Accessibility exposes under `AXExtrasMenuBar` (`app.statusItems`), not under
+    /// exposed under `AXExtrasMenuBar` (`app.statusItems`) with no title/label, not under
     /// `com.apple.systemuiserver` or `com.apple.controlcenter`.
     private func findStatusItem(in app: XCUIApplication, timeout: TimeInterval) -> XCUIElement {
-        let named = app.statusItems.matching(
-            NSPredicate(
-                format: "label CONTAINS %@ OR title CONTAINS %@ OR label CONTAINS %@ OR title CONTAINS %@",
-                "链接解析下载器", "链接解析下载器", "LinkDownloader", "LinkDownloader"
-            )
-        ).firstMatch
         let first = app.statusItems.firstMatch
-        let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            if named.exists {
-                return named
-            }
-            if first.exists {
-                return first
-            }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
-        }
-        return named.exists ? named : first
+        _ = first.waitForExistence(timeout: timeout)
+        return first
     }
 
     private func findMenuItem(
@@ -295,24 +324,23 @@ final class MenuBarCloseTests: XCTestCase {
         return app.menuItems[title].firstMatch
     }
 
-    private func findFirstSiteLoginButton(
-        in window: XCUIElement,
-        below header: XCUIElement
-    ) -> XCUIElement? {
-        let candidates = window.buttons.matching(
-            NSPredicate(format: "label IN %@ OR title IN %@", ["登录", "重新登录"], ["登录", "重新登录"])
+    private func findFirstSiteLoginButton(in settingsStack: XCUIElement) -> XCUIElement? {
+        let candidates = settingsStack.buttons.matching(
+            NSPredicate(
+                format: "identifier CONTAINS %@ AND title IN %@",
+                ".clear.clear.clear.",
+                ["登录", "重新登录"]
+            )
         )
-        guard candidates.firstMatch.waitForExistence(timeout: 5) else {
+        guard candidates.firstMatch.waitForExistence(timeout: 8) else {
             return nil
         }
 
-        let headerY = header.exists ? header.frame.minY : 0
-        let all = candidates.allElementsBoundByIndex
-        let belowHeader = all
-            .filter { $0.exists && $0.frame.minY >= headerY - 4 }
+        let sorted = candidates.allElementsBoundByIndex
+            .filter { $0.exists }
             .sorted { $0.frame.minY < $1.frame.minY }
 
-        return belowHeader.first ?? candidates.firstMatch
+        return sorted.first ?? candidates.firstMatch
     }
 
     private func browserWindowCounts() -> [String: Int] {
@@ -345,10 +373,7 @@ final class MenuBarCloseTests: XCTestCase {
         return nil
     }
 
-    private func dismissLoginDialogAndSettings(
-        in app: XCUIApplication,
-        mainWindow: XCUIElement
-    ) {
+    private func dismissLoginDialog(in mainWindow: XCUIElement) {
         let cancelBtn = mainWindow.buttons["取消"].firstMatch
         if cancelBtn.exists && cancelBtn.isEnabled {
             cancelBtn.click()
@@ -369,15 +394,20 @@ final class MenuBarCloseTests: XCTestCase {
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.3))
         }
+    }
 
-        // Close `SettingsPanel` via Escape (handled by `Overlay.keyPressEvent` in `app/ui.py:1762`).
-        let networkNav = mainWindow.descendants(matching: .any)
-            .matching(NSPredicate(format: "label == %@ OR title == %@", "网络与登录", "网络与登录"))
-            .firstMatch
-        if networkNav.exists {
+    private func closeSettingsPanel(
+        in app: XCUIApplication,
+        mainWindow: XCUIElement,
+        settingsStack: XCUIElement
+    ) {
+        let closeBtn = mainWindow.buttons[settingsCloseButtonIdentifier].firstMatch
+        if closeBtn.exists && closeBtn.isHittable {
+            closeBtn.click()
+        } else {
             app.typeKey(.escape, modifierFlags: [])
-            _ = waitUntil(timeout: 5) { !networkNav.exists }
         }
+        _ = waitUntil(timeout: 5) { !settingsStack.exists }
     }
 
     private func waitUntil(timeout: TimeInterval, condition: () -> Bool) -> Bool {

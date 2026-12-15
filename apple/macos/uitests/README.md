@@ -6,21 +6,27 @@ Minimal host-less macOS XCUITest bundle that drives the already-installed PySide
 
 ## What `MenuBarCloseTests` verifies
 
-Single test method: `LinkDownloaderMacUITests/MenuBarCloseTests/testMenuBarCloseReopenCookieWindowAndQuit`
+Two independent test methods so Cmd-Q termination does not depend on whether a Chromium browser is installed in the VM:
 
-1. **Launch**: Launches `io.github.linkdownloader.mac`, waits up to 30 s for the main window (`链接解析下载器` / `LinkDownloader`), and dismisses the first-run welcome tour (`跳过`) if shown.
-2. **Close to menu bar**: Clicks the native macOS close button (`XCUIIdentifierCloseWindow`), verifies the window hides while the app process stays running (`.runningForeground` or `.runningBackground`), and verifies the Qt `QSystemTrayIcon` status item exists in `app.statusItems`.
-3. **Reopen from menu bar**: Clicks the status item, selects `显示主窗口` (from `app/gui.py:_setup_tray`), and verifies the main window reappears.
-4. **Browser Cookie login window**: Opens Settings via `Cmd+,`, switches to `网络与登录`, clicks the first site login button (`登录` / `重新登录` under `网站登录`), asserts both the in-window `LoginDialog` (`取消`) and the spawned Chromium browser window (`Edge` / `Chrome` / `Brave`) appear, closes the browser window, dismisses `LoginDialog` / `SettingsPanel`, and asserts the browser window is gone while the main window remains.
-5. **Quit**: Sends `Cmd+Q` and asserts the app reaches `.notRunning` within 15 s.
+1. **`MenuBarCloseTests/testCloseToMenuBarReopenAndQuit`**:
+   - Launches `io.github.linkdownloader.mac`, waits up to 30 s for the main window (`链接解析下载器` / `LinkDownloader`), and dismisses the first-run welcome tour (`跳过`) if shown.
+   - Clicks the native macOS close button (`XCUIIdentifierCloseWindow`), verifies the window hides while the app process stays running (`.runningForeground` or `.runningBackground`), and verifies the Qt `QSystemTrayIcon` status item exists in `app.statusItems`.
+   - Clicks the status item, selects `显示主窗口` (from `app/gui.py:_setup_tray`), and verifies the main window reappears.
+   - Sends `Cmd+Q` and asserts the app reaches `.notRunning` within 15 s.
+2. **`MenuBarCloseTests/testCookieLoginWindow`**:
+   - Launches the app, opens Settings via `Cmd+,`, clicks the `网络与登录` `CheckBox` (`QApplication.MainWindow.central.SettingsPanel.Card.clear.NavItem`), and locates the first site login button (`登录` / `重新登录` with `.clear.clear.clear.` identifier inside `QApplication.MainWindow.central.SettingsPanel.Card.QStackedWidget`).
+   - If no supported browser (Edge, Chrome, or Brave) is installed in the VM, verifies the button exists and is disabled, closes Settings, terminates cleanly via `Cmd+Q`, and marks the browser-window portion as `XCTSkip`.
+   - If a supported browser is installed, clicks login, asserts both the in-window `LoginDialog` (`取消`) and the spawned browser window appear, closes the browser window, dismisses `LoginDialog` and Settings, asserts the browser window is gone while the main window remains, and terminates via `Cmd+Q`.
 
 Every step records a full-screen screenshot attachment (`lifetime = .keepAlways`) inside `XCTContext.runActivity(named:)` for inspection in the `.xcresult` bundle.
 
-## How the Qt `QSystemTrayIcon` status item is located
+## How Qt widgets and `QSystemTrayIcon` appear in the macOS AX tree
 
-Qt 6 (`QCocoaSystemTrayIcon` in PySide6 6.12) creates an AppKit `NSStatusItem` inside the `LinkDownloader` process itself, not inside `com.apple.systemuiserver` or `com.apple.controlcenter`. macOS Accessibility exposes third-party `NSStatusItem` instances under the owning app's `AXExtrasMenuBar`, which XCUITest queries through `app.statusItems`.
+Verified from the Tart VM `R.xcresult` accessibility snapshot:
 
-Because `QSystemTrayIcon.setToolTip(APP_NAME)` maps to `NSStatusBarButton.toolTip` (`AXHelp`), which may not always surface as `title`/`label`, `MenuBarCloseTests` matches `app.statusItems` containing `链接解析下载器` / `LinkDownloader` first and falls back to `app.statusItems.firstMatch` (the app creates exactly one `QSystemTrayIcon`).
+- **`QSystemTrayIcon`**: Qt 6 (`QCocoaSystemTrayIcon` in PySide6 6.12) creates an AppKit `NSStatusItem` inside the app process exposed under `AXExtrasMenuBar` (`app.statusItems`, not `SystemUIServer` or `ControlCenter`), with empty title/label and a menu containing `MenuItem` `title: '显示主窗口'`, `'解析剪贴板里的链接'`, and `'退出'`.
+- **`QLabel`**: Exposes text via AX `value` (not `title` or `label`).
+- **`SettingsPanel` nav & site login rows**: Nav items are `CheckBox` elements with identifier `QApplication.MainWindow.central.SettingsPanel.Card.clear.NavItem` and `title: '网络与登录'`; site login buttons under `self.sites_box` sit inside `Group` `QApplication.MainWindow.central.SettingsPanel.Card.QStackedWidget` with identifier containing `.clear.clear.clear.` and `title: '登录'` (or `'重新登录'`).
 
 ## Build on the host (compile only)
 
@@ -47,7 +53,7 @@ mac-ci-turn xcodebuild build-for-testing \
 ### 1. Prerequisites in the VM
 
 - `链接解析下载器.app` (`io.github.linkdownloader.mac`) installed in `/Applications` (ensure `mdfind "kMDItemCFBundleIdentifier == 'io.github.linkdownloader.mac'"` returns only `/Applications/链接解析下载器.app`).
-- At least one browser supported by `apple/macos/adapters/browser.py` installed in `/Applications` (Microsoft Edge, Google Chrome, or Brave Browser) so Step 4's website `登录` button is enabled.
+- Optional for full `testCookieLoginWindow` execution: at least one of Microsoft Edge, Google Chrome, or Brave Browser installed in `/Applications` (otherwise `testCookieLoginWindow` verifies the disabled button, runs Cmd-Q, and reports `XCTSkip`).
 - Xcode or Command Line Tools with `xcodebuild` and `automationmodetool` available.
 
 ### 2. Copy the zip into the VM
@@ -74,11 +80,11 @@ unzip -o /tmp/MenuBarCloseTests.noindex.zip -d /tmp/linkdownloader-uitests.noind
 # Locate the unpacked .xctestrun file
 XCTESTRUN="$(ls /tmp/linkdownloader-uitests.noindex/*.xctestrun | head -n 1)"
 
-# Run only MenuBarCloseTests and save screenshots in the .xcresult bundle
+# Run MenuBarCloseTests (both test methods) and save screenshots in the .xcresult bundle
 xcodebuild test-without-building \
   -xctestrun "$XCTESTRUN" \
   -destination 'platform=macOS,arch=arm64' \
-  -only-testing:LinkDownloaderMacUITests/MenuBarCloseTests/testMenuBarCloseReopenCookieWindowAndQuit \
+  -only-testing:LinkDownloaderMacUITests/MenuBarCloseTests \
   -resultBundlePath /tmp/MenuBarCloseTests.xcresult
 ```
 
@@ -90,7 +96,6 @@ xcrun xcresulttool get test-results summary --path /tmp/MenuBarCloseTests.xcresu
 
 ## Non-deterministic / VM environment notes
 
-- **First-run browser / Keychain prompts**: On a fresh macOS VM, launching Chrome / Edge / Brave for the first time via `browser.open_plain` may trigger a macOS Keychain access dialog (e.g. `Chrome Safe Storage`) or OS notification/TCC prompt that can steal focus until granted or pre-approved in the VM golden image.
-- **No supported Chromium browser installed**: If none of Edge, Chrome, or Brave is installed in `/Applications` (or `~/Applications`), `app/settings_dialog.py` disables the website `登录` buttons and Step 4 fails with an explicit diagnostic.
-- **Qt Accessibility / `QSystemTrayIcon` tooltip**: Qt's `QSystemTrayIcon` does not set `NSStatusItem.button.title`, and `NavItem` is a custom checkable `QAbstractButton`; the test queries `app.statusItems.firstMatch` and `.any` descendants by label/title to handle Qt/macOS AX differences.
-- **App settings state**: Step 2 assumes `close_to_tray` is `true` (the default in `app/config.py`). If a VM image has persisted `config.json` with `close_to_tray: false`, reset `~/Library/Application Support/VideoDownloader/config.json` before running.
+- **First-run browser / Keychain prompts**: On a fresh macOS VM with Edge, Chrome, or Brave installed, launching the browser for the first time via `browser.open_plain` may trigger a macOS Keychain access dialog (e.g. `Chrome Safe Storage`) or OS notification/TCC prompt until pre-approved in the VM image.
+- **No supported Chromium browser installed**: When none of Edge, Chrome, or Brave is installed, `testCloseToMenuBarReopenAndQuit` still runs in full and passes, while `testCookieLoginWindow` asserts the site login button exists and is disabled, closes cleanly with `Cmd+Q`, and skips the external browser sub-check via `XCTSkip`.
+- **App settings state**: `testCloseToMenuBarReopenAndQuit` assumes `close_to_tray` is `true` (the default in `app/config.py`). If a VM image has persisted `config.json` with `close_to_tray: false`, reset `~/Library/Application Support/VideoDownloader/config.json` before running.
