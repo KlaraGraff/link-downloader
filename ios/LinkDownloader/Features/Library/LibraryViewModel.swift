@@ -259,7 +259,7 @@ final class LibraryViewModel {
 
     static func formatBytes(_ bytes: Int64) -> String {
         guard bytes > 0 else { return "" }
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        return bytes.formatted(.byteCount(style: .file))
     }
 
     private func exportPhotoLibraryAsset(localIdentifier: String, fallbackBaseName: String) async throws -> PreparedMediaExport {

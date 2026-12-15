@@ -236,27 +236,51 @@ struct HelpView: View {
 // MARK: - Rich Paragraph Renderer (**bold** + bullet paragraphs)
 
 private struct HelpRichBodyView: View {
+    private final class CachedParagraphs: NSObject {
+        let items: [(isIndented: Bool, attributed: AttributedString)]
+        init(items: [(isIndented: Bool, attributed: AttributedString)]) {
+            self.items = items
+        }
+    }
+
+    private static let cache: NSCache<NSString, CachedParagraphs> = {
+        let store = NSCache<NSString, CachedParagraphs>()
+        store.countLimit = 128
+        return store
+    }()
+
     let text: String
 
     @Environment(\.palette) private var palette
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+    private var paragraphs: [(isIndented: Bool, attributed: AttributedString)] {
+        let key = text as NSString
+        if let cached = Self.cache.object(forKey: key) {
+            return cached.items
+        }
+        let parsed = text
+            .components(separatedBy: "\n")
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+            .map { line -> (isIndented: Bool, attributed: AttributedString) in
                 let isIndented = line.hasPrefix("   ")
                 let trimmed = line.trimmingCharacters(in: .whitespaces)
-                Text(Self.attributedLine(trimmed))
+                return (isIndented, Self.attributedLine(trimmed))
+            }
+        Self.cache.setObject(CachedParagraphs(items: parsed), forKey: key)
+        return parsed
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
+                Text(paragraph.attributed)
                     .font(.footnote)
                     .foregroundStyle(palette.textSecondary)
                     .lineSpacing(3)
-                    .padding(.leading, isIndented ? 14 : 0)
+                    .padding(.leading, paragraph.isIndented ? 14 : 0)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-    }
-
-    private var lines: [String] {
-        text.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
     private static func attributedLine(_ line: String) -> AttributedString {

@@ -18,9 +18,14 @@ final class TelegramViewModel {
     var linkInput: String = ""
     var activeChannel: TelegramOpenResult?
     var selectedKind: TelegramMediaKind = .video
-    var itemsByKind: [TelegramMediaKind: [TelegramMediaItem]] = [:]
+    var itemsByKind: [TelegramMediaKind: [TelegramMediaItem]] = [:] {
+        didSet { recomputeSelectedBytesTotal() }
+    }
     var scanResultByKind: [TelegramMediaKind: TelegramScanResult] = [:]
-    var selectedItemIDs: Set<String> = []
+    var selectedItemIDs: Set<String> = [] {
+        didSet { recomputeSelectedBytesTotal() }
+    }
+    private(set) var selectedBytesTotal: Int64 = 0
     var queuedItemIDs: Set<String> = []
     var filterText: String = ""
     var isLoading: Bool = false
@@ -72,16 +77,23 @@ final class TelegramViewModel {
         scanResultByKind[selectedKind]
     }
 
-    var selectedBytesTotal: Int64 {
-        let allItems = itemsByKind.values.flatMap { $0 }
+    private func recomputeSelectedBytesTotal() {
+        guard !selectedItemIDs.isEmpty else {
+            if selectedBytesTotal != 0 { selectedBytesTotal = 0 }
+            return
+        }
         var seen: Set<String> = []
         var total: Int64 = 0
-        for item in allItems where selectedItemIDs.contains(item.id) && seen.insert(item.id).inserted {
-            if item.sizeBytes > 0 {
-                total += item.sizeBytes
+        for list in itemsByKind.values {
+            for item in list where selectedItemIDs.contains(item.id) && seen.insert(item.id).inserted {
+                if item.sizeBytes > 0 {
+                    total += item.sizeBytes
+                }
             }
         }
-        return total
+        if selectedBytesTotal != total {
+            selectedBytesTotal = total
+        }
     }
 
     // MARK: - Event Streaming (`tgScanProgress`)

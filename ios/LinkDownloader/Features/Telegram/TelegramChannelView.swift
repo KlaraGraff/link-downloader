@@ -297,7 +297,7 @@ struct TelegramChannelView: View {
 
                 HStack(spacing: 6) {
                     if item.sizeBytes > 0 {
-                        Text(ByteCountFormatter.string(fromByteCount: item.sizeBytes, countStyle: .file))
+                        Text(item.sizeBytes.formatted(.byteCount(style: .file)))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(palette.textTertiary)
                     }
@@ -356,7 +356,7 @@ struct TelegramChannelView: View {
                         value: viewModel.selectedItemIDs.count
                     )
                 if viewModel.selectedBytesTotal > 0 {
-                    Text("预计 \(ByteCountFormatter.string(fromByteCount: viewModel.selectedBytesTotal, countStyle: .file))")
+                    Text("预计 \(viewModel.selectedBytesTotal.formatted(.byteCount(style: .file)))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(palette.textTertiary)
                         .contentTransition(.numericText())

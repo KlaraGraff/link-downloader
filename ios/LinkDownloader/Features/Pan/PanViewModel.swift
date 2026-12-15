@@ -441,10 +441,51 @@ final class PanViewModel {
     }
 
     func selectedSummary(for share: PanShareSessionModel) -> (count: Int, knownBytes: Int64, unknownFolders: Int) {
-        let picked = pickedEntries(for: share)
-        let (sizes, folders) = pickedSizesAndUnloadedFolders(in: share.rootNodes)
-        let total = sizes.reduce(0, +)
-        return (picked.count, total, folders)
+        if share.rootNodes.isEmpty {
+            let picked = share.entries.filter { share.selectedEntryIDs.contains($0.id) }
+            let total = picked.reduce(Int64(0)) { $0 + (!$1.isDirectory && $1.sizeBytes > 0 ? $1.sizeBytes : 0) }
+            return (picked.count, total, 0)
+        }
+        var pickedCount = 0
+        var knownBytes: Int64 = 0
+        var unloadedFolders = 0
+
+        func sumSubtreeMetrics(_ list: [PanTreeNode]) {
+            for node in list {
+                if node.checkState == .off { continue }
+                if !node.isDirectory {
+                    knownBytes += max(0, node.sizeBytes)
+                } else {
+                    if !node.isLoaded {
+                        unloadedFolders += 1
+                    }
+                    sumSubtreeMetrics(node.children)
+                }
+            }
+        }
+
+        func walk(_ list: [PanTreeNode]) {
+            for node in list {
+                switch node.checkState {
+                case .on:
+                    pickedCount += 1
+                    if !node.isDirectory {
+                        knownBytes += max(0, node.sizeBytes)
+                    } else {
+                        if !node.isLoaded {
+                            unloadedFolders += 1
+                        }
+                        sumSubtreeMetrics(node.children)
+                    }
+                case .mixed:
+                    walk(node.children)
+                case .off:
+                    break
+                }
+            }
+        }
+        walk(share.rootNodes)
+        return (pickedCount, knownBytes, unloadedFolders)
     }
 
     // MARK: - Enqueue & Stage Note
@@ -596,7 +637,7 @@ final class PanViewModel {
                 let parts: [String] = [
                     dirsCount > 0 ? "\(dirsCount) 个文件夹" : nil,
                     !files.isEmpty ? "\(files.count) 个文件" : nil,
-                    knownSize > 0 ? ByteCountFormatter.string(fromByteCount: knownSize, countStyle: .file) : nil
+                    knownSize > 0 ? knownSize.formatted(.byteCount(style: .file)) : nil
                 ].compactMap { $0 }
 
                 _ = try? await library.addParseRecord(

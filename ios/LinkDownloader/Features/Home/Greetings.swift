@@ -43,10 +43,10 @@ enum Greetings {
         (12, 31, 1, ["跨年快乐，{n}", "今年最后一天啦，{n}"])
     ]
 
-    private static let lunarDates: [String: [String]] = [
-        "春节": ["2026-02-17", "2027-02-06", "2028-01-26", "2029-02-13", "2030-02-03"],
-        "端午": ["2026-06-19", "2027-06-09", "2028-05-28", "2029-06-16", "2030-06-05"],
-        "中秋": ["2026-09-25", "2027-09-15", "2028-10-03", "2029-09-22", "2030-09-12"]
+    private static let lunarDates: [String: [(year: Int, month: Int, day: Int)]] = [
+        "春节": [(2026, 2, 17), (2027, 2, 6), (2028, 1, 26), (2029, 2, 13), (2030, 2, 3)],
+        "端午": [(2026, 6, 19), (2027, 6, 9), (2028, 5, 28), (2029, 6, 16), (2030, 6, 5)],
+        "中秋": [(2026, 9, 25), (2027, 9, 15), (2028, 10, 3), (2029, 9, 22), (2030, 9, 12)]
     ]
 
     private static let lunarTexts: [String: [String]] = [
@@ -136,13 +136,9 @@ enum Greetings {
             }
         }
 
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.dateFormat = "yyyy-MM-dd"
-
         for (festival, dates) in lunarDates {
-            for dateString in dates {
-                guard let start = formatter.date(from: dateString) else { continue }
+            for item in dates {
+                guard let start = calendar.date(from: DateComponents(year: item.year, month: item.month, day: item.day)) else { continue }
                 let startDay = calendar.startOfDay(for: start)
                 if festival == "春节",
                    let eve = calendar.date(byAdding: .day, value: -1, to: startDay),

@@ -397,7 +397,7 @@ struct PanShareCardView: View {
                         Spacer(minLength: 4)
 
                         if node.sizeBytes >= 0 {
-                            Text(ByteCountFormatter.string(fromByteCount: node.sizeBytes, countStyle: .file))
+                            Text(node.sizeBytes.formatted(.byteCount(style: .file)))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(palette.textTertiary)
                         }
@@ -474,7 +474,7 @@ struct PanShareCardView: View {
         guard summary.count > 0 else { return "未选择" }
         var parts = ["已选 \(summary.count) 项"]
         if summary.knownBytes > 0 {
-            let formatted = ByteCountFormatter.string(fromByteCount: summary.knownBytes, countStyle: .file)
+            let formatted = summary.knownBytes.formatted(.byteCount(style: .file))
             parts.append(summary.unknownFolders > 0 ? "\(formatted)+" : formatted)
         } else if summary.unknownFolders > 0 {
             parts.append("含未展开文件夹")
