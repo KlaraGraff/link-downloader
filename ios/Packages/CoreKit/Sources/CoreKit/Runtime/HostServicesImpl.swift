@@ -157,14 +157,14 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
         try await pageFetcher.watch(url: url, autoplayScript: autoplayScript)
     }
 
-    public func handleDownloadProgress(_ progress: TaskProgress) async {
+    private static func normalizeDownloadProgress(_ progress: TaskProgress) -> TaskProgress {
         let normalizedID: String
         if progress.taskID.hasPrefix("video:") || progress.taskID.hasPrefix("pan:") {
             normalizedID = progress.taskID
         } else {
             normalizedID = "video:\(progress.taskID)"
         }
-        let normalized = TaskProgress(
+        return TaskProgress(
             taskID: normalizedID,
             fractionCompleted: progress.fractionCompleted,
             downloadedBytes: progress.downloadedBytes,
@@ -172,6 +172,10 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
             speedBytesPerSecond: progress.speedBytesPerSecond,
             stageLabel: progress.stageLabel
         )
+    }
+
+    public func handleDownloadProgress(_ progress: TaskProgress) async {
+        let normalized = Self.normalizeDownloadProgress(progress)
         await progressStore.update(normalized)
     }
 
@@ -440,9 +444,15 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
                 speedBytesPerSecond: speed,
                 stageLabel: stage
             )
-            // Fire-and-forget: never block the Python download thread on Swift actor contention.
-            Task.detached(priority: .utility) { [weak self] in
-                await self?.handleDownloadProgress(progress)
+            let normalized = Self.normalizeDownloadProgress(progress)
+            if let liveStore = progressStore as? LiveProgressStore {
+                // Fast synchronous lock-protected path (zero Task allocation / zero actor contention).
+                liveStore.updateSync(normalized)
+            } else {
+                // Fire-and-forget: never block the Python download thread on custom ProgressStore actors.
+                Task.detached(priority: .utility) { [weak self] in
+                    await self?.handleDownloadProgress(progress)
+                }
             }
             return "{\"ok\":true}"
 
