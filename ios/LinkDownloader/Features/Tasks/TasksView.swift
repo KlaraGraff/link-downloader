@@ -13,6 +13,9 @@ struct TasksView: View {
 
     @State private var viewModel = TasksViewModel()
     @State private var quickLookURL: URL?
+    @State private var playerTarget: MediaPlayerTarget?
+
+    private static let playableExtensions: Set<String> = ["mp4", "mov", "m4v", "m4a", "mp3", "aac", "wav"]
 
     var body: some View {
         NavigationStack {
@@ -149,6 +152,9 @@ struct TasksView: View {
                 }
             }
             .quickLookPreview($quickLookURL)
+            .fullScreenCover(item: $playerTarget) { target in
+                MediaPlayerSheet(target: target)
+            }
             .meteredNetworkAlert(
                 isPresented: $viewModel.isMeteredPromptPresented,
                 pausedCount: viewModel.meteredPausedCount,
@@ -288,12 +294,22 @@ struct TasksView: View {
         switch resolved {
         case .localFile(let url):
             if FileManager.default.fileExists(atPath: url.path) {
-                quickLookURL = url
+                if Self.playableExtensions.contains(url.pathExtension.lowercased()) {
+                    playerTarget = MediaPlayerTarget(
+                        title: row.title,
+                        source: .localFile(url)
+                    )
+                } else {
+                    quickLookURL = url
+                }
             } else {
                 router.showToast("本地文件不存在，可能已被移动或删除")
             }
-        case .photoLibrary:
-            router.showToast("已保存至系统「照片」App，也可在历史记录页播放")
+        case .photoLibrary(let localIdentifier):
+            playerTarget = MediaPlayerTarget(
+                title: row.title,
+                source: .photoLibrary(localIdentifier: localIdentifier)
+            )
         case .missing:
             router.showToast("未找到可打开的文件")
         }
