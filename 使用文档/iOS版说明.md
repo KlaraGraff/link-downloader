@@ -2,6 +2,8 @@
 
 > 使用前请先读 [Apple 版使用条款与免责声明](Apple版使用条款与免责声明.md)：只限合法、合理的个人用途，严禁用于侵权和其他违法用途。
 
+> iOS 版仅作为学习和研究用途的源代码构建版本提供，以未签名安装包（IPA）的形式发布，不上架 App Store，也不通过 TestFlight 或其他方式签名分发。这样做是为了防止软件被滥用，也让每位使用者对自己的安装和使用行为负责。如果权利人认为本项目的任何内容不妥，请在本仓库提 Issue，我们核实后会及时删除或下架相关内容和版本。
+
 在 [MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader) 2.8.1 与 [look00002a-web](https://github.com/look00002a-web/link-downloader) 的 macOS 移植基础上进行非官方 iOS 移植（仓库分支：`KlaraGraff/link-downloader` `ios`）。
 
 > **重要非官方与 GPL-3.0 声明**
