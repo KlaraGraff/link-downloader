@@ -57,6 +57,7 @@ struct SettingsView: View {
                     viewModel = vm
                     await vm.load()
                     syncEnvironmentFromPreferences(vm.preferences)
+                    Self.syncAvatarData(vm.avatarImageData, to: env)
                     if let diag = vm.diagnostics {
                         env.runtimeDiagnostics = diag
                     }
@@ -84,6 +85,7 @@ struct SettingsView: View {
                 do {
                     if let data = try await newItem.loadTransferable(type: Data.self) {
                         await vm.saveAvatar(from: data)
+                        Self.syncAvatarData(vm.avatarImageData, to: env)
                         if let message = vm.statusMessage {
                             router.showToast(message)
                         }
@@ -161,6 +163,7 @@ struct SettingsView: View {
                         feedbackTrigger += 1
                         Task {
                             await vm.removeAvatar()
+                            Self.syncAvatarData(vm.avatarImageData, to: env)
                             router.showToast("已移除自定义头像")
                         }
                     } label: {
@@ -430,6 +433,10 @@ struct SettingsView: View {
         }
         env.oledDark = prefs.oledDark
         env.nickname = prefs.nickname
+    }
+
+    static func syncAvatarData(_ data: Data?, to environment: AppEnvironment) {
+        environment.avatarImageData = data
     }
 
     private func persistPreferences(_ vm: SettingsViewModel) {

@@ -376,15 +376,20 @@ final class LoginSettingsQRHelpTests: XCTestCase {
             ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
         }
         await vm.saveAvatar(from: rawPNG, targetSize: 128)
+        let env = AppEnvironment.emptyPreview
+        SettingsView.syncAvatarData(vm.avatarImageData, to: env)
         XCTAssertEqual(vm.preferences.avatarFilename, "avatar.png")
         XCTAssertNotNil(vm.avatarImageData)
+        XCTAssertEqual(env.avatarImageData, vm.avatarImageData)
         let croppedImage = vm.avatarImageData.flatMap { UIImage(data: $0) }
         XCTAssertEqual(Int(croppedImage?.size.width ?? 0), 128)
         XCTAssertEqual(Int(croppedImage?.size.height ?? 0), 128)
 
         await vm.removeAvatar()
+        SettingsView.syncAvatarData(vm.avatarImageData, to: env)
         XCTAssertNil(vm.preferences.avatarFilename)
         XCTAssertNil(vm.avatarImageData)
+        XCTAssertNil(env.avatarImageData)
     }
 
     func testSettingsRuntimeSelfCheckCoreUpdateAndAppReleaseCheck() async {
