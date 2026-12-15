@@ -1,0 +1,192 @@
+@preconcurrency import AVFoundation
+import Foundation
+import os
+import XCTest
+@testable import MediaKit
+
+final class AVAssetClipReaderTests: XCTestCase {
+    private var workDir: URL!
+
+    override func setUpWithError() throws {
+        workDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mediakit-clip-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        if let workDir {
+            try? FileManager.default.removeItem(at: workDir)
+        }
+    }
+
+    private final class SpyClipByteSource: ClipByteSource, @unchecked Sendable {
+        let data: Data
+        let contentTypeUTI: String
+        var totalBytes: Int64 { Int64(data.count) }
+
+        private let stateLock = OSAllocatedUnfairLock(initialState: State())
+        private struct State {
+            var readRanges: [(Int64, Int64)] = []
+            var totalBytesRead: Int64 = 0
+            var closeCount: Int = 0
+        }
+
+        var readCallCount: Int { stateLock.withLock { $0.readRanges.count } }
+        var totalBytesRead: Int64 { stateLock.withLock { $0.totalBytesRead } }
+        var closeCount: Int { stateLock.withLock { $0.closeCount } }
+
+        init(data: Data, contentTypeUTI: String = "public.mpeg-4") {
+            self.data = data
+            self.contentTypeUTI = contentTypeUTI
+        }
+
+        func readRange(start: Int64, end: Int64) async throws -> Data {
+            let lower = max(0, min(Int(start), data.count))
+            let upper = max(lower, min(Int(end), data.count))
+            let slice = data.subdata(in: lower..<upper)
+            stateLock.withLock { s in
+                s.readRanges.append((start, end))
+                s.totalBytesRead += Int64(slice.count)
+            }
+            return slice
+        }
+
+        func close() async {
+            stateLock.withLock { $0.closeCount += 1 }
+        }
+    }
+
+    func testExportLocalClipTrimsDurationAndRemainsPlayable() async throws {
+        let sourceURL = workDir.appendingPathComponent("source_3s.mp4")
+        let clipURL = workDir.appendingPathComponent("local_clip.mp4")
+
+        try await SyntheticMediaFactory.makeMuxedMP4(
+            at: sourceURL,
+            codec: .h264,
+            width: 320,
+            height: 180,
+            fps: 24,
+            durationSeconds: 3.0
+        )
+
+        let reader = AVAssetClipReader()
+        let out = try await reader.exportClip(
+            from: sourceURL,
+            range: ClipRange(startSeconds: 1.0, endSeconds: 2.2),
+            outputURL: clipURL
+        )
+
+        XCTAssertEqual(out, clipURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: clipURL.path))
+
+        let info = try await AVFoundationMuxer().inspectMedia(at: clipURL)
+        XCTAssertTrue(info.isPlayable)
+        XCTAssertEqual(info.width, 320)
+        XCTAssertEqual(info.height, 180)
+        XCTAssertEqual(info.videoCodecFourCC, "avc1")
+        XCTAssertEqual(info.audioCodecFourCC, "aac")
+        // Passthrough starts at nearest keyframe (every 1.0s in factory), so clipped duration is ~1.2s (definitely < 2.3s).
+        XCTAssertGreaterThanOrEqual(info.durationSeconds, 0.9)
+        XCTAssertLessThanOrEqual(info.durationSeconds, 2.3)
+    }
+
+    func testExportRemoteClipSingleStreamReadsRangesAndClosesSource() async throws {
+        let sourceURL = workDir.appendingPathComponent("remote_src_3s.mp4")
+        let clipURL = workDir.appendingPathComponent("remote_clip.mp4")
+
+        try await SyntheticMediaFactory.makeMuxedMP4(
+            at: sourceURL,
+            codec: .h264,
+            width: 320,
+            height: 180,
+            fps: 24,
+            durationSeconds: 3.0
+        )
+
+        let bytes = try Data(contentsOf: sourceURL)
+        let spy = SpyClipByteSource(data: bytes, contentTypeUTI: "public.mpeg-4")
+        let maxProgress = OSAllocatedUnfairLock(initialState: 0.0)
+
+        let reader = AVAssetClipReader()
+        let out = try await reader.exportRemoteClip(
+            RemoteClipRequest(
+                videoSource: spy,
+                audioSource: nil,
+                range: ClipRange(startSeconds: 1.0, endSeconds: 2.2),
+                outputURL: clipURL
+            ),
+            onProgress: { p in
+                maxProgress.withLock { $0 = max($0, p) }
+            }
+        )
+
+        XCTAssertEqual(out, clipURL)
+        XCTAssertGreaterThan(spy.readCallCount, 0, "AVAssetResourceLoaderDelegate must read via ClipByteSource")
+        XCTAssertEqual(spy.closeCount, 1, "ClipByteSource.close() must be called after export")
+        XCTAssertEqual(maxProgress.withLock { $0 }, 1.0, accuracy: 0.001)
+
+        let info = try await AVFoundationMuxer().inspectMedia(at: clipURL)
+        XCTAssertTrue(info.isPlayable)
+        XCTAssertEqual(info.videoCodecFourCC, "avc1")
+        XCTAssertEqual(info.audioCodecFourCC, "aac")
+        XCTAssertGreaterThanOrEqual(info.durationSeconds, 0.9)
+        XCTAssertLessThanOrEqual(info.durationSeconds, 2.3)
+    }
+
+    func testExportRemoteClipSeparateVideoAndAudioSources() async throws {
+        let vURL = workDir.appendingPathComponent("remote_v.mp4")
+        let aURL = workDir.appendingPathComponent("remote_a.m4a")
+        let clipURL = workDir.appendingPathComponent("remote_muxed_clip.mp4")
+
+        try await SyntheticMediaFactory.makeVideoMP4(at: vURL, codec: .h264, width: 320, height: 180, fps: 24, durationSeconds: 3.0)
+        try await SyntheticMediaFactory.makeAudioM4A(at: aURL, durationSeconds: 3.0)
+
+        let videoSpy = SpyClipByteSource(data: try Data(contentsOf: vURL), contentTypeUTI: "public.mpeg-4")
+        let audioSpy = SpyClipByteSource(data: try Data(contentsOf: aURL), contentTypeUTI: "public.mpeg-4-audio")
+
+        let reader = AVAssetClipReader()
+        let out = try await reader.exportRemoteClip(
+            RemoteClipRequest(
+                videoSource: videoSpy,
+                audioSource: audioSpy,
+                range: ClipRange(startSeconds: 1.0, endSeconds: 2.2),
+                outputURL: clipURL
+            ),
+            onProgress: { _ in }
+        )
+
+        XCTAssertEqual(out, clipURL)
+        XCTAssertGreaterThan(videoSpy.readCallCount, 0)
+        XCTAssertGreaterThan(audioSpy.readCallCount, 0)
+        XCTAssertEqual(videoSpy.closeCount, 1)
+        XCTAssertEqual(audioSpy.closeCount, 1)
+
+        let info = try await AVFoundationMuxer().inspectMedia(at: clipURL)
+        XCTAssertTrue(info.isPlayable)
+        XCTAssertEqual(info.videoCodecFourCC, "avc1")
+        XCTAssertEqual(info.audioCodecFourCC, "aac")
+        XCTAssertGreaterThanOrEqual(info.durationSeconds, 0.9)
+        XCTAssertLessThanOrEqual(info.durationSeconds, 2.3)
+    }
+
+    func testExportLocalClipRejectsInvalidRange() async throws {
+        let sourceURL = workDir.appendingPathComponent("short.mp4")
+        try await SyntheticMediaFactory.makeVideoMP4(at: sourceURL, durationSeconds: 1.0)
+
+        let reader = AVAssetClipReader()
+        do {
+            _ = try await reader.exportClip(
+                from: sourceURL,
+                range: ClipRange(startSeconds: 2.0, endSeconds: 1.0),
+                outputURL: workDir.appendingPathComponent("bad.mp4")
+            )
+            XCTFail("Expected invalid range error")
+        } catch let error as MediaKitError {
+            if case .unreadableInput = error {
+                // Expected
+            } else {
+                XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+}
