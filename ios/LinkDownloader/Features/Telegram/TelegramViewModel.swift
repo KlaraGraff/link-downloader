@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import PanKit
+import SwiftUI
 
 /// ViewModel contract for `TelegramView` (owned and completed by WO-06).
 @Observable
@@ -280,10 +281,16 @@ final class TelegramViewModel {
 
     // MARK: - Category Switching, Scanning & Selection
 
-    func switchKind(_ kind: TelegramMediaKind) async {
+    func switchKind(_ kind: TelegramMediaKind, animation: Animation? = nil) async {
         guard kind != selectedKind else { return }
         stopScan()
-        selectedKind = kind
+        if let animation {
+            withAnimation(animation) {
+                selectedKind = kind
+            }
+        } else {
+            selectedKind = kind
+        }
         guard kind != .post, scanResultByKind[kind] == nil else { return }
         startScan(kind: kind, limit: 100)
     }
