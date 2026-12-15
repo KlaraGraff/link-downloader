@@ -332,4 +332,75 @@ final class PythonServicesTests: XCTestCase {
             PythonBridgeFunction.coreReset
         ])
     }
+
+    func testHostServicesThrottlesCoreUpdateAndCommentProgressAt4HzWhilePassingStageChangesImmediately() async throws {
+        let host = HostServicesImpl(
+            keychainStore: KeychainStore(inMemoryKeyData: nil),
+            progressThrottleInterval: .milliseconds(120)
+        )
+
+        let lock = NSLock()
+        var coreFractions: [Double] = []
+        var commentUpdates: [CommentProgress] = []
+
+        host.registerCoreUpdateProgressHandler { fraction in
+            lock.lock()
+            coreFractions.append(fraction)
+            lock.unlock()
+        }
+        host.registerCommentProgressHandler(jobID: "job-1") { progress in
+            lock.lock()
+            commentUpdates.append(progress)
+            lock.unlock()
+        }
+        defer {
+            host.clearCoreUpdateProgressHandler()
+            host.unregisterCommentProgressHandler(jobID: "job-1")
+        }
+
+        let callback = host.makePyHostCallback()
+
+        // Burst 20 core update fractions within ~5 ms: leading + trailing should collapse to <= 3 updates.
+        for i in 1...19 {
+            let f = Double(i) / 20.0
+            _ = callback(HostCallbackKind.progressCoreUpdate, #"{"fraction":\#(f)}"#)
+        }
+        // Burst 15 same-stage comment updates, then a stage transition (which must flush immediately).
+        for i in 1...15 {
+            _ = callback(
+                HostCallbackKind.progressComments,
+                #"{"job_id":"job-1","stage":"抓取主评论","fetched_main":\#(i),"fetched_sub":0,"fetched_pictures":0}"#
+            )
+        }
+        _ = callback(
+            HostCallbackKind.progressComments,
+            #"{"job_id":"job-1","stage":"抓取楼中楼","fetched_main":15,"fetched_sub":5,"fetched_pictures":0}"#
+        )
+        for i in 6...12 {
+            _ = callback(
+                HostCallbackKind.progressComments,
+                #"{"job_id":"job-1","stage":"抓取楼中楼","fetched_main":15,"fetched_sub":\#(i),"fetched_pictures":0}"#
+            )
+        }
+
+        // Wait past the 120 ms throttle window so trailing values flush.
+        try await Task.sleep(for: .milliseconds(220))
+
+        // Terminal 1.0 must pass immediately.
+        _ = callback(HostCallbackKind.progressCoreUpdate, #"{"fraction":1.0}"#)
+
+        lock.lock()
+        let capturedCore = coreFractions
+        let capturedComments = commentUpdates
+        lock.unlock()
+
+        XCTAssertLessThanOrEqual(capturedCore.count, 4, "Rapid core update progress ticks must be throttled")
+        XCTAssertEqual(capturedCore.first ?? -1, 0.05, accuracy: 0.001)
+        XCTAssertEqual(capturedCore.last ?? -1, 1.0, accuracy: 0.001)
+
+        XCTAssertLessThanOrEqual(capturedComments.count, 5, "Rapid same-stage comment updates must be throttled")
+        XCTAssertTrue(capturedComments.contains { $0.stage == "抓取主评论" })
+        XCTAssertTrue(capturedComments.contains { $0.stage == "抓取楼中楼" && $0.fetchedSub == 5 })
+        XCTAssertEqual(capturedComments.last?.fetchedSub, 12)
+    }
 }

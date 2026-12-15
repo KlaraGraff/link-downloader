@@ -123,6 +123,22 @@ public actor LivePanEngine: PanEngine {
     private var pendingProgress: (totalSpeed: Int64, items: [PanProgressUpdate])?
     private var progressFlushTask: Task<Void, Never>?
 
+    // 4 Hz coalescing state for `addProgress`, `listProgress`, and `tgScanProgress`
+    private var lastAddProgressFlush: ContinuousClock.Instant?
+    private var pendingAddProgressByKey: [String: PanAddProgress] = [:]
+    private var pendingAddProgressOrder: [String] = []
+    private var addProgressFlushTask: Task<Void, Never>?
+
+    private var lastListProgressFlush: ContinuousClock.Instant?
+    private var pendingListProgressByKey: [String: PanListProgress] = [:]
+    private var pendingListProgressOrder: [String] = []
+    private var listProgressFlushTask: Task<Void, Never>?
+
+    private var lastTGScanProgressFlush: ContinuousClock.Instant?
+    private var pendingTGScanProgressByKey: [String: TelegramScanProgress] = [:]
+    private var pendingTGScanProgressOrder: [String] = []
+    private var tgScanProgressFlushTask: Task<Void, Never>?
+
     public init(
         transport: any PanBinaryTransport = GomobilePanTransport(),
         configuration: LivePanEngineConfiguration
@@ -137,6 +153,9 @@ public actor LivePanEngine: PanEngine {
         restartTask?.cancel()
         tasksFlushTask?.cancel()
         progressFlushTask?.cancel()
+        addProgressFlushTask?.cancel()
+        listProgressFlushTask?.cancel()
+        tgScanProgressFlushTask?.cancel()
         for cont in subscribers.values {
             cont.finish()
         }
@@ -173,6 +192,12 @@ public actor LivePanEngine: PanEngine {
         tasksFlushTask = nil
         progressFlushTask?.cancel()
         progressFlushTask = nil
+        addProgressFlushTask?.cancel()
+        addProgressFlushTask = nil
+        listProgressFlushTask?.cancel()
+        listProgressFlushTask = nil
+        tgScanProgressFlushTask?.cancel()
+        tgScanProgressFlushTask = nil
         clearPendingCoalescedEvents()
 
         let wasStarted = started
@@ -923,13 +948,13 @@ public actor LivePanEngine: PanEngine {
             enqueueCoalescedProgress(totalSpeed: totalSpeed, items: items)
 
         case let .addProgress(progress):
-            broadcast(.addProgress(progress))
+            enqueueCoalescedAddProgress(progress)
 
         case let .listProgress(progress):
-            broadcast(.listProgress(progress))
+            enqueueCoalescedListProgress(progress)
 
         case let .tgScanProgress(progress):
-            broadcast(.tgScanProgress(progress))
+            enqueueCoalescedTGScanProgress(progress)
 
         case .captchaAsked:
             broadcast(.captchaAsked)
@@ -1106,9 +1131,144 @@ public actor LivePanEngine: PanEngine {
         broadcast(.progress(totalSpeedBytesPerSecond: pending.totalSpeed, items: pending.items))
     }
 
+    private func enqueueCoalescedAddProgress(_ progress: PanAddProgress) {
+        let key = progress.sessionID
+        if pendingAddProgressByKey[key] == nil {
+            pendingAddProgressOrder.append(key)
+        }
+        pendingAddProgressByKey[key] = progress
+
+        let interval = config.coalesceInterval
+        let now = clock.now
+        if interval <= .zero || lastAddProgressFlush == nil || (now - lastAddProgressFlush!) >= interval {
+            flushPendingAddProgress()
+        } else if addProgressFlushTask == nil {
+            let remaining = interval - (now - lastAddProgressFlush!)
+            addProgressFlushTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: remaining)
+                } catch {
+                    return
+                }
+                await self?.flushPendingAddProgress()
+            }
+        }
+    }
+
+    private func flushPendingAddProgress() {
+        addProgressFlushTask?.cancel()
+        addProgressFlushTask = nil
+        guard !pendingAddProgressOrder.isEmpty else { return }
+
+        let items = pendingAddProgressOrder.compactMap { pendingAddProgressByKey[$0] }
+        pendingAddProgressByKey.removeAll()
+        pendingAddProgressOrder.removeAll()
+        lastAddProgressFlush = clock.now
+
+        for item in items {
+            broadcast(.addProgress(item))
+        }
+    }
+
+    private func enqueueCoalescedListProgress(_ progress: PanListProgress) {
+        let key = "\(progress.sessionID)|\(progress.dirID)"
+        if pendingListProgressByKey[key] == nil {
+            pendingListProgressOrder.append(key)
+        }
+        if let existing = pendingListProgressByKey[key],
+           progress.firstPageEntries.isEmpty,
+           !existing.firstPageEntries.isEmpty {
+            pendingListProgressByKey[key] = PanListProgress(
+                sessionID: progress.sessionID,
+                dirID: progress.dirID,
+                loaded: progress.loaded,
+                total: progress.total,
+                firstPageEntries: existing.firstPageEntries
+            )
+        } else {
+            pendingListProgressByKey[key] = progress
+        }
+
+        let interval = config.coalesceInterval
+        let now = clock.now
+        let isImmediate = !progress.firstPageEntries.isEmpty
+            || (progress.total > 0 && progress.loaded >= progress.total)
+        if interval <= .zero || isImmediate || lastListProgressFlush == nil || (now - lastListProgressFlush!) >= interval {
+            flushPendingListProgress()
+        } else if listProgressFlushTask == nil {
+            let remaining = interval - (now - lastListProgressFlush!)
+            listProgressFlushTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: remaining)
+                } catch {
+                    return
+                }
+                await self?.flushPendingListProgress()
+            }
+        }
+    }
+
+    private func flushPendingListProgress() {
+        listProgressFlushTask?.cancel()
+        listProgressFlushTask = nil
+        guard !pendingListProgressOrder.isEmpty else { return }
+
+        let items = pendingListProgressOrder.compactMap { pendingListProgressByKey[$0] }
+        pendingListProgressByKey.removeAll()
+        pendingListProgressOrder.removeAll()
+        lastListProgressFlush = clock.now
+
+        for item in items {
+            broadcast(.listProgress(item))
+        }
+    }
+
+    private func enqueueCoalescedTGScanProgress(_ progress: TelegramScanProgress) {
+        let key = "\(progress.sessionID)|\(progress.kind)"
+        if pendingTGScanProgressByKey[key] == nil {
+            pendingTGScanProgressOrder.append(key)
+        }
+        pendingTGScanProgressByKey[key] = progress
+
+        let interval = config.coalesceInterval
+        let now = clock.now
+        let isTerminal = progress.total > 0 && progress.loaded >= progress.total
+        if interval <= .zero || isTerminal || lastTGScanProgressFlush == nil || (now - lastTGScanProgressFlush!) >= interval {
+            flushPendingTGScanProgress()
+        } else if tgScanProgressFlushTask == nil {
+            let remaining = interval - (now - lastTGScanProgressFlush!)
+            tgScanProgressFlushTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: remaining)
+                } catch {
+                    return
+                }
+                await self?.flushPendingTGScanProgress()
+            }
+        }
+    }
+
+    private func flushPendingTGScanProgress() {
+        tgScanProgressFlushTask?.cancel()
+        tgScanProgressFlushTask = nil
+        guard !pendingTGScanProgressOrder.isEmpty else { return }
+
+        let items = pendingTGScanProgressOrder.compactMap { pendingTGScanProgressByKey[$0] }
+        pendingTGScanProgressByKey.removeAll()
+        pendingTGScanProgressOrder.removeAll()
+        lastTGScanProgressFlush = clock.now
+
+        for item in items {
+            broadcast(.tgScanProgress(item))
+        }
+    }
+
     private func flushAllCoalescedEvents() {
         flushPendingTasks()
         flushPendingProgress()
+        flushPendingAddProgress()
+        flushPendingListProgress()
+        flushPendingTGScanProgress()
     }
 
     private func clearPendingCoalescedEvents() {
@@ -1117,6 +1277,12 @@ public actor LivePanEngine: PanEngine {
         pendingRemovedSet.removeAll()
         pendingRemovedOrder.removeAll()
         pendingProgress = nil
+        pendingAddProgressByKey.removeAll()
+        pendingAddProgressOrder.removeAll()
+        pendingListProgressByKey.removeAll()
+        pendingListProgressOrder.removeAll()
+        pendingTGScanProgressByKey.removeAll()
+        pendingTGScanProgressOrder.removeAll()
     }
 
     private func removeSubscriber(id: UUID) {

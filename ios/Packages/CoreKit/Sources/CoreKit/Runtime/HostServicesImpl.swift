@@ -15,30 +15,54 @@ import VideoToolbox
 public final class HostServicesImpl: HostServices, @unchecked Sendable {
     private static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "HostServices")
 
+    private struct CommentThrottleState {
+        var lastEmit: ContinuousClock.Instant?
+        var lastStage: String?
+        var pending: CommentProgress?
+        var flushTask: Task<Void, Never>?
+    }
+
     private let keychainStore: KeychainStore
     private let jsRunner: JSRunner
     private let pageFetcher: PageFetcher
     private let progressStore: any ProgressStore
     private let containerProbe: @Sendable (_ codec: String, _ width: Int, _ height: Int, _ fps: Double, _ isHDR: Bool) -> String
+    private let progressThrottleInterval: Duration
+    private let clock = ContinuousClock()
 
     private let registryLock = NSLock()
     private var parseNoteHandlers: [String: @Sendable (String) -> Bool] = [:]
     private var commentProgressHandlers: [String: @Sendable (CommentProgress) -> Void] = [:]
+    private var commentThrottleStates: [String: CommentThrottleState] = [:]
     private var clipRetryHandlers: [String: @Sendable (String) -> Void] = [:]
     private var coreUpdateProgressHandler: (@Sendable (Double) -> Void)?
+    private var lastCoreUpdateEmit: ContinuousClock.Instant?
+    private var pendingCoreUpdateFraction: Double?
+    private var coreUpdateFlushTask: Task<Void, Never>?
 
     public init(
         keychainStore: KeychainStore = KeychainStore(),
         jsRunner: JSRunner = JSRunner(),
         pageFetcher: PageFetcher = PageFetcher(),
         progressStore: any ProgressStore = FakeProgressStore(),
-        containerProbe: (@Sendable (_ codec: String, _ width: Int, _ height: Int, _ fps: Double, _ isHDR: Bool) -> String)? = nil
+        containerProbe: (@Sendable (_ codec: String, _ width: Int, _ height: Int, _ fps: Double, _ isHDR: Bool) -> String)? = nil,
+        progressThrottleInterval: Duration = .milliseconds(250)
     ) {
         self.keychainStore = keychainStore
         self.jsRunner = jsRunner
         self.pageFetcher = pageFetcher
         self.progressStore = progressStore
-        self.containerProbe = containerProbe ?? Self.defaultContainerProbe
+        self.containerProbe = containerProbe ?? { codec, width, height, fps, isHDR in
+            Self.defaultContainerProbe(codec: codec, width: width, height: height, fps: fps, isHDR: isHDR)
+        }
+        self.progressThrottleInterval = progressThrottleInterval
+    }
+
+    deinit {
+        coreUpdateFlushTask?.cancel()
+        for state in commentThrottleStates.values {
+            state.flushTask?.cancel()
+        }
     }
 
     // MARK: - Dynamic Callback Registration (used by Parse/CoreUpdate/Clip services)
@@ -57,24 +81,36 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
 
     public func registerCoreUpdateProgressHandler(_ handler: @escaping @Sendable (Double) -> Void) {
         registryLock.lock()
+        coreUpdateFlushTask?.cancel()
+        coreUpdateFlushTask = nil
+        lastCoreUpdateEmit = nil
+        pendingCoreUpdateFraction = nil
         coreUpdateProgressHandler = handler
         registryLock.unlock()
     }
 
     public func clearCoreUpdateProgressHandler() {
         registryLock.lock()
+        coreUpdateFlushTask?.cancel()
+        coreUpdateFlushTask = nil
+        lastCoreUpdateEmit = nil
+        pendingCoreUpdateFraction = nil
         coreUpdateProgressHandler = nil
         registryLock.unlock()
     }
 
     public func registerCommentProgressHandler(jobID: String, handler: @escaping @Sendable (CommentProgress) -> Void) {
         registryLock.lock()
+        commentThrottleStates[jobID]?.flushTask?.cancel()
+        commentThrottleStates.removeValue(forKey: jobID)
         commentProgressHandlers[jobID] = handler
         registryLock.unlock()
     }
 
     public func unregisterCommentProgressHandler(jobID: String) {
         registryLock.lock()
+        commentThrottleStates[jobID]?.flushTask?.cancel()
+        commentThrottleStates.removeValue(forKey: jobID)
         commentProgressHandlers.removeValue(forKey: jobID)
         registryLock.unlock()
     }
@@ -140,31 +176,155 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
     }
 
     public func handleCoreUpdateProgress(_ fraction: Double) async {
-        registryLock.lock()
-        let handler = coreUpdateProgressHandler
-        registryLock.unlock()
-        handler?(fraction)
+        dispatchThrottledCoreUpdateProgress(fraction)
     }
 
     public func handleCommentProgress(jobID: String, progress: CommentProgress) async {
-        registryLock.lock()
-        let handler = commentProgressHandlers[jobID]
-        registryLock.unlock()
-        handler?(progress)
+        dispatchThrottledCommentProgress(jobID: jobID, progress: progress)
     }
 
     public func handleParseNote(cardID: String, text: String) async -> Bool {
-        registryLock.lock()
-        let handler = parseNoteHandlers[cardID]
-        registryLock.unlock()
-        return handler?(text) ?? true
+        lookupParseNoteHandler(cardID: cardID)?(text) ?? true
     }
 
     public func handleClipRetry(taskID: String, text: String) async {
+        lookupClipRetryHandler(taskID: taskID)?(text)
+    }
+
+    private func lookupParseNoteHandler(cardID: String) -> (@Sendable (String) -> Bool)? {
         registryLock.lock()
-        let handler = clipRetryHandlers[taskID]
+        defer { registryLock.unlock() }
+        return parseNoteHandlers[cardID]
+    }
+
+    private func lookupClipRetryHandler(taskID: String) -> (@Sendable (String) -> Void)? {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        return clipRetryHandlers[taskID]
+    }
+
+    private func dispatchThrottledCoreUpdateProgress(_ fraction: Double) {
+        let now = clock.now
+        var handlerToCall: (@Sendable (Double) -> Void)?
+
+        registryLock.lock()
+        if let handler = coreUpdateProgressHandler {
+            let interval = progressThrottleInterval
+            let isTerminal = fraction <= 0 || fraction >= 1.0
+            let canEmitNow = interval <= .zero
+                || isTerminal
+                || lastCoreUpdateEmit == nil
+                || (now - lastCoreUpdateEmit!) >= interval
+            if canEmitNow {
+                coreUpdateFlushTask?.cancel()
+                coreUpdateFlushTask = nil
+                pendingCoreUpdateFraction = nil
+                lastCoreUpdateEmit = now
+                handlerToCall = handler
+            } else {
+                pendingCoreUpdateFraction = fraction
+                if coreUpdateFlushTask == nil, let lastEmit = lastCoreUpdateEmit {
+                    let remaining = interval - (now - lastEmit)
+                    coreUpdateFlushTask = Task.detached(priority: .utility) { [weak self] in
+                        do {
+                            try await Task.sleep(for: remaining)
+                        } catch {
+                            return
+                        }
+                        self?.flushPendingCoreUpdateProgress()
+                    }
+                }
+            }
+        }
         registryLock.unlock()
-        handler?(text)
+
+        handlerToCall?(fraction)
+    }
+
+    private func flushPendingCoreUpdateProgress() {
+        var handlerToCall: (@Sendable (Double) -> Void)?
+        var valueToEmit: Double?
+
+        registryLock.lock()
+        coreUpdateFlushTask = nil
+        if let pending = pendingCoreUpdateFraction, let handler = coreUpdateProgressHandler {
+            pendingCoreUpdateFraction = nil
+            lastCoreUpdateEmit = clock.now
+            handlerToCall = handler
+            valueToEmit = pending
+        }
+        registryLock.unlock()
+
+        if let valueToEmit {
+            handlerToCall?(valueToEmit)
+        }
+    }
+
+    private func dispatchThrottledCommentProgress(jobID: String, progress: CommentProgress) {
+        let now = clock.now
+        var handlerToCall: (@Sendable (CommentProgress) -> Void)?
+
+        registryLock.lock()
+        if let handler = commentProgressHandlers[jobID] {
+            var state = commentThrottleStates[jobID] ?? CommentThrottleState()
+            let interval = progressThrottleInterval
+            let stageChanged = state.lastStage != nil && state.lastStage != progress.stage
+            let canEmitNow = interval <= .zero
+                || state.lastEmit == nil
+                || stageChanged
+                || (now - state.lastEmit!) >= interval
+            if canEmitNow {
+                state.flushTask?.cancel()
+                state.flushTask = nil
+                state.pending = nil
+                state.lastEmit = now
+                state.lastStage = progress.stage
+                commentThrottleStates[jobID] = state
+                handlerToCall = handler
+            } else {
+                state.pending = progress
+                if state.flushTask == nil, let lastEmit = state.lastEmit {
+                    let remaining = interval - (now - lastEmit)
+                    state.flushTask = Task.detached(priority: .utility) { [weak self] in
+                        do {
+                            try await Task.sleep(for: remaining)
+                        } catch {
+                            return
+                        }
+                        self?.flushPendingCommentProgress(jobID: jobID)
+                    }
+                }
+                commentThrottleStates[jobID] = state
+            }
+        }
+        registryLock.unlock()
+
+        handlerToCall?(progress)
+    }
+
+    private func flushPendingCommentProgress(jobID: String) {
+        var handlerToCall: (@Sendable (CommentProgress) -> Void)?
+        var progressToEmit: CommentProgress?
+
+        registryLock.lock()
+        if var state = commentThrottleStates[jobID] {
+            state.flushTask = nil
+            if let pending = state.pending, let handler = commentProgressHandlers[jobID] {
+                state.pending = nil
+                state.lastEmit = clock.now
+                state.lastStage = pending.stage
+                commentThrottleStates[jobID] = state
+                handlerToCall = handler
+                progressToEmit = pending
+            } else {
+                commentThrottleStates[jobID] = state
+            }
+        }
+        registryLock.unlock()
+
+        if let progressToEmit {
+            handlerToCall?(progressToEmit)
+        }
     }
 
     // MARK: - Synchronous PyHost C-Callback Adapter (GIL Released)
@@ -288,10 +448,7 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
 
         case HostCallbackKind.progressCoreUpdate:
             let fraction = Self.doubleValue(payload["fraction"]) ?? 0
-            registryLock.lock()
-            let handler = coreUpdateProgressHandler
-            registryLock.unlock()
-            handler?(fraction)
+            dispatchThrottledCoreUpdateProgress(fraction)
             return "{\"ok\":true}"
 
         case HostCallbackKind.progressComments:
@@ -302,10 +459,7 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
                 fetchedSub: Self.intValue(payload["fetched_sub"]) ?? 0,
                 fetchedPictures: Self.intValue(payload["fetched_pictures"]) ?? 0
             )
-            registryLock.lock()
-            let handler = commentProgressHandlers[jobID]
-            registryLock.unlock()
-            handler?(progress)
+            dispatchThrottledCommentProgress(jobID: jobID, progress: progress)
             return "{\"ok\":true}"
 
         case HostCallbackKind.parseNote:

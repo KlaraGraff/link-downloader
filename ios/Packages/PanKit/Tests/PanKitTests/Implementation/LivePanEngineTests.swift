@@ -575,6 +575,74 @@ final class LivePanEngineTests: XCTestCase {
         await engine.stop()
     }
 
+    func testCoalescesAddListAndTelegramScanProgressAt4HzAndPreservesFirstPage() async throws {
+        let transport = ScriptedPanTransport(autoEmitReady: false)
+        let engine = LivePanEngine(
+            transport: transport,
+            configuration: makeConfig(coalesce: .milliseconds(150))
+        )
+        let recorder = EventRecorder()
+        let stream = await engine.events()
+        let consumer = Task {
+            for await event in stream {
+                recorder.append(event)
+            }
+        }
+
+        try await engine.start()
+
+        for i in 1...15 {
+            transport.emit(#"{"event":"addProgress","data":{"sessionId":"s1","folders":1,"files":\#(i)}}"#)
+            transport.emit(#"{"event":"tgScanProgress","data":{"sessionId":"tg1","kind":"video","loaded":\#(i),"total":100}}"#)
+        }
+        // First listProgress carries firstPageEntries -> must be delivered without being lost to later bursts.
+        transport.emit(#"{"event":"listProgress","data":{"sessionId":"s1","dirId":"root","loaded":1,"total":50,"entries":[{"id":"e1","name":"a.mp4","isDir":false,"size":1024}]}}"#)
+        for i in 2...15 {
+            transport.emit(#"{"event":"listProgress","data":{"sessionId":"s1","dirId":"root","loaded":\#(i),"total":50,"entries":[]}}"#)
+        }
+
+        let flushed = await waitUntil(timeout: .seconds(1)) {
+            let addLast = recorder.events.compactMap { evt -> Int? in
+                if case let .addProgress(p) = evt { return p.files }
+                return nil
+            }.last
+            let listLast = recorder.events.compactMap { evt -> Int? in
+                if case let .listProgress(p) = evt { return p.loaded }
+                return nil
+            }.last
+            let tgLast = recorder.events.compactMap { evt -> Int? in
+                if case let .tgScanProgress(p) = evt { return p.loaded }
+                return nil
+            }.last
+            return addLast == 15 && listLast == 15 && tgLast == 15
+        }
+        XCTAssertTrue(flushed)
+
+        let addEvents = recorder.events.compactMap { evt -> PanAddProgress? in
+            if case let .addProgress(p) = evt { return p }
+            return nil
+        }
+        let listEvents = recorder.events.compactMap { evt -> PanListProgress? in
+            if case let .listProgress(p) = evt { return p }
+            return nil
+        }
+        let tgEvents = recorder.events.compactMap { evt -> TelegramScanProgress? in
+            if case let .tgScanProgress(p) = evt { return p }
+            return nil
+        }
+
+        XCTAssertLessThanOrEqual(addEvents.count, 3)
+        XCTAssertEqual(addEvents.last?.files, 15)
+        XCTAssertLessThanOrEqual(listEvents.count, 3)
+        XCTAssertTrue(listEvents.contains { $0.firstPageEntries.first?.id == "e1" })
+        XCTAssertEqual(listEvents.last?.loaded, 15)
+        XCTAssertLessThanOrEqual(tgEvents.count, 3)
+        XCTAssertEqual(tgEvents.last?.loaded, 15)
+
+        consumer.cancel()
+        await engine.stop()
+    }
+
     // MARK: 4. Auto-Restart Cap (Max 3 Restarts) & Clean Stop
 
     func testUnexpectedExitRestartsUpToThreeTimesOnly() async throws {
