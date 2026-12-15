@@ -317,12 +317,17 @@ struct SettingsView: View {
 
     @ViewBuilder
     private func runtimeAndUpdateSection(vm: SettingsViewModel) -> some View {
-        Section("内核自检与更新") {
+        let sectionTitle = (vm.allowsOnlineCoreUpdate || vm.allowsSideloadAppUpdateCheck)
+            ? "内核自检与更新"
+            : "内核自检"
+        let linkTitle = vm.allowsOnlineCoreUpdate ? "内核自检与在线更新" : "内核自检"
+
+        Section(sectionTitle) {
             NavigationLink {
                 RuntimeSelfCheckView(viewModel: vm, appShortVersion: appShortVersion)
             } label: {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("内核自检与在线更新")
+                    Text(linkTitle)
                         .foregroundStyle(palette.text)
                     Text(runtimeSummaryLine(vm: vm))
                         .font(.caption)
@@ -330,37 +335,39 @@ struct SettingsView: View {
                 }
             }
 
-            Button {
-                feedbackTrigger += 1
-                Task {
-                    await vm.checkAppUpdate(currentVersion: appShortVersion)
-                    if let message = vm.statusMessage {
-                        router.showToast(message)
+            if vm.allowsSideloadAppUpdateCheck {
+                Button {
+                    feedbackTrigger += 1
+                    Task {
+                        await vm.checkAppUpdate(currentVersion: appShortVersion)
+                        if let message = vm.statusMessage {
+                            router.showToast(message)
+                        }
+                    }
+                } label: {
+                    HStack {
+                        Label("检查 App 新版本", systemImage: "arrow.triangle.2.circlepath")
+                            .foregroundStyle(palette.text)
+                        Spacer()
+                        if vm.isCheckingAppUpdate {
+                            ProgressView()
+                        } else if let release = vm.latestAppRelease, release.hasNewVersion {
+                            Text("v\(release.version)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.onAccent)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(palette.brand, in: Capsule())
+                        }
                     }
                 }
-            } label: {
-                HStack {
-                    Label("检查 App 新版本", systemImage: "arrow.triangle.2.circlepath")
-                        .foregroundStyle(palette.text)
-                    Spacer()
-                    if vm.isCheckingAppUpdate {
-                        ProgressView()
-                    } else if let release = vm.latestAppRelease, release.hasNewVersion {
-                        Text("v\(release.version)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(palette.onAccent)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(palette.brand, in: Capsule())
-                    }
-                }
-            }
-            .disabled(vm.isCheckingAppUpdate)
+                .disabled(vm.isCheckingAppUpdate)
 
-            if let release = vm.latestAppRelease, release.hasNewVersion {
-                Link(destination: release.pageURL ?? URL(string: "https://github.com/KlaraGraff/link-downloader/releases")!) {
-                    Label("前往发布页 / AltStore 源更新至 v\(release.version)", systemImage: "arrow.up.right.square")
-                        .font(.footnote.weight(.medium))
+                if let release = vm.latestAppRelease, release.hasNewVersion {
+                    Link(destination: release.pageURL ?? URL(string: "https://github.com/KlaraGraff/link-downloader/releases")!) {
+                        Label("前往发布页 / AltStore 源更新至 v\(release.version)", systemImage: "arrow.up.right.square")
+                            .font(.footnote.weight(.medium))
+                    }
                 }
             }
         }
@@ -371,6 +378,7 @@ struct SettingsView: View {
     private var aboutAndLicensesSection: some View {
         Section("关于与开源许可") {
             LabeledContent("版本", value: appVersionString)
+            LabeledContent("分发版本", value: AppEnvironment.distribution.displayName)
             LabeledContent("协议", value: "GPL-3.0")
 
             NavigationLink {

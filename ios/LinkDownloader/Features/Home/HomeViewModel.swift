@@ -83,10 +83,10 @@ struct ErrorCardActionPlan: Equatable, Sendable {
     let showsHelp: Bool
     let showsCheckCoreUpdate: Bool
 
-    init(error: ParseErrorInfo) {
+    init(error: ParseErrorInfo, allowsOnlineCoreUpdate: Bool = true) {
         self.showsRetry = !error.isDead
         self.showsHelp = !error.helpTopic.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        self.showsCheckCoreUpdate = error.isOutdated
+        self.showsCheckCoreUpdate = allowsOnlineCoreUpdate && error.isOutdated
 
         switch error.action {
         case .importCookies:

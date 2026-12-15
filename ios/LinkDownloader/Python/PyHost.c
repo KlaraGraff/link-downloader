@@ -276,6 +276,9 @@ int pyhost_start(const char *pythonHome, const char *appSupport, const char *cac
     setenv("TMPDIR", caches, 1);
     setenv("NO_COLOR", "1", 1);
     setenv("PYTHON_COLORS", "0", 1);
+#ifdef LD_DISTRIBUTION_TESTFLIGHT
+    setenv("LD_DISABLE_CORE_UPDATE", "1", 1);
+#endif
 
     /* Configure OpenSSL CA bundle from bundled certifi so stdlib urllib/ssl works on iOS. */
     if (!getenv("SSL_CERT_FILE")) {

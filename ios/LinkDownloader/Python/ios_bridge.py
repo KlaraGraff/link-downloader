@@ -660,6 +660,10 @@ def handoff_import(task_id: str, done_ranges: list[dict[str, Any]]) -> dict[str,
 # ---------------------------------------------------------------------------
 
 
+def _is_core_update_disabled() -> bool:
+    return os.environ.get("LD_DISABLE_CORE_UPDATE") == "1"
+
+
 def _fn_init(args: dict[str, Any]) -> Any:
     ab = _ensure_bridge()
     files_dir = str(args.get("files_dir") or args.get("app_support") or os.environ.get("APPDATA") or "")
@@ -676,6 +680,15 @@ def _fn_init(args: dict[str, Any]) -> Any:
             import certifi  # type: ignore[import-not-found]
 
             os.environ["SSL_CERT_FILE"] = certifi.where()
+        except Exception:  # noqa: BLE001
+            pass
+
+    if _is_core_update_disabled():
+        # App Review 2.5.2: never load or execute downloaded yt-dlp override code in TestFlight builds.
+        try:
+            from app import core_update as cu  # type: ignore[import-not-found]
+
+            cu.install_override = lambda: False  # type: ignore[assignment]
         except Exception:  # noqa: BLE001
             pass
 
@@ -1178,20 +1191,36 @@ def _fn_login_test(args: dict[str, Any]) -> Any:
 
 
 def _fn_core_info(_args: dict[str, Any]) -> Any:
-    return _parse_json_str(_ensure_bridge().core_info())
+    info = _parse_json_str(_ensure_bridge().core_info())
+    if _is_core_update_disabled() and isinstance(info, dict):
+        bundled = str(info.get("bundled") or info.get("version") or "")
+        return {
+            "version": bundled,
+            "bundled": bundled,
+            "downloaded": "",
+            "active": False,
+            "error": "",
+        }
+    return info
 
 
 def _fn_core_latest(args: dict[str, Any]) -> Any:
+    if _is_core_update_disabled():
+        return {"ok": False, "error": "当前分发版本已禁用解析内核在线更新"}
     return _parse_json_str(_ensure_bridge().core_latest(str(args.get("channel") or "stable")))
 
 
 def _fn_core_update(args: dict[str, Any]) -> Any:
+    if _is_core_update_disabled():
+        return {"ok": False, "error": "当前分发版本已禁用解析内核在线更新"}
     return _parse_json_str(
         _ensure_bridge().core_update(_CoreUpdateProgress(), str(args.get("channel") or "stable"))
     )
 
 
 def _fn_core_reset(_args: dict[str, Any]) -> Any:
+    if _is_core_update_disabled():
+        return {"ok": False, "error": "当前分发版本已禁用解析内核在线更新"}
     return _parse_json_str(_ensure_bridge().core_reset())
 
 

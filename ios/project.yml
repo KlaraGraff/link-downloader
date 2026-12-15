@@ -7,6 +7,12 @@ options:
   createIntermediateGroups: true
   generateEmptyDirectories: true
 
+configs:
+  Debug: debug
+  Release: release
+  DebugTestFlight: debug
+  ReleaseTestFlight: release
+
 packages:
   CoreKit:
     path: Packages/CoreKit
@@ -38,6 +44,8 @@ targets:
     configFiles:
       Debug: Config/Base.xcconfig
       Release: Config/Base.xcconfig
+      DebugTestFlight: Config/TestFlight.xcconfig
+      ReleaseTestFlight: Config/TestFlight.xcconfig
     sources:
       - path: LinkDownloader
         excludes:
@@ -104,6 +112,8 @@ targets:
     configFiles:
       Debug: Config/Base.xcconfig
       Release: Config/Base.xcconfig
+      DebugTestFlight: Config/TestFlight.xcconfig
+      ReleaseTestFlight: Config/TestFlight.xcconfig
     sources:
       - path: ShareExtension
         excludes:
@@ -122,11 +132,16 @@ targets:
     type: bundle.unit-test
     platform: iOS
     deploymentTarget: "17.0"
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+      DebugTestFlight: Config/TestFlight.xcconfig
+      ReleaseTestFlight: Config/TestFlight.xcconfig
     sources:
       - path: Tests
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: io.github.klaragraff.linkdownloader.tests
+        PRODUCT_BUNDLE_IDENTIFIER: "$(APP_BUNDLE_IDENTIFIER).tests"
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/LinkDownloader.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/LinkDownloader"
         BUNDLE_LOADER: "$(TEST_HOST)"
@@ -151,3 +166,17 @@ schemes:
         - LinkDownloaderTests
     archive:
       config: Release
+  LinkDownloader-TestFlight:
+    build:
+      targets:
+        LinkDownloader: all
+        ShareExtension: all
+        LinkDownloaderTests: [test]
+    run:
+      config: DebugTestFlight
+    test:
+      config: DebugTestFlight
+      targets:
+        - LinkDownloaderTests
+    archive:
+      config: ReleaseTestFlight

@@ -535,7 +535,10 @@ struct ResultCardView: View {
     // MARK: - Error State
 
     private func errorContent(info: ParseErrorInfo) -> some View {
-        let plan = ErrorCardActionPlan(error: info)
+        let plan = ErrorCardActionPlan(
+            error: info,
+            allowsOnlineCoreUpdate: AppEnvironment.distribution.allowsOnlineCoreUpdate
+        )
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 10) {

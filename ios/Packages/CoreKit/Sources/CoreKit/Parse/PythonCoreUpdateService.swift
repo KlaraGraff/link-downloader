@@ -2,13 +2,26 @@ import Foundation
 
 /// Concrete `CoreUpdateService` bridging online yt-dlp core checks/updates and app version checks
 /// to embedded Python (`ios_bridge.py` → `android_bridge.py`).
+///
+/// In `testflight` builds (`LD_DISTRIBUTION_TESTFLIGHT` / `allowsOnlineCoreUpdate == false`),
+/// online parser-core updates are disabled at compile time to comply with App Review 2.5.2
+/// while bundled `yt-dlp` continues to operate normally.
 public final class PythonCoreUpdateService: CoreUpdateService, @unchecked Sendable {
+    public static let onlineUpdateDisabledCode = "core_update_disabled"
+    public static let onlineUpdateDisabledMessage = "当前分发版本已禁用解析内核在线更新，请使用 App 内置解析内核"
+
     private let runtime: any PythonRuntime
     private let hostServices: HostServicesImpl?
+    public let allowsOnlineCoreUpdate: Bool
 
-    public init(runtime: any PythonRuntime, hostServices: HostServicesImpl? = nil) {
+    public init(
+        runtime: any PythonRuntime,
+        hostServices: HostServicesImpl? = nil,
+        allowsOnlineCoreUpdate: Bool = DistributionVariant.current.allowsOnlineCoreUpdate
+    ) {
         self.runtime = runtime
         self.hostServices = hostServices
+        self.allowsOnlineCoreUpdate = allowsOnlineCoreUpdate
     }
 
     public func info() async -> CoreUpdateInfo {
@@ -16,10 +29,22 @@ public final class PythonCoreUpdateService: CoreUpdateService, @unchecked Sendab
               let dict = try? PythonBridgeJSON.unwrapDictionary(raw, function: PythonBridgeFunction.coreInfo) else {
             return CoreUpdateInfo(currentVersion: "", bundledVersion: "")
         }
+        let bundled = (dict["bundled"] as? String) ?? ""
+        let current = (dict["version"] as? String) ?? ""
+        guard allowsOnlineCoreUpdate else {
+            let effective = bundled.isEmpty ? current : bundled
+            return CoreUpdateInfo(
+                currentVersion: effective,
+                bundledVersion: effective,
+                downloadedVersion: "",
+                isOverrideActive: false,
+                overrideError: nil
+            )
+        }
         let err = (dict["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         return CoreUpdateInfo(
-            currentVersion: (dict["version"] as? String) ?? "",
-            bundledVersion: (dict["bundled"] as? String) ?? "",
+            currentVersion: current,
+            bundledVersion: bundled,
             downloadedVersion: (dict["downloaded"] as? String) ?? "",
             isOverrideActive: PythonBridgeJSON.boolValue(dict["active"]) ?? false,
             overrideError: err
@@ -27,6 +52,7 @@ public final class PythonCoreUpdateService: CoreUpdateService, @unchecked Sendab
     }
 
     public func checkLatest(channel: CoreUpdateChannel) async throws -> CoreLatestCheck {
+        try requireOnlineCoreUpdateEnabled()
         let args = try PythonBridgeJSON.encode(["channel": channel.rawValue])
         let raw = try await runtime.call(function: PythonBridgeFunction.coreLatest, argsJSON: args)
         let dict = try PythonBridgeJSON.unwrapDictionary(raw, function: PythonBridgeFunction.coreLatest)
@@ -45,6 +71,7 @@ public final class PythonCoreUpdateService: CoreUpdateService, @unchecked Sendab
         channel: CoreUpdateChannel,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> CoreUpdateResult {
+        try requireOnlineCoreUpdateEnabled()
         hostServices?.registerCoreUpdateProgressHandler(onProgress)
         defer { hostServices?.clearCoreUpdateProgressHandler() }
 
@@ -64,8 +91,18 @@ public final class PythonCoreUpdateService: CoreUpdateService, @unchecked Sendab
     }
 
     public func resetOverride() async throws {
+        try requireOnlineCoreUpdateEnabled()
         let raw = try await runtime.call(function: PythonBridgeFunction.coreReset, argsJSON: "{}")
         _ = try PythonBridgeJSON.unwrapDictionary(raw, function: PythonBridgeFunction.coreReset)
+    }
+
+    private func requireOnlineCoreUpdateEnabled() throws {
+        guard allowsOnlineCoreUpdate else {
+            throw PythonBridgeError.remoteError(
+                code: Self.onlineUpdateDisabledCode,
+                message: Self.onlineUpdateDisabledMessage
+            )
+        }
     }
 
     public func checkAppUpdate(currentVersion: String) async throws -> AppReleaseInfo {

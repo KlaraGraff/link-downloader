@@ -7,7 +7,10 @@ import os
 /// Application delegate wiring BGTaskScheduler registration, background URLSession wakeups,
 /// and Debug responsiveness diagnostics (PLAN.md §4 / §6 / §8 / WO-08).
 final class AppDelegate: NSObject, UIApplicationDelegate {
-    static let processingTaskIdentifier = "io.github.klaragraff.linkdownloader.processing"
+    static let processingTaskIdentifier: String = {
+        let bundleID = Bundle.main.bundleIdentifier ?? "io.github.klaragraff.linkdownloader"
+        return "\(bundleID).processing"
+    }()
 
     private nonisolated static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Lifecycle")
 

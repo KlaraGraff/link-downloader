@@ -237,6 +237,22 @@ class IosBridgeUnitTests(unittest.TestCase):
         finally:
             secure_store._backend = old_backend
 
+    def test_testflight_env_disables_online_core_update(self) -> None:
+        prev = os.environ.get("LD_DISABLE_CORE_UPDATE")
+        os.environ["LD_DISABLE_CORE_UPDATE"] = "1"
+        try:
+            for fn in ("core_latest", "core_update", "core_reset"):
+                raw = ios_bridge.dispatch(fn, json.dumps({"channel": "stable"}))
+                env = json.loads(raw)
+                self.assertTrue(env["ok"])
+                self.assertFalse(env["data"]["ok"])
+                self.assertIn("已禁用", env["data"]["error"])
+        finally:
+            if prev is None:
+                os.environ.pop("LD_DISABLE_CORE_UPDATE", None)
+            else:
+                os.environ["LD_DISABLE_CORE_UPDATE"] = prev
+
 
 if __name__ == "__main__":
     unittest.main()

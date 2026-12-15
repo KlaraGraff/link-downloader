@@ -1597,3 +1597,40 @@ public struct DanmakuPrepareResult: Sendable, Equatable, Codable {
         self.itemCount = itemCount
     }
 }
+
+// MARK: - Distribution Variant (PLAN.md §14)
+
+/// Build-time distribution channel controlling App Review compliance gates (App Review 2.5.2 / §14).
+public enum DistributionVariant: String, Sendable, Equatable, CaseIterable, Codable {
+    case sideload
+    case testflight
+
+    /// Compile-time default resolved from Swift active compilation conditions (`LD_DISTRIBUTION_TESTFLIGHT`).
+    public static var current: DistributionVariant {
+        #if LD_DISTRIBUTION_TESTFLIGHT
+        return .testflight
+        #else
+        return .sideload
+        #endif
+    }
+
+    /// App Review 2.5.2 forbids downloading and executing new interpreted/executable code
+    /// (online yt-dlp parser-core updates). Bundled yt-dlp remains fully enabled.
+    public var allowsOnlineCoreUpdate: Bool {
+        self == .sideload
+    }
+
+    /// Sideload-only AltStore / SideStore / GitHub IPA self-update prompts are hidden in TestFlight builds.
+    public var allowsSideloadAppUpdateCheck: Bool {
+        self == .sideload
+    }
+
+    public var displayName: String {
+        switch self {
+        case .sideload:
+            return "侧载版"
+        case .testflight:
+            return "TestFlight 版"
+        }
+    }
+}

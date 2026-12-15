@@ -464,12 +464,13 @@ cd ../..    # 确认结果并写回 PLAN.md 后再清理 build/
 
 ## 14. 风险和未定事项
 
-**App Store**
+**App Store / TestFlight 与分发建议**
 
-- **5.2.3（音视频下载）**：明确禁止「未经授权从第三方来源（YouTube 等）保存、转换、下载媒体」的 App。本软件的核心功能就是这个，**基本不可能过审**；TestFlight 外部测试也要审核，同样过不了。
-- **GPL-3.0 和 App Store**：App Store 的使用条款对用户加了额外限制，自由软件基金会认为和 GPL 第 10 条冲突（VLC 2011 年因此下架）。要上架需要所有 GPL 代码的版权人（原作者 MoyerZhang-Claude、look00002a-web 等）另外授权。
-- **2.5.2**：解析内核在线更新会下载并执行新的 Python 代码，App Store 不允许；侧载没有这个限制。
-- 结论：**只做侧载**。发布时按 GPL 提供源码（就是这个 fork），保留原作者署名，在 App 里和说明里写明「非官方、原作者不提供支持」。
+- **5.2.3（音视频下载）**：明确禁止「未经授权从第三方来源（YouTube 等）保存、转换、下载媒体」的 App。本软件的核心功能即媒体下载，**正式上架 App Store 基本不可能过审；TestFlight 外部测试（External Testing）同样需要经过 Beta App Review，大概率会因 5.2.3 被拒**。
+- **TestFlight 内部测试（Internal Testing）**：**无需苹果审核**，只要通过自动校验处理完成即可直接推送给开发者团队内成员（最多 100 人，单版有效期 90 天），适合自用与小范围真机测试。
+- **GPL-3.0 和 App Store**：App Store 的使用条款对用户加了额外限制，自由软件基金会认为和 GPL 第 10 条冲突（VLC 2011 年因此下架）。要公开上架需所有 GPL 代码版权人（原作者 MoyerZhang-Claude、look00002a-web 等）另外授权。
+- **2.5.2（禁止动态下发可执行代码）**：解析内核在线更新会下载并执行新的 Python 代码，App Store / TestFlight 不允许；侧载没有这个限制。工程已拆成两个编译期变体（`LD_DISTRIBUTION = sideload | testflight`，默认 `sideload`）：`testflight` 版在编译期关闭 `PythonCoreUpdateService` 在线更新、在 Python 层禁止加载覆盖层，并在设置与错误卡片中隐藏内核在线更新及侧载更新入口，**内置 `yt-dlp` 照常可用**。
+- **推荐策略**：本机同时构建 **TestFlight 版**（自用 / 内部测试免审核，导出脚本 `ios/Scripts/archive_testflight.sh`）与 **未签名侧载 IPA + AltStore / SideStore 源**（外部/长期分发兜底，打包脚本 `ios/Scripts/package_sideload.sh`）。当前仅做本地构建，不自动对外发布或上传；**最终对外发布渠道由 maple 本人拍板**。若对外分发，须按 GPL-3.0 提供完整修改源码（本 fork），保留原作者署名，并在 App 内和说明中写明「非官方、原作者不提供支持」。
 
 **侧载本身的限制**
 
@@ -486,16 +487,16 @@ cd ../..    # 确认结果并写回 PLAN.md 后再清理 build/
 - 上游更新时：`android_bridge.py` 的函数签名变了要同步改 `ios_bridge.py` 的白名单；`cmd/pan-engine/main.go` 改了，`build_pan.sh` 的替换会报错，要跟着改。
 - iOS 上 `sys.platform == 'ios'`：`app/osutil.py` 的 `MAC`、`DESKTOP` 都是 False，走的是和安卓一样的分支（待 12.2 网络恢复后在模拟器实测导入，见第 12 节）。
 
-**需要 maple 决定**
+**产品与工程决策（暂定已采纳，待 maple 最终确认发布渠道）**
 
-1. **分发方式**：未签名 IPA + AltStore / SideStore 源（推荐），还是买开发者账号做 Ad Hoc？
-2. **Bundle ID 和名字**：建议 `io.github.klaragraff.linkdownloader`，显示名「链接解析下载器」，图标沿用 `图标设计/`。
-3. **最低系统版本**：建议 iOS 17（用 `@Observable` 和新的 SwiftUI 接口；iOS 26 起多一层后台）。要支持 iOS 16 会多不少兼容代码。
-4. **默认保存位置**：相册（推荐，和 iPhone 用户习惯一致）还是「文件」App 的文件夹？
-5. **磁力 / BT 和 Telegram 做不做**：BT 在手机上耗电、有法律风险；Telegram 需要 API 凭据（maple 自己申请一份内置，还是让用户填）。
-6. **弹幕版做不做**（工作量最大的单项）。
-7. **谷歌云盘备份**：要在 Google Cloud 新建 iOS 类型的 OAuth 客户端，做不做？
-8. **上游小改动**：`pan/internal/provider/torrent/torrent.go` 对安卓限制了连接数、`telegram.go` 的设备名没有 iOS，各改一行（`runtime.GOOS == "ios"`）。接受在 fork 里改这两行，还是保持上游文件不动？
+1. **分发方式（待 maple 拍板）**：本地同时产出 **TestFlight 版**（内部测试免审核，外部测试大概率因 5.2.3 被拒）与 **未签名侧载 IPA + AltStore / SideStore 源**；对外是否发布及选哪个渠道由 maple 决定（当前不做任何线上发布或上传）。
+2. **Bundle ID、显示名与 App Group（暂定采纳）**：`io.github.klaragraff.linkdownloader`、显示名「链接解析下载器」、App Group `group.io.github.klaragraff.linkdownloader`，图标沿用 `图标设计/`。统一维护在 `ios/Config/Base.xcconfig`（可通过 `ios/Config/Local.xcconfig` 覆盖），主 App、ShareExtension 与全部打包脚本共用同一处配置。
+3. **最低系统版本（暂定采纳）**：iOS 17+（用 `@Observable` 和原生 SwiftUI 接口；iOS 26+ 自动启用 Tier 1 后台续传）。
+4. **默认保存位置（暂定采纳）**：默认保存到系统「照片」（相册），设置中提供「文件」App 目录与「同时保存」作为可选项。
+5. **磁力 / BT 和 Telegram（暂定采纳）**：BT / 磁力保留但仅前台下载（切后台自动暂停，不做种）；Telegram 保留且不内置凭据，由用户自行填写 `api_id` / `api_hash`。
+6. **弹幕版（暂定采纳）**：保留（`MetalDanmakuComposer` 前台硬件编码）。
+7. **谷歌云盘备份（暂定采纳）**：不做（不新建 iOS OAuth 客户端）。
+8. **上游小改动（暂定采纳并已落盘）**：在 `pan/internal/provider/torrent/torrent.go` 将安卓连接数限制扩展至 `runtime.GOOS == "ios"`，在 `pan/internal/provider/telegram/telegram.go` 为 `ios` 增加设备名 `iPhone / iOS`（Windows / Android 行为不变）。
 
 ---
 

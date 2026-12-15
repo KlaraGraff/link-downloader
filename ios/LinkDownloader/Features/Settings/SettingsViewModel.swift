@@ -12,6 +12,10 @@ final class SettingsViewModel {
     private let netGuard: any NetGuard
     private let preferencesStore: any PreferencesStore
     let avatarDirectoryURL: URL
+    let distribution: DistributionVariant
+
+    var allowsOnlineCoreUpdate: Bool { distribution.allowsOnlineCoreUpdate }
+    var allowsSideloadAppUpdateCheck: Bool { distribution.allowsSideloadAppUpdateCheck }
 
     var preferences: AppPreferences = AppPreferences()
     var diagnostics: RuntimeDiagnostics?
@@ -36,7 +40,8 @@ final class SettingsViewModel {
         coreUpdateService: any CoreUpdateService = FakeCoreUpdateService(),
         netGuard: any NetGuard = FakeNetGuard(),
         preferencesStore: any PreferencesStore = FakePreferencesStore(),
-        avatarDirectoryURL: URL? = nil
+        avatarDirectoryURL: URL? = nil,
+        distribution: DistributionVariant = AppEnvironment.distribution
     ) {
         self.pythonRuntime = pythonRuntime
         self.coreUpdateService = coreUpdateService
@@ -44,6 +49,7 @@ final class SettingsViewModel {
         self.preferencesStore = preferencesStore
         self.avatarDirectoryURL = avatarDirectoryURL
             ?? StoragePaths.live().applicationSupport.appendingPathComponent("avatar", isDirectory: true)
+        self.distribution = distribution
     }
 
     func load() async {

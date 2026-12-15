@@ -15,6 +15,7 @@ SKIP_TESTS="${SKIP_TESTS:-0}"
 SKIP_ARCHIVE="${SKIP_ARCHIVE:-0}"
 SKIP_PAN_BUILD="${SKIP_PAN_BUILD:-0}"
 REBUILD_PAN="${REBUILD_PAN:-0}"
+DISTRIBUTION="${LD_DISTRIBUTION:-sideload}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -30,13 +31,46 @@ while [[ $# -gt 0 ]]; do
       SKIP_PAN_BUILD=1
       shift
       ;;
+    --distribution)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --distribution requires an argument (sideload | testflight)" >&2
+        exit 2
+      fi
+      DISTRIBUTION="$2"
+      shift 2
+      ;;
+    --distribution=*)
+      DISTRIBUTION="${1#*=}"
+      shift
+      ;;
     *)
       echo "Unknown argument: $1" >&2
-      echo "Usage: $0 [--skip-tests] [--skip-archive] [--skip-pan]" >&2
+      echo "Usage: $0 [--skip-tests] [--skip-archive] [--skip-pan] [--distribution sideload|testflight]" >&2
       exit 2
       ;;
   esac
 done
+
+case "$DISTRIBUTION" in
+  sideload)
+    BUILD_SCHEME="LinkDownloader"
+    DEBUG_CONFIG="Debug"
+    RELEASE_CONFIG="Release"
+    ;;
+  testflight)
+    BUILD_SCHEME="LinkDownloader-TestFlight"
+    DEBUG_CONFIG="DebugTestFlight"
+    RELEASE_CONFIG="ReleaseTestFlight"
+    ARCHIVE_PATH="$BUILD_DIR/LinkDownloader-TestFlight-unsigned.xcarchive"
+    IPA_PATH="$BUILD_DIR/LinkDownloader-TestFlight-unsigned.ipa"
+    ;;
+  *)
+    echo "Error: unsupported distribution '$DISTRIBUTION' (expected: sideload | testflight)" >&2
+    exit 2
+    ;;
+esac
+
+echo "==> Building distribution variant: $DISTRIBUTION (scheme=$BUILD_SCHEME, debug=$DEBUG_CONFIG, release=$RELEASE_CONFIG)"
 
 echo "==> [1/6] Bootstrapping tooling & Python.xcframework"
 "$SCRIPT_DIR/bootstrap.sh"
@@ -64,7 +98,8 @@ if [[ ! -d "$NUKE_MIRROR/objects" ]]; then
     git config user.name "LinkDownloader Build"
     git config user.email "build@local"
     git add Package.swift LICENSE Sources
-    git commit -q -m "Nuke 14.0.0 source snapshot"
+    GIT_AUTHOR_DATE="2026-11-22T00:00:00Z" GIT_COMMITTER_DATE="2026-11-22T00:00:00Z" \
+      git commit -q -m "Nuke 14.0.0 source snapshot"
     git tag 14.0.0
   )
   rm -rf "$NUKE_MIRROR"
@@ -149,24 +184,28 @@ echo "==> Using Simulator destination: $SIM_DEST"
 
 mkdir -p "$BUILD_DIR"
 
-echo "==> [4/6] Building LinkDownloader (+ ShareExtension) for iOS Simulator"
+echo "==> [4/6] Building $BUILD_SCHEME (+ ShareExtension) for iOS Simulator ($DEBUG_CONFIG)"
 xcodebuild build \
   -project "$PROJECT_PATH" \
-  -scheme LinkDownloader \
-  -configuration Debug \
+  -scheme "$BUILD_SCHEME" \
+  -configuration "$DEBUG_CONFIG" \
   -destination "$SIM_DEST" \
   -derivedDataPath "$DERIVED_DATA" \
+  -packageFingerprintPolicy warn \
+  LD_DISTRIBUTION="$DISTRIBUTION" \
   CODE_SIGNING_ALLOWED=NO \
   -quiet
 
 if [[ "$SKIP_TESTS" != "1" ]]; then
-  echo "==> [5/6] Running XCTest suite (App + Integration + CoreKit + PanKit + MediaKit)"
+  echo "==> [5/6] Running XCTest suite (App [$DISTRIBUTION] + Integration + CoreKit + PanKit + MediaKit)"
   xcodebuild test \
     -project "$PROJECT_PATH" \
-    -scheme LinkDownloader \
-    -configuration Debug \
+    -scheme "$BUILD_SCHEME" \
+    -configuration "$DEBUG_CONFIG" \
     -destination "$SIM_DEST" \
     -derivedDataPath "$DERIVED_DATA" \
+    -packageFingerprintPolicy warn \
+    LD_DISTRIBUTION="$DISTRIBUTION" \
     CODE_SIGNING_ALLOWED=NO
 
   for pkg in CoreKit PanKit MediaKit; do
@@ -177,6 +216,7 @@ if [[ "$SKIP_TESTS" != "1" ]]; then
         -scheme "$pkg" \
         -destination "$SIM_DEST" \
         -derivedDataPath "$DERIVED_DATA/Packages/$pkg" \
+        -packageFingerprintPolicy warn \
         CODE_SIGNING_ALLOWED=NO
     )
   done
@@ -185,15 +225,17 @@ else
 fi
 
 if [[ "$SKIP_ARCHIVE" != "1" ]]; then
-  echo "==> [6/6] Archiving unsigned Release iOS build & packaging IPA"
+  echo "==> [6/6] Archiving unsigned $RELEASE_CONFIG iOS build & packaging IPA ($DISTRIBUTION)"
   rm -rf "$ARCHIVE_PATH" "$IPA_PATH"
   xcodebuild archive \
     -project "$PROJECT_PATH" \
-    -scheme LinkDownloader \
-    -configuration Release \
+    -scheme "$BUILD_SCHEME" \
+    -configuration "$RELEASE_CONFIG" \
     -destination "generic/platform=iOS" \
     -archivePath "$ARCHIVE_PATH" \
     -derivedDataPath "$DERIVED_DATA" \
+    -packageFingerprintPolicy warn \
+    LD_DISTRIBUTION="$DISTRIBUTION" \
     CODE_SIGNING_ALLOWED=NO \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" \

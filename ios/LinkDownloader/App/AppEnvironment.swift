@@ -11,6 +11,15 @@ import os
 final class AppEnvironment {
     private nonisolated static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Bootstrap")
 
+    /// Compile-time distribution variant resolved from `LD_DISTRIBUTION` (`Config/Base.xcconfig` / `Config/TestFlight.xcconfig`).
+    nonisolated static var distribution: DistributionVariant {
+        #if LD_DISTRIBUTION_TESTFLIGHT
+        return .testflight
+        #else
+        return .sideload
+        #endif
+    }
+
     let core: CoreServices
     let panEngine: any PanEngine
     let media: MediaServices
@@ -113,7 +122,11 @@ final class AppEnvironment {
 
         let parseService = PythonParseService(runtime: pythonRuntime, hostServices: hostServices)
         let authService = PythonAuthService(runtime: pythonRuntime)
-        let coreUpdateService = PythonCoreUpdateService(runtime: pythonRuntime, hostServices: hostServices)
+        let coreUpdateService = PythonCoreUpdateService(
+            runtime: pythonRuntime,
+            hostServices: hostServices,
+            allowsOnlineCoreUpdate: Self.distribution.allowsOnlineCoreUpdate
+        )
         let helpService = PythonHelpService(runtime: pythonRuntime)
         let libraryService = PythonLibraryService(runtime: pythonRuntime)
 

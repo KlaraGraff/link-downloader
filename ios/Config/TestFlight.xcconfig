@@ -1,0 +1,6 @@
+// TestFlight / App Store Connect distribution variant.
+// Disables online parser-core code updates (App Review 2.5.2) and sideload update UI.
+
+#include "Base.xcconfig"
+
+LD_DISTRIBUTION = testflight

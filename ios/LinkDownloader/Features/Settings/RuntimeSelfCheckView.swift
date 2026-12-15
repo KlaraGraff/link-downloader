@@ -34,12 +34,16 @@ struct RuntimeSelfCheckView: View {
             }
 
             selfCheckSection
-            coreUpdateSection
-            appVersionSection
+            if viewModel.allowsOnlineCoreUpdate {
+                coreUpdateSection
+            }
+            if viewModel.allowsSideloadAppUpdateCheck {
+                appVersionSection
+            }
         }
         .scrollContentBackground(.hidden)
         .background(palette.background.ignoresSafeArea())
-        .navigationTitle("内核自检与更新")
+        .navigationTitle(viewModel.allowsOnlineCoreUpdate ? "内核自检与更新" : "内核自检")
         .navigationBarTitleDisplayMode(.inline)
         .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
         .confirmationDialog(
@@ -91,14 +95,16 @@ struct RuntimeSelfCheckView: View {
                 LabeledContent("yt-dlp 版本", value: diag.ytdlpVersion)
                 LabeledContent("已登记提取器", value: "\(diag.extractorCount) 个")
                 LabeledContent("preload 耗时", value: "\(diag.preloadDurationMs) ms")
-                LabeledContent("内核覆盖层") {
-                    Text(diag.coreOverrideActive ? "在线更新版" : "内置版本")
-                        .foregroundStyle(diag.coreOverrideActive ? palette.info : palette.textSecondary)
-                }
-                if let overrideErr = diag.coreOverrideError, !overrideErr.isEmpty {
-                    Label("覆盖层加载失败（已自动回退内置版本）：\(overrideErr)", systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(palette.warning)
+                if viewModel.allowsOnlineCoreUpdate {
+                    LabeledContent("内核覆盖层") {
+                        Text(diag.coreOverrideActive ? "在线更新版" : "内置版本")
+                            .foregroundStyle(diag.coreOverrideActive ? palette.info : palette.textSecondary)
+                    }
+                    if let overrideErr = diag.coreOverrideError, !overrideErr.isEmpty {
+                        Label("覆盖层加载失败（已自动回退内置版本）：\(overrideErr)", systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(palette.warning)
+                    }
                 }
             } else {
                 Text("点击上方按钮启动 Python 内核并检测提取器与预加载耗时。")

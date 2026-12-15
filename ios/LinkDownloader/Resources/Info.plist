@@ -4,13 +4,13 @@
 <dict>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
-		<string>io.github.klaragraff.linkdownloader.download.*</string>
-		<string>io.github.klaragraff.linkdownloader.processing</string>
+		<string>$(APP_BUNDLE_IDENTIFIER).download.*</string>
+		<string>$(APP_BUNDLE_IDENTIFIER).processing</string>
 	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>链接解析下载器</string>
+	<string>$(APP_DISPLAY_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -29,7 +29,7 @@
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>CFBundleURLName</key>
-			<string>io.github.klaragraff.linkdownloader.url</string>
+			<string>$(APP_BUNDLE_IDENTIFIER).url</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>linkdl</string>
@@ -38,6 +38,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LDDistribution</key>
+	<string>$(LD_DISTRIBUTION)</string>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>

@@ -246,4 +246,90 @@ final class PythonServicesTests: XCTestCase {
         XCTAssertEqual(guide.faq.count, 2)
         XCTAssertEqual(guide.faq.first?.title, "解析失败怎么办？")
     }
+
+    func testCoreUpdateServiceDistributionFlagGatesOnlineUpdateWhileKeepingBundledInfo() async throws {
+        let calledBox = NSLock()
+        var calledFunctions: [String] = []
+
+        let runtime = StubPythonRuntime(
+            responses: [
+                PythonBridgeFunction.coreInfo: "{\"ok\":true,\"data\":{\"version\":\"2026.12.20\",\"bundled\":\"2026.12.12\",\"downloaded\":\"2026.12.20\",\"active\":true,\"error\":\"\"}}",
+                PythonBridgeFunction.coreLatest: "{\"ok\":true,\"data\":{\"ok\":true,\"latest\":\"2026.12.25\",\"newer\":true,\"uptodate\":false}}",
+                PythonBridgeFunction.coreUpdate: "{\"ok\":true,\"data\":{\"ok\":true,\"old\":\"2026.12.12\",\"new\":\"2026.12.25\",\"updated\":true,\"pending\":true}}",
+                PythonBridgeFunction.coreReset: "{\"ok\":true,\"data\":{\"ok\":true}}"
+            ],
+            onCall: { fn, _ in
+                calledBox.lock()
+                calledFunctions.append(fn)
+                calledBox.unlock()
+            }
+        )
+
+        // TestFlight mode (App Review 2.5.2): online core update disabled, bundled version still reported.
+        let testflightService = PythonCoreUpdateService(
+            runtime: runtime,
+            allowsOnlineCoreUpdate: DistributionVariant.testflight.allowsOnlineCoreUpdate
+        )
+        XCTAssertFalse(testflightService.allowsOnlineCoreUpdate)
+
+        let tfInfo = await testflightService.info()
+        XCTAssertEqual(tfInfo.bundledVersion, "2026.12.12")
+        XCTAssertEqual(tfInfo.currentVersion, "2026.12.12")
+        XCTAssertEqual(tfInfo.downloadedVersion, "")
+        XCTAssertFalse(tfInfo.isOverrideActive)
+
+        do {
+            _ = try await testflightService.checkLatest(channel: .stable)
+            XCTFail("Expected checkLatest to fail when online core update is disabled")
+        } catch let PythonBridgeError.remoteError(code, _) {
+            XCTAssertEqual(code, PythonCoreUpdateService.onlineUpdateDisabledCode)
+        }
+
+        do {
+            _ = try await testflightService.installUpdate(channel: .stable) { _ in }
+            XCTFail("Expected installUpdate to fail when online core update is disabled")
+        } catch let PythonBridgeError.remoteError(code, _) {
+            XCTAssertEqual(code, PythonCoreUpdateService.onlineUpdateDisabledCode)
+        }
+
+        do {
+            try await testflightService.resetOverride()
+            XCTFail("Expected resetOverride to fail when online core update is disabled")
+        } catch let PythonBridgeError.remoteError(code, _) {
+            XCTAssertEqual(code, PythonCoreUpdateService.onlineUpdateDisabledCode)
+        }
+
+        calledBox.lock()
+        let tfCalled = calledFunctions
+        calledFunctions.removeAll()
+        calledBox.unlock()
+        // Only core_info should have reached Python; never core_latest / core_update / core_reset.
+        XCTAssertEqual(tfCalled, [PythonBridgeFunction.coreInfo])
+
+        // Sideload mode: unchanged behaviour (online core update allowed).
+        let sideloadService = PythonCoreUpdateService(
+            runtime: runtime,
+            allowsOnlineCoreUpdate: DistributionVariant.sideload.allowsOnlineCoreUpdate
+        )
+        XCTAssertTrue(sideloadService.allowsOnlineCoreUpdate)
+
+        let slInfo = await sideloadService.info()
+        XCTAssertEqual(slInfo.currentVersion, "2026.12.20")
+        XCTAssertTrue(slInfo.isOverrideActive)
+        let latest = try await sideloadService.checkLatest(channel: .stable)
+        XCTAssertTrue(latest.hasUpdate)
+        let updated = try await sideloadService.installUpdate(channel: .stable) { _ in }
+        XCTAssertTrue(updated.updated)
+        try await sideloadService.resetOverride()
+
+        calledBox.lock()
+        let slCalled = calledFunctions
+        calledBox.unlock()
+        XCTAssertEqual(slCalled, [
+            PythonBridgeFunction.coreInfo,
+            PythonBridgeFunction.coreLatest,
+            PythonBridgeFunction.coreUpdate,
+            PythonBridgeFunction.coreReset
+        ])
+    }
 }

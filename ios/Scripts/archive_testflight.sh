@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Builds and exports a signed TestFlight IPA locally for manual upload by the developer.
+# Never uploads automatically (ExportOptions.plist uses destination=export, method=app-store-connect).
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+BUILD_DIR="$IOS_DIR/Build"
+DERIVED_DATA="$BUILD_DIR/DerivedData-TestFlight"
+ARCHIVE_PATH="$BUILD_DIR/LinkDownloader-TestFlight.xcarchive"
+EXPORT_DIR="$BUILD_DIR/TestFlight-Export"
+EXPORT_OPTIONS_PLIST="$BUILD_DIR/TestFlight-ExportOptions.plist"
+PROJECT_PATH="$IOS_DIR/LinkDownloader.xcodeproj"
+BASE_XCCONFIG="$IOS_DIR/Config/Base.xcconfig"
+LOCAL_XCCONFIG="$IOS_DIR/Config/Local.xcconfig"
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+read_xcconfig_value() {
+  local key="$1"
+  python3 - "$BASE_XCCONFIG" "$LOCAL_XCCONFIG" "$key" <<'PY'
+import os, sys
+
+base_path, local_path, target_key = sys.argv[1], sys.argv[2], sys.argv[3]
+values = {}
+for path in (base_path, local_path):
+    if not os.path.isfile(path):
+        continue
+    with open(path, encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.split("//", 1)[0].strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            values[k.strip()] = v.strip()
+
+print(values.get(target_key, ""))
+PY
+}
+
+CFG_TEAM_ID="$(read_xcconfig_value DEVELOPMENT_TEAM)"
+CFG_BUNDLE_ID="$(read_xcconfig_value APP_BUNDLE_IDENTIFIER)"
+CFG_APP_GROUP="$(read_xcconfig_value APP_GROUP_IDENTIFIER)"
+CFG_DISPLAY_NAME="$(read_xcconfig_value APP_DISPLAY_NAME)"
+
+TEAM_ID="${TEAM_ID:-${DEVELOPMENT_TEAM:-$CFG_TEAM_ID}}"
+BUNDLE_ID="${BUNDLE_ID:-${APP_BUNDLE_IDENTIFIER:-$CFG_BUNDLE_ID}}"
+DISPLAY_NAME="${DISPLAY_NAME:-${APP_DISPLAY_NAME:-$CFG_DISPLAY_NAME}}"
+
+# If BUNDLE_ID was overridden via env while APP_GROUP was not explicitly overridden, derive group.<BUNDLE_ID>.
+if [[ -n "${APP_GROUP:-}" ]]; then
+  RESOLVED_APP_GROUP="$APP_GROUP"
+elif [[ -n "${APP_GROUP_IDENTIFIER:-}" ]]; then
+  RESOLVED_APP_GROUP="$APP_GROUP_IDENTIFIER"
+elif [[ -n "$BUNDLE_ID" && "$BUNDLE_ID" != "$CFG_BUNDLE_ID" ]]; then
+  RESOLVED_APP_GROUP="group.${BUNDLE_ID}"
+else
+  RESOLVED_APP_GROUP="$CFG_APP_GROUP"
+fi
+
+if [[ -z "$TEAM_ID" ]]; then
+  cat >&2 <<EOF
+Error: 缺少 Apple Developer TEAM_ID（DEVELOPMENT_TEAM），无法为 TestFlight 签名归档。
+
+查找 10 位 Team ID 的三种方法：
+  1. 网页：登录 https://developer.apple.com/account → Membership details → Team ID
+  2. Xcode：打开 Xcode → Settings → Accounts → 选中你的 Apple ID → 查看 Team ID
+  3. 终端：运行 security find-identity -v -p codesigning（证书名括号中的 10 位字母数字）
+
+配置后重跑（任选其一）：
+  方式 A（推荐，持久保存且不进 Git）：
+    cp ios/Config/Local.xcconfig.example ios/Config/Local.xcconfig
+    # 在 ios/Config/Local.xcconfig 中取消注释并填写：
+    # DEVELOPMENT_TEAM = YOURTEAMID
+    ios/Scripts/archive_testflight.sh
+
+  方式 B（临时环境变量）：
+    TEAM_ID=YOURTEAMID ios/Scripts/archive_testflight.sh
+    # 可选覆盖：BUNDLE_ID=com.example.linkdownloader APP_GROUP=group.com.example.linkdownloader
+EOF
+  exit 1
+fi
+
+if [[ -z "$BUNDLE_ID" ]]; then
+  echo "Error: APP_BUNDLE_IDENTIFIER is empty in Base.xcconfig / Local.xcconfig / env." >&2
+  exit 1
+fi
+
+if [[ -z "$DISPLAY_NAME" ]]; then
+  echo "Error: APP_DISPLAY_NAME is empty in Base.xcconfig / Local.xcconfig / env." >&2
+  exit 1
+fi
+
+echo "==> TestFlight Archive Configuration"
+echo "    Distribution: testflight (App Review 2.5.2 online core update disabled)"
+echo "    Team ID:      $TEAM_ID"
+echo "    Bundle ID:    $BUNDLE_ID"
+echo "    App Group:    $RESOLVED_APP_GROUP"
+echo "    Display Name: $DISPLAY_NAME"
+
+echo "==> [1/4] Bootstrapping tooling & Python.xcframework"
+"$SCRIPT_DIR/bootstrap.sh"
+
+# Reuse local Nuke / GRDB SwiftPM mirrors when present to avoid slow full-history clones.
+NUKE_MIRROR="$BUILD_DIR/cache/Nuke-14.0.0-mirror.git"
+NUKE_SPARSE="$BUILD_DIR/cache/Nuke-14.0.0-sparse"
+if [[ ! -d "$NUKE_MIRROR/objects" ]]; then
+  mkdir -p "$BUILD_DIR/cache"
+  if [[ ! -f "$NUKE_SPARSE/Package.swift" || ! -d "$NUKE_SPARSE/Sources/Nuke" ]]; then
+    echo "==> Fetching Nuke 14.0.0 Sources via sparse shallow clone"
+    rm -rf "$NUKE_SPARSE"
+    git clone --depth 1 --branch 14.0.0 --filter=blob:none --sparse \
+      https://github.com/kean/Nuke.git "$NUKE_SPARSE"
+    (cd "$NUKE_SPARSE" && git sparse-checkout set Sources)
+  fi
+  NUKE_STAGE="$(mktemp -d "$BUILD_DIR/cache/nuke-stage.XXXXXX")"
+  cp "$NUKE_SPARSE/Package.swift" "$NUKE_SPARSE/LICENSE" "$NUKE_STAGE/"
+  cp -R "$NUKE_SPARSE/Sources" "$NUKE_STAGE/"
+  (
+    cd "$NUKE_STAGE"
+    git init -q -b main
+    git config user.name "LinkDownloader Build"
+    git config user.email "build@local"
+    git add Package.swift LICENSE Sources
+    GIT_AUTHOR_DATE="2026-11-22T00:00:00Z" GIT_COMMITTER_DATE="2026-11-22T00:00:00Z" \
+      git commit -q -m "Nuke 14.0.0 source snapshot"
+    git tag 14.0.0
+  )
+  rm -rf "$NUKE_MIRROR"
+  git clone --bare -q "$NUKE_STAGE" "$NUKE_MIRROR"
+  rm -rf "$NUKE_STAGE"
+fi
+
+GIT_REWRITE_IDX=0
+export GIT_CONFIG_KEY_0="url.file://${NUKE_MIRROR}.insteadOf"
+export GIT_CONFIG_VALUE_0="https://github.com/kean/Nuke.git"
+GIT_REWRITE_IDX=1
+
+GRDB_LOCAL_CACHE="$HOME/Library/Caches/org.swift.swiftpm/repositories/GRDB.swift-13fae8ab"
+if [[ -d "$GRDB_LOCAL_CACHE/objects" ]] && git --git-dir="$GRDB_LOCAL_CACHE" rev-parse -q --verify refs/tags/v7.12.1 >/dev/null 2>&1; then
+  export GIT_CONFIG_KEY_1="url.file://${GRDB_LOCAL_CACHE}.insteadOf"
+  export GIT_CONFIG_VALUE_1="https://github.com/groue/GRDB.swift.git"
+  GIT_REWRITE_IDX=2
+fi
+export GIT_CONFIG_COUNT="$GIT_REWRITE_IDX"
+
+echo "==> [2/4] Generating Xcode project via XcodeGen"
+xcodegen generate --spec "$IOS_DIR/project.yml" --project "$IOS_DIR"
+
+mkdir -p "$BUILD_DIR"
+rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR" "$EXPORT_OPTIONS_PLIST"
+
+echo "==> [3/4] Archiving signed TestFlight build (Automatic Signing)"
+xcodebuild archive \
+  -project "$PROJECT_PATH" \
+  -scheme LinkDownloader-TestFlight \
+  -configuration ReleaseTestFlight \
+  -destination "generic/platform=iOS" \
+  -archivePath "$ARCHIVE_PATH" \
+  -derivedDataPath "$DERIVED_DATA" \
+  -packageFingerprintPolicy warn \
+  -allowProvisioningUpdates \
+  LD_DISTRIBUTION=testflight \
+  CODE_SIGN_STYLE=Automatic \
+  DEVELOPMENT_TEAM="$TEAM_ID" \
+  APP_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+  APP_GROUP_IDENTIFIER="$RESOLVED_APP_GROUP" \
+  APP_DISPLAY_NAME="$DISPLAY_NAME"
+
+cat >"$EXPORT_OPTIONS_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>destination</key>
+	<string>export</string>
+	<key>method</key>
+	<string>app-store-connect</string>
+	<key>signingStyle</key>
+	<string>automatic</string>
+	<key>stripSwiftSymbols</key>
+	<true/>
+	<key>teamID</key>
+	<string>${TEAM_ID}</string>
+	<key>uploadSymbols</key>
+	<true/>
+</dict>
+</plist>
+EOF
+
+echo "==> [4/4] Exporting IPA for App Store Connect / TestFlight (export only, no upload)"
+xcodebuild -exportArchive \
+  -archivePath "$ARCHIVE_PATH" \
+  -exportPath "$EXPORT_DIR" \
+  -exportOptionsPlist "$EXPORT_OPTIONS_PLIST" \
+  -allowProvisioningUpdates
+
+EXPORTED_IPA="$(find "$EXPORT_DIR" -maxdepth 2 -name '*.ipa' | head -n 1 || true)"
+if [[ -z "$EXPORTED_IPA" || ! -f "$EXPORTED_IPA" ]]; then
+  echo "Error: expected exported .ipa inside $EXPORT_DIR" >&2
+  exit 1
+fi
+
+IPA_SIZE_HUMAN="$(du -sh "$EXPORTED_IPA" | awk '{print $1}')"
+
+cat <<EOF
+
+==> TestFlight 导出完成（未执行上传）
+    Archive:       $ARCHIVE_PATH
+    ExportOptions: $EXPORT_OPTIONS_PLIST
+    Exported IPA:  $EXPORTED_IPA ($IPA_SIZE_HUMAN)
+
+下一步请由你本人登录 Apple ID 手动上传到 App Store Connect（任选一种方式）：
+  方式 1（Xcode Organizer，最直观）：
+    open "$ARCHIVE_PATH"
+    # 在 Organizer 窗口点击 Distribute App → TestFlight & App Store → Upload
+
+  方式 2（Apple Transporter App）：
+    # 打开 Mac App Store 的 Transporter，登录自己的 Apple ID，拖入下方 IPA 上传：
+    # $EXPORTED_IPA
+
+  方式 3（命令行 xcrun altool，使用 App 专用密码或 App Store Connect API Key）：
+    xcrun altool --upload-app -f "$EXPORTED_IPA" -t ios -u "<你的 Apple ID>" -p "<App 专用密码>"
+    # 或使用 API Key：
+    # xcrun altool --upload-app -f "$EXPORTED_IPA" -t ios --apiKey "<KEY_ID>" --apiIssuer "<ISSUER_ID>"
+
+完整发布步骤与 5.2.3 审核风险提示见：ios/RELEASE_CHECKLIST.md
+EOF
