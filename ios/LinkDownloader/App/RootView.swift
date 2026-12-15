@@ -81,6 +81,26 @@ struct RootView: View {
                 onCancel: { try await env.cancelCaptcha() }
             )
         }
+        .meteredNetworkAlert(
+            isPresented: Binding(
+                get: { env.isMeteredPromptPresented },
+                set: { env.isMeteredPromptPresented = $0 }
+            ),
+            pausedCount: env.meteredPausedCount,
+            remainingBytes: env.meteredRemainingBytes,
+            onAllowCellular: {
+                Task {
+                    await env.allowCellularAndResumeAll()
+                    router.showToast("已允许使用移动数据继续下载")
+                }
+            },
+            onWaitForWiFi: {
+                Task {
+                    await env.waitForWiFi()
+                    router.showToast("将等待连接 Wi-Fi 后自动继续")
+                }
+            }
+        )
         .environment(\.palette, activePalette)
         .preferredColorScheme(env.themeMode.colorScheme)
         .tint(activePalette.accent)

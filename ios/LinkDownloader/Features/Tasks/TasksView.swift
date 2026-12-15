@@ -134,23 +134,6 @@ struct TasksView: View {
                 }
             }
             .quickLookPreview($quickLookURL)
-            .meteredNetworkAlert(
-                isPresented: $viewModel.isMeteredPromptPresented,
-                pausedCount: viewModel.meteredPausedCount,
-                remainingBytes: viewModel.remainingBytesForHeldTasks,
-                onAllowCellular: {
-                    Task {
-                        await viewModel.allowCellularAndResumeAll()
-                        router.showToast("已允许使用移动数据继续下载")
-                    }
-                },
-                onWaitForWiFi: {
-                    Task {
-                        await viewModel.waitForWiFi()
-                        router.showToast("将等待连接 Wi-Fi 后自动继续")
-                    }
-                }
-            )
             .task {
                 viewModel.bindIfNeeded(core: env.core, panEngine: env.panEngine)
                 await viewModel.reload()
@@ -169,6 +152,17 @@ struct TasksView: View {
                 guard let newMessage, !newMessage.isEmpty else { return }
                 router.showToast(newMessage)
                 viewModel.lastToastMessage = nil
+            }
+            .onChange(of: viewModel.isMeteredPromptPresented) { _, presented in
+                guard presented else { return }
+                viewModel.isMeteredPromptPresented = false
+                Task {
+                    await env.presentMeteredPrompt(
+                        pausedCount: viewModel.meteredPausedCount,
+                        remainingBytes: viewModel.remainingBytesForHeldTasks,
+                        force: true
+                    )
+                }
             }
             .refreshable {
                 await viewModel.reload()
@@ -222,8 +216,13 @@ struct TasksView: View {
 
     private var meteredHoldBanner: some View {
         Button {
-            viewModel.meteredPausedCount = viewModel.heldByNetworkCount
-            viewModel.isMeteredPromptPresented = true
+            Task {
+                await env.presentMeteredPrompt(
+                    pausedCount: viewModel.heldByNetworkCount,
+                    remainingBytes: viewModel.remainingBytesForHeldTasks,
+                    force: true
+                )
+            }
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: "antenna.radiowaves.left.and.right")

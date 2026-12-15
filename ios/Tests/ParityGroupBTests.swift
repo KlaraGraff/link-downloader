@@ -242,4 +242,216 @@ final class ParityGroupBTests: XCTestCase {
         let cancelled = await pan.cancelledCaptchaIDs
         XCTAssertEqual(cancelled, ["baidu-cap-2"])
     }
+
+    // MARK: - #42 Global Metered Network Guard
+
+    func testGlobalMeteredNetworkGuardHandlesCellularWiFiAndAllowCellular() async {
+        let video = DownloadTaskRecord(
+            id: "v-metered",
+            title: "4K 纪录片",
+            platform: "B站",
+            optionLabel: "4K",
+            status: .running,
+            downloadedBytes: 100_000_000,
+            totalBytes: 600_000_000
+        )
+        let panTask = PanTask(
+            id: "p-metered",
+            provider: .baidu,
+            name: "合集.zip",
+            status: .running,
+            downloadedBytes: 50_000_000,
+            totalBytes: 250_000_000
+        )
+
+        let queue = FakeDownloadQueue(initialTasks: [video])
+        let netGuard = GroupBTestNetGuard(policy: .ask, state: .wifi)
+        let pan = GroupBTestPanEngine(tasks: [panTask])
+        let core = makeTestCoreServices(downloadQueue: queue, netGuard: netGuard)
+
+        let env = AppEnvironment(core: core, panEngine: pan, media: .preview, initiallyReady: true)
+        XCTAssertFalse(env.isMeteredPromptPresented)
+
+        // Switching to cellular under .ask pauses both video & pan tasks and triggers global prompt.
+        await netGuard.pushState(.cellular)
+        await env.handleNetworkStateChange(.cellular)
+
+        XCTAssertTrue(env.isMeteredPromptPresented)
+        XCTAssertEqual(env.meteredPausedCount, 2)
+        XCTAssertEqual(env.meteredRemainingBytes, 700_000_000)
+
+        let pausedVideos = await queue.tasks()
+        XCTAssertEqual(pausedVideos.first?.status, .paused)
+        XCTAssertEqual(pausedVideos.first?.heldByNetwork, true)
+        let pausedPans = try? await pan.listTasks()
+        XCTAssertEqual(pausedPans?.first?.status, .paused)
+
+        // Choosing "wait for Wi-Fi" dismisses the global prompt without resuming.
+        await env.waitForWiFi()
+        XCTAssertFalse(env.isMeteredPromptPresented)
+        let stillPausedVideos = await queue.tasks()
+        XCTAssertEqual(stillPausedVideos.first?.status, .paused)
+
+        // Returning to Wi-Fi auto-resumes both video and metered-paused pan tasks.
+        await netGuard.pushState(.wifi)
+        await env.handleNetworkStateChange(.wifi)
+
+        let resumedVideos = await queue.tasks()
+        XCTAssertEqual(resumedVideos.first?.status, .running)
+        let resumedPans = try? await pan.listTasks()
+        XCTAssertEqual(resumedPans?.first?.status, .running)
+
+        // Drop to cellular again, then allow cellular -> policy becomes .allow and all tasks resume.
+        await netGuard.pushState(.cellular)
+        await env.handleNetworkStateChange(.cellular)
+        XCTAssertTrue(env.isMeteredPromptPresented)
+
+        await env.allowCellularAndResumeAll()
+        let updatedPolicy = await netGuard.policy
+        XCTAssertEqual(updatedPolicy, .allow)
+        XCTAssertFalse(env.isMeteredPromptPresented)
+        let runningVideos = await queue.tasks()
+        XCTAssertEqual(runningVideos.first?.status, .running)
+        let runningPans = try? await pan.listTasks()
+        XCTAssertEqual(runningPans?.first?.status, .running)
+    }
+
+    func testMeteredGuardTriggeredQueueEventPresentsPromptUnderAskAndStaysSilentUnderWifiOnly() async {
+        let video = DownloadTaskRecord(
+            id: "v-event",
+            title: "测试视频",
+            platform: "YouTube",
+            optionLabel: "1080P",
+            status: .paused,
+            heldByNetwork: true,
+            downloadedBytes: 10_000,
+            totalBytes: 50_000
+        )
+        let queue = GroupBEventDownloadQueue(tasks: [video])
+        let netGuard = GroupBTestNetGuard(policy: .ask, state: .cellular)
+        let core = makeTestCoreServices(downloadQueue: queue, netGuard: netGuard)
+        let env = AppEnvironment(core: core, panEngine: GroupBTestPanEngine(), media: .preview, initiallyReady: true)
+
+        env.startBackgroundEventObservers()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        await queue.emit(.meteredGuardTriggered(pausedCount: 1))
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertTrue(env.isMeteredPromptPresented)
+        XCTAssertEqual(env.meteredPausedCount, 1)
+        XCTAssertEqual(env.meteredRemainingBytes, 40_000)
+
+        // Under .wifiOnly policy, non-forced prompt stays silent.
+        env.isMeteredPromptPresented = false
+        await netGuard.setPolicy(.wifiOnly)
+        await queue.emit(.meteredGuardTriggered(pausedCount: 1))
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(env.isMeteredPromptPresented)
+    }
+
+    private func makeTestCoreServices(
+        downloadQueue: any DownloadQueue = FakeDownloadQueue(),
+        netGuard: any NetGuard = FakeNetGuard(),
+        library: any Library = FakeLibrary()
+    ) -> CoreServices {
+        CoreServices(
+            pythonRuntime: FakePythonRuntime(),
+            parseService: FakeParseService(),
+            downloadQueue: downloadQueue,
+            progressStore: FakeProgressStore(),
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard,
+            library: library,
+            hostServices: FakeHostServices()
+        )
+    }
+}
+
+private actor GroupBTestNetGuard: NetGuard {
+    var policy: MeteredNetworkPolicy
+    private var state: NetworkPathState
+    private var continuations: [UUID: AsyncStream<NetworkPathState>.Continuation] = [:]
+
+    init(policy: MeteredNetworkPolicy = .ask, state: NetworkPathState = .wifi) {
+        self.policy = policy
+        self.state = state
+    }
+
+    var isBlocked: Bool {
+        switch policy {
+        case .allow: return false
+        case .ask, .wifiOnly: return state == .cellular || state == .constrained
+        }
+    }
+
+    func currentState() async -> NetworkPathState { state }
+
+    func setPolicy(_ policy: MeteredNetworkPolicy) async {
+        self.policy = policy
+    }
+
+    func pushState(_ newState: NetworkPathState) async {
+        state = newState
+        for cont in continuations.values {
+            cont.yield(newState)
+        }
+    }
+
+    func stateStream() async -> AsyncStream<NetworkPathState> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            continuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeContinuation(id: id) }
+            }
+        }
+    }
+
+    private func removeContinuation(id: UUID) {
+        continuations.removeValue(forKey: id)
+    }
+}
+
+private actor GroupBEventDownloadQueue: DownloadQueue {
+    private var items: [DownloadTaskRecord]
+    private var continuations: [UUID: AsyncStream<DownloadQueueEvent>.Continuation] = [:]
+
+    init(tasks: [DownloadTaskRecord]) {
+        self.items = tasks
+    }
+
+    func tasks() async -> [DownloadTaskRecord] { items }
+    func enqueue(_ request: EnqueueDownloadRequest) async throws -> DownloadTaskRecord {
+        fatalError("Unused in test")
+    }
+    func pause(taskID: String, reason: PauseReason) async {}
+    func resume(taskID: String, bypassMeteredGuard: Bool) async {}
+    func cancel(taskID: String) async {}
+    func retry(taskID: String) async {}
+    func remove(taskID: String) async {}
+    func clearFinished() async {}
+    func recoverAfterLaunch() async {}
+    func pauseAll(reason: PauseReason) async {}
+    func resumeHeldByNetwork() async {}
+
+    func emit(_ event: DownloadQueueEvent) {
+        for cont in continuations.values {
+            cont.yield(event)
+        }
+    }
+
+    func events() async -> AsyncStream<DownloadQueueEvent> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            continuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeContinuation(id: id) }
+            }
+        }
+    }
+
+    private func removeContinuation(id: UUID) {
+        continuations.removeValue(forKey: id)
+    }
 }
