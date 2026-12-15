@@ -28,9 +28,11 @@ struct TasksView: View {
                     .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 }
 
-                if viewModel.activeCount > 0 || viewModel.totalSpeedBytesPerSecond > 0 {
+                if viewModel.activeCount > 0 {
                     Section {
-                        speedSummaryBanner
+                        SpeedSummaryBannerView(viewModel: viewModel) {
+                            Task { await viewModel.pauseAll() }
+                        }
                     }
                 }
 
@@ -81,7 +83,7 @@ struct TasksView: View {
                     emptyStateView
                 }
             }
-            .navigationTitle(navigationTitleText)
+            .navigationTitle("下载")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 if showsMenuButton {
@@ -177,48 +179,6 @@ struct TasksView: View {
     }
 
     // MARK: - Subviews
-
-    private var navigationTitleText: String {
-        if viewModel.totalSpeedBytesPerSecond > 0 {
-            return "下载 · \(HomeFormatting.speed(viewModel.totalSpeedBytesPerSecond))"
-        }
-        return "下载"
-    }
-
-    private var speedSummaryBanner: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "arrow.down.circle.fill")
-                .foregroundStyle(palette.brand)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text("进行中 \(viewModel.activeCount) 个任务")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(palette.text)
-
-                if viewModel.totalSpeedBytesPerSecond > 0 {
-                    Text("当前总速度 \(HomeFormatting.speed(viewModel.totalSpeedBytesPerSecond))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(palette.textTertiary)
-                } else {
-                    Text("正在准备或合并媒体流…")
-                        .font(.caption)
-                        .foregroundStyle(palette.textTertiary)
-                }
-            }
-
-            Spacer()
-
-            if viewModel.canPauseAll {
-                Button("全部暂停") {
-                    Task { await viewModel.pauseAll() }
-                }
-                .font(.caption.weight(.medium))
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        }
-        .listRowBackground(palette.surface)
-    }
 
     private var meteredHoldBanner: some View {
         Button {
@@ -319,6 +279,47 @@ struct TasksView: View {
         case .missing:
             router.showToast("未找到可打开的文件")
         }
+    }
+}
+
+/// Isolated subview observing `totalSpeedBytesPerSecond` at 4 Hz so `TasksView.body` and the `List` do not re-evaluate every 250 ms.
+private struct SpeedSummaryBannerView: View {
+    let viewModel: TasksViewModel
+    let onPauseAll: () -> Void
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(palette.brand)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("进行中 \(viewModel.activeCount) 个任务")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.text)
+
+                if viewModel.totalSpeedBytesPerSecond > 0 {
+                    Text("当前总速度 \(HomeFormatting.speed(viewModel.totalSpeedBytesPerSecond))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(palette.textTertiary)
+                } else {
+                    Text("正在准备或合并媒体流…")
+                        .font(.caption)
+                        .foregroundStyle(palette.textTertiary)
+                }
+            }
+
+            Spacer()
+
+            if viewModel.canPauseAll {
+                Button("全部暂停", action: onPauseAll)
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .listRowBackground(palette.surface)
     }
 }
 
