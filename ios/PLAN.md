@@ -20,6 +20,7 @@
 12. [可行性验证](#12-可行性验证)
 13. [里程碑](#13-里程碑按顺序做)
 14. [风险和未定事项](#14-风险和未定事项)
+15. [接口定稿](#15-接口定稿)
 
 ---
 
@@ -495,3 +496,250 @@ cd ../..    # 确认结果并写回 PLAN.md 后再清理 build/
 6. **弹幕版做不做**（工作量最大的单项）。
 7. **谷歌云盘备份**：要在 Google Cloud 新建 iOS 类型的 OAuth 客户端，做不做？
 8. **上游小改动**：`pan/internal/provider/torrent/torrent.go` 对安卓限制了连接数、`telegram.go` 的设备名没有 iOS，各改一行（`runtime.GOOS == "ios"`）。接受在 fork 里改这两行，还是保持上游文件不动？
+
+---
+
+## 15. 接口定稿
+
+> 2026-12-15 定稿。本节锁定所有模块间的跨语言 ABI、协议、数据模型、状态机、GRDB Schema、文件布局与页面 ViewModel 契约；对应的 Swift 协议、数据类型与 Stub 已落盘于 `ios/Packages/{CoreKit,PanKit,MediaKit}` 与 `ios/LinkDownloader/Features/*/*ViewModel.swift`，所有模块均可独立编译与单元测试。
+>
+> **并行可行性前提假设（对应第 12 节并行验证）**：
+> - 假设 **iOS 版 CPython 3.13（BeeWare `Python.xcframework`）** 与纯 Python 依赖（`yt-dlp`、`yt-dlp-ejs`、`requests`、`segno`、`certifi`）及共用 `app/*.py` 均可正常加载运行；若个别 `app/*.py` 模块在 iOS 导入异常，统一在 `ios_bridge.py` 注入补丁，不改上游 `app/` 与 `android_bridge.py`。
+> - 假设 **Go `gomobile bind`** 可产出含 `panmobile` 与 `remux` 双包的 `Pan.xcframework`（真机 + 模拟器）；若 `gomobile` 受阻，退路为 `GOOS=ios go build -buildmode=c-archive` 导出同等 4 个 C 函数，Swift 端 `PanBinaryTransport` 与 `TSRemuxer` 协议无需变动。
+
+### 15.1 Python 核心调用接口（Swift ↔ `PyHost` ↔ `ios_bridge.py`）
+
+#### C ABI（`ios/LinkDownloader/Python/PyHost.h` / `PyHost.c`）
+
+```c
+int   pyhost_start(const char *pythonHome, const char *appSupport, const char *caches, char **errorOut);
+char *pyhost_call(const char *fn, const char *argsJson);
+void  pyhost_free(char *ptr);
+void  pyhost_set_host(char *(*host)(const char *kind, const char *json));
+```
+
+- **线程与 GIL 纪律**：
+  - `pyhost_start` 仅在专用后台初始化线程调用一次（严禁主线程）：以 `PyConfig` 隔离模式 + UTF-8 + `write_bytecode=0` 启动，注册内建模块 `_ldhost`，读取 `CFNetworkCopySystemProxySettings` 写入 `HTTP_PROXY`/`HTTPS_PROXY`，完成后调用 `PyEval_SaveThread()` 释放主线程 GIL。
+  - `pyhost_call` 可被任意后台线程并发调用：内部 `PyGILState_Ensure()` → `ios_bridge.dispatch(fn, argsJson)` → `strdup` UTF-8 JSON → `PyGILState_Release()`；调用方必须用 `pyhost_free` 释放返回值与 `errorOut`。
+  - `_ldhost.call(kind, payload_json)` 在 Python 调入 Swift 期间**必须以 `Py_BEGIN_ALLOW_THREADS` / `Py_END_ALLOW_THREADS` 释放 GIL**；Swift 回调返回 `strdup` 字符串由 `PyHost.c` 释放，且**严禁在宿主回调内同步重入 `pyhost_call`**（防死锁）。
+- **Swift 传输解耦（`CoreKit`）**：`PyHostTransport` 协议隔离 CPython 二进制框架；`EmbeddedPythonRuntime: PythonRuntime` 负责并发限流（解析并发 3，`needs_queue` 如抖音串行 1，下载并发 1–3 默认 2）与异步桥接。
+
+#### 统一 JSON 封包与错误约定
+
+- **调用入参**：`argsJson` 一律为 JSON Object，字段名与 `ios_bridge.py` 函数参数同名。
+- **桥接层出参**：
+  - 正常返回：`{"ok": true, "data": <payload>}`
+  - 桥接/白名单/未捕获异常：`{"ok": false, "code": "<code_id>", "error": "<可读报错>"}` → Swift 映射为 `PythonBridgeError`。
+- **业务层错误与格式（与 `android_bridge.py` 1:1 对齐）**：
+  - `parse` 成功返回 4 种形态（对应 `ParseOutcome`）：
+    1. 单视频：`{key, url, title, platform, uploader, duration, thumbnail, locked, subs, danmaku, comment_count, history, collection?, gallery, images, options}`
+    2. 多视频：`{videos: [单视频, ...]}`
+    3. 列表/合集：`{playlist: {key?, kind, title, platform, uploader, label, summary, current, entries, episodes?, source?, sources?}}`
+    4. 同时存在：`{videos: [...], playlist: {...}}`
+  - `options[]` 单项字段：`{label, tag, kind("video"|"audio"|"gallery"), size, res, streams, save}`（iOS 端 `_Caps` 对 VP9 返回 `""`，故选项中不含 VP9/WebM）。
+  - `parse` 失败返回（映射为 `ParseErrorInfo`）：`{error, body, act(""|"login"|"again"|"maybe"|"import"|"sniff"), site, dead, help, outdated, latest_error, raw, log}`。
+  - `download` 返回：`{files, subs, title, tag, index, fallback, ext, nodes, note, gallery?, count?, images?, gif?, live_pairs?}` 或 `{error, cancelled?: bool}`。
+
+#### 白名单函数清单（`PythonBridgeFunction`）
+
+| 分类 | 函数名（Swift → `ios_bridge.dispatch`） |
+| --- | --- |
+| 生命周期与设置 | `init`, `preload`, `diagnostics`, `set_codec_pref`, `set_show_hdr`, `set_connections`, `set_proxy` |
+| 链接识别与解析 | `unwrap_links`, `extract_urls`, `no_link_reason`, `needs_queue`, `parse`（带 `card_id`）, `cancel_parse`, `collection_entries`, `collection_switch`, `bili_favorites` |
+| 下载、取消与后台交接 | `download`（带 `task_id`）, `cancel_task`, `handoff_export`, `handoff_import` |
+| 片段、封面、评论、弹幕 | `clip_prepare`, `clip_read`（base64 字节块）, `clip_error`, `clip_close`, `cover`, `comments_fetch`, `cancel_comments`, `danmaku_prepare` |
+| 历史、解析记录与分区 | `history_add`, `history_list`, `history_details`, `history_rename`, `history_move`, `history_delete`, `history_clear`, `history_sections`, `section_create`, `section_update`, `section_hidden`, `section_delete`, `parse_add`, `parse_list`, `parse_counts`, `parse_rename`, `parse_move`, `parse_delete`, `parse_clear` |
+| 登录与 Cookie | `bili_status`, `bili_logout`, `save_bilibili_cookies`, `qr_start`, `qr_poll`, `cookies_import`, `cookies_status`, `cookies_clear`, `site_cookies_save`, `logins_check`, `login_test` |
+| 内核更新与帮助 | `core_info`, `core_latest`, `core_update`, `core_reset`, `app_check`, `help_json` |
+
+#### 进度回调、取消与 iOS 专有覆盖
+
+- **取消机制**：不走跨语言轮询。`download` / `parse` / `comments_fetch` 在 `ios_bridge.py` 内登记 `task_id` / `card_id` / `job_id → threading.Event`；Swift 调 `cancel_task` / `cancel_parse` / `cancel_comments` 仅触发对应 `Event.set()`，Python 代理的 `is_cancelled()` 零开销读取本地 `Event.is_set()`。
+- **进度节流（第一级）**：Python `_Progress(task_id)` 代理按 **0.25 秒**节流调用 `_ldhost.call("progress.download", ...)`，仅在 `stage` 阶段文本变化时立即发送。
+- **反向宿主调用（`HostCallbackKind` → Swift `HostServices`）**：
+
+| `kind` | Python → Swift 入参 JSON | Swift 返回 JSON |
+| --- | --- | --- |
+| `crypto.encrypt` / `crypto.decrypt` | `{"b64": "..."}` | `{"ok": true, "b64": "..."}` |
+| `caps.container_for` | `{"codec", "width", "height", "fps", "hdr"}` | `{"container": "mp4" \| ""}`（Python 侧按五元组缓存） |
+| `js.available` / `js.evaluate` | `{"script", "timeoutSec": 120}` | `{"ok": true, "output": "..."}` / `{"ok": false, "error": "..."}` |
+| `page.fetch` / `page.watch` | `{"url", "marks"?, "script"?}` | `{"html": "..."}` / `{title, url, html, ua, drm, hits}` |
+| `progress.download` | `{"task_id", "done", "total", "speed", "stage"}` | `{"ok": true}` |
+| `progress.core_update` | `{"fraction": Double}` | `{"ok": true}` |
+| `progress.comments` | `{"job_id", "stage", "fetched_main", "fetched_sub", "fetched_pictures"}` | `{"ok": true}` |
+| `parse.note` | `{"card_id", "text"}` | `{"alive": Bool}`（`false` 时终止重试） |
+| `clip.retry` | `{"task_id", "text"}` | `{"ok": true}` |
+
+- **`ios_bridge.py` 专有覆盖（不改 `android_bridge.py`）**：
+  1. 替换 `android_bridge._join_motion`：不合成 Google Motion Photo，返回 `live_pairs: [{photo, video}]` 由 Swift `LivePhotoWriter` 写入系统实况照片。
+  2. `handoff_export(task_id)` → `HandoffExportPayload`：解析 `work/<taskId>/*.part.vdstate`（`{"total": Int64, "segments": [[start, end, done]]}`），返回未完成直链流的 `urlCandidates`、`headers`（合并 Cookie）、`partFilePath`、`totalBytes`、`maxChunkBytes`（≤ 8 MB 或 yt-dlp `http_chunk_size`）及 `remainingRanges`；HLS/DASH 返回 `supportsBackgroundHandoff: false`。
+  3. `handoff_import(task_id, done_ranges)`：原子更新 `.part.vdstate` 中已完成区间（从 `segments` 扣减 `[start, end)` 并 `os.replace` 写回），无剩余区间时删除 `.vdstate` 并将 `.part` 重命名为正式流文件。
+
+---
+
+### 15.2 DownloadQueue / ProgressStore / 任务状态机
+
+#### 任务状态机（`DownloadStatus` 与 `DownloadStateMachine`）
+
+```
+queued ──▶ running ──▶ merging ──▶ converting ──▶ burning ──▶ saving ──▶ finishing ──▶ done
+  │           │           │            │             │           │           │
+  ├──▶ paused ◀───────────┴────────────┴─────────────┘           │           └──▶ failed
+  │      │                                                       │
+  │      └──▶ queued (resume) / cancelled                        └──▶ failed / cancelled
+  └──▶ cancelled
+failed ──▶ queued (retry) / cancelled
+```
+
+- **合法转移规则**（由 `CoreKit.DownloadStateMachine.canTransition(from:to:)` 锁定并单测）：
+  - `finishing` 阶段主文件已保存，**禁止取消或暂停**（`DownloadStatus.finishing.isCancellable == false`），只允许转入 `done` 或 `failed`。
+  - `done` 与 `cancelled` 为终态，不可直接回活跃态（重下需新建 `enqueue`）。
+  - **重启恢复（`statusAfterAppRestart`）**：App 启动恢复时，`queued`/`running`/`merging`/`converting`/`burning`/`saving` 统一置为 `paused` 并保留 `work/<taskId>/`；`finishing` 若 `saved_uri` 非空则置 `done`，否则置 `paused`。
+  - **临时目录清理（`preservesWorkDirectory`）**：`paused` 或下载阶段失败保留 `work/<taskId>/` 供断点续传；`done`、`cancelled` 或合并/保存阶段失败删除临时目录。
+
+#### 关键协议（`CoreKit/Protocols.swift`）
+
+- **`DownloadQueue`**：`tasks()`, `enqueue(media:optionIndex:flags:clipRange:pickedImageIndices:)`, `pause(taskID:reason:)`, `resume(taskID:bypassMeteredGuard:)`, `cancel(taskID:)`, `retry(taskID:)`, `remove(taskID:)`, `clearFinished()`, `recoverAfterLaunch()`, `pauseAll(reason:)`, `resumeHeldByNetwork()`, `events() -> AsyncStream<DownloadQueueEvent>`。
+- **`ProgressStore`（二级非主线程存储 + 三级 4 Hz 刷新）**：
+  - `update(_:)`, `updateBatch(_:)`, `snapshot()`, `consumeDirtySnapshot()`, `remove(taskID:)`。
+  - 统一键空间：视频任务用 `video:<taskID>`，网盘/TG 任务用 `pan:<taskID>`。主线程 `TasksViewModel` 仅在 `activeCount > 0` 时以 250 ms（4 Hz）周期调用 `consumeDirtySnapshot()` 并定向更新单行 `@Observable TaskRowModel`。
+- **`BackgroundTransfer`（三层后台下载）**：
+  - Tier 1（iOS 26+）：`beginContinuedProcessing(taskID:title:)`, `updateContinuedProgress(...)`, `endContinuedProcessing(...)`；过期回调自动降级 Tier 2。
+  - Tier 2（URLSession 后台会话）：`prepareHandoff(taskID:)` → `handleBackgroundSessionEvents(identifier:completionHandler:)` → `reconcilePendingChunks(forTaskID:)`。
+  - Tier 3（兜底）：`beginBackgroundTask` 限时内暂停并发送本地通知。
+- **`NetGuard`**：`policy`（`ask` / `allow` / `wifiOnly`）、`isBlocked`、`currentState()`、`setPolicy(_:)`、`stateStream()`。
+
+---
+
+### 15.3 存储（GRDB Schema 与文件位置）
+
+#### 沙盒目录布局（`CoreKit.StoragePaths`）
+
+> 注意：`android_bridge.init(files_dir, cache_dir, crypto)` 保持原样不改，其内部设 `APPDATA = files_dir`（使 `app/config.DATA = <files_dir>/VideoDownloader`），并在 `files_dir` 下建 `history.db` 与 `cookies/`。iOS 统一传入 `files_dir = Application Support`，由此确定下列唯一路径：
+
+| 路径 | 归属与用途 | 备份策略 |
+| --- | --- | --- |
+| `Application Support/VideoDownloader/` | Python `app/config.DATA`：`config.json`、`bilibili.bin`、`core_update/`、`gdrive/`、`logs/` | 默认 |
+| `Application Support/history.db` | Python `app/history.py` SQLite（Schema v9：`downloads`/`sections`/`parses`/`pan_batches`） | 默认 |
+| `Application Support/cookies/*.bin` | AES-256-GCM 加密网站 Cookie（`VDS1` 头） | 默认 |
+| `Application Support/pan/` | Go 引擎数据目录（`accounts.dat`、`telegram.dat`、任务状态） | 默认 |
+| `Application Support/ios.sqlite` | Swift GRDB 数据库（WAL 模式：`downloads`、`bg_chunks`） | 不备份 |
+| `Application Support/work/<taskId>/` | 下载临时文件（`.part`、`.part.vdstate`、`bg/`、合并中间件） | `isExcludedFromBackup = true` |
+| `Documents/链接解析下载器/{网盘,视频,字幕,弹幕,评论,封面}/` | 「文件」App 可见目录（`UIFileSharingEnabled` + `LSSupportsOpeningDocumentsInPlace`） | 用户可见 |
+| `Caches/tmp/` | Python `TMPDIR` + Nuke 磁盘缩略图缓存 | 系统可清理 |
+| Keychain（`service = io.github.klaragraff.linkdownloader`） | `crypto.aes256.key`、`pan.engine.key`、`telegram.api.creds`（访问级别 `AfterFirstUnlockThisDeviceOnly`） | 设备本地 |
+
+#### GRDB `ios.sqlite` Schema v1（对应 `CoreKit.DownloadStore`）
+
+```sql
+CREATE TABLE downloads (
+    id TEXT PRIMARY KEY NOT NULL,
+    media_key TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    title TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    option_index INTEGER NOT NULL,
+    option_label TEXT NOT NULL,
+    saved_tag TEXT,
+    flags_json TEXT NOT NULL,
+    clip_start REAL,
+    clip_end REAL,
+    pick_indices_json TEXT,
+    status TEXT NOT NULL,
+    held_by_net INTEGER NOT NULL DEFAULT 0,
+    exempt_net INTEGER NOT NULL DEFAULT 0,
+    work_dir TEXT NOT NULL,
+    downloaded_bytes INTEGER NOT NULL DEFAULT 0,
+    total_bytes INTEGER,
+    saved_uri TEXT,
+    saved_where TEXT,
+    note TEXT,
+    error_message TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX idx_downloads_status_created ON downloads(status, created_at DESC);
+
+CREATE TABLE bg_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id TEXT NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+    stream_index INTEGER NOT NULL,
+    part_path TEXT NOT NULL,
+    start_offset INTEGER NOT NULL,
+    end_offset INTEGER NOT NULL,
+    state TEXT NOT NULL,         -- pending | downloading | completed | reconciled | failed
+    local_file TEXT,
+    session_task_id INTEGER,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX idx_bg_chunks_task_state ON bg_chunks(task_id, state);
+```
+
+- **偏好设置分工**：任务与后台块记账走 `ios.sqlite`（`DownloadStore`）；轻量界面与下载选项（`AppPreferences`）走 `PreferencesStore`（`UserDefaults` 持久化并同步至 `PythonRuntime.applyPreferences` 与 `NetGuard.setPolicy`）。
+
+---
+
+### 15.4 Library（媒体保存与历史/分区）
+
+- **`MediaSaver`（Swift 原生落盘）**：
+  - `safeFilename(_:maxLength:)`：清洗 `/:\?*"<>|` 与换行，对齐安卓 `Storage.safeName`。
+  - `saveVideo(fileURL:suggestedFilename:destination:)`：检查 `AVAsset.isPlayable`；可播且策略含相册时以 `PHPhotoLibrary` `.addOnly` 写入返回 `photos://<localIdentifier>`，不可播编码（如老机型 AV1）自动降级存入 `Documents/链接解析下载器/视频/` 返回 `file://...`。
+  - `saveGallery(files:livePhotoPairs:albumTitle:)`：普通图片写相册，实况配对委派 `MediaKit.LivePhotoWriter`。
+  - `saveExtra(fileURL:category:filename:)`：字幕 / 弹幕 XML / 评论 / 封面写入 `Documents/链接解析下载器/<分类>/`。
+  - `resolveAsset(savedURI:)`：解析 `photos://` → `PHAsset`、`file://` → 本地 `URL` 或 `.missing`。
+- **`Library`（桥接 Python `history.db`）**：
+  - 下载记录：`recentDownloads(limit:)`, `searchHistory(query:sectionID:)`, `recordDownload(...)`, `historyDetails(id:mediaInfoJSON:locationLabel:)`, `renameHistory`, `moveHistory`, `deleteHistory`, `clearHistory`。
+  - 解析记录：`addParseRecord`, `listParseRecords`, `parseCounts`, `renameParseRecord`, `moveParseRecord`, `deleteParseRecord`, `clearParseRecords`。
+  - 分区管理：`sections`, `createSection`, `updateSection`, `setSectionHidden`, `deleteSection`（内置分区禁止删除，只允许隐藏）。
+
+---
+
+### 15.5 PanEngine（Swift ↔ `Pan.xcframework` JSON-RPC）
+
+- **Go 导出接口**（`ios/PanBridge/mobile.go` + `ios/PanBridge/remux/remux.go`）：
+  - `panmobile.Start(dataDir, downloadDir, appVersion, keyHex string, h LineHandler) error`
+  - `panmobile.Send(line string) error`
+  - `panmobile.Stop()`
+  - `remux.RemuxTS(inputPath, outputPath string) error`
+- **Swift 契约（`PanKit`）**：
+  - `PanBinaryTransport`：低层传输协议（`GomobilePanTransport` 条件编译 `#if canImport(Pan)` 实现，单测使用 `FakePanBinaryTransport`）。
+  - `PanProvider` 原始值与 Go 引擎 100% 一致：`baidu`、`quark`、`pan123`（`.cloud123`）、`mega`、`pikpak`、`direct`、`torrent`、`telegram`。
+  - `PanTaskStatus` 与 Go `queue.Status` 一致：`queued`、`running`、`paused`、`completed`、`failed`。
+  - `PanEngine` 完整覆盖 `pan/cmd/pan-engine/main.go` 全部方法组：生命周期（`start`/`stop`/`ping`/`events`/`cancelRequest`）、链接识别与分享浏览（`detect`/`detectAll`/`openShare`/`listDir`/`listTree`/`addShareTasks`/`closeShare`/`downloadNote`/`stageNote`）、账号与验证码（`accounts`/`startQRLogin`/`pollQRLogin`/`loginWithToken`/`refreshAccount`/`logout`/`pendingCaptchas`/`submitCaptcha`/`cancelCaptcha`/`refreshCaptcha`）、任务队列与设置（`listTasks`/`pause*`/`resume*`/`removeMany`/`clearCompleted`/`retryFailed`/`getSettings`/`saveSettings`）、Telegram 全部 `tg*` 方法。
+  - `PanEngineEvent` 覆盖全部 8 种推送事件：`ready`、`tasksUpdated`、`progress`、`addProgress`、`listProgress`、`tgScanProgress`、`captchaAsked`、`fatal`；`OnLine` 在 Go 线程收到后立即抛入 `PanKit` 串行队列解码，事件合并后按 ≤ 4 Hz 推给 `ProgressStore` / UI。
+
+---
+
+### 15.6 MediaKit（Muxer 与媒体处理服务）
+
+- **`Muxer`**：
+  - `merge(_ request: MuxRequest, onProgress:)`：`AVAssetReader` + `AVAssetWriter` 直通（`outputSettings: nil`），视频轨与音频轨必须在两条独立 `.utility` 串行队列通过 `requestMediaDataWhenReady` 并行喂送，防止交错死锁；按写入时间戳汇报进度并支持 `Task` 取消；保留 HDR / 杜比视界 `dvcC`（若系统丢弃 `dvcC`，在 MP4 box 层补回）。
+  - `remuxFragmentedMP4(inputURL:outputURL:onProgress:)`：将 fMP4 直通封装为标准 MP4。
+  - `inspectMedia(at:) -> MediaFileInfo`：读取分辨率、帧率、音视频 FourCC、码率、时长、`isHDR`、`hasDolbyVisionDVCC`、`isPlayable` 供历史详情与播放降级判定。
+  - `isMPEGTS(at:) -> Bool`：校验偏移 0 / 188 / 376 处的 `0x47` 同步字节。
+- **`TSRemuxer`**：`remuxTS(inputURL:outputURL:)`，由 `Pan.xcframework` 的 `remux.RemuxTS`（Go `mediacommon`）实现；超过 4 GB 的 TS 写 fMP4 后交给 `Muxer.remuxFragmentedMP4`。
+- **`MediaCaps`**：`container(for:width:height:fps:isHDR:) -> String?` 与 `isHardwareDecodeSupported(for:)`；通过 VideoToolbox 查询硬件解码，VP9 固定返回 `nil` / `false`。
+- **`GifMaker`**：`makeGIF` / `makeGIFDetailed`（`AVAssetImageGenerator` + `ImageIO`，按先减色、再降帧、最后缩分辨率的规则压至 `maxBytes`，默认 1 MB）。
+- **`LivePhotoWriter`**：`saveLivePhoto(_:) -> String`，写入配对 `com.apple.quicktime.content.identifier` 元数据并通过 `PHAssetCreationRequest` 保存为系统实况照片，返回 `photos://<localIdentifier>`。
+- **`ClipReader`**：支持本地分片裁剪（`exportClip`）与远程按需读取裁剪（`exportRemoteClip`，通过自定义 scheme `AVAssetResourceLoaderDelegate` 回调 `ClipByteSource` 即 Python `clip_read`）。
+- **`DanmakuComposer`（M12 可选）**：`render` / `renderWithLayout`（`AVMutableVideoComposition` + CoreImage/Metal 前台硬件编码）。
+
+---
+
+### 15.7 各页面 ViewModel 契约（`ios/LinkDownloader/Features/*`）
+
+所有 ViewModel 均为 `@Observable @MainActor final class`，仅注入协议类型（严禁直接引用具体实现或 C/Go 底层），确保任意页面均可使用 Stub 独立编译、预览与单测：
+
+| 页面 | ViewModel 文件 | 消费的服务协议 | 核心状态与动作 |
+| --- | --- | --- | --- |
+| 首页 | `Features/Home/HomeViewModel.swift` | `ParseService`, `DownloadQueue`, `PanEngine` | `inputText`, `cards: [HomeResultCard]`, `activeEpisodeSheet`；`classifyInput`, `submitVideoURLs`, `retryCard`, `removeCard`, `selectOption`, `updatePickedImages`, `enqueueCard`, `openEpisodeSheet`, `switchEpisodeSource` |
+| 下载 | `Features/Tasks/TasksViewModel.swift` | `DownloadQueue`, `ProgressStore`, `PanEngine`, `NetGuard` | `filter`, `rows: [TaskRowModel]`（每行独立 `@Observable`）, `totalSpeedBytesPerSecond`, `isMeteredPromptPresented`；`reload`, `startProgressTicker`（4 Hz）, `applyDirtyProgress`, `pause`/`resume`/`cancel`/`retry`/`remove`, `clearFinished`, `allowCellularAndResumeAll` |
+| 历史与分区 | `Features/Library/LibraryViewModel.swift` | `Library`, `MediaSaver`, `Muxer` | `mode`, `selectedSectionID`, `searchQuery`, `historyItems`, `parseRecords`, `sections`, `selectedDetailRows`；`reload`, `loadDetails`, `resolveOpenAsset`, `renameHistory`, `moveHistory`, `deleteHistory`, `createSection`, `deleteSection` |
+| 网盘 | `Features/Pan/PanViewModel.swift` | `PanEngine`, `Library` | `shares: [PanShareSessionModel]`, `accounts`, `activeQRLogin`, `activeCaptcha`；`refreshAccounts`, `openShare`, `submitPassword`, `enqueueSelected`, `closeShare`, `startQRLogin`, `pollQRLogin`, `submitCaptcha` |
+| Telegram | `Features/Telegram/TelegramViewModel.swift` | `PanEngine` | `status`, `loginState`, `dialogs`, `activeChannel`, `selectedKind`, `itemsByKind`, `selectedItemIDs`, `filterText`；`refreshStatus`, `saveAPICredentials`, `startQRLogin`, `sendPhoneCode`, `submitCode`, `submitPassword`, `logout`, `loadDialogs`, `openChannel`, `scan`, `enqueueSelected` |
+| 登录与 Cookie | `Features/Login/LoginViewModel.swift` | `AuthService` | `biliAccount`, `biliQRImageURL`, `biliQRPollStatus`, `cookieSites`, `loginCheckResults`, `activeWebLoginSite`；`reload`, `startBiliQR`, `pollBiliQR`, `saveBiliWebCookies`, `logoutBili`, `importCookiesFile`, `saveSiteCookies`, `clearCookies`, `checkAllLogins`, `testLogin` |
+| 设置 | `Features/Settings/SettingsViewModel.swift` | `PythonRuntime`, `CoreUpdateService`, `NetGuard`, `PreferencesStore` | `preferences`, `diagnostics`, `coreInfo`, `latestCoreCheck`, `coreUpdateProgress`, `latestAppRelease`；`load`, `savePreferences`, `runRuntimeSelfCheck`, `checkLatestCore`, `installCoreUpdate`, `resetCoreOverride`, `checkAppUpdate` |
+| 扫码 | `Features/QR/QRScannerViewModel.swift` | `ParseService` | `isCameraAvailable`, `lastDetectedPayload`, `extractedLinks`；`handleDetectedPayload` |
+| 帮助 | `Features/Help/HelpViewModel.swift` | `HelpService` | `guide`, `searchQuery`, `filteredFAQ`；`load` |
+

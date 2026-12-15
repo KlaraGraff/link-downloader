@@ -1,21 +1,88 @@
 import Foundation
 
-public enum VideoCodec: String, Sendable, Equatable, CaseIterable {
+// MARK: - Media Types & Errors (PLAN.md §5.4 / §15.6)
+
+public enum VideoCodec: String, Sendable, Equatable, CaseIterable, Codable {
     case h264
     case h265
     case av1
     case vp9
 }
 
+public enum MediaKitError: Error, Sendable, Equatable, LocalizedError {
+    case unreadableInput(String)
+    case missingTrack(String)
+    case unsupportedFormat(String)
+    case writerFailed(String)
+    case remuxFailed(String)
+    case livePhotoFailed(String)
+    case cancelled
+
+    public var errorDescription: String? {
+        switch self {
+        case .unreadableInput(let msg): return "无法打开媒体文件：\(msg)"
+        case .missingTrack(let track): return "媒体文件缺少 \(track) 轨道"
+        case .unsupportedFormat(let msg): return "当前系统不支持该媒体格式：\(msg)"
+        case .writerFailed(let msg): return "写入媒体文件失败：\(msg)"
+        case .remuxFailed(let msg): return "转封装失败：\(msg)"
+        case .livePhotoFailed(let msg): return "实况照片写入失败：\(msg)"
+        case .cancelled: return "已取消"
+        }
+    }
+}
+
+/// Media metadata inspected via AVFoundation for History "详细信息" and playability fallback checks.
+public struct MediaFileInfo: Sendable, Equatable, Codable {
+    public let width: Int
+    public let height: Int
+    public let frameRate: Double
+    public let durationSeconds: Double
+    public let videoCodecFourCC: String
+    public let audioCodecFourCC: String
+    public let bitrateBitsPerSecond: Int64
+    public let isHDR: Bool
+    public let hasDolbyVisionDVCC: Bool
+    public let isPlayable: Bool
+    public let fileSizeBytes: Int64
+
+    public init(
+        width: Int = 0,
+        height: Int = 0,
+        frameRate: Double = 0,
+        durationSeconds: Double = 0,
+        videoCodecFourCC: String = "",
+        audioCodecFourCC: String = "",
+        bitrateBitsPerSecond: Int64 = 0,
+        isHDR: Bool = false,
+        hasDolbyVisionDVCC: Bool = false,
+        isPlayable: Bool = true,
+        fileSizeBytes: Int64 = 0
+    ) {
+        self.width = width
+        self.height = height
+        self.frameRate = frameRate
+        self.durationSeconds = durationSeconds
+        self.videoCodecFourCC = videoCodecFourCC
+        self.audioCodecFourCC = audioCodecFourCC
+        self.bitrateBitsPerSecond = bitrateBitsPerSecond
+        self.isHDR = isHDR
+        self.hasDolbyVisionDVCC = hasDolbyVisionDVCC
+        self.isPlayable = isPlayable
+        self.fileSizeBytes = fileSizeBytes
+    }
+}
+
 public struct MuxRequest: Sendable, Equatable {
     public let videoURL: URL
     public let audioURL: URL
     public let outputURL: URL
+    public let preserveDolbyVision: Bool
 
-    public init(videoURL: URL, audioURL: URL, outputURL: URL) {
+    public init(videoURL: URL, audioURL: URL, outputURL: URL, preserveDolbyVision: Bool = true) {
         self.videoURL = videoURL
         self.audioURL = audioURL
         self.outputURL = outputURL
+        self.preserveDolbyVision = preserveDolbyVision
     }
 }
 
@@ -31,17 +98,31 @@ public struct GifRequest: Sendable, Equatable {
     }
 }
 
-public struct LivePhotoPair: Sendable, Equatable {
-    public let photoURL: URL
-    public let pairedVideoURL: URL
+public struct GifResult: Sendable, Equatable {
+    public let outputURL: URL
+    public let fileSizeBytes: Int64
+    public let note: String
 
-    public init(photoURL: URL, pairedVideoURL: URL) {
-        self.photoURL = photoURL
-        self.pairedVideoURL = pairedVideoURL
+    public init(outputURL: URL, fileSizeBytes: Int64 = 0, note: String = "") {
+        self.outputURL = outputURL
+        self.fileSizeBytes = fileSizeBytes
+        self.note = note
     }
 }
 
-public struct ClipRange: Sendable, Equatable {
+public struct LivePhotoPair: Sendable, Equatable {
+    public let photoURL: URL
+    public let pairedVideoURL: URL
+    public let assetIdentifier: String
+
+    public init(photoURL: URL, pairedVideoURL: URL, assetIdentifier: String = UUID().uuidString) {
+        self.photoURL = photoURL
+        self.pairedVideoURL = pairedVideoURL
+        self.assetIdentifier = assetIdentifier
+    }
+}
+
+public struct ClipRange: Sendable, Equatable, Codable {
     public let startSeconds: Double
     public let endSeconds: Double
 
@@ -49,41 +130,164 @@ public struct ClipRange: Sendable, Equatable {
         self.startSeconds = startSeconds
         self.endSeconds = endSeconds
     }
+
+    public var durationSeconds: Double { max(0, endSeconds - startSeconds) }
 }
 
-/// AVFoundation passthrough muxer (PLAN.md §4 / §5.4).
+/// Byte-range reader seam backed by Python `clip_read` / `clip_close` for on-demand remote clipping.
+public protocol ClipByteSource: Sendable {
+    var totalBytes: Int64 { get }
+    var contentTypeUTI: String { get }
+    func readRange(start: Int64, end: Int64) async throws -> Data
+    func close() async
+}
+
+public struct RemoteClipRequest: Sendable {
+    public let videoSource: any ClipByteSource
+    public let audioSource: (any ClipByteSource)?
+    public let range: ClipRange
+    public let outputURL: URL
+
+    public init(
+        videoSource: any ClipByteSource,
+        audioSource: (any ClipByteSource)? = nil,
+        range: ClipRange,
+        outputURL: URL
+    ) {
+        self.videoSource = videoSource
+        self.audioSource = audioSource
+        self.range = range
+        self.outputURL = outputURL
+    }
+}
+
+public struct DanmakuRenderOptions: Sendable, Equatable, Codable {
+    public let targetFPS: Int
+    public let allowHEVCFallback: Bool
+    public let preferFPSOverResolution: Bool
+    public let displayAreaPercent: Int
+
+    public init(
+        targetFPS: Int = 60,
+        allowHEVCFallback: Bool = false,
+        preferFPSOverResolution: Bool = false,
+        displayAreaPercent: Int = 75
+    ) {
+        self.targetFPS = targetFPS
+        self.allowHEVCFallback = allowHEVCFallback
+        self.preferFPSOverResolution = preferFPSOverResolution
+        self.displayAreaPercent = displayAreaPercent
+    }
+}
+
+public struct DanmakuRenderResult: Sendable, Equatable {
+    public let outputURL: URL
+    public let note: String
+    public let diagnostics: String
+
+    public init(outputURL: URL, note: String = "", diagnostics: String = "") {
+        self.outputURL = outputURL
+        self.note = note
+        self.diagnostics = diagnostics
+    }
+}
+
+// MARK: - MediaKit Service Protocols (PLAN.md §4 / §5.4 / §15.6)
+
+/// AVFoundation passthrough muxer (PLAN.md §4 / §5.4 / §15.6).
+/// Implementations MUST feed video & audio tracks concurrently on independent queues with `outputSettings: nil`.
 public protocol Muxer: Sendable {
     func merge(_ request: MuxRequest, onProgress: @escaping @Sendable (Double) -> Void) async throws -> URL
+    func remuxFragmentedMP4(
+        inputURL: URL,
+        outputURL: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL
+    func inspectMedia(at url: URL) async throws -> MediaFileInfo
+    func isMPEGTS(at url: URL) -> Bool
 }
 
-/// VideoToolbox hardware decode capability check (PLAN.md §4 / §5.1 / §5.4).
+/// MPEG-TS → MP4 remuxer backed by Go `mediacommon` inside `Pan.xcframework` (PLAN.md §5.2 / §5.4 / M5).
+public protocol TSRemuxer: Sendable {
+    func remuxTS(inputURL: URL, outputURL: URL) async throws -> URL
+}
+
+/// VideoToolbox hardware decode capability check (PLAN.md §4 / §5.1 / §5.4 / §15.6).
 public protocol MediaCaps: Sendable {
-    func container(for codec: VideoCodec) -> String?
+    func container(for codec: VideoCodec, width: Int, height: Int, fps: Double, isHDR: Bool) -> String?
     func isHardwareDecodeSupported(for codec: VideoCodec) -> Bool
 }
 
-/// ImageIO animated GIF maker (PLAN.md §4 / §5.4).
-public protocol GifMaker: Sendable {
-    func makeGIF(_ request: GifRequest) async throws -> URL
+public extension MediaCaps {
+    /// Convenience 1-arg overload preserved for M0 tests and callers.
+    func container(for codec: VideoCodec) -> String? {
+        container(for: codec, width: 1920, height: 1080, fps: 30, isHDR: false)
+    }
 }
 
-/// iOS Live Photo writer replacing Android Motion Photo (PLAN.md §4 / §5.4).
+/// ImageIO animated GIF maker (PLAN.md §4 / §5.4 / §15.6).
+public protocol GifMaker: Sendable {
+    func makeGIF(_ request: GifRequest) async throws -> URL
+    func makeGIFDetailed(
+        _ request: GifRequest,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> GifResult
+}
+
+public extension GifMaker {
+    func makeGIFDetailed(
+        _ request: GifRequest,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> GifResult {
+        let url = try await makeGIF(request)
+        onProgress(1.0)
+        return GifResult(outputURL: url)
+    }
+}
+
+/// iOS Live Photo writer replacing Android Motion Photo (PLAN.md §4 / §5.4 / §15.6).
 public protocol LivePhotoWriter: Sendable {
     func saveLivePhoto(_ pair: LivePhotoPair) async throws -> String
 }
 
-/// Partial range media reader (PLAN.md §4 / §5.4).
+/// Partial range media reader supporting both local fragmented files and on-demand `AVAssetResourceLoader` streams.
 public protocol ClipReader: Sendable {
     func exportClip(from sourceURL: URL, range: ClipRange, outputURL: URL) async throws -> URL
+    func exportRemoteClip(
+        _ request: RemoteClipRequest,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL
 }
 
-/// Foreground danmaku video composer (PLAN.md §4 / §5.4).
+/// Foreground danmaku video composer (PLAN.md §4 / §5.4 / M12).
 public protocol DanmakuComposer: Sendable {
     func render(videoURL: URL, danmakuXMLURL: URL, outputURL: URL) async throws -> URL
+    func renderWithLayout(
+        videoURL: URL,
+        danmakuLayoutJSONURL: URL,
+        outputURL: URL,
+        options: DanmakuRenderOptions,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> DanmakuRenderResult
+}
+
+public extension DanmakuComposer {
+    func renderWithLayout(
+        videoURL: URL,
+        danmakuLayoutJSONURL: URL,
+        outputURL: URL,
+        options: DanmakuRenderOptions,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> DanmakuRenderResult {
+        let url = try await render(videoURL: videoURL, danmakuXMLURL: danmakuLayoutJSONURL, outputURL: outputURL)
+        onProgress(1.0)
+        return DanmakuRenderResult(outputURL: url)
+    }
 }
 
 public struct MediaServices: Sendable {
     public let muxer: any Muxer
+    public let tsRemuxer: any TSRemuxer
     public let mediaCaps: any MediaCaps
     public let gifMaker: any GifMaker
     public let livePhotoWriter: any LivePhotoWriter
@@ -92,6 +296,7 @@ public struct MediaServices: Sendable {
 
     public init(
         muxer: any Muxer,
+        tsRemuxer: any TSRemuxer = FakeTSRemuxer(),
         mediaCaps: any MediaCaps,
         gifMaker: any GifMaker,
         livePhotoWriter: any LivePhotoWriter,
@@ -99,6 +304,7 @@ public struct MediaServices: Sendable {
         danmakuComposer: any DanmakuComposer
     ) {
         self.muxer = muxer
+        self.tsRemuxer = tsRemuxer
         self.mediaCaps = mediaCaps
         self.gifMaker = gifMaker
         self.livePhotoWriter = livePhotoWriter
@@ -107,7 +313,7 @@ public struct MediaServices: Sendable {
     }
 }
 
-// MARK: - Preview / M0 Fake Implementations
+// MARK: - Preview / Stub Implementations
 
 public struct FakeMuxer: Muxer {
     public init() {}
@@ -115,6 +321,50 @@ public struct FakeMuxer: Muxer {
     public func merge(_ request: MuxRequest, onProgress: @escaping @Sendable (Double) -> Void) async throws -> URL {
         onProgress(1.0)
         return request.outputURL
+    }
+
+    public func remuxFragmentedMP4(
+        inputURL: URL,
+        outputURL: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        onProgress(1.0)
+        return outputURL
+    }
+
+    public func inspectMedia(at url: URL) async throws -> MediaFileInfo {
+        MediaFileInfo(
+            width: 1920,
+            height: 1080,
+            frameRate: 30,
+            durationSeconds: 185,
+            videoCodecFourCC: "avc1",
+            audioCodecFourCC: "mp4a",
+            bitrateBitsPerSecond: 4_200_000,
+            isHDR: false,
+            hasDolbyVisionDVCC: false,
+            isPlayable: true,
+            fileSizeBytes: 0
+        )
+    }
+
+    public func isMPEGTS(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else {
+            return url.pathExtension.lowercased() == "ts"
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 564), data.count >= 377 else {
+            return url.pathExtension.lowercased() == "ts"
+        }
+        return data[0] == 0x47 && data[188] == 0x47 && data[376] == 0x47
+    }
+}
+
+public struct FakeTSRemuxer: TSRemuxer {
+    public init() {}
+
+    public func remuxTS(inputURL: URL, outputURL: URL) async throws -> URL {
+        outputURL
     }
 }
 
@@ -125,7 +375,7 @@ public struct FakeMediaCaps: MediaCaps {
         self.supportsAV1Hardware = supportsAV1Hardware
     }
 
-    public func container(for codec: VideoCodec) -> String? {
+    public func container(for codec: VideoCodec, width: Int, height: Int, fps: Double, isHDR: Bool) -> String? {
         switch codec {
         case .h264, .h265:
             return "mp4"
@@ -165,11 +415,39 @@ public struct FakeLivePhotoWriter: LivePhotoWriter {
     }
 }
 
+public struct FakeClipByteSource: ClipByteSource {
+    public let data: Data
+    public let contentTypeUTI: String
+
+    public var totalBytes: Int64 { Int64(data.count) }
+
+    public init(data: Data, contentTypeUTI: String = "public.mpeg-4") {
+        self.data = data
+        self.contentTypeUTI = contentTypeUTI
+    }
+
+    public func readRange(start: Int64, end: Int64) async throws -> Data {
+        let lower = max(0, min(Int(start), data.count))
+        let upper = max(lower, min(Int(end), data.count))
+        return data.subdata(in: lower..<upper)
+    }
+
+    public func close() async {}
+}
+
 public struct FakeClipReader: ClipReader {
     public init() {}
 
     public func exportClip(from sourceURL: URL, range: ClipRange, outputURL: URL) async throws -> URL {
         outputURL
+    }
+
+    public func exportRemoteClip(
+        _ request: RemoteClipRequest,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        onProgress(1.0)
+        return request.outputURL
     }
 }
 
@@ -185,6 +463,7 @@ public extension MediaServices {
     static var preview: MediaServices {
         MediaServices(
             muxer: FakeMuxer(),
+            tsRemuxer: FakeTSRemuxer(),
             mediaCaps: FakeMediaCaps(),
             gifMaker: FakeGifMaker(),
             livePhotoWriter: FakeLivePhotoWriter(),
