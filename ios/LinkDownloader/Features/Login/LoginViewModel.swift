@@ -1,6 +1,7 @@
 import CoreKit
 import Foundation
 import Observation
+import Photos
 
 /// ViewModel contract for `LoginView` (owned and completed by WO-07).
 @Observable
@@ -19,9 +20,36 @@ final class LoginViewModel {
     var statusMessage: String?
     var errorMessage: String?
 
+    // Extended UI state for B站 QR sheet, per-site tests, and custom website login.
+    var isBiliQRPresented: Bool = false
+    var isBiliQRPolling: Bool = false
+    var isStartingBiliQR: Bool = false
+    var isSavingQRToPhotos: Bool = false
+    var testingSite: String?
+    var customSiteInput: String = ""
+    var clearExistingWebCookiesOnOpen: Bool = false
+
+    @ObservationIgnored nonisolated(unsafe) private var biliQRPollTask: Task<Void, Never>?
+
     init(authService: any AuthService = FakeAuthService()) {
         self.authService = authService
     }
+
+    deinit {
+        biliQRPollTask?.cancel()
+    }
+
+    /// Presets shown in the website login section (Bilibili has its own dedicated card).
+    var websitePresets: [WebLoginSitePreset] {
+        WebLoginSitePreset.presets.filter { $0.site != "bilibili.com" }
+    }
+
+    /// Mobile H5 login preset for Bilibili SMS / password web login.
+    static let bilibiliWebPreset = WebLoginSitePreset(
+        site: "bilibili.com",
+        displayName: "B站",
+        loginURL: URL(string: "https://passport.bilibili.com/h5-app/passport/login?gourl=https%3A%2F%2Fm.bilibili.com%2F")!
+    )
 
     func reload() async {
         isLoading = true
@@ -31,30 +59,119 @@ final class LoginViewModel {
     }
 
     func startBiliQR(outputPNGURL: URL) async {
+        isStartingBiliQR = true
+        defer { isStartingBiliQR = false }
         do {
             biliQRImageURL = try await authService.startBiliQR(outputPNGURL: outputPNGURL)
-            biliQRPollStatus = QRLoginPollStatus(state: .waiting, message: "等待扫码")
+            biliQRPollStatus = QRLoginPollStatus(state: .waiting, message: "等待扫码…")
             errorMessage = nil
         } catch {
+            biliQRPollStatus = QRLoginPollStatus(state: .error, message: error.localizedDescription)
             errorMessage = error.localizedDescription
         }
+    }
+
+    func startBiliQRWithTempFile() async {
+        let outputURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bili_qr_\(UUID().uuidString).png")
+        await startBiliQR(outputPNGURL: outputURL)
     }
 
     func pollBiliQR() async -> QRLoginPollStatus {
         let status = await authService.pollBiliQR()
         biliQRPollStatus = status
-        if status.state == .success, let acc = status.account {
-            biliAccount = acc
+        if status.state == .success {
+            if let acc = status.account {
+                biliAccount = acc
+            } else {
+                biliAccount = await authService.biliStatus()
+            }
+            statusMessage = biliAccount.name.isEmpty
+                ? "B站登录成功"
+                : "B站登录成功：\(biliAccount.name)"
         }
         return status
     }
 
+    /// Starts periodic polling for Bilibili TV QR login until success, expiry, error, or cancellation.
+    func startBiliQRPolling(intervalNanoseconds: UInt64 = 1_500_000_000) {
+        stopBiliQRPolling()
+        isBiliQRPolling = true
+        biliQRPollTask = Task { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.isBiliQRPolling = false
+                }
+            }
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNanoseconds)
+                guard !Task.isCancelled, let self else { break }
+                let status = await self.pollBiliQR()
+                switch status.state {
+                case .success, .expired, .error:
+                    return
+                case .waiting, .scanned:
+                    continue
+                }
+            }
+        }
+    }
+
+    func stopBiliQRPolling() {
+        biliQRPollTask?.cancel()
+        biliQRPollTask = nil
+        isBiliQRPolling = false
+    }
+
+    func saveBiliQRToPhotos() async -> Bool {
+        guard let url = biliQRImageURL else {
+            errorMessage = "二维码尚未生成"
+            return false
+        }
+        isSavingQRToPhotos = true
+        defer { isSavingQRToPhotos = false }
+
+        let authStatus = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard authStatus == .authorized || authStatus == .limited else {
+            errorMessage = "未获得相册写入权限，可直接截屏后用 B站 App 扫一扫"
+            return false
+        }
+
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                let data = try Data(contentsOf: url)
+                try await PHPhotoLibrary.shared().performChanges {
+                    let request = PHAssetCreationRequest.forAsset()
+                    request.addResource(with: .photo, data: data, options: nil)
+                }
+            }.value
+            statusMessage = "二维码已保存到相册，可打开 B站 App「扫一扫 → 相册」扫码"
+            errorMessage = nil
+            return true
+        } catch {
+            errorMessage = "保存二维码失败，可直接截屏后扫码"
+            return false
+        }
+    }
+
     func saveBiliWebCookies(_ cookieHeader: String) async throws {
-        biliAccount = try await authService.saveBiliCookies(cookieHeader: cookieHeader)
+        let updated = try await authService.saveBiliCookies(cookieHeader: cookieHeader)
+        biliAccount = updated
+        if updated.loggedIn {
+            statusMessage = updated.name.isEmpty ? "B站登录信息已加密保存" : "已登录 B站：\(updated.name)"
+            errorMessage = nil
+        } else if let err = updated.errorMessage, !err.isEmpty {
+            errorMessage = err
+        }
     }
 
     func logoutBili() async {
+        stopBiliQRPolling()
         biliAccount = await authService.logoutBili()
+        biliQRImageURL = nil
+        biliQRPollStatus = nil
+        statusMessage = "已退出 B站登录"
+        errorMessage = nil
     }
 
     func importCookiesFile(at url: URL) async {
@@ -74,17 +191,185 @@ final class LoginViewModel {
 
     func clearCookies(site: String? = nil) async throws {
         cookieSites = try await authService.clearCookies(site: site)
+        if let site, !site.isEmpty {
+            loginCheckResults.removeValue(forKey: site)
+        } else {
+            loginCheckResults.removeAll()
+        }
+    }
+
+    func clearCookiesAndUpdateStatus(site: String? = nil) async {
+        do {
+            try await clearCookies(site: site)
+            statusMessage = site == nil ? "已清除全部网站登录信息" : "已清除 \(site!) 的登录信息"
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func checkAllLogins(force: Bool = false) async {
         isCheckingLogins = true
         defer { isCheckingLogins = false }
         loginCheckResults = await authService.checkAllLogins(force: force)
+        let okCount = loginCheckResults.values.filter { $0.state == .ok }.count
+        let badCount = loginCheckResults.values.filter { $0.state == .bad }.count
+        if !loginCheckResults.isEmpty {
+            statusMessage = "检查完成：\(okCount) 个有效\(badCount > 0 ? "，\(badCount) 个已失效" : "")"
+        }
     }
 
     func testLogin(site: String) async -> LoginCheckResult {
+        testingSite = site
+        defer {
+            if testingSite == site {
+                testingSite = nil
+            }
+        }
         let result = await authService.testLogin(site: site)
         loginCheckResults[site] = result
         return result
+    }
+
+    func openWebLogin(for preset: WebLoginSitePreset, clearExistingCookies: Bool = false) {
+        clearExistingWebCookiesOnOpen = clearExistingCookies
+        activeWebLoginSite = preset
+    }
+
+    func openCustomWebLogin() {
+        guard let preset = Self.customWebLoginPreset(from: customSiteInput) else {
+            errorMessage = "请输入有效的网址或域名，例如 vimeo.com"
+            return
+        }
+        errorMessage = nil
+        customSiteInput = ""
+        openWebLogin(for: preset, clearExistingCookies: false)
+    }
+
+    // MARK: - Pure Cookie & Domain Helpers (Unit-Testable)
+
+    /// Returns all domains whose cookies should be collected for a given site key.
+    nonisolated static func domains(for site: String) -> [String] {
+        let normalized = site.lowercased()
+        switch normalized {
+        case "x.com", "twitter.com":
+            return ["x.com", "twitter.com"]
+        case "bilibili.com":
+            return ["bilibili.com"]
+        default:
+            return [normalized]
+        }
+    }
+
+    /// Cookie names whose presence indicates a completed login for auto-detection.
+    nonisolated static func keyCookieNames(for site: String) -> [String] {
+        switch site.lowercased() {
+        case "bilibili.com":
+            return ["SESSDATA"]
+        case "x.com", "twitter.com":
+            return ["auth_token"]
+        case "tiktok.com":
+            return ["sessionid"]
+        case "instagram.com":
+            return ["sessionid"]
+        case "vimeo.com":
+            return ["vimeo"]
+        case "tencent.com":
+            return ["hy_token"]
+        case "xiaohongshu.com":
+            return ["web_session"]
+        case "weibo.com":
+            return ["SUB"]
+        default:
+            return []
+        }
+    }
+
+    /// Groups matching `HTTPCookie` instances by canonical domain for `AuthService.saveSiteCookies`.
+    nonisolated static func filterAndGroupCookies(
+        _ cookies: [HTTPCookie],
+        forDomains domains: [String]
+    ) -> [String: [String: String]] {
+        let lowerDomains = domains.map { $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+            .filter { !$0.isEmpty }
+        guard !lowerDomains.isEmpty else { return [:] }
+
+        var grouped: [String: [String: String]] = [:]
+        for cookie in cookies {
+            let cookieDomain = cookie.domain
+                .lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !cookieDomain.isEmpty, !cookie.name.isEmpty else { continue }
+            guard let matched = lowerDomains.first(where: {
+                cookieDomain == $0 || cookieDomain.hasSuffix(".\($0)")
+            }) else {
+                continue
+            }
+            grouped[matched, default: [:]][cookie.name] = cookie.value
+        }
+        return grouped
+    }
+
+    /// Returns true if grouped cookies contain at least one required key cookie for the site.
+    nonisolated static func hasKeyLoginCookie(
+        in cookiesByDomain: [String: [String: String]],
+        site: String
+    ) -> Bool {
+        let required = keyCookieNames(for: site)
+        guard !required.isEmpty else { return false }
+        for pairs in cookiesByDomain.values {
+            for key in required {
+                if let value = pairs[key], !value.isEmpty {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /// Extracts a `Cookie` HTTP header string for Bilibili if `SESSDATA` is present.
+    nonisolated static func buildBiliCookieHeader(from cookies: [HTTPCookie]) -> String? {
+        let grouped = filterAndGroupCookies(cookies, forDomains: ["bilibili.com"])
+        guard let pairs = grouped["bilibili.com"],
+              let sessdata = pairs["SESSDATA"],
+              !sessdata.isEmpty else {
+            return nil
+        }
+        return pairs
+            .sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+            .joined(separator: "; ")
+    }
+
+    /// Parses user-entered domain or URL into a `WebLoginSitePreset`.
+    nonisolated static func customWebLoginPreset(from rawInput: String) -> WebLoginSitePreset? {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(" ") else { return nil }
+        let urlString = trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://")
+            ? trimmed
+            : "https://\(trimmed)"
+        guard let url = URL(string: urlString),
+              let host = url.host?.lowercased(),
+              host.contains(".") else {
+            return nil
+        }
+
+        if let existing = WebLoginSitePreset.presets.first(where: { preset in
+            domains(for: preset.site).contains { host == $0 || host.hasSuffix(".\($0)") }
+        }) {
+            return existing
+        }
+
+        let parts = host.split(separator: ".").map(String.init)
+        guard parts.count >= 2 else { return nil }
+        let lastTwo = parts.suffix(2).joined(separator: ".")
+        let secondLevelTLDs: Set<String> = ["co.uk", "com.cn", "com.hk", "com.tw", "co.jp", "co.kr", "com.au"]
+        let siteKey: String
+        if parts.count >= 3, secondLevelTLDs.contains(lastTwo) {
+            siteKey = parts.suffix(3).joined(separator: ".")
+        } else {
+            siteKey = lastTwo
+        }
+        return WebLoginSitePreset(site: siteKey, displayName: siteKey, loginURL: url)
     }
 }

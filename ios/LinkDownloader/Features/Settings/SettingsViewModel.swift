@@ -1,6 +1,7 @@
 import CoreKit
 import Foundation
 import Observation
+import UIKit
 
 /// ViewModel contract for `SettingsView` (owned and completed by WO-07).
 @Observable
@@ -10,6 +11,7 @@ final class SettingsViewModel {
     private let coreUpdateService: any CoreUpdateService
     private let netGuard: any NetGuard
     private let preferencesStore: any PreferencesStore
+    let avatarDirectoryURL: URL
 
     var preferences: AppPreferences = AppPreferences()
     var diagnostics: RuntimeDiagnostics?
@@ -22,25 +24,38 @@ final class SettingsViewModel {
     var statusMessage: String?
     var errorMessage: String?
 
+    // Extended UI state for channels, avatar, and version checks.
+    var selectedCoreChannel: CoreUpdateChannel = .stable
+    var isCheckingCore: Bool = false
+    var isCheckingAppUpdate: Bool = false
+    var isProcessingAvatar: Bool = false
+    var avatarImageData: Data?
+
     init(
         pythonRuntime: any PythonRuntime = FakePythonRuntime(),
         coreUpdateService: any CoreUpdateService = FakeCoreUpdateService(),
         netGuard: any NetGuard = FakeNetGuard(),
-        preferencesStore: any PreferencesStore = FakePreferencesStore()
+        preferencesStore: any PreferencesStore = FakePreferencesStore(),
+        avatarDirectoryURL: URL? = nil
     ) {
         self.pythonRuntime = pythonRuntime
         self.coreUpdateService = coreUpdateService
         self.netGuard = netGuard
         self.preferencesStore = preferencesStore
+        self.avatarDirectoryURL = avatarDirectoryURL
+            ?? StoragePaths.live().applicationSupport.appendingPathComponent("avatar", isDirectory: true)
     }
 
     func load() async {
         preferences = await preferencesStore.load()
         diagnostics = await pythonRuntime.diagnostics()
         coreInfo = await coreUpdateService.info()
+        await loadAvatarIfPresent()
     }
 
     func savePreferences() async {
+        preferences.connectionsPerFile = min(max(preferences.connectionsPerFile, 1), 32)
+        preferences.maxConcurrentDownloads = min(max(preferences.maxConcurrentDownloads, 1), 3)
         await preferencesStore.save(preferences)
         await netGuard.setPolicy(preferences.meteredPolicy)
         await pythonRuntime.applyPreferences(preferences)
@@ -53,6 +68,7 @@ final class SettingsViewModel {
             try await pythonRuntime.start()
             diagnostics = try await pythonRuntime.preload()
             coreInfo = await coreUpdateService.info()
+            statusMessage = "内核自检完成"
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
@@ -60,8 +76,16 @@ final class SettingsViewModel {
     }
 
     func checkLatestCore(channel: CoreUpdateChannel = .stable) async {
+        isCheckingCore = true
+        defer { isCheckingCore = false }
         do {
-            latestCoreCheck = try await coreUpdateService.checkLatest(channel: channel)
+            let check = try await coreUpdateService.checkLatest(channel: channel)
+            latestCoreCheck = check
+            if check.hasUpdate {
+                statusMessage = "发现新解析内核版本 \(check.latestVersion)（\(channel.displayName)）"
+            } else {
+                statusMessage = "解析内核已是最新（\(check.latestVersion)）"
+            }
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
@@ -80,7 +104,14 @@ final class SettingsViewModel {
                 Task { @MainActor in self?.coreUpdateProgress = progress }
             }
             coreInfo = await coreUpdateService.info()
-            statusMessage = result.pendingRestart ? "已下载新内核 \(result.newVersion)，重启 App 后生效" : "当前已是最新内核"
+            latestCoreCheck = CoreLatestCheck(
+                latestVersion: result.newVersion,
+                hasUpdate: false,
+                isUpToDate: true
+            )
+            statusMessage = result.pendingRestart
+                ? "已下载新内核 \(result.newVersion)，重启 App 后生效"
+                : "当前已是最新内核"
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
@@ -91,6 +122,7 @@ final class SettingsViewModel {
         do {
             try await coreUpdateService.resetOverride()
             coreInfo = await coreUpdateService.info()
+            latestCoreCheck = nil
             statusMessage = "已恢复内置解析内核，重启 App 后生效"
             errorMessage = nil
         } catch {
@@ -99,11 +131,112 @@ final class SettingsViewModel {
     }
 
     func checkAppUpdate(currentVersion: String) async {
+        isCheckingAppUpdate = true
+        defer { isCheckingAppUpdate = false }
         do {
-            latestAppRelease = try await coreUpdateService.checkAppUpdate(currentVersion: currentVersion)
+            let release = try await coreUpdateService.checkAppUpdate(currentVersion: currentVersion)
+            latestAppRelease = release
+            if release.hasNewVersion {
+                statusMessage = "发现新版本 v\(release.version)，可通过发布页或 AltStore / SideStore 源更新"
+            } else {
+                statusMessage = "当前 App（v\(currentVersion)）已是最新版本"
+            }
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    // MARK: - Avatar Cropping & Persistence (Off Main Thread)
+
+    func loadAvatarIfPresent() async {
+        guard let filename = preferences.avatarFilename, !filename.isEmpty else {
+            avatarImageData = nil
+            return
+        }
+        let fileURL = avatarDirectoryURL.appendingPathComponent(filename)
+        let data = await Task.detached(priority: .utility) {
+            try? Data(contentsOf: fileURL)
+        }.value
+        avatarImageData = data
+    }
+
+    func saveAvatar(from rawImageData: Data, targetSize: Int = 512) async {
+        isProcessingAvatar = true
+        defer { isProcessingAvatar = false }
+
+        let dirURL = avatarDirectoryURL
+        let result: Result<(String, Data), Error> = await Task.detached(priority: .userInitiated) {
+            guard let pngData = Self.cropSquareAvatarPNGData(from: rawImageData, targetSize: targetSize) else {
+                return .failure(NSError(
+                    domain: "LinkDownloader.Avatar",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "无法读取或裁剪所选图片"]
+                ))
+            }
+            do {
+                try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+                let filename = "avatar.png"
+                let destination = dirURL.appendingPathComponent(filename)
+                try pngData.write(to: destination, options: [.atomic])
+                return .success((filename, pngData))
+            } catch {
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success(let (filename, pngData)):
+            avatarImageData = pngData
+            preferences.avatarFilename = filename
+            await savePreferences()
+            statusMessage = "头像已更新"
+            errorMessage = nil
+        case .failure(let error):
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func removeAvatar() async {
+        let filename = preferences.avatarFilename
+        let dirURL = avatarDirectoryURL
+        await Task.detached(priority: .utility) {
+            if let filename, !filename.isEmpty {
+                let fileURL = dirURL.appendingPathComponent(filename)
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+        }.value
+        avatarImageData = nil
+        preferences.avatarFilename = nil
+        await savePreferences()
+        statusMessage = "已恢复默认头像"
+    }
+
+    /// Center-crops any supported image data to a square `targetSize x targetSize` PNG off the main thread.
+    nonisolated static func cropSquareAvatarPNGData(from rawData: Data, targetSize: Int = 512) -> Data? {
+        guard let sourceImage = UIImage(data: rawData) else { return nil }
+        let width = sourceImage.size.width
+        let height = sourceImage.size.height
+        guard width >= 8, height >= 8 else { return nil }
+
+        let side = CGFloat(max(64, targetSize))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = false
+
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format)
+        let cropped = renderer.image { _ in
+            let scale = max(side / width, side / height)
+            let scaledW = width * scale
+            let scaledH = height * scale
+            let drawRect = CGRect(
+                x: (side - scaledW) / 2.0,
+                y: (side - scaledH) / 2.0,
+                width: scaledW,
+                height: scaledH
+            )
+            sourceImage.draw(in: drawRect)
+        }
+        return cropped.pngData()
     }
 }

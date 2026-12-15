@@ -1,30 +1,28 @@
+import CoreKit
 import SwiftUI
 
-/// Empty-state help screen (PLAN.md §4 / §10; full guide text wired from `app/help_guide.py` in M11).
+/// Dynamic help screen backed by `HelpService.loadHelpGuide()` (`app/help_guide.py`) with `.searchable` & tour cards (PLAN.md §10 / M11 / WO-07).
 struct HelpView: View {
     let showsMenuButton: Bool
 
     @Environment(AppRouter.self) private var router
+    @Environment(AppEnvironment.self) private var env
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var viewModel: HelpViewModel?
+    @State private var feedbackTrigger = 0
+
     var body: some View {
         NavigationStack {
-            List {
-                Section("快速上手") {
-                    Label("在首页点击「粘贴」可直接读取剪贴板链接，无需每次弹权限框", systemImage: "doc.on.clipboard")
-                    Label("右滑屏幕边缘或点击左上角菜单按钮可打开侧边栏与分区", systemImage: "sidebar.left")
-                    Label("下载后的视频默认保存到系统相册或「文件」App 目录", systemImage: "photo.on.rectangle")
-                }
-
-                Section("开发进度") {
-                    Text("当前为 M0 工程骨架版本：原生界面、动效体系与模块协议已就绪，解析、下载与网盘引擎将按里程碑 M1–M11 逐步接入。")
-                        .font(.footnote)
-                        .foregroundStyle(palette.textTertiary)
+            Group {
+                if let vm = viewModel {
+                    helpContent(vm: vm)
+                } else {
+                    ProgressView("正在加载帮助…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
             .background(palette.background.ignoresSafeArea())
             .navigationTitle("新手帮助")
             .navigationBarTitleDisplayMode(.large)
@@ -43,6 +41,328 @@ struct HelpView: View {
                     }
                 }
             }
+            .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
+            .task {
+                if viewModel == nil {
+                    let vm = HelpViewModel(helpService: env.core.helpService)
+                    viewModel = vm
+                    await vm.load()
+                }
+            }
         }
     }
+
+    @ViewBuilder
+    private func helpContent(vm: HelpViewModel) -> some View {
+        @Bindable var bindableVM = vm
+
+        List {
+            if let error = vm.errorMessage, !error.isEmpty {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("加载帮助文档失败：\(error)", systemImage: "exclamationmark.triangle.fill")
+                            .font(.footnote)
+                            .foregroundStyle(palette.error)
+                        Button("重试") {
+                            Task { await vm.load() }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+
+            if vm.isLoading && !vm.hasAnyVisibleContent {
+                Section {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在读取帮助内容…")
+                            .font(.subheadline)
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                    .padding(.vertical, 6)
+                }
+            } else if vm.isSearching && !vm.hasAnyVisibleContent {
+                Section {
+                    ContentUnavailableView.search(text: vm.searchQuery)
+                }
+                .listRowBackground(Color.clear)
+            } else {
+                if !vm.filteredTour.isEmpty {
+                    tourSection(vm: vm)
+                }
+
+                if !vm.filteredUsage.isEmpty {
+                    Section("使用说明（\(vm.filteredUsage.count)）") {
+                        ForEach(vm.filteredUsage) { entry in
+                            helpEntryDisclosure(entry: entry, vm: vm)
+                        }
+                    }
+                }
+
+                if !vm.filteredFAQ.isEmpty {
+                    Section("常见问题（\(vm.filteredFAQ.count)）") {
+                        ForEach(vm.filteredFAQ) { entry in
+                            helpEntryDisclosure(entry: entry, vm: vm)
+                        }
+                    }
+                }
+
+                if !vm.isSearching {
+                    Section("非官方 iOS 移植提示") {
+                        Text("帮助正文与电脑版 / 安卓版共用 app/help_guide.py；本分支为非官方 GPL-3.0 侧载版本，遇到 iOS 专属问题请仅在当前 fork 仓库反馈。")
+                            .font(.footnote)
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .searchable(
+            text: $bindableVM.searchQuery,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "搜索帮助：登录、代理、字幕、保存位置…"
+        )
+        .refreshable {
+            await vm.load()
+        }
+        .sheet(isPresented: $bindableVM.isTourSheetPresented) {
+            HelpTourSheet(viewModel: vm)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+    }
+
+    // MARK: - Onboarding Tour Cards Section
+
+    @ViewBuilder
+    private func tourSection(vm: HelpViewModel) -> some View {
+        Section {
+            if !vm.isSearching {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        SparkMark(size: 26)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("新手引导")
+                                .font(.headline)
+                                .foregroundStyle(palette.text)
+                            Text("快速了解粘贴解析、网站登录与文件保存位置（共 \(vm.guide.tour.count) 步）")
+                                .font(.caption)
+                                .foregroundStyle(palette.textTertiary)
+                        }
+                    }
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(Array(vm.guide.tour.enumerated()), id: \.element.id) { index, step in
+                                Button {
+                                    feedbackTrigger += 1
+                                    vm.openTour(at: index)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("第 \(index + 1) 步")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(palette.accent)
+                                        Text(step.title)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(palette.text)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        Text(step.body.replacingOccurrences(of: "**", with: ""))
+                                            .font(.caption)
+                                            .foregroundStyle(palette.textTertiary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                    .frame(width: 210, alignment: .leading)
+                                    .padding(12)
+                                    .background(palette.subtle, in: RoundedRectangle(cornerRadius: 14))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14)
+                                            .stroke(palette.border, lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(ClaudePressButtonStyle())
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    Button {
+                        feedbackTrigger += 1
+                        vm.openTour(at: 0)
+                    } label: {
+                        Label("分步查看新手引导", systemImage: "book.pages")
+                            .font(.subheadline.weight(.medium))
+                    }
+                }
+                .padding(.vertical, 4)
+            } else {
+                ForEach(vm.filteredTour) { entry in
+                    helpEntryDisclosure(entry: entry, vm: vm)
+                }
+            }
+        } header: {
+            Text("快速上手")
+        }
+    }
+
+    // MARK: - Expandable Help Row
+
+    @ViewBuilder
+    private func helpEntryDisclosure(entry: HelpGuideEntry, vm: HelpViewModel) -> some View {
+        let binding = Binding<Bool>(
+            get: { vm.isExpanded(entry) },
+            set: { newValue in
+                withAnimation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)) {
+                    vm.setExpanded(newValue, for: entry)
+                }
+            }
+        )
+
+        DisclosureGroup(isExpanded: binding) {
+            HelpRichBodyView(text: entry.body)
+                .padding(.top, 6)
+                .padding(.bottom, 4)
+        } label: {
+            Text(entry.title)
+                .font(.body.weight(vm.isExpanded(entry) ? .semibold : .regular))
+                .foregroundStyle(palette.text)
+        }
+    }
+}
+
+// MARK: - Rich Paragraph Renderer (**bold** + bullet paragraphs)
+
+private struct HelpRichBodyView: View {
+    let text: String
+
+    @Environment(\.palette) private var palette
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                let isIndented = line.hasPrefix("   ")
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                Text(Self.attributedLine(trimmed))
+                    .font(.footnote)
+                    .foregroundStyle(palette.textSecondary)
+                    .lineSpacing(3)
+                    .padding(.leading, isIndented ? 14 : 0)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private var lines: [String] {
+        text.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    }
+
+    private static func attributedLine(_ line: String) -> AttributedString {
+        if let parsed = try? AttributedString(
+            markdown: line,
+            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return parsed
+        }
+        return AttributedString(line.replacingOccurrences(of: "**", with: ""))
+    }
+}
+
+// MARK: - Interactive Onboarding Tour Sheet
+
+private struct HelpTourSheet: View {
+    let viewModel: HelpViewModel
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        @Bindable var bindableVM = viewModel
+        let steps = viewModel.guide.tour
+        let currentIndex = min(max(viewModel.activeTourStepIndex, 0), max(steps.count - 1, 0))
+        let isLast = steps.isEmpty || currentIndex >= steps.count - 1
+
+        NavigationStack {
+            VStack(spacing: 0) {
+                if steps.isEmpty {
+                    ContentUnavailableView("暂无新手引导内容", systemImage: "book")
+                } else {
+                    TabView(selection: $bindableVM.activeTourStepIndex) {
+                        ForEach(Array(steps.enumerated()), id: \.element.id) { index, step in
+                            ScrollView {
+                                VStack(alignment: .leading, spacing: 14) {
+                                    HStack(spacing: 8) {
+                                        SparkMark(size: 24)
+                                        Text("第 \(index + 1) / \(steps.count) 步")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(palette.accent)
+                                    }
+
+                                    Text(step.title)
+                                        .font(AppTypography.serif(size: 24, weight: .regular, relativeTo: .title2))
+                                        .foregroundStyle(palette.text)
+
+                                    HelpRichBodyView(text: step.body)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(20)
+                            }
+                            .tag(index)
+                        }
+                    }
+                    .tabViewStyle(.page(indexDisplayMode: .always))
+
+                    Divider().overlay(palette.border)
+
+                    HStack {
+                        if currentIndex > 0 {
+                            Button("上一步") {
+                                withAnimation(Motion.resolve(Motion.sheetTransition, reduceMotion: reduceMotion)) {
+                                    viewModel.activeTourStepIndex = max(0, currentIndex - 1)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                        } else {
+                            Button("跳过") {
+                                dismiss()
+                            }
+                            .foregroundStyle(palette.textTertiary)
+                        }
+
+                        Spacer()
+
+                        Button(isLast ? "开始使用" : "下一步") {
+                            if isLast {
+                                dismiss()
+                            } else {
+                                withAnimation(Motion.resolve(Motion.sheetTransition, reduceMotion: reduceMotion)) {
+                                    viewModel.activeTourStepIndex = min(steps.count - 1, currentIndex + 1)
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.accent)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 12)
+                }
+            }
+            .background(palette.background.ignoresSafeArea())
+            .navigationTitle("新手引导")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+#Preview {
+    HelpView(showsMenuButton: true)
+        .environment(AppRouter())
+        .environment(AppEnvironment.preview)
 }
