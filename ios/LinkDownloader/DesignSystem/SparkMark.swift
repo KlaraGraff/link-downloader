@@ -1,21 +1,35 @@
 import SwiftUI
 
+private struct SparkAnimationPausedKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    var isSparkAnimationPaused: Bool {
+        get { self[SparkAnimationPausedKey.self] }
+        set { self[SparkAnimationPausedKey.self] = newValue }
+    }
+}
+
 /// Brand Spark + download arrow mark ported directly from Android `Ui.kt` (`drawSpark`).
 struct SparkMark: View {
     var size: CGFloat = 46
     var busy: Bool = false
+    var paused: Bool = false
     var color: Color?
 
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isSparkAnimationPaused) private var envPaused
 
     private static let rays: [CGFloat] = [0.300, 0.214, 0.270, 0.206, 0.188, 0.0, 0.180, 0.274, 0.202, 0.288]
 
     var body: some View {
         let tint = color ?? palette.brand
-        if busy && !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                let elapsed = context.date.timeIntervalSinceReferenceDate
+        let isPaused = paused || envPaused
+        if busy && !reduceMotion && !isPaused {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: isPaused)) { context in
+                let elapsed: Double? = context.cadence == .live ? context.date.timeIntervalSinceReferenceDate : nil
                 Canvas { graphics, canvasSize in
                     drawSpark(in: &graphics, size: canvasSize, color: tint, elapsed: elapsed)
                 }

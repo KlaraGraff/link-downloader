@@ -66,7 +66,12 @@ struct ResultCardView: View {
                     .fill(palette.subtle)
                     .frame(width: 112, height: 64)
                     .overlay {
-                        SparkMark(size: 30, busy: true)
+                        if waitingInQueue {
+                            ProgressView()
+                                .controlSize(.regular)
+                        } else {
+                            SparkMark(size: 30, busy: true)
+                        }
                     }
                     .overlay(
                         RoundedRectangle(cornerRadius: 10, style: .continuous)

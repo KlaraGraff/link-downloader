@@ -49,6 +49,7 @@ struct SidebarContainer<Sidebar: View, Content: View>: View {
                     }
                 } else {
                     sidebar()
+                        .environment(\.isSparkAnimationPaused, !isOpen && openProgress <= 0.001)
                         .frame(width: drawerWidth)
                         .frame(maxHeight: .infinity)
                         .background(palette.sidebar.ignoresSafeArea())
