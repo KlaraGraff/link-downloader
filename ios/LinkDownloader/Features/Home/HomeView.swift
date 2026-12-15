@@ -17,6 +17,7 @@ struct HomeView: View {
     @State private var pasteTriggerCount: Int = 0
     @State private var submitTriggerCount: Int = 0
     @State private var isDownloadOptionsPresented: Bool = false
+    @State private var deferredAutoSubmitText: String?
     @FocusState private var isInputFocused: Bool
 
     var body: some View {
@@ -94,6 +95,14 @@ struct HomeView: View {
             }
             .onChange(of: router.pendingInputText) { _, _ in
                 syncPendingInput()
+            }
+            .onChange(of: router.pendingInputNonce) { _, _ in
+                syncPendingInput()
+            }
+            .onChange(of: env.isEngineReady) { _, ready in
+                guard ready, let pending = deferredAutoSubmitText else { return }
+                deferredAutoSubmitText = nil
+                submitText(pending)
             }
             .onChange(of: env.nickname) { _, newName in
                 greeting = Greetings.pick(nickname: newName, avoiding: greeting)
@@ -750,8 +759,17 @@ struct HomeView: View {
     private func syncPendingInput() {
         guard router.destination == .home, !router.pendingInputText.isEmpty else { return }
         let incoming = router.pendingInputText
+        let shouldAutoSubmit = router.shouldAutoSubmitPendingInput
         router.pendingInputText = ""
+        router.shouldAutoSubmitPendingInput = false
         viewModel.inputText = incoming
+        guard shouldAutoSubmit else { return }
+        if env.isEngineReady {
+            deferredAutoSubmitText = nil
+            submitText(incoming)
+        } else {
+            deferredAutoSubmitText = incoming
+        }
     }
 }
 

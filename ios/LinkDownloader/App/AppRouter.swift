@@ -105,6 +105,8 @@ final class AppRouter {
     var isSidebarOpen: Bool = false
     var activeSheet: AppSheet?
     var pendingInputText: String = ""
+    var shouldAutoSubmitPendingInput: Bool = false
+    var pendingInputNonce: UInt64 = 0
     var pendingPanLinks: [PanLink] = []
     var pendingTelegramLinks: [TelegramLink] = []
     var toastMessage: String?
@@ -171,16 +173,33 @@ final class AppRouter {
         }
     }
 
+    func deliverPendingInput(_ rawTarget: String, autoSubmit: Bool, toast: String? = nil) {
+        let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingInputText = trimmed
+        shouldAutoSubmitPendingInput = autoSubmit
+        pendingInputNonce &+= 1
+        destination = .home
+        isSidebarOpen = false
+        if let toast, !toast.isEmpty {
+            showToast(toast)
+        }
+    }
+
     private func promoteQueuedInputForDestination() {
         switch destination {
         case .pan where !queuedPanPayload.isEmpty:
             let payload = queuedPanPayload
             queuedPanPayload = ""
+            shouldAutoSubmitPendingInput = false
             pendingInputText = payload
+            pendingInputNonce &+= 1
         case .telegram where !queuedTelegramPayload.isEmpty:
             let payload = queuedTelegramPayload
             queuedTelegramPayload = ""
+            shouldAutoSubmitPendingInput = false
             pendingInputText = payload
+            pendingInputNonce &+= 1
         default:
             break
         }
@@ -196,9 +215,22 @@ final class AppRouter {
         }
     }
 
-    /// Handles `linkdl://parse?url=...` and `linkdl://open?tab=...` deep links (PLAN.md §7).
+    /// Handles `linkdl://parse?url=...`, `linkdl://open?tab=...`, `magnet:?...`, and `thunder://...` deep links.
     func handleIncomingURL(_ url: URL) {
-        guard url.scheme?.lowercased() == "linkdl" else { return }
+        let scheme = (url.scheme ?? "").lowercased()
+        switch scheme {
+        case "magnet":
+            deliverPendingInput(url.absoluteString, autoSubmit: true, toast: "已接收磁力链接，开始解析")
+            return
+        case "thunder":
+            deliverPendingInput(url.absoluteString, autoSubmit: true, toast: "已接收迅雷链接，开始解析")
+            return
+        case "linkdl":
+            break
+        default:
+            return
+        }
+
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
 
         let host = (components.host ?? "").lowercased()
@@ -211,10 +243,7 @@ final class AppRouter {
 
         if let rawTarget = components.queryItems?.first(where: { $0.name == "url" })?.value,
            !rawTarget.isEmpty {
-            pendingInputText = rawTarget
-            destination = .home
-            isSidebarOpen = false
-            showToast("已接收链接，准备解析")
+            deliverPendingInput(rawTarget, autoSubmit: true, toast: "已接收链接，开始解析")
         }
     }
 

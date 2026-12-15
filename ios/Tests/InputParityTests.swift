@@ -294,4 +294,87 @@ final class InputParityTests: XCTestCase {
         XCTAssertLessThanOrEqual(maxConcurrent, HomeViewModel.maxConcurrentVideoParses)
         XCTAssertEqual(HomeViewModel.maxConcurrentVideoParses, 3)
     }
+
+    // MARK: - #6 URL Schemes, ShareLinkPayloadBuilder & Auto-Submit Deep Links
+
+    func testInfoPlistRegistersLinkdlMagnetAndThunderURLSchemes() throws {
+        let urlTypes = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]])
+        let schemes = Set(
+            urlTypes
+                .compactMap { $0["CFBundleURLSchemes"] as? [String] }
+                .flatMap { $0 }
+                .map { $0.lowercased() }
+        )
+        XCTAssertTrue(schemes.contains("linkdl"))
+        XCTAssertTrue(schemes.contains("magnet"))
+        XCTAssertTrue(schemes.contains("thunder"))
+    }
+
+    func testAppRouterHandlesMagnetThunderAndShareDeepLinksWithAutoSubmit() {
+        let router = AppRouter()
+        router.navigate(to: .settings)
+
+        let magnetStr = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Demo"
+        let magnetURL = URL(string: magnetStr)!
+        let nonceBeforeMagnet = router.pendingInputNonce
+        router.handleIncomingURL(magnetURL)
+        XCTAssertEqual(router.destination, .home)
+        XCTAssertEqual(router.pendingInputText, magnetStr)
+        XCTAssertTrue(router.shouldAutoSubmitPendingInput)
+        XCTAssertGreaterThan(router.pendingInputNonce, nonceBeforeMagnet)
+
+        router.navigate(to: .pan)
+        let thunderStr = "thunder://QUFodHRwOi8vZXhhbXBsZS5jb20vdmlkZW8ubXA0Wlo="
+        let thunderURL = URL(string: thunderStr)!
+        router.handleIncomingURL(thunderURL)
+        XCTAssertEqual(router.destination, .home)
+        XCTAssertEqual(router.pendingInputText, thunderStr)
+        XCTAssertTrue(router.shouldAutoSubmitPendingInput)
+
+        let shareDeepLink = ShareLinkPayloadBuilder.makeDeepLink(for: "https://www.bilibili.com/video/BV1GJ411x7h7")!
+        router.handleIncomingURL(shareDeepLink)
+        XCTAssertEqual(router.destination, .home)
+        XCTAssertEqual(router.pendingInputText, "https://www.bilibili.com/video/BV1GJ411x7h7")
+        XCTAssertTrue(router.shouldAutoSubmitPendingInput)
+    }
+
+    func testShareLinkPayloadBuilderRecognisesBareBV1ThunderAnd40CharInfohash() {
+        // Bare BV1... (standalone & surrounded by text)
+        XCTAssertEqual(
+            ShareLinkPayloadBuilder.extractPayload(from: "BV1GJ411x7h7"),
+            "https://www.bilibili.com/video/BV1GJ411x7h7"
+        )
+        XCTAssertEqual(
+            ShareLinkPayloadBuilder.extractPayload(from: "推荐这个 B站视频 BV1GJ411x7h7 超好看！"),
+            "https://www.bilibili.com/video/BV1GJ411x7h7"
+        )
+        // Lowercase or embedded inside alphanumeric word must not falsely match
+        XCTAssertNil(ShareLinkPayloadBuilder.extractPayload(from: "bv1gj411x7h7"))
+        XCTAssertNil(ShareLinkPayloadBuilder.extractPayload(from: "abcBV1GJ411x7h7def"))
+
+        // thunder:// link
+        XCTAssertEqual(
+            ShareLinkPayloadBuilder.extractPayload(from: "迅雷下载（thunder://QUFodHRwOi8vZXhhbXBsZS5jb20vYS5tcDRaWg==）"),
+            "thunder://QUFodHRwOi8vZXhhbXBsZS5jb20vYS5tcDRaWg=="
+        )
+
+        // Bare 40-char hex infohash
+        let hash = "ABCDEF0123456789abcdef0123456789ABCDEF01"
+        XCTAssertEqual(
+            ShareLinkPayloadBuilder.extractPayload(from: hash),
+            "magnet:?xt=urn:btih:\(hash.lowercased())"
+        )
+        XCTAssertEqual(
+            ShareLinkPayloadBuilder.extractPayload(from: "磁力特征码：\(hash)"),
+            "magnet:?xt=urn:btih:\(hash.lowercased())"
+        )
+
+        // Pan extraction code snippet preserved intact
+        let panSnippet = "链接: https://pan.baidu.com/s/1abcXYZ 提取码: 8888"
+        XCTAssertEqual(ShareLinkPayloadBuilder.extractPayload(from: panSnippet), panSnippet)
+
+        // Mixed short snippet with multiple links preserved intact for main app splitter
+        let mixedSnippet = "视频 https://youtu.be/dQw4w9WgXcQ\n网盘 https://pan.quark.cn/s/abc123 提取码: 1234"
+        XCTAssertEqual(ShareLinkPayloadBuilder.extractPayload(from: mixedSnippet), mixedSnippet)
+    }
 }
