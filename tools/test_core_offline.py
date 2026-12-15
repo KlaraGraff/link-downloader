@@ -5498,6 +5498,88 @@ class SectionTwiceTest(unittest.TestCase):
         self.assertEqual(len(self.asked), 2)
 
 
+class NeutralHooksTest(unittest.TestCase):
+    """默认字体常量、pan-engine extra_env 钩子与浏览器 _kill_pid 辅助函数"""
+
+    def test_danmaku_default_font(self):
+        from app import danmaku
+        self.assertEqual(danmaku.DEFAULT_FONT, 'Microsoft YaHei')
+        self.assertIn('Style: Danmaku,Microsoft YaHei,', danmaku.to_ass([]))
+        with mock.patch.object(danmaku, 'DEFAULT_FONT', 'CustomCJK'):
+            self.assertIn('Style: Danmaku,CustomCJK,', danmaku.to_ass([]))
+            self.assertIn('Style: Danmaku,ExplicitFont,', danmaku.to_ass([], font='ExplicitFont'))
+
+    @needs('PySide6')
+    def test_theme_font_constants(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        from app import theme
+        QApplication.instance() or QApplication([])
+        self.assertEqual(theme.DEFAULT_SANS, 'Microsoft YaHei UI')
+        self.assertEqual(theme.MONO, 'Consolas')
+        with mock.patch.object(theme, 'MONO', 'TestMono'), mock.patch.object(theme, 'SANS', 'TestSans'):
+            self.assertIn('font-family: TestMono, "TestSans";', theme.stylesheet())
+
+    @needs('PySide6')
+    def test_pan_extra_env_hook(self):
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+        from PySide6.QtWidgets import QApplication
+        from app import pan
+        QApplication.instance() or QApplication([])
+        fake_exe = os.path.join(_TMP, 'fake-pan-engine')
+        open(fake_exe, 'wb').close()
+        seen_envs = []
+
+        def fake_popen(cmd, **kw):
+            seen_envs.append(kw.get('env'))
+            raise OSError('stop after capturing env')
+
+        eng = pan.Engine()
+        with mock.patch.object(pan, 'engine_path', lambda: fake_exe), \
+                mock.patch.object(pan, 'migrate_pandl_accounts', lambda: None), \
+                mock.patch.object(pan.subprocess, 'Popen', fake_popen):
+            with mock.patch.object(pan, 'extra_env', None):
+                eng.start(_TMP)
+            with mock.patch.object(pan, 'extra_env', lambda: {'PAN_TEST_HOOK': '1'}):
+                eng.start(_TMP)
+        self.assertEqual(len(seen_envs), 2)
+        self.assertIsNone(seen_envs[0])
+        self.assertEqual(seen_envs[1]['PAN_TEST_HOOK'], '1')
+
+    def test_browser_kill_pid_helper(self):
+        from app import browser
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append((cmd, kw))
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(browser.subprocess, 'run', fake_run):
+            browser._kill_pid(123)
+            browser._kill_pid(456, force=True)
+        self.assertEqual([c[0] for c in calls], [
+            ['taskkill', '/PID', '123'],
+            ['taskkill', '/F', '/T', '/PID', '456'],
+        ])
+
+        killed = []
+        b = object.__new__(browser.Browser)
+        b.proc = mock.Mock(pid=789)
+        b.proc.poll.return_value = None
+        b._port_file = os.path.join(_TMP, 'nonexistent_port_file')
+        with mock.patch.object(browser, '_kill_pid', lambda pid, force=False: killed.append((pid, force))):
+            b.kill()
+        self.assertEqual(killed, [(789, True)])
+
+        killed.clear()
+        seq = [[(10, True), (11, False)], [(11, False)]]
+        with mock.patch.object(browser, 'profile_processes', lambda: seq.pop(0) if seq else []), \
+                mock.patch.object(browser, '_kill_pid', lambda pid, force=False: killed.append((pid, force))), \
+                mock.patch.object(browser.time, 'sleep', lambda _: None):
+            browser.close_plain(timeout=0)
+        self.assertEqual(killed, [(10, False), (10, True), (11, True)])
+
+
 class AndroidSyncListTest(unittest.TestCase):
     """手机版只带上 build.gradle.kts 的 syncPythonCore 里列出的 app/*.py：共享模块开头 import 的同目录模块必须都在里面，
     漏了一个，手机版一启动就 ImportError"""
