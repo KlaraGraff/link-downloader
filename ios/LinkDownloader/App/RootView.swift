@@ -17,6 +17,7 @@ struct RootView: View {
 
     @State private var splitVisibility: NavigationSplitViewVisibility = .automatic
     @State private var loggedFirstFrame = false
+    @State private var isOnboardingPresented = false
 
     private static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Startup")
 
@@ -101,6 +102,16 @@ struct RootView: View {
                 }
             }
         )
+        .sheet(isPresented: $isOnboardingPresented, onDismiss: {
+            env.markOnboardingShown()
+        }) {
+            OnboardingView {
+                env.markOnboardingShown()
+                isOnboardingPresented = false
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
         .environment(\.palette, activePalette)
         .preferredColorScheme(env.themeMode.colorScheme)
         .tint(activePalette.accent)
@@ -110,6 +121,9 @@ struct RootView: View {
                 let processMs = AppDelegate.elapsedSinceProcessStartMs()
                 let appInitMs = max(0, Int((CFAbsoluteTimeGetCurrent() - AppDelegate.didFinishLaunchingTime) * 1000))
                 Self.logger.notice("Cold start to first frame: process=\(processMs, privacy: .public) ms, postDidFinishLaunching=\(appInitMs, privacy: .public) ms")
+                if env.checkShouldPresentOnboarding() {
+                    isOnboardingPresented = true
+                }
             }
             env.bootstrapInBackgroundIfNeeded()
         }

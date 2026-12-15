@@ -446,6 +446,56 @@ final class ParityGroupBTests: XCTestCase {
         XCTAssertFalse(LibraryViewModel.canFetchComments(platform: "B站", sourceURL: ""))
     }
 
+    // MARK: - #56 First-Launch 3-Page Native Onboarding Sheet
+
+    func testOnboardingTourPagesAndUserDefaultsTourShownFlag() throws {
+        XCTAssertEqual(OnboardingState.tourShownKey, "tour_shown")
+        XCTAssertEqual(OnboardingView.pages.count, 3)
+
+        for page in OnboardingView.pages {
+            XCTAssertFalse(page.title.isEmpty)
+            XCTAssertFalse(page.subtitle.isEmpty)
+            XCTAssertFalse(page.highlights.isEmpty)
+            XCTAssertNotNil(UIImage(systemName: page.systemImage), "Invalid page symbol \(page.systemImage)")
+            for highlight in page.highlights {
+                XCTAssertFalse(highlight.text.isEmpty)
+                XCTAssertNotNil(UIImage(systemName: highlight.systemImage), "Invalid highlight symbol \(highlight.systemImage)")
+            }
+        }
+
+        let suiteName = "io.github.klaragraff.linkdownloader.test.onboarding.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertTrue(OnboardingState.shouldShow(userDefaults: defaults))
+
+        let firstLaunchEnv = AppEnvironment(
+            core: .emptyPreview,
+            panEngine: FakePanEngine(),
+            media: .preview,
+            initiallyReady: true,
+            onboardingDefaults: defaults,
+            suppressOnboarding: false
+        )
+        XCTAssertTrue(firstLaunchEnv.checkShouldPresentOnboarding())
+
+        firstLaunchEnv.markOnboardingShown()
+        XCTAssertTrue(defaults.bool(forKey: "tour_shown"))
+        XCTAssertFalse(firstLaunchEnv.checkShouldPresentOnboarding())
+        XCTAssertFalse(OnboardingState.shouldShow(userDefaults: defaults))
+
+        // Subsequent app launches do not show onboarding again.
+        let secondLaunchEnv = AppEnvironment(
+            core: .emptyPreview,
+            panEngine: FakePanEngine(),
+            media: .preview,
+            initiallyReady: true,
+            onboardingDefaults: defaults,
+            suppressOnboarding: false
+        )
+        XCTAssertFalse(secondLaunchEnv.checkShouldPresentOnboarding())
+    }
+
     private func makeTestCoreServices(
         downloadQueue: any DownloadQueue = FakeDownloadQueue(),
         netGuard: any NetGuard = FakeNetGuard(),

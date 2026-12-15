@@ -42,6 +42,8 @@ final class AppEnvironment {
     var meteredPausedCount: Int = 0
     var meteredRemainingBytes: Int64 = 0
 
+    private let onboardingDefaults: UserDefaults
+    private let suppressOnboarding: Bool
     private var didBootstrap = false
     private var pausedPanForBackground = false
     private var pausedPanForMeteredNetwork = false
@@ -58,13 +60,26 @@ final class AppEnvironment {
         panEngine: any PanEngine = FakePanEngine(),
         media: MediaServices = .preview,
         isPanEngineLive: Bool = false,
-        initiallyReady: Bool = true
+        initiallyReady: Bool = true,
+        onboardingDefaults: UserDefaults = .standard,
+        suppressOnboarding: Bool = false
     ) {
         self.core = core
         self.panEngine = panEngine
         self.media = media
         self.isPanEngineLive = isPanEngineLive
         self.isEngineReady = initiallyReady
+        self.onboardingDefaults = onboardingDefaults
+        self.suppressOnboarding = suppressOnboarding
+    }
+
+    func checkShouldPresentOnboarding() -> Bool {
+        guard !suppressOnboarding else { return false }
+        return OnboardingState.shouldShow(userDefaults: onboardingDefaults)
+    }
+
+    func markOnboardingShown() {
+        OnboardingState.markShown(userDefaults: onboardingDefaults)
     }
 
     /// Assembles all production services off-disk-blocking (heavy initialization runs in `bootstrapInBackgroundIfNeeded()`).
@@ -614,7 +629,8 @@ final class AppEnvironment {
             panEngine: FakePanEngine(),
             media: .preview,
             isPanEngineLive: false,
-            initiallyReady: true
+            initiallyReady: true,
+            suppressOnboarding: true
         )
     }
 
@@ -624,7 +640,8 @@ final class AppEnvironment {
             panEngine: FakePanEngine(),
             media: .preview,
             isPanEngineLive: false,
-            initiallyReady: true
+            initiallyReady: true,
+            suppressOnboarding: true
         )
     }
 }
