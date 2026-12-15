@@ -634,4 +634,11 @@ final class LibraryPanTelegramTests: XCTestCase {
         }
         XCTAssertEqual(savedCounter.withLock { $0 }, 1)
     }
+
+    func testTelegramLoginDefaultsToPhoneOnIPhoneAndQROnIPad() {
+        XCTAssertEqual(TelegramLoginSheet.defaultLoginTab(hasAPI: false, idiom: .phone), .api)
+        XCTAssertEqual(TelegramLoginSheet.defaultLoginTab(hasAPI: false, idiom: .pad), .api)
+        XCTAssertEqual(TelegramLoginSheet.defaultLoginTab(hasAPI: true, idiom: .phone), .phone)
+        XCTAssertEqual(TelegramLoginSheet.defaultLoginTab(hasAPI: true, idiom: .pad), .qr)
+    }
 }
