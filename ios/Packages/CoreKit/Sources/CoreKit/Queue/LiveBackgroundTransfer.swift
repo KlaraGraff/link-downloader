@@ -42,6 +42,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private var activeContinuedTasks: [String: AnyObject] = [:] // holds BGContinuedProcessingTask on iOS 26+
     #endif
     private var onTier3PauseTask: (@Sendable (String) async -> Void)?
+    private var onSuspendForHandoff: (@Sendable (String) async -> Bool)?
+    private var onChunksReconciled: (@Sendable (_ taskIDs: [String], _ waitForCompletion: Bool) async -> Void)?
 
     private let delegateQueue: OperationQueue
     private let pendingDelegateWrites = DispatchGroup()
@@ -88,6 +90,27 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     public func setTier3PauseHandler(_ handler: @escaping @Sendable (String) async -> Void) {
         stateLock.lock()
         onTier3PauseTask = handler
+        stateLock.unlock()
+    }
+
+    /// Optional hook wired by `LiveDownloadQueue` so Tier 2 handoff suspends the active worker
+    /// cleanly (preserving `work/<taskID>/` and `bg_chunks`) BEFORE cancelling Python.
+    /// Returns `true` if the task is eligible and suspended for handoff, or `false` if the task
+    /// cannot be handed off (for example, already in `.saving` or `.finishing`).
+    public func setHandoffSuspendHandler(_ handler: @escaping @Sendable (String) async -> Bool) {
+        stateLock.lock()
+        onSuspendForHandoff = handler
+        stateLock.unlock()
+    }
+
+    /// Optional hook wired by `LiveDownloadQueue` to automatically resume and finish tasks
+    /// (muxing, saving to Photos/Files, history, cleanup, and completion notification) once
+    /// all of their background `URLSession` chunks have been reconciled.
+    public func setReconciliationCompletionHandler(
+        _ handler: @escaping @Sendable (_ taskIDs: [String], _ waitForCompletion: Bool) async -> Void
+    ) {
+        stateLock.lock()
+        onChunksReconciled = handler
         stateLock.unlock()
     }
 
@@ -255,16 +278,19 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 }
 
                 // Escalate from Tier 1 -> Tier 2 (URLSession background chunks).
+                let eligible: Bool
                 let handedOff: Bool
                 do {
-                    let ranges = try await self.prepareHandoff(taskID: taskID)
-                    handedOff = !ranges.isEmpty
+                    let outcome = try await self.prepareHandoffDetailed(taskID: taskID)
+                    eligible = outcome.eligible
+                    handedOff = !outcome.ranges.isEmpty
                 } catch {
+                    eligible = true
                     handedOff = false
                 }
 
                 // If Tier 2 cannot handle this stream (e.g. HLS/DASH), escalate to Tier 3.
-                if !handedOff {
+                if eligible && !handedOff {
                     await pauseHandler?(taskID)
                     await self.notifier.notifyBackgroundPaused(pausedCount: 1)
                 }
@@ -322,21 +348,36 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
 
     public func prepareHandoff(taskID: String) async throws -> [BackgroundChunkRange] {
-        // 1. Signal Python to stop writing to `.part` / `.vdstate`.
+        let (_, ranges) = try await prepareHandoffDetailed(taskID: taskID)
+        return ranges
+    }
+
+    private func prepareHandoffDetailed(taskID: String) async throws -> (eligible: Bool, ranges: [BackgroundChunkRange]) {
+        // 1. Suspend the queue worker for background handoff BEFORE cancelling Python so the queue
+        //    never misclassifies the interruption as a user cancellation or deletes `work/<taskID>/`.
+        let suspendHandler = stateLock.withLock { onSuspendForHandoff }
+        if let suspendHandler {
+            let eligible = await suspendHandler(taskID)
+            guard eligible else {
+                return (false, [])
+            }
+        }
+
+        // 2. Signal Python to stop writing to `.part` / `.vdstate` (idempotent if already cancelled by suspendHandler).
         await pythonRuntime.cancelTask(taskID: taskID)
 
-        // 2. Export remaining direct-URL stream plans from Python `ios_bridge.handoff_export`.
+        // 3. Export remaining direct-URL stream plans from Python `ios_bridge.handoff_export`.
         let argsJSON = try BridgeJSONCodec.encodeObject(["task_id": taskID])
         let raw = try await pythonRuntime.call(function: PythonBridgeFunction.handoffExport, argsJSON: argsJSON)
         let payload = try Self.decodeHandoffExport(from: raw)
         guard payload.supportsBackgroundHandoff, !payload.streams.isEmpty else {
-            return []
+            return (true, [])
         }
 
         // Reconcile any previously completed chunks before scheduling fresh slices.
         _ = try? await reconcilePendingChunks(forTaskID: taskID)
 
-        // 3. Slice remaining ranges <= 8 MB (or yt-dlp `http_chunk_size`) and persist rows in `bg_chunks`.
+        // 4. Slice remaining ranges <= 8 MB (or yt-dlp `http_chunk_size`) and persist rows in `bg_chunks`.
         var chunkRecordsToInsert: [BackgroundChunkRecord] = []
         var streamMetaByKey: [ChunkMatchKey: HandoffStreamPlan] = [:]
         var allRanges: [BackgroundChunkRange] = []
@@ -365,10 +406,10 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             }
         }
 
-        guard !chunkRecordsToInsert.isEmpty else { return [] }
+        guard !chunkRecordsToInsert.isEmpty else { return (true, []) }
         try await store.insertChunks(chunkRecordsToInsert)
 
-        // 4. Fetch back inserted `.pending` rows (with SQLite AUTOINCREMENT ids) and batch-enqueue URLSessionDownloadTasks.
+        // 5. Fetch back inserted `.pending` rows (with SQLite AUTOINCREMENT ids) and batch-enqueue URLSessionDownloadTasks.
         let pendingRows = try await store.fetchChunks(taskID: taskID, states: [.pending])
         let allowsExpensive = !(await netGuard.isBlocked)
         let urlSession = getOrCreateURLSession(allowsExpensive: allowsExpensive)
@@ -398,7 +439,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             downloadTask.resume()
         }
 
-        return allRanges
+        return (true, allRanges)
     }
 
     public func handleBackgroundSessionEvents(
@@ -420,6 +461,15 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
 
     public func reconcilePendingChunks() async throws -> Int {
+        let (totalReconciled, readyTaskIDs) = try await reconcilePendingChunksInternal()
+        if !readyTaskIDs.isEmpty {
+            let handler = stateLock.withLock { onChunksReconciled }
+            await handler?(readyTaskIDs, false)
+        }
+        return totalReconciled
+    }
+
+    private func reconcilePendingChunksInternal() async throws -> (count: Int, readyTaskIDs: [String]) {
         await waitForPendingDelegateWrites()
 
         let taskIDs: [String]
@@ -431,10 +481,19 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         }
 
         var totalReconciled = 0
+        var readyTaskIDs: [String] = []
         for taskID in taskIDs {
-            totalReconciled += try await reconcilePendingChunks(forTaskID: taskID)
+            let count = try await reconcilePendingChunks(forTaskID: taskID)
+            totalReconciled += count
+            if count > 0 {
+                let allChunks = (try? await store.fetchChunks(taskID: taskID, states: nil)) ?? []
+                let hasInFlight = allChunks.contains { $0.state == .pending || $0.state == .downloading }
+                if !hasInFlight {
+                    readyTaskIDs.append(taskID)
+                }
+            }
         }
-        return totalReconciled
+        return (totalReconciled, readyTaskIDs)
     }
 
     public func reconcilePendingChunks(forTaskID taskID: String) async throws -> Int {
@@ -502,6 +561,9 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             }.value
 
         guard !reconciledIDs.isEmpty else { return 0 }
+
+        // Ensure embedded Python is initialized on cold background wakes before calling `handoff_import`.
+        try? await pythonRuntime.start()
 
         // Notify Python `handoff_import` to atomically update `.part.vdstate` (and rename `.part` if complete).
         let rangePayload: [[String: Any]] = doneRanges.map { range in
@@ -602,12 +664,18 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             if isContinuedProcessingActive(for: taskID) {
                 continue
             }
+            let eligible: Bool
             let handedOff: Bool
             do {
-                let ranges = try await prepareHandoff(taskID: taskID)
-                handedOff = !ranges.isEmpty
+                let outcome = try await prepareHandoffDetailed(taskID: taskID)
+                eligible = outcome.eligible
+                handedOff = !outcome.ranges.isEmpty
             } catch {
+                eligible = true
                 handedOff = false
+            }
+            if !eligible {
+                continue
             }
             if !handedOff {
                 await onPauseTask(taskID)
@@ -762,10 +830,14 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         recordChunkFailureAsync(meta: meta)
     }
 
-    fileprivate func handleBackgroundSessionFinished(identifier: String) {
+    internal func handleBackgroundSessionFinished(identifier: String) {
         Task.detached(priority: .utility) { [weak self] in
             guard let self else { return }
-            _ = try? await self.reconcilePendingChunks()
+            let (_, readyTaskIDs) = (try? await self.reconcilePendingChunksInternal()) ?? (0, [])
+            if !readyTaskIDs.isEmpty {
+                let completionHandler = self.stateLock.withLock { self.onChunksReconciled }
+                await completionHandler?(readyTaskIDs, true)
+            }
             let handler = self.popCompletionHandler(for: identifier)
             await MainActor.run {
                 handler?()

@@ -166,6 +166,8 @@ public actor LiveDownloadQueue: DownloadQueue {
     private var runningHandles: [String: Task<Void, Never>] = [:]
     private var pausingIDs: Set<String> = []
     private var cancellingIDs: Set<String> = []
+    private var backgroundHandingOffIDs: Set<String> = []
+    private var didWireBackgroundTransfer = false
     private var continuations: [UUID: AsyncStream<DownloadQueueEvent>.Continuation] = [:]
     private var netGuardObserverTask: Task<Void, Never>?
 
@@ -199,6 +201,19 @@ public actor LiveDownloadQueue: DownloadQueue {
         } else {
             self.maxConcurrencyOverride = nil
         }
+
+        if let liveTransfer = backgroundTransfer as? LiveBackgroundTransfer {
+            self.didWireBackgroundTransfer = true
+            liveTransfer.setTier3PauseHandler { [weak self] taskID in
+                await self?.pause(taskID: taskID, reason: .backgroundSuspended)
+            }
+            liveTransfer.setHandoffSuspendHandler { [weak self] taskID in
+                await self?.suspendForBackgroundHandoff(taskID: taskID) ?? true
+            }
+            liveTransfer.setReconciliationCompletionHandler { [weak self] taskIDs, waitForCompletion in
+                await self?.resumeAfterBackgroundReconciliation(taskIDs: taskIDs, waitForCompletion: waitForCompletion)
+            }
+        }
     }
 
     deinit {
@@ -225,6 +240,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         pickedImageIndices: [Int]?
     ) async throws -> DownloadTaskRecord {
         ensureNetGuardObserverStarted()
+        wireBackgroundTransferIfNeeded()
 
         let opt = media.options.indices.contains(optionIndex) ? media.options[optionIndex] : nil
         let baseLabel = opt?.label ?? "默认清晰度"
@@ -303,6 +319,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     public func resume(taskID: String, bypassMeteredGuard: Bool) async {
         ensureNetGuardObserverStarted()
+        wireBackgroundTransferIfNeeded()
         guard let current = tasksByID[taskID] else { return }
         guard current.status == .paused,
               DownloadStateMachine.canTransition(from: current.status, to: .queued) else {
@@ -352,6 +369,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     public func retry(taskID: String) async {
         ensureNetGuardObserverStarted()
+        wireBackgroundTransferIfNeeded()
         guard let current = tasksByID[taskID] else { return }
         guard current.status == .failed,
               DownloadStateMachine.canTransition(from: current.status, to: .queued) else {
@@ -419,6 +437,103 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
     }
 
+    /// Suspends an active/queued task for Tier 2 `URLSession` background handoff without
+    /// cancelling it or deleting `work/<taskID>/` or `bg_chunks`.
+    /// Returns `true` if the task is eligible and suspended (or already paused), or `false`
+    /// if the task is in a non-pausable stage (`.saving`, `.finishing`, `.done`, `.cancelled`, `.failed`).
+    public func suspendForBackgroundHandoff(taskID: String) async -> Bool {
+        guard let current = tasksByID[taskID] else { return true }
+        if current.status == .paused {
+            return true
+        }
+        guard DownloadStateMachine.canTransition(from: current.status, to: .paused) else {
+            return false
+        }
+
+        if current.status == .queued {
+            await persistTransition(taskID: taskID, to: .paused)
+            return true
+        }
+
+        backgroundHandingOffIDs.insert(taskID)
+        pausingIDs.remove(taskID)
+        cancellingIDs.remove(taskID)
+
+        await pythonRuntime.cancelTask(taskID: taskID)
+        let handle = runningHandles[taskID]
+        handle?.cancel()
+        if let handle {
+            await handle.value
+        }
+        return true
+    }
+
+    /// Automatically resumes tasks whose Tier 2 background `URLSession` chunks finished reconciling
+    /// so they complete muxing, saving to Photos/Files, history recording, cleanup, and notification.
+    public func resumeAfterBackgroundReconciliation(taskIDs: [String], waitForCompletion: Bool = false) async {
+        guard !taskIDs.isEmpty else { return }
+
+        if tasksByID.isEmpty {
+            _ = try? await store.resetInterruptedTasksToPaused()
+            let persisted = (try? await store.fetchAllTasks()) ?? []
+            orderedIDs = []
+            for record in persisted {
+                tasksByID[record.id] = record
+                orderedIDs.append(record.id)
+            }
+        }
+
+        wireBackgroundTransferIfNeeded()
+        ensureNetGuardObserverStarted()
+        try? await pythonRuntime.start()
+
+        var resumedIDs: [String] = []
+        for taskID in taskIDs {
+            guard let record = tasksByID[taskID], record.status == .paused else {
+                continue
+            }
+            let chunks = (try? await store.fetchChunks(taskID: taskID, states: nil)) ?? []
+            let hasInFlight = chunks.contains { $0.state == .pending || $0.state == .downloading }
+            if hasInFlight {
+                continue
+            }
+            if record.heldByNetwork, await netGuard.isBlocked {
+                continue
+            }
+            await resume(taskID: taskID, bypassMeteredGuard: false)
+            resumedIDs.append(taskID)
+        }
+
+        guard waitForCompletion, !resumedIDs.isEmpty else { return }
+
+        // Bounded wait so `urlSessionDidFinishEvents` allows muxing/saving/notification to complete
+        // while still guaranteeing Apple's system completionHandler is always invoked promptly.
+        let deadline = Date().addingTimeInterval(25.0)
+        while Date() < deadline {
+            let activeIDs = resumedIDs.filter { id in
+                tasksByID[id]?.status.isActive == true
+            }
+            guard !activeIDs.isEmpty else { break }
+
+            if let runningID = activeIDs.first(where: { runningHandles[$0] != nil }),
+               let handle = runningHandles[runningID] {
+                let remaining = max(0.05, deadline.timeIntervalSinceNow)
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        await handle.value
+                    }
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                    }
+                    _ = await group.next()
+                    group.cancelAll()
+                }
+            } else {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+        }
+    }
+
     public func recoverAfterLaunch() async {
         _ = try? await store.resetInterruptedTasksToPaused()
         let persisted = (try? await store.fetchAllTasks()) ?? []
@@ -428,14 +543,10 @@ public actor LiveDownloadQueue: DownloadQueue {
             tasksByID[record.id] = record
             orderedIDs.append(record.id)
         }
+        wireBackgroundTransferIfNeeded()
         // Reconcile any background URLSession chunks that completed while the app was terminated.
         _ = try? await backgroundTransfer.reconcilePendingChunks()
 
-        if let liveTransfer = backgroundTransfer as? LiveBackgroundTransfer {
-            liveTransfer.setTier3PauseHandler { [weak self] taskID in
-                await self?.pause(taskID: taskID, reason: .backgroundSuspended)
-            }
-        }
         ensureNetGuardObserverStarted()
         broadcast(.snapshot(orderedTasks()))
     }
@@ -518,12 +629,13 @@ public actor LiveDownloadQueue: DownloadQueue {
 
             pausingIDs.remove(nextID)
             cancellingIDs.remove(nextID)
+            backgroundHandingOffIDs.remove(nextID)
             await persistTransition(taskID: nextID, to: .running)
 
             let worker = Task.detached(priority: .utility) { [weak self] in
                 guard let self else { return }
-                await self.runTaskPipeline(taskID: nextID)
-                await self.finishWorkerSlot(taskID: nextID)
+                let suppressReschedule = await self.runTaskPipeline(taskID: nextID)
+                await self.finishWorkerSlot(taskID: nextID, suppressReschedule: suppressReschedule)
             }
             runningHandles[nextID] = worker
         }
@@ -531,12 +643,13 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     // MARK: - Task Execution Pipeline (PLAN.md §7)
 
-    private func runTaskPipeline(taskID: String) async {
-        guard let initialRecord = tasksByID[taskID] else { return }
+    private func runTaskPipeline(taskID: String) async -> Bool {
+        guard let initialRecord = tasksByID[taskID] else { return false }
         let workDir = URL(fileURLWithPath: initialRecord.workDirectory, isDirectory: true)
 
         var failedDuringDownload = true
         var finalStatus: DownloadStatus = initialRecord.status
+        var wasBackgroundHandoff = false
 
         do {
             try await prepareWorkDirectory(workDir)
@@ -592,7 +705,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                     notes: clipResult.note.isEmpty ? [] : [clipResult.note]
                 )
                 finalStatus = .done
-                return
+                return false
             }
 
             let pickString = (initialRecord.pickedImageIndices ?? []).map(String.init).joined(separator: ",")
@@ -642,7 +755,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                     imageCount: response.images ?? response.count ?? max(files.count, response.live_pairs?.count ?? 0)
                 )
                 finalStatus = .done
-                return
+                return false
             }
 
             guard !files.isEmpty else {
@@ -783,7 +896,24 @@ public actor LiveDownloadQueue: DownloadQueue {
             )
             finalStatus = .done
         } catch QueueControlError.interrupted {
-            if pausingIDs.contains(taskID) {
+            if backgroundHandingOffIDs.contains(taskID) {
+                wasBackgroundHandoff = true
+                finalStatus = .paused
+                await persistTransition(taskID: taskID, to: .paused)
+            } else if pausingIDs.contains(taskID) {
+                finalStatus = .paused
+                await persistTransition(taskID: taskID, to: .paused)
+            } else {
+                finalStatus = .cancelled
+                await persistTransition(taskID: taskID, to: .cancelled, heldByNetwork: false, errorMessage: "已取消")
+            }
+            await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
+        } catch PythonBridgeError.cancelled {
+            if backgroundHandingOffIDs.contains(taskID) {
+                wasBackgroundHandoff = true
+                finalStatus = .paused
+                await persistTransition(taskID: taskID, to: .paused)
+            } else if pausingIDs.contains(taskID) {
                 finalStatus = .paused
                 await persistTransition(taskID: taskID, to: .paused)
             } else {
@@ -792,7 +922,11 @@ public actor LiveDownloadQueue: DownloadQueue {
             }
             await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
         } catch is CancellationError {
-            if pausingIDs.contains(taskID) {
+            if backgroundHandingOffIDs.contains(taskID) {
+                wasBackgroundHandoff = true
+                finalStatus = .paused
+                await persistTransition(taskID: taskID, to: .paused)
+            } else if pausingIDs.contains(taskID) {
                 finalStatus = .paused
                 await persistTransition(taskID: taskID, to: .paused)
             } else {
@@ -812,9 +946,13 @@ public actor LiveDownloadQueue: DownloadQueue {
         if !DownloadStateMachine.preservesWorkDirectory(on: finalStatus, failedDuringDownload: failedDuringDownload) {
             await cleanupWorkArtifacts(for: initialRecord)
         }
-        await progressStore.remove(taskID: taskID)
+        if !wasBackgroundHandoff {
+            await progressStore.remove(taskID: taskID)
+        }
         pausingIDs.remove(taskID)
         cancellingIDs.remove(taskID)
+        backgroundHandingOffIDs.remove(taskID)
+        return wasBackgroundHandoff
     }
 
     private func completeVideoPipeline(
@@ -910,6 +1048,13 @@ public actor LiveDownloadQueue: DownloadQueue {
         )
 
         await cleanupWorkArtifacts(for: record)
+        await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: true)
+        await notifier.notifyDownloadCompleted(
+            taskID: taskID,
+            title: record.title,
+            tag: tag,
+            savedWhere: saved.locationDescription
+        )
 
         await persistTransition(
             taskID: taskID,
@@ -922,8 +1067,6 @@ public actor LiveDownloadQueue: DownloadQueue {
             note: notes.isEmpty ? nil : notes.joined(separator: "；")
         )
 
-        await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: true)
-
         if let doneRecord = tasksByID[taskID] {
             var extras: [String] = []
             if burnedDanmaku { extras.append("弹幕版") }
@@ -932,12 +1075,6 @@ public actor LiveDownloadQueue: DownloadQueue {
             let extraSuffix = extras.isEmpty ? "" : "（\(extras.joined(separator: "、"))）"
             let toast = "✓ 已保存到\(saved.locationDescription)\(extraSuffix)"
             broadcast(.taskCompleted(doneRecord, toastMessage: toast))
-            await notifier.notifyDownloadCompleted(
-                taskID: taskID,
-                title: doneRecord.title,
-                tag: tag,
-                savedWhere: saved.locationDescription
-            )
         }
     }
 
@@ -985,6 +1122,13 @@ public actor LiveDownloadQueue: DownloadQueue {
         )
 
         await cleanupWorkArtifacts(for: record)
+        await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: true)
+        await notifier.notifyDownloadCompleted(
+            taskID: taskID,
+            title: record.title,
+            tag: tag,
+            savedWhere: saved.locationDescription
+        )
 
         await persistTransition(
             taskID: taskID,
@@ -996,29 +1140,43 @@ public actor LiveDownloadQueue: DownloadQueue {
             savedWhere: saved.locationDescription
         )
 
-        await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: true)
-
         if let doneRecord = tasksByID[taskID] {
             let toast = "✓ 已保存 \(max(1, imageCount)) 张图片到\(saved.locationDescription)"
             broadcast(.taskCompleted(doneRecord, toastMessage: toast))
-            await notifier.notifyDownloadCompleted(
-                taskID: taskID,
-                title: doneRecord.title,
-                tag: tag,
-                savedWhere: saved.locationDescription
-            )
         }
     }
 
     // MARK: - Helpers
 
-    private func finishWorkerSlot(taskID: String) async {
+    private func finishWorkerSlot(taskID: String, suppressReschedule: Bool = false) async {
         runningHandles.removeValue(forKey: taskID)
-        await scheduleNextIfNeeded()
+        if !suppressReschedule {
+            await scheduleNextIfNeeded()
+        }
+    }
+
+    private func wireBackgroundTransferIfNeeded() {
+        guard !didWireBackgroundTransfer,
+              let liveTransfer = backgroundTransfer as? LiveBackgroundTransfer else {
+            return
+        }
+        didWireBackgroundTransfer = true
+        liveTransfer.setTier3PauseHandler { [weak self] taskID in
+            await self?.pause(taskID: taskID, reason: .backgroundSuspended)
+        }
+        liveTransfer.setHandoffSuspendHandler { [weak self] taskID in
+            await self?.suspendForBackgroundHandoff(taskID: taskID) ?? true
+        }
+        liveTransfer.setReconciliationCompletionHandler { [weak self] taskIDs, waitForCompletion in
+            await self?.resumeAfterBackgroundReconciliation(taskIDs: taskIDs, waitForCompletion: waitForCompletion)
+        }
     }
 
     private func isStopping(taskID: String) -> Bool {
-        Task.isCancelled || pausingIDs.contains(taskID) || cancellingIDs.contains(taskID)
+        Task.isCancelled
+            || pausingIDs.contains(taskID)
+            || cancellingIDs.contains(taskID)
+            || backgroundHandingOffIDs.contains(taskID)
     }
 
     private func updateStageProgress(taskID: String, fraction: Double, stage: String) {

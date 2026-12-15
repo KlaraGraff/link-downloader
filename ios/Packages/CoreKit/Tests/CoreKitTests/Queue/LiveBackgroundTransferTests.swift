@@ -270,6 +270,281 @@ final class LiveBackgroundTransferTests: XCTestCase {
         ])
     }
 
+    /// Regression test for #41:
+    /// Entering background for Tier 2 `URLSession` handoff MUST NOT misclassify the cancelled Python
+    /// worker as a user cancellation or delete `work/<taskID>/` / `bg_chunks`; and when background
+    /// chunks finish (`urlSessionDidFinishEvents`), reconciliation MUST auto-resume the queue to
+    /// finish muxing/saving, clean up work artifacts, notify completion, and invoke Apple's completionHandler.
+    func testTier2BackgroundHandoffPreservesWorkDirAndCompletesOnSessionFinish() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-P0-41-Handoff-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let mediaSaver = NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend())
+        let library = FakeLibrary()
+        let notifier = RecordingNotifier()
+
+        let totalSize = 64_000
+        let fullPayload = Data((0..<totalSize).map { UInt8(($0 * 31 + 7) & 0xFF) })
+        let mockURL = URL(string: "https://cdn.example.test/p0-41-video.mp4")!
+        RangeMockURLProtocol.register(url: mockURL, data: fullPayload)
+        defer { RangeMockURLProtocol.unregister(url: mockURL) }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [RangeMockURLProtocol.self]
+
+        let runtime = Tier2EndToEndMockRuntime(
+            fullPayload: fullPayload,
+            initialDownloadedBytes: 16_000,
+            streamURL: mockURL,
+            maxChunkBytes: 24_000
+        )
+
+        let transfer = LiveBackgroundTransfer(
+            store: store,
+            pythonRuntime: runtime,
+            progressStore: progressStore,
+            netGuard: netGuard,
+            notifier: notifier,
+            paths: paths,
+            sessionConfiguration: sessionConfig
+        )
+
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: progressStore,
+            pythonRuntime: runtime,
+            mediaSaver: mediaSaver,
+            library: library,
+            backgroundTransfer: transfer,
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: .passthrough,
+            notifier: notifier
+        )
+
+        let media = ParsedMedia(
+            id: "p0-41-media",
+            key: "BiliBili:BV41",
+            title: "后台交接自毁回归测试",
+            platform: "B站",
+            sourceURL: "https://www.bilibili.com/video/BV41",
+            options: [MediaOption(id: 0, label: "1080P", container: "mp4", sizeBytes: Int64(totalSize), tag: "1080P")]
+        )
+        let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+        let workDir = paths.workDirectory(forTaskID: task.id)
+
+        // Wait until Python has created `.part` + `.part.vdstate` and is actively downloading.
+        let startDeadline = Date().addingTimeInterval(5.0)
+        while Date() < startDeadline {
+            if await runtime.downloadCalls >= 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let calls = await runtime.downloadCalls
+        XCTAssertEqual(calls, 1)
+
+        // Trigger background handoff exactly as AppEnvironment.handleDidEnterBackground() does.
+        let tier3PauseCalled = ActorBox<Bool>(false)
+        await transfer.handleAppDidEnterBackground(activeTaskIDs: [task.id]) { id in
+            await tier3PauseCalled.mutate { $0 = true }
+            await queue.pause(taskID: id, reason: .backgroundSuspended)
+        }
+
+        // CRITICAL #41 assertions right after handoff:
+        // 1. Task MUST be `.paused` (never `.cancelled`).
+        let afterHandoff = await queue.tasks().first(where: { $0.id == task.id })
+        XCTAssertEqual(afterHandoff?.status, .paused, "Tier 2 handoff must suspend task to .paused, not .cancelled")
+        // 2. Work directory & partial files MUST be preserved.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.path), "work/<taskID>/ must not be deleted on handoff")
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: workDir.appendingPathComponent("video.mp4.part").path),
+            ".part file must remain intact for URLSession reconciliation"
+        )
+        // 3. `bg_chunks` MUST remain persisted in SQLite.
+        let persistedChunks = try await store.fetchChunks(taskID: task.id, states: nil)
+        XCTAssertEqual(persistedChunks.count, 2, "48 KB remaining at 24 KB chunk cap should persist 2 bg_chunks")
+        // 4. Tier 3 pause fallback and background-paused alert must NOT fire when Tier 2 succeeds.
+        let didTier3Pause = await tier3PauseCalled.value
+        XCTAssertFalse(didTier3Pause)
+        let bgPaused = await notifier.backgroundPausedCount
+        XCTAssertEqual(bgPaused, 0)
+
+        // Wait for URLSessionDownloadDelegate to deliver both chunks into `work/<id>/bg/`.
+        let chunkDeadline = Date().addingTimeInterval(10.0)
+        while Date() < chunkDeadline {
+            let doneChunks = try await store.fetchChunks(taskID: task.id, states: [.completed])
+            if doneChunks.count == 2 { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        let completedChunks = try await store.fetchChunks(taskID: task.id, states: [.completed])
+        XCTAssertEqual(completedChunks.count, 2)
+
+        // Simulate iOS background URLSession completion callback (`urlSessionDidFinishEvents`).
+        let sessionHandlerFired = ActorBox<Bool>(false)
+        let taskDoneWhenHandlerFired = ActorBox<Bool>(false)
+        await transfer.handleBackgroundSessionEvents(identifier: LiveBackgroundTransfer.defaultSessionIdentifier) {
+            Task {
+                let status = await queue.tasks().first(where: { $0.id == task.id })?.status
+                await taskDoneWhenHandlerFired.mutate { $0 = (status == .done) }
+                await sessionHandlerFired.mutate { $0 = true }
+            }
+        }
+        transfer.handleBackgroundSessionFinished(identifier: LiveBackgroundTransfer.defaultSessionIdentifier)
+
+        let finishDeadline = Date().addingTimeInterval(10.0)
+        while Date() < finishDeadline {
+            if await sessionHandlerFired.value { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let fired = await sessionHandlerFired.value
+        XCTAssertTrue(fired, "System background completionHandler must be invoked")
+        let doneBeforeCallback = await taskDoneWhenHandlerFired.value
+        XCTAssertTrue(doneBeforeCallback, "Task must finish saving before background session completionHandler fires")
+
+        let finalTasks = await queue.tasks()
+        let finalRecord = try XCTUnwrap(finalTasks.first(where: { $0.id == task.id }))
+        XCTAssertEqual(finalRecord.status, .done)
+        XCTAssertNotNil(finalRecord.savedURI)
+        let savedURL = try XCTUnwrap(finalRecord.savedURI.flatMap(URL.init(string:)))
+        let savedBytes = try Data(contentsOf: savedURL)
+        XCTAssertEqual(savedBytes, fullPayload, "Saved file must match full original payload bit-for-bit")
+
+        let completedNotifs = await notifier.completedTaskIDs
+        XCTAssertEqual(completedNotifs, [task.id], "Completion notification must be posted after background finish")
+        let history = await library.recentDownloads(limit: 10)
+        XCTAssertEqual(history.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.path), "Work dir must be cleaned up after .done")
+    }
+
+    /// Regression test for #41 (foreground / cold-launch reconciliation path):
+    /// When chunks completed while the app was terminated, `recoverAfterLaunch()` reconciles them
+    /// and automatically resumes the paused task to finish saving and posting a completion notification.
+    func testRecoverAfterLaunchAutoResumesReconciledBackgroundTask() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-P0-41-Launch-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let mediaSaver = NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend())
+        let library = FakeLibrary()
+        let notifier = RecordingNotifier()
+
+        let taskID = "bg-launch-task"
+        let workDir = paths.workDirectory(forTaskID: taskID)
+        let bgDir = paths.backgroundChunksDirectory(forTaskID: taskID)
+        try FileManager.default.createDirectory(at: bgDir, withIntermediateDirectories: true)
+
+        let totalSize = 32_000
+        let fullPayload = Data((0..<totalSize).map { UInt8(($0 * 17 + 3) & 0xFF) })
+        let partURL = workDir.appendingPathComponent("video.mp4.part", isDirectory: false)
+        let stateURL = workDir.appendingPathComponent("video.mp4.part.vdstate", isDirectory: false)
+        let chunkURL = bgDir.appendingPathComponent("chunk_1_0_16000_32000.bin", isDirectory: false)
+
+        var partial = Data(count: totalSize)
+        partial.replaceSubrange(0..<16_000, with: fullPayload.subdata(in: 0..<16_000))
+        try partial.write(to: partURL)
+        try fullPayload.subdata(in: 16_000..<totalSize).write(to: chunkURL)
+        try VDStateFile.write(
+            VDStateFile.Snapshot(
+                total: Int64(totalSize),
+                segments: [VDStateFile.Segment(start: 0, end: Int64(totalSize), done: 16_000)]
+            ),
+            to: stateURL
+        )
+
+        try await store.upsertTask(DownloadTaskRecord(
+            id: taskID,
+            title: "重启后自动收尾任务",
+            platform: "B站",
+            optionLabel: "1080P",
+            status: .paused,
+            mediaKey: "BiliBili:BVLaunch",
+            sourceURL: "https://www.bilibili.com/video/BVLaunch",
+            optionIndex: 0,
+            savedTag: "1080P",
+            workDirectory: workDir.path,
+            totalBytes: Int64(totalSize)
+        ))
+        try await store.insertChunks([
+            BackgroundChunkRecord(
+                id: 0,
+                taskID: taskID,
+                streamIndex: 0,
+                partFilePath: partURL.path,
+                startOffset: 16_000,
+                endOffset: Int64(totalSize),
+                state: .completed,
+                localFilePath: chunkURL.path
+            )
+        ])
+
+        let runtime = Tier2EndToEndMockRuntime(
+            fullPayload: fullPayload,
+            initialDownloadedBytes: 16_000,
+            streamURL: URL(string: "https://cdn.example.test/unused.mp4")!,
+            maxChunkBytes: 16_000
+        )
+
+        let transfer = LiveBackgroundTransfer(
+            store: store,
+            pythonRuntime: runtime,
+            progressStore: progressStore,
+            netGuard: netGuard,
+            notifier: notifier,
+            paths: paths
+        )
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: progressStore,
+            pythonRuntime: runtime,
+            mediaSaver: mediaSaver,
+            library: library,
+            backgroundTransfer: transfer,
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: .passthrough,
+            notifier: notifier
+        )
+
+        await queue.recoverAfterLaunch()
+
+        let deadline = Date().addingTimeInterval(5.0)
+        while Date() < deadline {
+            if await queue.tasks().first(where: { $0.id == taskID })?.status == .done {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let finalTasks = await queue.tasks()
+        let finalRecord = try XCTUnwrap(finalTasks.first(where: { $0.id == taskID }))
+        XCTAssertEqual(finalRecord.status, .done)
+        let savedURL = try XCTUnwrap(finalRecord.savedURI.flatMap(URL.init(string:)))
+        XCTAssertEqual(try Data(contentsOf: savedURL), fullPayload)
+        let completedIDs = await notifier.completedTaskIDs
+        XCTAssertEqual(completedIDs, [taskID])
+    }
+
     private static func sha256Hex(of data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -468,4 +743,156 @@ actor ActorBox<T: Sendable> {
     var value: T
     init(_ value: T) { self.value = value }
     func mutate(_ block: (inout T) -> Void) { block(&value) }
+}
+
+private actor Tier2EndToEndMockRuntime: PythonRuntime {
+    let fullPayload: Data
+    let initialDownloadedBytes: Int
+    let streamURL: URL
+    let maxChunkBytes: Int64
+    private(set) var downloadCalls: Int = 0
+    private var cancelledIDs: Set<String> = []
+    private var workDirByTask: [String: URL] = [:]
+
+    init(
+        fullPayload: Data,
+        initialDownloadedBytes: Int,
+        streamURL: URL,
+        maxChunkBytes: Int64
+    ) {
+        self.fullPayload = fullPayload
+        self.initialDownloadedBytes = initialDownloadedBytes
+        self.streamURL = streamURL
+        self.maxChunkBytes = maxChunkBytes
+    }
+
+    func start() async throws {}
+    func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
+    func diagnostics() async -> RuntimeDiagnostics {
+        RuntimeDiagnostics(pythonVersion: "3.13", ytdlpVersion: "test", extractorCount: 1, preloadDurationMs: 1, isReady: true)
+    }
+
+    func cancelTask(taskID: String) async {
+        cancelledIDs.insert(taskID)
+    }
+
+    func call(function: String, argsJSON: String) async throws -> String {
+        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
+        switch function {
+        case PythonBridgeFunction.download:
+            let taskID = (args["task_id"] as? String) ?? ""
+            let outDir = (args["out_dir"] as? String) ?? NSTemporaryDirectory()
+            let workDir = URL(fileURLWithPath: outDir, isDirectory: true)
+            try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+            workDirByTask[taskID] = workDir
+            downloadCalls += 1
+
+            let finalURL = workDir.appendingPathComponent("video.mp4", isDirectory: false)
+            if FileManager.default.fileExists(atPath: finalURL.path) {
+                let payload: [String: Any] = [
+                    "ok": true,
+                    "data": [
+                        "files": [finalURL.path],
+                        "subs": [],
+                        "title": "后台交接自毁回归测试",
+                        "tag": "1080P",
+                        "index": 0,
+                        "ext": "mp4"
+                    ]
+                ]
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                return String(data: data, encoding: .utf8)!
+            }
+
+            // Write initial partial `.part` + `.part.vdstate` and hold until cancelled for handoff.
+            let partURL = workDir.appendingPathComponent("video.mp4.part", isDirectory: false)
+            let stateURL = workDir.appendingPathComponent("video.mp4.part.vdstate", isDirectory: false)
+            var partial = Data(count: fullPayload.count)
+            partial.replaceSubrange(0..<initialDownloadedBytes, with: fullPayload.subdata(in: 0..<initialDownloadedBytes))
+            try partial.write(to: partURL)
+            try VDStateFile.write(
+                VDStateFile.Snapshot(
+                    total: Int64(fullPayload.count),
+                    segments: [VDStateFile.Segment(start: 0, end: Int64(fullPayload.count), done: Int64(initialDownloadedBytes))]
+                ),
+                to: stateURL
+            )
+
+            for _ in 0..<250 {
+                if cancelledIDs.contains(taskID) || Task.isCancelled {
+                    cancelledIDs.remove(taskID)
+                    return "{\"ok\":true,\"data\":{\"error\":\"已取消\",\"cancelled\":true}}"
+                }
+                try? await Task.sleep(nanoseconds: 15_000_000)
+            }
+            return "{\"ok\":true,\"data\":{\"error\":\"timeout\"}}"
+
+        case PythonBridgeFunction.handoffExport:
+            let taskID = (args["task_id"] as? String) ?? ""
+            guard let workDir = workDirByTask[taskID] else {
+                return "{\"ok\":true,\"data\":{\"taskID\":\"\(taskID)\",\"supportsBackgroundHandoff\":false,\"streams\":[]}}"
+            }
+            let partURL = workDir.appendingPathComponent("video.mp4.part", isDirectory: false)
+            let stateURL = workDir.appendingPathComponent("video.mp4.part.vdstate", isDirectory: false)
+            let snapshot = try VDStateFile.read(at: stateURL)
+            let remaining = snapshot.segments.compactMap { seg -> BackgroundChunkRange? in
+                let start = seg.start + seg.done
+                guard start < seg.end else { return nil }
+                return BackgroundChunkRange(streamIndex: 0, startOffset: start, endOffset: seg.end)
+            }
+            let payload = HandoffExportPayload(
+                taskID: taskID,
+                supportsBackgroundHandoff: !remaining.isEmpty,
+                streams: [
+                    HandoffStreamPlan(
+                        streamIndex: 0,
+                        urlCandidates: [streamURL.absoluteString],
+                        headers: ["User-Agent": "CoreKitTest"],
+                        partFilePath: partURL.path,
+                        stateFilePath: stateURL.path,
+                        totalBytes: snapshot.total,
+                        maxChunkBytes: maxChunkBytes,
+                        remainingRanges: remaining
+                    )
+                ]
+            )
+            let data = try JSONEncoder().encode(payload)
+            let inner = String(data: data, encoding: .utf8)!
+            return "{\"ok\":true,\"data\":\(inner)}"
+
+        case PythonBridgeFunction.handoffImport:
+            let rawRanges = (args["done_ranges"] as? [[String: Any]]) ?? []
+            var grouped: [String: [HandoffDoneRange]] = [:]
+            for dict in rawRanges {
+                let path = dict["part_file_path"] as! String
+                let range = HandoffDoneRange(
+                    partFilePath: path,
+                    startOffset: (dict["start_offset"] as! NSNumber).int64Value,
+                    endOffset: (dict["end_offset"] as! NSNumber).int64Value
+                )
+                grouped[path, default: []].append(range)
+            }
+            var completedFiles: [String] = []
+            for (partPath, ranges) in grouped {
+                let stateURL = URL(fileURLWithPath: partPath + ".vdstate")
+                let snap = try VDStateFile.subtractCompletedRanges(ranges, in: stateURL)
+                if snap.isComplete {
+                    try? FileManager.default.removeItem(at: stateURL)
+                    if partPath.hasSuffix(".part") {
+                        let finalPath = String(partPath.dropLast(".part".count))
+                        let finalURL = URL(fileURLWithPath: finalPath)
+                        try? FileManager.default.removeItem(at: finalURL)
+                        try FileManager.default.moveItem(at: URL(fileURLWithPath: partPath), to: finalURL)
+                        completedFiles.append(finalPath)
+                    }
+                }
+            }
+            let payload: [String: Any] = ["ok": true, "data": ["completedFiles": completedFiles, "remainingBytes": 0]]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return String(data: data, encoding: .utf8)!
+
+        default:
+            return "{\"ok\":true,\"data\":{}}"
+        }
+    }
 }
