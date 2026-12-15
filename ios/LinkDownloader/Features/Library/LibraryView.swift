@@ -327,8 +327,12 @@ struct LibraryView: View {
     private func sectionCapsule(title: String, icon: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.caption)
+                SectionIconView(
+                    iconKey: icon,
+                    size: 12,
+                    fallbackColor: isSelected ? palette.onAccent : palette.textSecondary,
+                    preferBrandColor: !isSelected
+                )
                 Text(title)
                     .font(.caption.weight(.medium))
                     .lineLimit(1)
@@ -497,7 +501,7 @@ struct LibraryView: View {
                 } label: {
                     Label(
                         section.name,
-                        systemImage: item.sectionID == section.id ? "checkmark" : (section.iconName.isEmpty ? "folder" : section.iconName)
+                        systemImage: item.sectionID == section.id ? "checkmark" : SectionIconCatalog.systemImage(for: section.iconName)
                     )
                 }
             }
@@ -639,7 +643,7 @@ struct LibraryView: View {
                 } label: {
                     Label(
                         section.name,
-                        systemImage: record.sectionID == section.id ? "checkmark" : (section.iconName.isEmpty ? "folder" : section.iconName)
+                        systemImage: record.sectionID == section.id ? "checkmark" : SectionIconCatalog.systemImage(for: section.iconName)
                     )
                 }
             }

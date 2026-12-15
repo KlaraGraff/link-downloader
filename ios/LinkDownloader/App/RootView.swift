@@ -412,8 +412,13 @@ private struct SidebarMenuView: View {
                         navigate(.library(sectionID: section.id))
                     } label: {
                         HStack {
-                            Image(systemName: section.iconName)
-                                .foregroundStyle(isSelected ? palette.accent : palette.textSecondary)
+                            SectionIconView(
+                                iconKey: section.iconName,
+                                size: 15,
+                                fallbackColor: isSelected ? palette.accent : palette.textSecondary,
+                                preferBrandColor: true
+                            )
+                            .frame(width: 22)
                             Text(section.name)
                                 .foregroundStyle(palette.text)
                             Spacer()

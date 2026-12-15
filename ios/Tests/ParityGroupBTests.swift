@@ -350,6 +350,42 @@ final class ParityGroupBTests: XCTestCase {
         XCTAssertFalse(env.isMeteredPromptPresented)
     }
 
+    // MARK: - #47 SectionIconView / SectionIconCatalog (13 Built-in Keys)
+
+    func testAllThirteenBuiltinSectionIconKeysResolveToValidSymbols() {
+        let expectedKeys: Set<String> = [
+            "brand_bilibili", "brand_x", "brand_youtube", "brand_douyin", "brand_kuaishou", "brand_channels",
+            "brand_baidupan", "brand_quark", "brand_123pan", "brand_mega", "brand_telegram", "magnet", "brand_pikpak"
+        ]
+        XCTAssertEqual(SectionIconCatalog.builtinKeys.count, 13)
+        XCTAssertEqual(Set(SectionIconCatalog.builtinKeys), expectedKeys)
+
+        for key in expectedKeys {
+            let descriptor = SectionIconCatalog.resolve(key)
+            XCTAssertTrue(descriptor.isBuiltin, "Key \(key) must be marked as built-in")
+            XCTAssertNotNil(
+                UIImage(systemName: descriptor.systemImage),
+                "Key \(key) resolved to invalid SF Symbol '\(descriptor.systemImage)'"
+            )
+            XCTAssertTrue(
+                descriptor.brandColorHex != nil || descriptor.usesPrimaryInk,
+                "Key \(key) should define a brand color or primary ink"
+            )
+        }
+
+        // Magnet uses vector glyph shape with a valid SF Symbol menu fallback.
+        let magnetDescriptor = SectionIconCatalog.resolve("magnet")
+        XCTAssertTrue(magnetDescriptor.usesMagnetShape)
+        XCTAssertNotNil(UIImage(systemName: SectionIconCatalog.systemImage(for: "magnet")))
+
+        // Legacy desktop/Android keys, valid SF symbols, and unknown/empty keys all resolve cleanly.
+        XCTAssertEqual(SectionIconCatalog.systemImage(for: "music"), "music.note")
+        XCTAssertEqual(SectionIconCatalog.systemImage(for: "game"), "gamecontroller")
+        XCTAssertEqual(SectionIconCatalog.systemImage(for: "star"), "star")
+        XCTAssertEqual(SectionIconCatalog.systemImage(for: ""), "folder")
+        XCTAssertEqual(SectionIconCatalog.systemImage(for: "nonexistent_custom_icon_xyz"), "folder")
+    }
+
     private func makeTestCoreServices(
         downloadQueue: any DownloadQueue = FakeDownloadQueue(),
         netGuard: any NetGuard = FakeNetGuard(),

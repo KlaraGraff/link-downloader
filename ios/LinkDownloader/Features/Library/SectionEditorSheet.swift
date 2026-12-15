@@ -157,10 +157,13 @@ struct SectionEditorSheet: View {
 
     private func sectionRow(_ section: LibrarySection) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: section.iconName.isEmpty ? "folder" : section.iconName)
-                .font(.body)
-                .foregroundStyle(section.isHidden ? palette.textQuaternary : palette.accent)
-                .frame(width: 26)
+            SectionIconView(
+                iconKey: section.iconName,
+                size: 17,
+                fallbackColor: section.isHidden ? palette.textQuaternary : palette.accent,
+                preferBrandColor: !section.isHidden
+            )
+            .frame(width: 26)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -280,21 +283,27 @@ private struct SectionFormSheet: View {
                 }
 
                 Section("选择图标") {
+                    let availableIcons: [String] = SectionEditorSheet.iconChoices.contains(iconName)
+                        ? SectionEditorSheet.iconChoices
+                        : [iconName] + SectionEditorSheet.iconChoices
                     LazyVGrid(columns: columns, spacing: 12) {
-                        ForEach(SectionEditorSheet.iconChoices, id: \.self) { symbol in
+                        ForEach(availableIcons, id: \.self) { symbol in
                             let selected = iconName == symbol
                             Button {
                                 iconName = symbol
                             } label: {
-                                Image(systemName: symbol)
-                                    .font(.title3)
-                                    .foregroundStyle(selected ? palette.onAccent : palette.textSecondary)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 44)
-                                    .background(
-                                        selected ? palette.accent : palette.subtle,
-                                        in: RoundedRectangle(cornerRadius: 10)
-                                    )
+                                SectionIconView(
+                                    iconKey: symbol,
+                                    size: 19,
+                                    fallbackColor: selected ? palette.onAccent : palette.textSecondary,
+                                    preferBrandColor: !selected
+                                )
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(
+                                    selected ? palette.accent : palette.subtle,
+                                    in: RoundedRectangle(cornerRadius: 10)
+                                )
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(symbol)
