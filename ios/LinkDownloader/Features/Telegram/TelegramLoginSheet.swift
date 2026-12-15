@@ -31,6 +31,7 @@ struct TelegramLoginSheet: View {
     @State private var qrPollTask: Task<Void, Never>?
     @State private var submitFeedbackCount: Int = 0
     @State private var warningFeedbackCount: Int = 0
+    @FocusState private var isNumericKeyboardFocused: Bool
 
     init(
         viewModel: TelegramViewModel,
@@ -84,9 +85,16 @@ struct TelegramLoginSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") {
+                        isNumericKeyboardFocused = false
                         stopQRPolling()
                         Task { await viewModel.cancelLogin() }
                         dismiss()
+                    }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") {
+                        isNumericKeyboardFocused = false
                     }
                 }
             }
@@ -121,6 +129,7 @@ struct TelegramLoginSheet: View {
         Section {
             TextField("API ID（纯数字）", text: $apiIDInput)
                 .keyboardType(.numberPad)
+                .focused($isNumericKeyboardFocused)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
 
@@ -218,6 +227,7 @@ struct TelegramLoginSheet: View {
             Section("1. 输入手机号（含国际区号）") {
                 TextField("例如 +86 13800138000", text: $phoneInput)
                     .keyboardType(.phonePad)
+                    .focused($isNumericKeyboardFocused)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
 
@@ -237,6 +247,7 @@ struct TelegramLoginSheet: View {
                 Section {
                     TextField("输入 Telegram 收到的验证码", text: $codeInput)
                         .keyboardType(.numberPad)
+                        .focused($isNumericKeyboardFocused)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
 

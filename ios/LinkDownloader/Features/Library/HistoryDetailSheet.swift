@@ -171,28 +171,23 @@ struct HistoryDetailSheet: View {
             }
             .padding(.vertical, 2)
         } else {
-            HStack(alignment: .top, spacing: 12) {
-                Text(row.label)
-                    .font(.subheadline)
-                    .foregroundStyle(palette.textTertiary)
-                    .frame(minWidth: 74, alignment: .leading)
-                Spacer(minLength: 8)
+            LabeledContent {
                 Text(row.value)
                     .font(.subheadline)
                     .foregroundStyle(palette.text)
                     .multilineTextAlignment(.trailing)
                     .textSelection(.enabled)
+            } label: {
+                Text(row.label)
+                    .font(.subheadline)
+                    .foregroundStyle(palette.textTertiary)
             }
             .padding(.vertical, 2)
         }
     }
 
     private func specRow(label: String, value: String, badgeColor: Color? = nil) -> some View {
-        HStack {
-            Text(label)
-                .font(.subheadline)
-                .foregroundStyle(palette.textTertiary)
-            Spacer()
+        LabeledContent {
             if let badgeColor {
                 Text(value)
                     .font(.caption.weight(.semibold))
@@ -206,6 +201,10 @@ struct HistoryDetailSheet: View {
                     .foregroundStyle(palette.text)
                     .textSelection(.enabled)
             }
+        } label: {
+            Text(label)
+                .font(.subheadline)
+                .foregroundStyle(palette.textTertiary)
         }
         .listRowBackground(palette.surface)
     }

@@ -24,6 +24,7 @@ struct ClipRangeSheet: View {
     @State private var endSecondText: String = "00"
     @State private var sliderFeedbackCount: Int = 0
     @State private var confirmFeedbackCount: Int = 0
+    @FocusState private var isNumberFieldFocused: Bool
 
     private var totalDuration: Double {
         max(0, media.durationSeconds ?? 0)
@@ -211,6 +212,7 @@ struct ClipRangeSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("下载这一段") {
+                        isNumberFieldFocused = false
                         syncStartFromFields()
                         syncEndFromFields()
                         guard validationError == nil else { return }
@@ -219,6 +221,12 @@ struct ClipRangeSheet: View {
                         dismiss()
                     }
                     .disabled(validationError != nil)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") {
+                        isNumberFieldFocused = false
+                    }
                 }
             }
         }
@@ -251,6 +259,7 @@ struct ClipRangeSheet: View {
         HStack(spacing: 4) {
             TextField("00", text: text)
                 .keyboardType(.numberPad)
+                .focused($isNumberFieldFocused)
                 .multilineTextAlignment(.center)
                 .font(.body.monospacedDigit())
                 .frame(width: 44)
