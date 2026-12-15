@@ -1,0 +1,240 @@
+{
+  "base_ref": "upstream/main",
+  "enforce_budgets": false,
+  "apple_owned_prefixes": [
+    "apple/",
+    "ios/"
+  ],
+  "apple_owned_files": [
+    ".github/workflows/mac-build.yml",
+    ".github/workflows/ios-release.yml",
+    "使用文档/Mac版说明.md",
+    "使用文档/iOS版说明.md",
+    "MODULAR_PLAN.md"
+  ],
+  "pending_mac_moves": [
+    "app/mac.py",
+    "app/osutil.py",
+    "build_mac.spec",
+    "requirements-mac.txt",
+    "打包-mac.sh",
+    "mac_resources/en.lproj/InfoPlist.strings",
+    "mac_resources/zh-Hans.lproj/InfoPlist.strings",
+    "mac_resources/zh-Hant.lproj/InfoPlist.strings",
+    "scripts/entitlements.plist",
+    "scripts/sign_and_notarize.sh",
+    "tools/test_mac.py"
+  ],
+  "pending_removal": [
+    ".gitignore",
+    "android/app/build.gradle.kts",
+    "app/__init__.py",
+    "app/app_update.py",
+    "app/bili_dialog.py",
+    "app/bilibili.py",
+    "app/comment_ui.py",
+    "app/fastdl.py",
+    "app/gdrive.py",
+    "app/help_guide.py",
+    "app/hotkey.py",
+    "app/logsafe.py",
+    "app/pan_ui.py",
+    "app/proc_job.py",
+    "app/secure_store.py",
+    "app/single_instance.py",
+    "app/tg_ui.py",
+    "app/update_ui.py",
+    "main.py",
+    "tools/test_app_update.py"
+  ],
+  "patches": [
+    {
+      "id": "P01",
+      "title": "Cross-platform executable suffix (.exe on Windows only) for ffmpeg/ffprobe and default danmaku font constant",
+      "category": "b_upstream_pr",
+      "platforms": ["macos", "ios"],
+      "files": [
+        "app/config.py",
+        "app/danmaku.py",
+        "app/gif.py",
+        "app/library_ui.py",
+        "tools/test_core_offline.py"
+      ],
+      "max_changed_lines": 55,
+      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites.",
+      "upstream_pr": {
+        "status": "prepared_local",
+        "pitch": "Pure stdlib '.exe' if os.name == 'nt' else '' and module-level DANMAKU_FONT constant; also fixes upstream ubuntu-latest CI skipping ffmpeg tests."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "/Users/OA/Creation/link/.venv/bin/python tools/test_core_offline.py"
+      ],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P02",
+      "title": "Go pan engine iOS device label and mobile BT established connection cap",
+      "category": "b_upstream_pr",
+      "platforms": ["ios"],
+      "files": [
+        "pan/internal/provider/telegram/telegram.go",
+        "pan/internal/provider/torrent/torrent.go"
+      ],
+      "max_changed_lines": 6,
+      "reason": "Telegram device info switch lacks case \"ios\"; torrent client needs mobile connection cap on iOS to avoid fd/memory exhaustion.",
+      "upstream_pr": {
+        "status": "prepared_local",
+        "pitch": "3-line stdlib runtime.GOOS == \"ios\" addition alongside existing android/darwin cases."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "cd pan && go test -tags nowebtorrent,purego_utp ./..."
+      ],
+      "removal_condition": "Merged upstream (makes pan/ 0 diff)"
+    },
+    {
+      "id": "P03",
+      "title": "Guard R2 release mirror workflow so forks do not fail without R2 secrets",
+      "category": "b_upstream_pr",
+      "platforms": ["macos", "ios"],
+      "files": [
+        ".github/workflows/r2-release.yml"
+      ],
+      "max_changed_lines": 5,
+      "reason": "GPL forks lack Cloudflare R2 secrets; creating a fork release triggers failing r2-release workflow.",
+      "upstream_pr": {
+        "status": "prepared_local",
+        "pitch": "1-line github.repository guard protecting all forks."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python3 apple/patches/check_upstream_boundary.py"
+      ],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P04",
+      "title": "Platform-neutral hooks and constants in core, pan, runtime_update, and theme",
+      "category": "b_upstream_pr",
+      "platforms": ["macos"],
+      "files": [
+        "app/core.py",
+        "app/pan.py",
+        "app/runtime_update.py",
+        "app/theme.py"
+      ],
+      "max_changed_lines": 50,
+      "reason": "Desktop capability flag, pan-engine path/env hook, deno executable suffix/chmod/asset hook, and theme font constants.",
+      "upstream_pr": {
+        "status": "prepared_local",
+        "pitch": "Platform-neutral hooks/constants with zero darwin business logic."
+      },
+      "conflict_risk": "medium",
+      "verified_by": [
+        "/Users/OA/Creation/link/.venv/bin/python tools/test_core_offline.py"
+      ],
+      "removal_condition": "Hooks merged upstream"
+    },
+    {
+      "id": "P05",
+      "title": "Platform backend hook in app/browser.py (macOS implementation lives in apple/macos/adapters/browser.py)",
+      "category": "b_upstream_pr",
+      "platforms": ["macos"],
+      "files": [
+        "app/browser.py"
+      ],
+      "max_changed_lines": 35,
+      "reason": "Browser.close and close_plain hardcode taskkill/WMI; needs a thin platform backend hook so macOS code stays in apple/macos/.",
+      "upstream_pr": {
+        "status": "prepared_local",
+        "pitch": "Small platform backend hook (set_platform_backend / _kill_pid) keeping Windows default unchanged."
+      },
+      "conflict_risk": "medium",
+      "verified_by": [
+        "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_upstream_contracts.py"
+      ],
+      "removal_condition": "Hook merged upstream"
+    },
+    {
+      "id": "P06",
+      "title": "Unofficial Apple fork notice and GPL-3.0 attribution banner at top of README.md",
+      "category": "c_local_only",
+      "platforms": ["macos", "ios"],
+      "files": [
+        "README.md"
+      ],
+      "max_changed_lines": 10,
+      "reason": "GPL-3.0 fork disclosure and upstream attribution.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Fork-only notice; never submitted upstream."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python3 apple/patches/check_upstream_boundary.py"
+      ],
+      "removal_condition": "Never removed (permanent fork notice)"
+    },
+    {
+      "id": "P07",
+      "title": "PySide6 macOS window lifecycle integration in app/gui.py",
+      "category": "c_local_only",
+      "platforms": ["macos"],
+      "files": [
+        "app/gui.py"
+      ],
+      "max_changed_lines": 75,
+      "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "PySide6 macOS desktop UI only."
+      },
+      "conflict_risk": "high",
+      "verified_by": [
+        "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_upstream_contracts.py"
+      ],
+      "removal_condition": "Removed only if macOS moves to native SwiftUI (Stage 2)"
+    },
+    {
+      "id": "P08",
+      "title": "PySide6 macOS expanded client area titlebar and traffic-light spacing in app/titlebar.py",
+      "category": "c_local_only",
+      "platforms": ["macos"],
+      "files": [
+        "app/titlebar.py"
+      ],
+      "max_changed_lines": 45,
+      "reason": "ExpandedClientAreaHint, traffic-light offsets, Cocoa hidden title, and titlebar drag/double-click zoom.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "PySide6 macOS desktop UI only."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_upstream_contracts.py"
+      ],
+      "removal_condition": "Removed only if macOS moves to native SwiftUI (Stage 2)"
+    },
+    {
+      "id": "P09",
+      "title": "PySide6 macOS about-page fork notice, display version, and default font filter in app/settings_dialog.py",
+      "category": "c_local_only",
+      "platforms": ["macos"],
+      "files": [
+        "app/settings_dialog.py"
+      ],
+      "max_changed_lines": 35,
+      "reason": "Fork notice in About page, DISPLAY_VERSION formatting, and default CJK font filter.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Fork copy and PySide6 macOS UI only."
+      },
+      "conflict_risk": "medium",
+      "verified_by": [
+        "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_upstream_contracts.py"
+      ],
+      "removal_condition": "Removed only if macOS moves to native SwiftUI (Stage 2)"
+    }
+  ]
+}

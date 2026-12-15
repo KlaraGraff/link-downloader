@@ -126,7 +126,8 @@ export GIT_CONFIG_COUNT="$GIT_REWRITE_IDX"
 echo "==> [2/4] Generating Xcode project via XcodeGen"
 xcodegen generate --spec "$IOS_DIR/project.yml" --project "$IOS_DIR"
 
-mkdir -p "$BUILD_DIR"
+mkdir -p "$BUILD_DIR" "$DERIVED_DATA"
+touch "$BUILD_DIR/.metadata_never_index" "$DERIVED_DATA/.metadata_never_index"
 rm -rf "$ARCHIVE_PATH" "$IPA_PATH"
 
 echo "==> [3/4] Archiving unsigned sideload Release build"

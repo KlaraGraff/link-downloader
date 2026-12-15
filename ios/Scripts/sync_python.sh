@@ -9,8 +9,35 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$IOS_DIR/.." && pwd)"
 
-YTDLP_VERSION="2026.12.12"
-YTDLP_EJS_VERSION="0.9.0"
+MANIFEST_PATH="$REPO_ROOT/apple/shared/python_core_manifest.json"
+REQ_FILE="$REPO_ROOT/requirements.txt"
+GRADLE_FILE="$REPO_ROOT/android/app/build.gradle.kts"
+
+if [[ ! -f "$MANIFEST_PATH" ]]; then
+  echo "Error: missing manifest: $MANIFEST_PATH" >&2
+  exit 1
+fi
+if [[ ! -f "$REQ_FILE" ]]; then
+  echo "Error: missing requirements.txt: $REQ_FILE" >&2
+  exit 1
+fi
+
+read_versions() {
+  python3 - "$REQ_FILE" <<'PY'
+import pathlib, re, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m_yt = re.search(r"^\s*yt-dlp(?:\[[^\]]+\])?==([0-9A-Za-z._-]+)", text, re.M)
+m_ejs = re.search(r"^\s*yt-dlp-ejs==([0-9A-Za-z._-]+)", text, re.M)
+if not m_yt or not m_ejs:
+    sys.exit("Error: failed to parse yt-dlp / yt-dlp-ejs versions from requirements.txt")
+print(m_yt.group(1))
+print(m_ejs.group(1))
+PY
+}
+
+VERSIONS_OUT="$(read_versions)"
+YTDLP_VERSION="$(printf '%s\n' "$VERSIONS_OUT" | sed -n '1p')"
+YTDLP_EJS_VERSION="$(printf '%s\n' "$VERSIONS_OUT" | sed -n '2p')"
 PACKAGES_STAMP="yt-dlp==${YTDLP_VERSION}+yt-dlp-ejs==${YTDLP_EJS_VERSION}+requests+urllib3+idna+charset-normalizer+certifi+segno"
 
 DEST_PYTHON_DIR=""
@@ -62,46 +89,39 @@ APP_DST="$SRC_DIR/app"
 PACKAGES_DIR="$STAGE_ROOT/app_packages"
 STAMP_FILE="$PACKAGES_DIR/.packages-stamp"
 
-mkdir -p "$APP_DST/fonts" "$PACKAGES_DIR"
+mkdir -p "$IOS_DIR/Build" "$APP_DST/fonts" "$PACKAGES_DIR"
+touch "$IOS_DIR/Build/.metadata_never_index"
 
-# 1. Sync shared app/*.py modules (exact manifest from android/app/build.gradle.kts syncPythonCore)
-APP_FILES=(
-  "__init__.py"
-  "core.py"
-  "extractors.py"
-  "collection.py"
-  "bilibili.py"
-  "danmaku.py"
-  "config.py"
-  "explain.py"
-  "login_check.py"
-  "history.py"
-  "details.py"
-  "fastdl.py"
-  "fastfd.py"
-  "fragfix.py"
-  "clip.py"
-  "bili_lists.py"
-  "core_update.py"
-  "app_update.py"
-  "gdrive.py"
-  "cloud_guide.py"
-  "secure_store.py"
-  "runtime_update.py"
-  "page_sniff.py"
-  "sniffer.py"
-  "browser.py"
-  "motion_photo.py"
-  "comments.py"
-  "comment_page.py"
-  "help_guide.py"
-  "osutil.py"
-  "fonts/VDSans-Regular.ttf"
-  "fonts/VDSans-SemiBold.ttf"
-  "fonts/VDSerif-Regular.ttf"
-  "fonts/VDSerif-SemiBold.ttf"
-  "fonts/OFL.txt"
-)
+# 1. Verify manifest matches android/app/build.gradle.kts syncPythonCore and sync app/*.py
+APP_FILES_RAW="$(python3 - "$MANIFEST_PATH" "$GRADLE_FILE" <<'PY'
+import json, pathlib, re, sys
+
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+app_files = list(manifest.get("app_files") or [])
+gradle_path = pathlib.Path(sys.argv[2])
+if gradle_path.is_file():
+    gtext = gradle_path.read_text(encoding="utf-8")
+    m = re.search(r"val\s+syncPythonCore\b.*?include\((.*?)\)", gtext, re.S)
+    if not m:
+        sys.exit(f"Error: could not parse syncPythonCore include(...) in {gradle_path}")
+    gradle_files = re.findall(r'"([^"]+)"', m.group(1))
+    missing_in_manifest = sorted(set(gradle_files) - set(app_files))
+    extra_in_manifest = sorted(set(app_files) - set(gradle_files))
+    if missing_in_manifest or extra_in_manifest:
+        sys.exit(
+            "Error: python_core_manifest.json out of sync with android/app/build.gradle.kts syncPythonCore:\n"
+            f"  missing_in_manifest={missing_in_manifest}\n"
+            f"  extra_in_manifest={extra_in_manifest}"
+        )
+for rel in app_files:
+    print(rel)
+PY
+)"
+
+APP_FILES=()
+while IFS= read -r rel; do
+  [[ -n "$rel" ]] && APP_FILES+=("$rel")
+done <<< "$APP_FILES_RAW"
 
 for rel in "${APP_FILES[@]}"; do
   src_file="$REPO_ROOT/app/$rel"
@@ -113,6 +133,26 @@ for rel in "${APP_FILES[@]}"; do
   mkdir -p "$(dirname "$dst_file")"
   rsync -au "$src_file" "$dst_file"
 done
+
+# 1b. Sync apple/shared modules declared in python_core_manifest.json
+APPLE_SHARED_RAW="$(python3 - "$MANIFEST_PATH" <<'PY'
+import json, pathlib, sys
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+for rel in manifest.get("apple_shared_files") or []:
+    print(rel)
+PY
+)"
+while IFS= read -r rel; do
+  [[ -z "$rel" ]] && continue
+  src_file="$REPO_ROOT/$rel"
+  if [[ ! -f "$src_file" ]]; then
+    echo "Error: missing Apple shared Python file: $src_file" >&2
+    exit 1
+  fi
+  dst_file="$SRC_DIR/$rel"
+  mkdir -p "$(dirname "$dst_file")"
+  rsync -au "$src_file" "$dst_file"
+done <<< "$APPLE_SHARED_RAW"
 
 # 2. Generate app/_bundled.py
 BUNDLED_CONTENT="# 构建时生成，不要手改

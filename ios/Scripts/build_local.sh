@@ -182,7 +182,11 @@ SIM_UDID="$(pick_simulator_udid)"
 SIM_DEST="platform=iOS Simulator,id=$SIM_UDID"
 echo "==> Using Simulator destination: $SIM_DEST"
 
-mkdir -p "$BUILD_DIR"
+mkdir -p "$BUILD_DIR" "$DERIVED_DATA"
+touch "$BUILD_DIR/.metadata_never_index" "$DERIVED_DATA/.metadata_never_index"
+# Clean stale simulator .app products before building (preserves Pan/Python xcframeworks, cache, pan, python, TestFlight-Export).
+rm -rf "$DERIVED_DATA/Build/Products/${DEBUG_CONFIG}-iphonesimulator/LinkDownloader.app" \
+       "$DERIVED_DATA/Build/Products/${DEBUG_CONFIG}-iphonesimulator/ShareExtension.appex"
 
 echo "==> [4/6] Building $BUILD_SCHEME (+ ShareExtension) for iOS Simulator ($DEBUG_CONFIG)"
 xcodebuild build \

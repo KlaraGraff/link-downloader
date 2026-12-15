@@ -42,6 +42,8 @@ PYIOS_SHA256="f1d27dc103e12726381d23e564dca490ebd5ded1ef3d207dce8cdd2deff1dbb7"
 
 BUILD_DIR="$IOS_DIR/Build"
 CACHE_DIR="$BUILD_DIR/cache"
+mkdir -p "$BUILD_DIR"
+touch "$BUILD_DIR/.metadata_never_index"
 TARBALL="$CACHE_DIR/$PYIOS_FILENAME"
 XCFRAMEWORK_DIR="$BUILD_DIR/Python.xcframework"
 MARKER_FILE="$XCFRAMEWORK_DIR/.beeware-sha256"
