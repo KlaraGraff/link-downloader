@@ -267,7 +267,7 @@ struct ResultCardView: View {
             }
 
             // Bottom action row
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 if media.coverURL != nil && !media.isGallery {
                     Button {
                         selectionFeedbackCount += 1
@@ -279,12 +279,14 @@ struct ResultCardView: View {
                                     .controlSize(.small)
                             } else {
                                 Image(systemName: "photo.badge.arrow.down")
-                                    .font(.system(size: 16, weight: .medium))
+                                    .font(.subheadline.weight(.medium))
                             }
                         }
                         .foregroundStyle(palette.textSecondary)
                         .frame(width: 36, height: 36)
                         .background(palette.subtle, in: Circle())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Circle())
                     }
                     .buttonStyle(ClaudePressButtonStyle())
                     .disabled(card.isSavingCover)
@@ -297,10 +299,12 @@ struct ResultCardView: View {
                         onOpenClipSheet()
                     } label: {
                         Image(systemName: "scissors")
-                            .font(.system(size: 16, weight: .medium))
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(card.lastClipRange != nil ? palette.accent : palette.textSecondary)
                             .frame(width: 36, height: 36)
                             .background(card.lastClipRange != nil ? palette.tintAccent : palette.subtle, in: Circle())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Circle())
                     }
                     .buttonStyle(ClaudePressButtonStyle())
                     .accessibilityLabel("只下一段")
@@ -311,10 +315,12 @@ struct ResultCardView: View {
                     onRemove()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(palette.textTertiary)
                         .frame(width: 36, height: 36)
                         .background(palette.subtle, in: Circle())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(ClaudePressButtonStyle())
                 .accessibilityLabel("移除卡片")
@@ -495,10 +501,12 @@ struct ResultCardView: View {
                     onRemove()
                 } label: {
                     Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(palette.textTertiary)
                         .frame(width: 36, height: 36)
                         .background(palette.subtle, in: Circle())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(ClaudePressButtonStyle())
                 .accessibilityLabel("移除卡片")

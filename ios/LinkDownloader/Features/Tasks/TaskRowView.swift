@@ -166,7 +166,7 @@ struct TaskRowView: View {
 
     @ViewBuilder
     private var actionButtons: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             if row.isActive {
                 if row.isPausable {
                     Button {
@@ -175,10 +175,12 @@ struct TaskRowView: View {
                     } label: {
                         Image(systemName: "pause.fill")
                             .font(.caption.weight(.semibold))
-                            .frame(width: 30, height: 30)
+                            .frame(width: 34, height: 34)
                             .background(palette.subtle, in: Circle())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ClaudePressButtonStyle())
                     .foregroundStyle(palette.textSecondary)
                     .accessibilityLabel("暂停下载")
                 }
@@ -190,10 +192,12 @@ struct TaskRowView: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.semibold))
-                            .frame(width: 30, height: 30)
+                            .frame(width: 34, height: 34)
                             .background(palette.subtle, in: Circle())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ClaudePressButtonStyle())
                     .foregroundStyle(palette.textTertiary)
                     .accessibilityLabel("取消下载")
                 } else if row.isFinishing {
@@ -211,10 +215,12 @@ struct TaskRowView: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.semibold))
-                        .frame(width: 30, height: 30)
+                        .frame(width: 34, height: 34)
                         .background(palette.subtle, in: Circle())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ClaudePressButtonStyle())
                 .foregroundStyle(palette.textTertiary)
                 .accessibilityLabel("取消任务")
 
@@ -233,10 +239,12 @@ struct TaskRowView: View {
                     ShareLink(item: shareURL) {
                         Image(systemName: "square.and.arrow.up")
                             .font(.caption.weight(.semibold))
-                            .frame(width: 30, height: 30)
+                            .frame(width: 34, height: 34)
                             .background(palette.subtle, in: Circle())
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ClaudePressButtonStyle())
                     .foregroundStyle(palette.textSecondary)
                     .accessibilityLabel("分享文件")
                 }
@@ -260,10 +268,12 @@ struct TaskRowView: View {
                 } label: {
                     Image(systemName: "trash")
                         .font(.caption.weight(.semibold))
-                        .frame(width: 30, height: 30)
+                        .frame(width: 34, height: 34)
                         .background(palette.subtle, in: Circle())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ClaudePressButtonStyle())
                 .foregroundStyle(palette.textTertiary)
                 .accessibilityLabel("删除失败任务")
 

@@ -63,7 +63,7 @@ struct HomeView: View {
                             }
                         } label: {
                             Image(systemName: "line.3.horizontal")
-                                .font(.system(size: 19, weight: .medium))
+                                .font(.body.weight(.medium))
                                 .foregroundStyle(palette.text)
                         }
                         .accessibilityLabel("打开侧边栏")
@@ -76,11 +76,11 @@ struct HomeView: View {
                     } label: {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: "arrow.down.circle")
-                                .font(.system(size: 19, weight: .medium))
+                                .font(.body.weight(.medium))
                                 .foregroundStyle(palette.text)
                             if env.activeTaskCount > 0 {
                                 Text("\(env.activeTaskCount)")
-                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                    .font(.caption2.weight(.bold).monospacedDigit())
                                     .foregroundStyle(palette.onAccent)
                                     .contentTransition(.numericText())
                                     .animation(
@@ -383,10 +383,12 @@ struct HomeView: View {
                     Task { await viewModel.retryAllFailed() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 15, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(palette.textSecondary)
                         .frame(width: 34, height: 34)
                         .background(palette.subtle, in: Circle())
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(ClaudePressButtonStyle())
                 .accessibilityLabel("重试全部失败项")
@@ -397,10 +399,12 @@ struct HomeView: View {
                 Task { await viewModel.clearAllCards() }
             } label: {
                 Image(systemName: "trash")
-                    .font(.system(size: 15, weight: .medium))
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(palette.textSecondary)
                     .frame(width: 34, height: 34)
                     .background(palette.subtle, in: Circle())
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Circle())
             }
             .buttonStyle(ClaudePressButtonStyle())
             .accessibilityLabel("清空结果列表")
@@ -517,11 +521,13 @@ struct HomeView: View {
                     }
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .medium))
+                        .font(.subheadline.weight(.medium))
                         .foregroundStyle(palette.text)
                         .frame(width: 36, height: 36)
                         .background(.thinMaterial, in: Circle())
                         .overlay(Circle().stroke(palette.border, lineWidth: 1))
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Circle())
                 }
                 .accessibilityLabel("更多操作")
 
@@ -583,8 +589,10 @@ struct HomeView: View {
                         }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 18))
+                            .font(.body)
                             .foregroundStyle(palette.textQuaternary)
+                            .frame(minWidth: 36, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.75).combined(with: .opacity))
@@ -595,7 +603,7 @@ struct HomeView: View {
                     submitText(viewModel.inputText)
                 } label: {
                     Image(systemName: "arrow.up")
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.subheadline.weight(.semibold))
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(.borderedProminent)

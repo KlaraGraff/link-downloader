@@ -212,6 +212,10 @@ struct GalleryPickerSheet: View {
         .onTapGesture {
             toggle(item.index)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("第 \(item.index) 张\(item.isLivePhoto ? "，实况照片" : "")")
+        .accessibilityValue(isSelected ? "已勾选" : "未勾选")
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
         .contextMenu {
             Button {
                 previewImage = item
