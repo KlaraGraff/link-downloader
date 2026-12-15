@@ -81,7 +81,7 @@ private actor ConcurrencyTrackingParseService: ParseService {
         jobID: String,
         onProgress: @escaping @Sendable (CommentProgress) -> Void
     ) async throws -> CommentFetchResult {
-        CommentFetchResult(key: "c", title: "c", outputDirectory: outputRoot.path, folderName: "c")
+        CommentFetchResult(key: "c", title: "c", outputDirectory: outputRoot.path, folderName: "c", files: [:])
     }
     func cancelComments(jobID: String) async {}
 }

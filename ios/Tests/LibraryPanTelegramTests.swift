@@ -611,14 +611,18 @@ final class LibraryPanTelegramTests: XCTestCase {
             requestAuthorization: { .authorized },
             performSave: { _ in XCTFail("Should not attempt save on invalid image") }
         )
-        XCTAssertEqual(invalidResult, .failure(.invalidImage))
+        guard case .failure(.invalidImage) = invalidResult else {
+            return XCTFail("Expected .failure(.invalidImage), got \(invalidResult)")
+        }
 
         let deniedResult = await QRPhotoSaver.saveDataURI(
             validPNG,
             requestAuthorization: { .denied },
             performSave: { _ in XCTFail("Should not attempt save when permission denied") }
         )
-        XCTAssertEqual(deniedResult, .failure(.permissionDenied))
+        guard case .failure(.permissionDenied) = deniedResult else {
+            return XCTFail("Expected .failure(.permissionDenied), got \(deniedResult)")
+        }
 
         let savedCounter = OSAllocatedUnfairLock(initialState: 0)
         let okResult = await QRPhotoSaver.saveDataURI(
