@@ -1,53 +1,87 @@
+import CoreKit
+import QuickLook
 import SwiftUI
 
-/// Unified download queue screen (video + pan + Telegram) using native SwiftUI `List` & `ContentUnavailableView`.
+/// Unified download queue screen (video + pan + Telegram) with per-row `@Observable` rendering and 4 Hz ticker (WO-05).
 struct TasksView: View {
     let showsMenuButton: Bool
 
     @Environment(AppRouter.self) private var router
+    @Environment(AppEnvironment.self) private var env
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var filter: TaskFilter = .all
-
-    private enum TaskFilter: String, CaseIterable, Identifiable {
-        case all = "全部"
-        case active = "进行中"
-        case finished = "已完成"
-
-        var id: String { rawValue }
-    }
+    @State private var viewModel = TasksViewModel()
+    @State private var quickLookURL: URL?
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
-                    Picker("筛选", selection: $filter) {
-                        ForEach(TaskFilter.allCases) { item in
-                            Text(item.rawValue).tag(item)
+                    Picker("筛选", selection: $viewModel.filter) {
+                        ForEach(TasksFilter.allCases) { item in
+                            Text(filterTitle(for: item)).tag(item)
                         }
                     }
                     .pickerStyle(.segmented)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 }
+
+                if viewModel.activeCount > 0 || viewModel.totalSpeedBytesPerSecond > 0 {
+                    Section {
+                        speedSummaryBanner
+                    }
+                }
+
+                if viewModel.heldByNetworkCount > 0 {
+                    Section {
+                        meteredHoldBanner
+                    }
+                }
+
+                if !viewModel.filteredRows.isEmpty {
+                    Section {
+                        ForEach(viewModel.filteredRows) { row in
+                            TaskRowView(
+                                row: row,
+                                onPause: {
+                                    Task { await viewModel.pause(row: row) }
+                                },
+                                onResume: {
+                                    Task { await viewModel.resume(row: row) }
+                                },
+                                onCancel: {
+                                    Task { await viewModel.cancel(row: row) }
+                                },
+                                onRetry: {
+                                    Task { await viewModel.retry(row: row) }
+                                },
+                                onRemove: {
+                                    Task { await viewModel.remove(row: row) }
+                                },
+                                onOpen: {
+                                    Task { await openCompletedRow(row) }
+                                }
+                            )
+                            .listRowBackground(palette.surface)
+                        }
+                    }
+                }
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(palette.background.ignoresSafeArea())
+            .animation(
+                Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion),
+                value: viewModel.filteredRows.map(\.id)
+            )
             .overlay {
-                ContentUnavailableView {
-                    Label("暂无下载任务", systemImage: "arrow.down.circle")
-                } description: {
-                    Text("在首页解析视频、网盘或 Telegram 链接后，下载任务会统一显示在这里。")
-                } actions: {
-                    Button("返回首页粘贴链接") {
-                        router.navigate(to: .home)
-                    }
-                    .buttonStyle(.borderedProminent)
+                if viewModel.filteredRows.isEmpty {
+                    emptyStateView
                 }
             }
-            .navigationTitle("下载")
+            .navigationTitle(navigationTitleText)
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
                 if showsMenuButton {
@@ -63,7 +97,227 @@ struct TasksView: View {
                         .accessibilityLabel("打开侧边栏")
                     }
                 }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            Task { await viewModel.pauseAll() }
+                        } label: {
+                            Label("全部暂停", systemImage: "pause.circle")
+                        }
+                        .disabled(!viewModel.canPauseAll)
+
+                        Button {
+                            Task { await viewModel.resumeAll() }
+                        } label: {
+                            Label("全部继续", systemImage: "play.circle")
+                        }
+                        .disabled(!viewModel.canResumeAll)
+
+                        Divider()
+
+                        Button(role: .destructive) {
+                            Task {
+                                await viewModel.clearFinished()
+                                router.showToast("已清理结束的任务")
+                            }
+                        } label: {
+                            Label("清理已完成", systemImage: "trash")
+                        }
+                        .disabled(!viewModel.hasFinishedRows)
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(palette.text)
+                    }
+                    .accessibilityLabel("任务列表操作")
+                }
             }
+            .quickLookPreview($quickLookURL)
+            .meteredNetworkAlert(
+                isPresented: $viewModel.isMeteredPromptPresented,
+                pausedCount: viewModel.meteredPausedCount,
+                remainingBytes: viewModel.remainingBytesForHeldTasks,
+                onAllowCellular: {
+                    Task {
+                        await viewModel.allowCellularAndResumeAll()
+                        router.showToast("已允许使用移动数据继续下载")
+                    }
+                },
+                onWaitForWiFi: {
+                    Task {
+                        await viewModel.waitForWiFi()
+                        router.showToast("将等待连接 Wi-Fi 后自动继续")
+                    }
+                }
+            )
+            .task {
+                viewModel.bindIfNeeded(core: env.core, panEngine: env.panEngine)
+                await viewModel.reload()
+                env.activeTaskCount = viewModel.activeCount
+                viewModel.startObserving()
+                viewModel.startProgressTicker()
+            }
+            .onDisappear {
+                viewModel.stopProgressTicker()
+                viewModel.stopObserving()
+            }
+            .onChange(of: viewModel.activeCount) { _, newCount in
+                env.activeTaskCount = newCount
+            }
+            .onChange(of: viewModel.lastToastMessage) { _, newMessage in
+                guard let newMessage, !newMessage.isEmpty else { return }
+                router.showToast(newMessage)
+                viewModel.lastToastMessage = nil
+            }
+            .refreshable {
+                await viewModel.reload()
+            }
+        }
+    }
+
+    // MARK: - Subviews
+
+    private var navigationTitleText: String {
+        if viewModel.totalSpeedBytesPerSecond > 0 {
+            return "下载 · \(HomeFormatting.speed(viewModel.totalSpeedBytesPerSecond))"
+        }
+        return "下载"
+    }
+
+    private var speedSummaryBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(palette.brand)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("进行中 \(viewModel.activeCount) 个任务")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.text)
+
+                if viewModel.totalSpeedBytesPerSecond > 0 {
+                    Text("当前总速度 \(HomeFormatting.speed(viewModel.totalSpeedBytesPerSecond))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(palette.textTertiary)
+                } else {
+                    Text("正在准备或合并媒体流…")
+                        .font(.caption)
+                        .foregroundStyle(palette.textTertiary)
+                }
+            }
+
+            Spacer()
+
+            if viewModel.canPauseAll {
+                Button("全部暂停") {
+                    Task { await viewModel.pauseAll() }
+                }
+                .font(.caption.weight(.medium))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .listRowBackground(palette.surface)
+    }
+
+    private var meteredHoldBanner: some View {
+        Button {
+            viewModel.meteredPausedCount = viewModel.heldByNetworkCount
+            viewModel.isMeteredPromptPresented = true
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .foregroundStyle(palette.warning)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("流量保护已暂停 \(viewModel.heldByNetworkCount) 个任务")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.text)
+                    Text("轻点可选择继续用移动数据下载，或等待 Wi-Fi")
+                        .font(.caption)
+                        .foregroundStyle(palette.textTertiary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption)
+                    .foregroundStyle(palette.textQuaternary)
+            }
+        }
+        .listRowBackground(palette.surface)
+    }
+
+    private var emptyStateView: some View {
+        ContentUnavailableView {
+            Label(emptyTitle, systemImage: emptyIcon)
+        } description: {
+            Text(emptyDescription)
+        } actions: {
+            if viewModel.filter == .all {
+                Button("返回首页粘贴链接") {
+                    router.navigate(to: .home)
+                }
+                .buttonStyle(.borderedProminent)
+            } else {
+                Button("查看全部任务") {
+                    viewModel.filter = .all
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+
+    private var emptyTitle: String {
+        switch viewModel.filter {
+        case .all: return "暂无下载任务"
+        case .active: return "没有进行中的任务"
+        case .finished: return "还没有已完成的任务"
+        }
+    }
+
+    private var emptyIcon: String {
+        switch viewModel.filter {
+        case .all: return "arrow.down.circle"
+        case .active: return "checkmark.circle"
+        case .finished: return "tray"
+        }
+    }
+
+    private var emptyDescription: String {
+        switch viewModel.filter {
+        case .all:
+            return "在首页解析视频、网盘或 Telegram 链接后，下载任务会统一显示在这里。"
+        case .active:
+            return "所有任务都已结束或尚未开始。"
+        case .finished:
+            return "完成后的视频、图片与网盘文件会显示在这里，也可前往「历史记录」查看。"
+        }
+    }
+
+    private func filterTitle(for item: TasksFilter) -> String {
+        switch item {
+        case .all:
+            return viewModel.rows.isEmpty ? item.rawValue : "\(item.rawValue) (\(viewModel.rows.count))"
+        case .active:
+            let count = viewModel.rows.filter { $0.isActive || $0.isPaused || $0.isFailed }.count
+            return count == 0 ? item.rawValue : "\(item.rawValue) (\(count))"
+        case .finished:
+            let count = viewModel.rows.filter(\.isCompleted).count
+            return count == 0 ? item.rawValue : "\(item.rawValue) (\(count))"
+        }
+    }
+
+    private func openCompletedRow(_ row: TaskRowModel) async {
+        let resolved = await viewModel.resolveOpenAsset(for: row)
+        switch resolved {
+        case .localFile(let url):
+            if FileManager.default.fileExists(atPath: url.path) {
+                quickLookURL = url
+            } else {
+                router.showToast("本地文件不存在，可能已被移动或删除")
+            }
+        case .photoLibrary:
+            router.showToast("已保存至系统「照片」App，也可在历史记录页播放")
+        case .missing:
+            router.showToast("未找到可打开的文件")
         }
     }
 }
@@ -71,4 +325,5 @@ struct TasksView: View {
 #Preview {
     TasksView(showsMenuButton: true)
         .environment(AppRouter())
+        .environment(AppEnvironment.preview)
 }
