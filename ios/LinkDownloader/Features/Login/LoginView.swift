@@ -99,8 +99,7 @@ struct LoginView: View {
         }
         .sheet(isPresented: $bindableVM.isBiliQRPresented) {
             BiliQRLoginSheet(viewModel: vm)
-                .presentationDetents([.large])
-                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(24)
         }
         .sheet(item: $bindableVM.activeWebLoginSite) { preset in
             WebLoginSheet(
@@ -108,8 +107,8 @@ struct LoginView: View {
                 clearExistingCookies: vm.clearExistingWebCookiesOnOpen,
                 viewModel: vm
             )
-            .presentationDetents([.large])
-            .presentationDragIndicator(.visible)
+            .presentationContentInteraction(.scrolls)
+            .presentationCornerRadius(24)
         }
         .fileImporter(
             isPresented: $isFileImporterPresented,

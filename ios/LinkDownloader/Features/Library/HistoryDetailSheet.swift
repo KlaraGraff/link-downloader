@@ -48,6 +48,7 @@ struct HistoryDetailSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationCornerRadius(24)
     }
 
     private var headerSection: some View {

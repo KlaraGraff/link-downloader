@@ -107,6 +107,7 @@ struct TelegramLoginSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationCornerRadius(24)
     }
 
     // MARK: - API Credentials Tab

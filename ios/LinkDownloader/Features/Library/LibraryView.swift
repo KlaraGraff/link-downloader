@@ -115,7 +115,7 @@ struct LibraryView: View {
             }
         }
         .quickLookPreview($quickLookURL)
-        .sheet(item: $playerTarget) { target in
+        .fullScreenCover(item: $playerTarget) { target in
             MediaPlayerSheet(target: target)
         }
         .sheet(item: $detailItem) { item in

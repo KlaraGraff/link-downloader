@@ -10,6 +10,7 @@ struct HomeView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     @State private var viewModel = HomeViewModel()
     @State private var greeting: String = Greetings.pick(nickname: "")
@@ -122,6 +123,7 @@ struct HomeView: View {
                     )
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(24)
                 }
             }
             .sheet(isPresented: episodeSheetBinding) {
@@ -153,8 +155,7 @@ struct HomeView: View {
                             }
                         }
                     )
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(24)
                 }
             }
             .sheet(isPresented: gallerySheetBinding) {
@@ -173,8 +174,7 @@ struct HomeView: View {
                             viewModel.selectOption(cardID: card.id, optionIndex: optionIndex)
                         }
                     )
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(24)
                 }
             }
             .sheet(isPresented: clipSheetBinding) {
@@ -191,6 +191,7 @@ struct HomeView: View {
                     )
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(24)
                 }
             }
             .sheet(isPresented: commentsSheetBinding) {
@@ -202,9 +203,13 @@ struct HomeView: View {
                     )
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(24)
                 }
             }
-            .sheet(isPresented: $isDownloadOptionsPresented) {
+            .sheet(isPresented: Binding(
+                get: { horizontalSizeClass != .regular && isDownloadOptionsPresented },
+                set: { if !$0 { isDownloadOptionsPresented = false } }
+            )) {
                 DownloadOptionsPopover(
                     flags: $viewModel.downloadDefaults,
                     onOpenSettings: { router.navigate(to: .settings) },
@@ -212,6 +217,7 @@ struct HomeView: View {
                 )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+                .presentationCornerRadius(24)
             }
         }
     }
@@ -549,6 +555,17 @@ struct HomeView: View {
                 .controlSize(.small)
                 .tint(palette.textSecondary)
                 .accessibilityLabel("下载选项")
+                .popover(isPresented: Binding(
+                    get: { horizontalSizeClass == .regular && isDownloadOptionsPresented },
+                    set: { if !$0 { isDownloadOptionsPresented = false } }
+                )) {
+                    DownloadOptionsPopover(
+                        flags: $viewModel.downloadDefaults,
+                        onOpenSettings: { router.navigate(to: .settings) },
+                        onOpenLogin: { router.activeSheet = .login }
+                    )
+                    .frame(minWidth: 360, idealWidth: 380, minHeight: 460)
+                }
 
                 Spacer(minLength: 4)
 

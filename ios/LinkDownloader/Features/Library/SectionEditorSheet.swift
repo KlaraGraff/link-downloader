@@ -120,6 +120,7 @@ struct SectionEditorSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationCornerRadius(24)
     }
 
     @ViewBuilder
@@ -323,5 +324,6 @@ private struct SectionFormSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationCornerRadius(24)
     }
 }

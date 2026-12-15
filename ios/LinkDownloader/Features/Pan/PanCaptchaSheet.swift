@@ -79,8 +79,9 @@ struct PanCaptchaSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationCornerRadius(24)
         .interactiveDismissDisabled(isSubmitting)
     }
 

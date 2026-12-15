@@ -104,6 +104,7 @@ struct PanAccountsSheet: View {
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationCornerRadius(24)
     }
 
     private func accountRow(_ account: PanAccount) -> some View {

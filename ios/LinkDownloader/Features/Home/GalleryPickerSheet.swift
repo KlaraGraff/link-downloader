@@ -102,7 +102,7 @@ struct GalleryPickerSheet: View {
                     .disabled(chosenIndices.isEmpty)
                 }
             }
-            .sheet(item: $previewImage) { item in
+            .fullScreenCover(item: $previewImage) { item in
                 GalleryImagePreviewSheet(
                     images: media.galleryImages,
                     currentItem: item,

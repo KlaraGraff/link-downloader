@@ -130,6 +130,7 @@ struct HelpView: View {
             HelpTourSheet(viewModel: vm)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+                .presentationCornerRadius(24)
         }
     }
 
