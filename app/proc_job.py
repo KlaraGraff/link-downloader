@@ -8,8 +8,6 @@ Windows 上父进程退出不会带走子进程：退出软件时如果正在合
 软件不管怎么结束（正常退出、崩溃、被任务管理器结束），系统关掉 Job 句柄时会把里面的进程全部结束。
 
 软件自己不进 Job：用 os.startfile 打开的播放器、资源管理器是用户要留着用的，不能跟着软件一起关。
-macOS 没有 Job Object，用一个看门狗进程做同样的事（见 mac.py），优先级用 nice 值。
-
 需要留下来的子进程（重启软件时的新进程）用 `with proc_job.detached():` 启动。
 
 顺便：干重活的后台子进程（ffmpeg / ffprobe：合并音视频、转音频格式、嵌封面、生成弹幕版；网盘引擎：下载、校验大文件）
@@ -23,8 +21,6 @@ import tempfile
 import threading
 from contextlib import contextmanager
 from ctypes import wintypes
-
-from apple.macos.wording import MAC
 
 _job = None
 _local = threading.local()
@@ -83,8 +79,6 @@ def install():
     global _job
     if _job is not None:
         return True
-    if MAC:
-        return _install_mac()
     if sys.platform != 'win32':
         return False
     try:
@@ -122,30 +116,6 @@ def install():
             k32.AssignProcessToJobObject(_job, int(self._handle))
         except Exception:  # noqa: BLE001 - 放不进去就算了，不影响子进程运行
             pass
-
-    subprocess.Popen.__init__ = init
-    return True
-
-
-def _install_mac():
-    global _job
-    from apple.macos import mac_native as mac
-    mac.start_watchdog()
-    _job = mac
-    original = subprocess.Popen.__init__
-
-    def init(self, *args, **kwargs):
-        original(self, *args, **kwargs)
-        if getattr(_local, 'detached', 0):
-            return
-        cmd = args[0] if args else kwargs.get('args')
-        if isinstance(cmd, (list, tuple)) and cmd:
-            mac.watch(self.pid, cmd[0])
-        if _program(cmd) in _BACKGROUND_EXES:
-            try:
-                os.setpriority(os.PRIO_PROCESS, self.pid, 10)
-            except OSError:         # 已经结束了
-                pass
 
     subprocess.Popen.__init__ = init
     return True
@@ -189,13 +159,10 @@ def run_ffmpeg(cmd, cwd=None, should_stop=None):
             raise RuntimeError(err.read().decode('utf-8', 'replace').strip()[-300:] or f'ffmpeg 退出码 {p.returncode}')
 
 
-def stay_awake(active=True):
-    """告诉系统「还在干活」：下载、录直播、合并期间阻止空闲睡眠（屏幕照常会关）；
-    不再需要时传 active=False 释放（Windows 单次重置空闲计时，无需显式释放）。"""
-    if MAC:
-        from apple.macos import mac_native as mac
-        mac.stay_awake(active)
-    elif active and os.name == 'nt':
+def stay_awake():
+    """告诉系统「还在干活」：重新计「多久不用就睡眠」的时间。下载、录直播、合并时隔一会儿叫一次，电脑就不会下到一半
+    自己睡着（屏幕照常会关）；没有数据在传了就不再叫，该睡还是会睡。"""
+    if os.name == 'nt':
         ctypes.windll.kernel32.SetThreadExecutionState(1)        # ES_SYSTEM_REQUIRED
 
 

@@ -214,8 +214,7 @@ class VideoCard(QWidget):
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self._on_cover(e.position()):
             if self.exists and os.path.exists(self.rec['filepath']):
-                from apple.macos.wording import open_path
-                open_path(self.rec['filepath'])
+                os.startfile(self.rec['filepath'])
             else:
                 self.win.notify('文件已不在原来的位置（被移动或删除了），可以右键「重新解析」再下一次', 'error')
 

@@ -15,6 +15,9 @@ sys.path.insert(0, ROOT)
 _tmp = tempfile.TemporaryDirectory()
 os.environ['APPDATA'] = os.path.realpath(_tmp.name)
 
+from apple.macos import bootstrap  # noqa: E402
+bootstrap.install_core_adapters()
+
 from app import browser, danmaku, gdrive, help_guide, logsafe, proc_job, secure_store  # noqa: E402
 from app.config import DATA, ffmpeg_dir  # noqa: E402
 from apple.macos import mac_native as mac, wording as osutil  # noqa: E402
@@ -84,7 +87,8 @@ class Mac(unittest.TestCase):
 
     def test_watchdog(self):
         """软件被强制结束时，它启动的子进程也要结束；用 detached() 启动的留下"""
-        code = ('import subprocess, sys, time\nfrom app import proc_job\nproc_job.install()\n'
+        code = ('import subprocess, sys, time\nfrom apple.macos import bootstrap\nbootstrap.install_core_adapters()\n'
+                'from app import proc_job\nproc_job.install()\n'
                 'a = subprocess.Popen(["/bin/sleep", "60"])\n'
                 'with proc_job.detached():\n    b = subprocess.Popen(["/bin/sleep", "61"])\n'
                 'print(a.pid, b.pid, flush=True)\ntime.sleep(60)')

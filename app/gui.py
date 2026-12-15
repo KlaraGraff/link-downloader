@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from . import (
     collection, comments, explain, help_guide,
-    APP_NAME, APP_VERSION, DISPLAY_VERSION, avatar, bilibili, browser, core, core_update, greetings, icons, pan, proc_job, runtime_update,
+    APP_NAME, APP_VERSION, avatar, bilibili, browser, core, core_update, greetings, icons, pan, proc_job, runtime_update,
     logsafe, task_store, theme, ui,
 )
 from .bili_dialog import BiliLoginDialog
@@ -39,6 +39,7 @@ from .search_panel import SearchPanel
 from .history import PAN, VIDEO, History, video_key
 from .hotkey import GlobalHotkey
 from apple.macos import wording as osutil
+from apple.macos.version import DISPLAY_VERSION
 from apple.macos.wording import MAC, wording
 from .section_dialog import SectionDialog
 from .settings_dialog import SettingsPanel

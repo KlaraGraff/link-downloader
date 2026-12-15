@@ -661,7 +661,21 @@ def handoff_import(task_id: str, done_ranges: list[dict[str, Any]]) -> dict[str,
 
 
 def _is_core_update_disabled() -> bool:
-    return os.environ.get("LD_DISABLE_CORE_UPDATE") == "1"
+    try:
+        from apple.shared import core_policy  # type: ignore[import-not-found]
+
+        return not core_policy.allows_core_update()
+    except ImportError:
+        return os.environ.get("LD_DISABLE_CORE_UPDATE") == "1"
+
+
+def _is_app_update_check_disabled() -> bool:
+    try:
+        from apple.shared import core_policy  # type: ignore[import-not-found]
+
+        return not core_policy.allows_app_update_check()
+    except ImportError:
+        return os.environ.get("LD_DISABLE_CORE_UPDATE") == "1"
 
 
 def _fn_init(args: dict[str, Any]) -> Any:
@@ -1225,7 +1239,16 @@ def _fn_core_reset(_args: dict[str, Any]) -> Any:
 
 
 def _fn_app_check(args: dict[str, Any]) -> Any:
-    return _parse_json_str(_ensure_bridge().app_check(str(args.get("current") or "")))
+    if _is_app_update_check_disabled():
+        return {"ok": False, "error": "当前分发版本已禁用应用内更新检查"}
+    current = str(args.get("current") or "")
+    try:
+        from apple.shared import app_update_apple  # type: ignore[import-not-found]
+
+        rel = app_update_apple.check("ios", current=current)
+        return {"ok": True, **(rel or {"version": ""})}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc) or type(exc).__name__}
 
 
 def _fn_help_json(_args: dict[str, Any]) -> Any:

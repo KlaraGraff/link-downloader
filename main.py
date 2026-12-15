@@ -9,12 +9,6 @@ if sys.stdout is None or sys.stderr is None:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-if sys.platform == 'darwin':
-    os.environ.setdefault('APPDATA', os.path.join(os.path.expanduser('~'), 'Library', 'Application Support'))
-    # 打包后的 macOS Python 不读系统钥匙串，在导入任何网络库之前把默认 CA 指到 certifi
-    from apple.macos import mac_native as mac
-    mac.ensure_ssl_certs()
-
 if getattr(sys, 'frozen', False):
     # 打包版：如果在设置里更新过解析内核，优先使用 core_update 文件夹里的新版本
     from app import core_update

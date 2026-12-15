@@ -1,0 +1,123 @@
+"""Upstream contract tests: verify all adapted upstream symbols, signatures, and runtime hooks.
+
+Fails fast when an upstream upgrade changes a function signature that Apple adapters depend on.
+"""
+
+from __future__ import annotations
+
+import inspect
+import os
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+_tmp = tempfile.TemporaryDirectory()
+os.environ.setdefault("APPDATA", os.path.realpath(_tmp.name))
+
+from apple.macos import bootstrap  # noqa: E402
+
+if sys.platform == "darwin":
+    bootstrap.install_core_adapters()
+
+
+class UpstreamContractTests(unittest.TestCase):
+    @classmethod
+    def tearDownClass(cls):
+        if sys.platform == "darwin":
+            from apple.macos import mac_native
+
+            mac_native.forget_key()
+        _tmp.cleanup()
+
+    def test_core_upstream_signatures(self):
+        from app import app_update, core, danmaku, gdrive, help_guide, logsafe, proc_job, runtime_update, secure_store
+
+        self.assertEqual(list(inspect.signature(secure_store.set_backend).parameters), ["protect_fn", "unprotect_fn"])
+        self.assertEqual(list(inspect.signature(gdrive.to_recycle_bin).parameters), ["path"])
+        self.assertEqual(list(inspect.signature(logsafe.redact).parameters), ["text"])
+        self.assertEqual(list(inspect.signature(help_guide._text).parameters), ["e", "platform"])
+        self.assertEqual(list(inspect.signature(help_guide.items).parameters), ["entries", "platform"])
+        self.assertEqual(list(inspect.signature(help_guide.groups).parameters), ["platform"])
+        self.assertIn("platform", inspect.signature(app_update.check).parameters)
+        self.assertIn("platform", inspect.signature(app_update.parse_release).parameters)
+        self.assertIn("platform", inspect.signature(app_update.parse_notes).parameters)
+        self.assertTrue(callable(proc_job.install))
+        self.assertTrue(callable(proc_job.stay_awake))
+        self.assertTrue(callable(proc_job.detached))
+        self.assertTrue(callable(danmaku.to_ass))
+        self.assertTrue(callable(runtime_update.install))
+        self.assertTrue(callable(core.ffmpeg_dir))
+
+    def test_gui_upstream_signatures(self):
+        from app import gui, hotkey, pan, pan_ui, single_instance, update_ui
+
+        self.assertIn("instance", inspect.signature(gui.run).parameters)
+        self.assertEqual(list(inspect.signature(gui.setup_app).parameters), ["argv"])
+        self.assertIn("seq", inspect.signature(hotkey.parse).parameters)
+        self.assertTrue(hasattr(hotkey, "GlobalHotkey"))
+        self.assertEqual(list(inspect.signature(pan_ui.reveal).parameters), ["path"])
+        self.assertTrue(hasattr(update_ui, "APP_VERSION"))
+        self.assertTrue(hasattr(single_instance, "SingleInstance"))
+        self.assertTrue(callable(pan.engine_path))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_zero_arg_stay_awake_auto_releases(self):
+        from app import proc_job
+        from apple.macos import mac_native
+        from apple.macos.adapters import proc_job as pj_adapter
+
+        try:
+            pj_adapter.stay_awake(idle_timeout=0.35)
+            self.assertIsNotNone(mac_native._awake)
+            # Zero-arg call via upstream proc_job.stay_awake() must also work
+            proc_job.stay_awake()
+            self.assertIsNotNone(mac_native._awake)
+            # Short idle timeout auto-releases without blocking caller
+            pj_adapter.stay_awake(idle_timeout=0.25)
+            time.sleep(0.45)
+            self.assertIsNone(mac_native._awake)
+        finally:
+            proc_job.stay_awake(False)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_qt_wording_polish_filter_offscreen(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QApplication, QLabel, QLineEdit
+        from apple.macos.wording import install_qt_wording_filter
+
+        app = QApplication.instance() or QApplication([])
+        install_qt_wording_filter(app)
+
+        lbl = QLabel(r"登录信息只保存在本机（%APPDATA%\VideoDownloader），关闭窗口时缩小到托盘。")
+        lbl.setToolTip("搜索下载记录和分区（Ctrl+K）")
+        app.sendEvent(lbl, QEvent(QEvent.Polish))
+        self.assertIn("~/Library/Application Support/VideoDownloader", lbl.text())
+        self.assertNotIn("托盘", lbl.text())
+        self.assertIn("⌘K", lbl.toolTip())
+
+        edit = QLineEdit()
+        edit.setPlaceholderText("例如 Ctrl+Alt+D")
+        app.sendEvent(edit, QEvent(QEvent.Polish))
+        self.assertEqual(edit.placeholderText(), "例如 Ctrl+Option+D")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_danmaku_default_font_uses_pingfang(self):
+        from app import danmaku
+
+        ass = danmaku.to_ass([(1.0, 1, 25, 0xFFFFFF, "测试")])
+        self.assertIn("PingFang SC", ass)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_os_startfile_polyfilled(self):
+        self.assertTrue(hasattr(os, "startfile"))
+        self.assertTrue(callable(os.startfile))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

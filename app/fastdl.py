@@ -256,7 +256,7 @@ class _Slow(Exception):
 
 def _set_sparse(f):
     """把文件标成「稀疏」：先撑到完整大小、再往后面写时，不用把中间全填上零（不然大文件一开始要等很久，机械硬盘尤其明显）。
-    返回能不能随便往后写。手机（Linux）、macOS 的文件系统本来就这样；Windows 只有 NTFS 行，U 盘、移动硬盘常用的 exFAT 不行。"""
+    返回能不能随便往后写。手机（Linux）的文件系统本来就这样；Windows 只有 NTFS 行，U 盘、移动硬盘常用的 exFAT 不行。"""
     if sys.platform != 'win32':
         return True
     import ctypes

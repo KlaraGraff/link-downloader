@@ -23,7 +23,6 @@ _NAMES = (
 _PARAM = re.compile(r'(?i)(?<![\w.\-])(' + '|'.join(re.escape(n) for n in sorted(_NAMES, key=len, reverse=True))
                     + r'|__secure-[\w\-]+)=([^&;\s\'"<>#]+)')
 _HEADER = re.compile(r'(?i)\b((?:set-)?cookie|authorization)\b(["\']?\s*[:=]\s*)[^\r\n]+')
-_HOME_MAC = re.compile(r'(?<![\w:])/Users/(?!Shared\b)[^/\s:"\'<>|]+')
 _HOME = re.compile(r'(?i)\b[a-z]:[\\/]+users[\\/]+[^\\/\s:*?"<>|]+')
 
 
@@ -36,8 +35,6 @@ def redact(text):
         text = _HEADER.sub(lambda m: f'{m.group(1)}{m.group(2)}***', text)
     if ':' in text:
         text = _HOME.sub('%USERPROFILE%', text)
-    if '/Users/' in text:
-        text = _HOME_MAC.sub('~', text)
     return text
 
 

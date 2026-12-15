@@ -23,7 +23,6 @@ from PySide6.QtWidgets import (
 
 from . import icons, theme, ui
 from .history import PAN
-from apple.macos.wording import wording
 from .pan import fmt_bytes
 from .tg import (  # noqa: F401  （is_tg_url 等给 gui.py 用）
     KIND_ICONS, KIND_NAMES, KINDS, MY_TELEGRAM, NAME, PRIVATE_KINDS, PROVIDER, SAVED_URL, SCAN_BATCH, fmt_count, fmt_dur,
@@ -968,8 +967,8 @@ class TgLoginDialog(QDialog):
         self._fit_stack(self.stack.currentIndex())     # 后加的几页也设好（当前页没变时不会再触发 currentChanged）
         self.status = _label('', 'meta', wrap=True)
         v.addWidget(self.status)
-        note = _label(wording('登录信息加密保存在本机（只有当前 Windows 用户能解开），只用来读取你打开的频道和下载里面的文件，'
-                              '不会发消息、不会改动你的账号。在 Telegram 的「设备」里可以看到并随时退出这次登录。'), 'hint', wrap=True)
+        note = _label('登录信息加密保存在本机（只有当前 Windows 用户能解开），只用来读取你打开的频道和下载里面的文件，'
+                      '不会发消息、不会改动你的账号。在 Telegram 的「设备」里可以看到并随时退出这次登录。', 'hint', wrap=True)
         v.addWidget(note)
         btns = QHBoxLayout()
         self.api_btn = _button('API 凭据…', lambda: self._show_api(), 'ghost')

@@ -2,7 +2,6 @@
 
 B站登录、网站 Cookie 这类能直接当成账号用的东西不落明文：
 - Windows：用系统的 DPAPI 加密，只有当前 Windows 用户能解开（和谷歌云盘令牌、网盘账号同一种做法）。
-- macOS：AES-256-GCM，密钥放在系统钥匙串里（mac.py）。
 - 安卓：android_bridge 启动时用 set_backend() 装上 Kotlin 端的加解密（密钥在 Android Keystore 里，导不出来）。
 文件格式：4 字节标记 + 密文。读出来只放在内存里，不写临时文件。
 """
@@ -10,7 +9,6 @@ import ctypes
 import http.cookiejar
 import json
 import os
-import sys
 import threading
 
 MAGIC = b'VDS1'             # 加密的
@@ -18,9 +16,6 @@ MAGIC_PLAIN = b'VDS0'       # 这个平台没有可用的加密（只在开发�
 
 _backend = None             # (加密函数, 解密函数)：bytes -> bytes
 _lock = threading.Lock()
-if sys.platform == 'darwin':
-    from apple.macos import mac_native as mac
-    _backend = (mac.encrypt, mac.decrypt)
 
 
 def set_backend(protect_fn, unprotect_fn):

@@ -20,7 +20,6 @@ import mimetypes
 import os
 import re
 import secrets
-import sys
 import threading
 import time
 import urllib.parse
@@ -148,9 +147,6 @@ def file_md5(path, cancelled=lambda: False):
 
 def to_recycle_bin(path):
     """移到回收站（可以恢复）；失败返回 False。"""
-    if sys.platform == 'darwin':
-        from apple.macos import mac_native as mac
-        return mac.trash(path)
     if os.name != 'nt':
         return False
 

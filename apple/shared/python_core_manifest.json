@@ -40,7 +40,8 @@
     "apple/__init__.py",
     "apple/version.json",
     "apple/shared/__init__.py",
-    "apple/shared/core_policy.py"
+    "apple/shared/core_policy.py",
+    "apple/shared/app_update_apple.py"
   ],
   "extra_pure_packages": [
     "requests",

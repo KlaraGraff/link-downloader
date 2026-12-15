@@ -3,7 +3,6 @@
 生成的 .ass 与视频同名放在一起，PotPlayer、MPC-HC、VLC、mpv 等播放器会自动加载，离线观看也有弹幕。
 """
 import re
-import sys
 import xml.etree.ElementTree as ET
 
 SCROLL_SECONDS = 8.0      # 滚动弹幕从右到左用时
@@ -54,10 +53,11 @@ def parse_xml(data):
     return items
 
 
-DANMAKU_FONT = 'PingFang SC' if sys.platform == 'darwin' else 'Microsoft YaHei'
+DANMAKU_FONT = 'Microsoft YaHei'
 
 
-def to_ass(items, width=1920, height=1080, font=DANMAKU_FONT, base_size=None, area=AREA):
+def to_ass(items, width=1920, height=1080, font=None, base_size=None, area=AREA):
+    font = font or DANMAKU_FONT
     width, height = int(width or 1920), int(height or 1080)
     base = base_size or _base_size(width, height)
     alpha = f'{round((1 - OPACITY) * 255):02X}'

@@ -96,3 +96,57 @@ def wording(text):
             if a in text:
                 text = text.replace(a, b)
     return text
+
+
+_WORDING_HINTS = (
+    'Windows', 'PotPlayer', 'APPDATA', '下载\\', '微软雅黑', '回收站', '资源管理器',
+    '托盘', '右上角的关闭', 'Ctrl',
+)
+
+
+def needs_wording(text):
+    return bool(text) and any(h in text for h in _WORDING_HINTS)
+
+
+def install_qt_wording_filter(qt_app):
+    """在 QApplication 上安装轻量级 QEvent.Polish 过滤器，幂等替换未改写的 Windows 文案。
+    每个控件首次显示前仅触发一次，且无命中关键词时直接短路，不阻塞主线程。"""
+    if not MAC or qt_app is None or getattr(qt_app, '_ld_wording_filter', None) is not None:
+        return getattr(qt_app, '_ld_wording_filter', None)
+    from PySide6.QtCore import QEvent, QObject
+    from PySide6.QtWidgets import QAbstractButton, QComboBox, QLabel, QLineEdit, QWidget
+
+    class _WordingFilter(QObject):
+        def eventFilter(self, obj, ev):
+            if ev.type() == QEvent.Polish and isinstance(obj, QWidget):
+                if isinstance(obj, (QLabel, QAbstractButton)):
+                    t = obj.text()
+                    if needs_wording(t):
+                        nt = wording(t)
+                        if nt != t:
+                            obj.setText(nt)
+                elif isinstance(obj, QLineEdit):
+                    pt = obj.placeholderText()
+                    if needs_wording(pt):
+                        npt = wording(pt)
+                        if npt != pt:
+                            obj.setPlaceholderText(npt)
+                elif isinstance(obj, QComboBox):
+                    for i in range(obj.count()):
+                        it = obj.itemText(i)
+                        if needs_wording(it):
+                            nit = wording(it)
+                            if nit != it:
+                                obj.setItemText(i, nit)
+                tip = obj.toolTip()
+                if needs_wording(tip):
+                    ntip = wording(tip)
+                    if ntip != tip:
+                        obj.setToolTip(ntip)
+            return False
+
+    flt = _WordingFilter(qt_app)
+    qt_app.installEventFilter(flt)
+    qt_app._ld_wording_filter = flt
+    return flt
+

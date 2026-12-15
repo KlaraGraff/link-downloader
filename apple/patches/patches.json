@@ -13,26 +13,7 @@
     "MODULAR_PLAN.md"
   ],
   "pending_mac_moves": [],
-  "pending_removal": [
-    "app/__init__.py",
-    "app/app_update.py",
-    "app/bili_dialog.py",
-    "app/bilibili.py",
-    "app/comment_ui.py",
-    "app/fastdl.py",
-    "app/gdrive.py",
-    "app/help_guide.py",
-    "app/hotkey.py",
-    "app/logsafe.py",
-    "app/pan_ui.py",
-    "app/proc_job.py",
-    "app/secure_store.py",
-    "app/single_instance.py",
-    "app/tg_ui.py",
-    "app/update_ui.py",
-    "main.py",
-    "tools/test_app_update.py"
-  ],
+  "pending_removal": [],
   "patches": [
     {
       "id": "P01",

@@ -13,12 +13,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_NAME, DISPLAY_VERSION, avatar, bilibili, core_update, hotkey, pan, theme, ui
+from . import APP_NAME, avatar, bilibili, core_update, hotkey, pan, theme, ui
 from .config import (
     BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DANMAKU_AREAS, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
     SUBFOLDER_MODES, has_legacy_data, import_legacy,
 )
 from apple.macos import wording as osutil
+from apple.macos.version import DISPLAY_VERSION
 from apple.macos.wording import MAC, wording
 from .ui import Combo, HLine, IconButton, NavItem, Segmented, Toggle
 

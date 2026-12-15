@@ -27,7 +27,7 @@ with open(os.path.join(build_dir, 'bundled_deps.json'), 'w', encoding='utf-8') a
     json.dump(deps, f)
 
 a = Analysis(
-    [os.path.join(REPO, 'main.py')],
+    [os.path.join(REPO, 'apple', 'macos', 'main_mac.py')],
     pathex=[REPO],
     hiddenimports=collect_submodules('yt_dlp_ejs') + [
         'certifi', 'curl_cffi', 'zxingcpp', 'Security', 'Quartz', 'AppKit', 'Foundation',
