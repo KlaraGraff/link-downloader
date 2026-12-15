@@ -4,7 +4,10 @@ import SwiftUI
 /// Native sheet presented when `PanEngineEvent.captchaAsked` requires user verification.
 struct PanCaptchaSheet: View {
     let challenge: PanCaptchaChallenge
-    @Bindable var viewModel: PanViewModel
+    let isRefreshing: Bool
+    let onSubmit: (String) async throws -> Void
+    let onRefresh: () async throws -> Void
+    let onCancel: () async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
@@ -12,6 +15,30 @@ struct PanCaptchaSheet: View {
 
     @State private var codeInput: String = ""
     @State private var isSubmitting: Bool = false
+
+    init(
+        challenge: PanCaptchaChallenge,
+        isRefreshing: Bool,
+        onSubmit: @escaping (String) async throws -> Void,
+        onRefresh: @escaping () async throws -> Void,
+        onCancel: @escaping () async throws -> Void
+    ) {
+        self.challenge = challenge
+        self.isRefreshing = isRefreshing
+        self.onSubmit = onSubmit
+        self.onRefresh = onRefresh
+        self.onCancel = onCancel
+    }
+
+    init(challenge: PanCaptchaChallenge, viewModel: PanViewModel) {
+        self.init(
+            challenge: challenge,
+            isRefreshing: viewModel.isRefreshingCaptcha,
+            onSubmit: { code in try await viewModel.submitCaptcha(code: code) },
+            onRefresh: { try await viewModel.refreshCaptcha() },
+            onCancel: { try await viewModel.cancelCaptcha() }
+        )
+    }
 
     var body: some View {
         NavigationStack {
@@ -34,7 +61,7 @@ struct PanCaptchaSheet: View {
                     Button {
                         refresh()
                     } label: {
-                        if viewModel.isRefreshingCaptcha {
+                        if isRefreshing {
                             ProgressView()
                                 .frame(width: 24, height: 24)
                         } else {
@@ -43,7 +70,7 @@ struct PanCaptchaSheet: View {
                         }
                     }
                     .buttonStyle(.bordered)
-                    .disabled(viewModel.isRefreshingCaptcha || isSubmitting)
+                    .disabled(isRefreshing || isSubmitting)
                     .accessibilityLabel("刷新验证码")
                 }
 
@@ -119,9 +146,8 @@ struct PanCaptchaSheet: View {
         Task {
             defer { isSubmitting = false }
             do {
-                try await viewModel.submitCaptcha(code: code)
+                try await onSubmit(code)
                 codeInput = ""
-                dismiss()
             } catch {
                 router.showToast("验证码提交失败：\(error.localizedDescription)")
             }
@@ -132,7 +158,7 @@ struct PanCaptchaSheet: View {
         Task {
             do {
                 codeInput = ""
-                try await viewModel.refreshCaptcha()
+                try await onRefresh()
             } catch {
                 router.showToast("刷新验证码失败：\(error.localizedDescription)")
             }
@@ -141,7 +167,7 @@ struct PanCaptchaSheet: View {
 
     private func cancel() {
         Task {
-            _ = try? await viewModel.cancelCaptcha()
+            _ = try? await onCancel()
             dismiss()
         }
     }

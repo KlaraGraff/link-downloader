@@ -164,7 +164,8 @@ enum PanEngineSeam {
     static func startEventRelay(
         panEngine: any PanEngine,
         progressStore: any ProgressStore,
-        onTasksChanged: @escaping @Sendable ([PanTask]) -> Void
+        onTasksChanged: @escaping @Sendable ([PanTask]) -> Void,
+        onCaptchaAsked: (@Sendable () -> Void)? = nil
     ) -> Task<Void, Never> {
         Task.detached(priority: .utility) {
             let stream = await panEngine.events()
@@ -196,10 +197,13 @@ enum PanEngineSeam {
                     }
                     onTasksChanged(tasks)
 
+                case .captchaAsked:
+                    onCaptchaAsked?()
+
                 case .fatal(let message):
                     logger.error("PanEngine fatal event: \(message, privacy: .public)")
 
-                case .ready, .addProgress, .listProgress, .tgScanProgress, .captchaAsked:
+                case .ready, .addProgress, .listProgress, .tgScanProgress:
                     break
                 }
             }

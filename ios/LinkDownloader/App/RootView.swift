@@ -1,4 +1,5 @@
 import CoreKit
+import PanKit
 import QuickLook
 import SwiftUI
 import UIKit
@@ -62,6 +63,23 @@ struct RootView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
+        }
+        .sheet(item: Binding(
+            get: { env.activeCaptcha },
+            set: { newValue in
+                if newValue == nil, let dismissed = env.activeCaptcha {
+                    env.activeCaptcha = nil
+                    Task { _ = try? await env.cancelCaptcha(id: dismissed.id) }
+                }
+            }
+        )) { challenge in
+            PanCaptchaSheet(
+                challenge: env.activeCaptcha ?? challenge,
+                isRefreshing: env.isRefreshingCaptcha,
+                onSubmit: { code in try await env.submitCaptcha(code: code) },
+                onRefresh: { try await env.refreshCaptcha() },
+                onCancel: { try await env.cancelCaptcha() }
+            )
         }
         .environment(\.palette, activePalette)
         .preferredColorScheme(env.themeMode.colorScheme)

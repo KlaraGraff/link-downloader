@@ -36,6 +36,8 @@ final class AppEnvironment {
     var recentDownloads: [HistoryItem] = []
     var sections: [LibrarySection] = []
     var runtimeDiagnostics: RuntimeDiagnostics?
+    var activeCaptcha: PanCaptchaChallenge?
+    var isRefreshingCaptcha: Bool = false
 
     private var didBootstrap = false
     private var pausedPanForBackground = false
@@ -278,6 +280,7 @@ final class AppEnvironment {
             self.startupErrorMessage = startupOutcome.4
             self.isEngineReady = true
             self.startBackgroundEventObservers()
+            await self.checkPendingCaptchas()
             Self.logger.notice("Background bootstrap ready (python=\(startupOutcome.0.pythonVersion, privacy: .public), activeTasks=\(startupOutcome.1, privacy: .public))")
 
             // 3. Warm yt-dlp extractors after UI is ready without blocking interaction.
@@ -353,7 +356,40 @@ final class AppEnvironment {
                 }
             }.value
             self?.refreshSidebarMetadata()
+            await self?.checkPendingCaptchas()
         }
+    }
+
+    // MARK: - Global Pan Captcha Handling (#27)
+
+    func checkPendingCaptchas() async {
+        if let list = try? await panEngine.pendingCaptchas() {
+            activeCaptcha = list.first
+        }
+    }
+
+    func submitCaptcha(code: String) async throws {
+        guard let captcha = activeCaptcha else { return }
+        try await panEngine.submitCaptcha(id: captcha.id, code: code.trimmingCharacters(in: .whitespacesAndNewlines))
+        activeCaptcha = nil
+        await checkPendingCaptchas()
+    }
+
+    func refreshCaptcha() async throws {
+        guard let captcha = activeCaptcha else { return }
+        isRefreshingCaptcha = true
+        defer { isRefreshingCaptcha = false }
+        try await panEngine.refreshCaptcha(id: captcha.id)
+        await checkPendingCaptchas()
+    }
+
+    func cancelCaptcha(id explicitID: String? = nil) async throws {
+        guard let captchaID = explicitID ?? activeCaptcha?.id else { return }
+        if activeCaptcha?.id == captchaID {
+            activeCaptcha = nil
+        }
+        try await panEngine.cancelCaptcha(id: captchaID)
+        await checkPendingCaptchas()
     }
 
     private func applyPreferencesToUI(_ prefs: AppPreferences, avatarData: Data?) {
@@ -387,12 +423,18 @@ final class AppEnvironment {
         if panEventsTask == nil {
             panEventsTask = PanEngineSeam.startEventRelay(
                 panEngine: panEngine,
-                progressStore: core.progressStore
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.refreshSidebarMetadata()
+                progressStore: core.progressStore,
+                onTasksChanged: { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.refreshSidebarMetadata()
+                    }
+                },
+                onCaptchaAsked: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        await self?.checkPendingCaptchas()
+                    }
                 }
-            }
+            )
         }
     }
 
