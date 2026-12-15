@@ -1,5 +1,6 @@
 name: LinkDownloader
 options:
+  developmentLanguage: en
   bundleIdPrefix: io.github.klaragraff
   deploymentTarget:
     iOS: "17.0"
