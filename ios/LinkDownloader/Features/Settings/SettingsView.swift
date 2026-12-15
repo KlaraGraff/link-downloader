@@ -491,7 +491,7 @@ struct SettingsView: View {
     }
 
     static func syncAvatarData(_ data: Data?, to environment: AppEnvironment) {
-        environment.avatarImageData = data
+        environment.updateAvatar(data: data)
     }
 
     private func persistPreferences(_ vm: SettingsViewModel) {
