@@ -52,6 +52,7 @@ targets:
         excludes:
           - "Python/README.md"
           - "Python/ios_bridge.py"
+          - "Python/ios_help.py"
           - "Python/test_ios_bridge.py"
           - "Resources/Info.plist"
           - "Resources/LinkDownloader.entitlements"

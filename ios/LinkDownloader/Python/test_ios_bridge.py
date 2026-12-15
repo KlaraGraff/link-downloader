@@ -317,6 +317,60 @@ class IosBridgeUnitTests(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_help_json_returns_ios_specific_content_without_android_wording(self) -> None:
+        raw = ios_bridge.dispatch("help_json", "{}")
+        env = json.loads(raw)
+        self.assertTrue(env["ok"])
+        data = env["data"]
+        self.assertTrue(data["tour"])
+        self.assertEqual([g[0] for g in data["groups"]], ["最常遇到的问题", "用法", "其它问题"])
+
+        all_entries = list(data["tour"])
+        for _group_name, entries in data["groups"]:
+            all_entries.extend(entries)
+        self.assertGreaterEqual(len(all_entries), 20)
+
+        full_text = "\n".join(f"{t}\n{b}" for t, b in all_entries)
+        for ios_term in ("照片", "文件", "Share Sheet", "保存到相册", "后台", "代理", "实况照片"):
+            self.assertIn(ios_term, full_text, f"Missing expected iOS term: {ios_term}")
+
+        forbidden_android_terms = (
+            "安卓",
+            "Android",
+            "电池优化",
+            "自启动",
+            "后台高耗电",
+            "动态照片",
+            "下载/链接解析下载器",
+            "Download",
+            "文件管理",
+            "MX Player",
+            "狐猴浏览器",
+            "Lemur",
+            "纯血鸿蒙",
+            "HarmonyOS",
+            ".apk",
+            "谷歌云盘",
+            "Google Drive",
+            "未知来源",
+            "未知应用",
+            "通知栏",
+            "vivo",
+            "OPPO",
+            "小米",
+            "华为",
+            "荣耀",
+        )
+        for bad in forbidden_android_terms:
+            self.assertNotIn(bad, full_text, f"Found Android-specific wording in iOS help: {bad}")
+
+        # Explain deep-link titles must remain intact.
+        from app import help_guide
+
+        titles = {t for t, _ in all_entries}
+        for key in ("FAIL", "LOGIN", "PROXY", "X_VIDEO", "CANT", "YT_BOT", "CHANNELS", "BILI"):
+            self.assertIn(getattr(help_guide, key), titles)
+
 
 if __name__ == "__main__":
     unittest.main()

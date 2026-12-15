@@ -1281,7 +1281,9 @@ def _fn_app_check(args: dict[str, Any]) -> Any:
 
 
 def _fn_help_json(_args: dict[str, Any]) -> Any:
-    return _parse_json_str(_ensure_bridge().help_json())
+    import ios_help  # type: ignore[import-not-found]
+
+    return ios_help.help_data()
 
 
 DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
