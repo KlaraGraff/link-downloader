@@ -123,7 +123,7 @@ mkdir -p dist "$TMP_DIR/dmg"
 touch dist/.metadata_never_index "$TMP_DIR/dmg/.metadata_never_index"
 ditto "$APP_PATH" "$TMP_DIR/dmg/$APP_NAME"
 ln -s /Applications "$TMP_DIR/dmg/Applications"
-DMG="dist/LinkDownloader-$VER-apple.$APPLE_REL-macos-$ARCH.dmg"
+DMG="dist/LinkDownloader-$VER-mac.$APPLE_REL-macos-$ARCH.dmg"
 hdiutil create -quiet -volname "$VOL_NAME" -srcfolder "$TMP_DIR/dmg" -fs HFS+ -format UDZO -ov "$DMG"
 
 echo "签名 DMG …"

@@ -35,7 +35,7 @@
 
 ### 方式二：手动侧载未签名 IPA
 
-1. 前往本 fork 的 [Releases 页面](https://github.com/KlaraGraff/link-downloader/releases) 下载对应 Apple 合并发布（`v<版本>-apple.<N>`）中的 `LinkDownloader-<版本>-apple.<N>-ios-unsigned.ipa`（或按文末步骤在本机编译生成）。
+1. 前往本 fork 的 [Releases 页面](https://github.com/KlaraGraff/link-downloader/releases) 下载对应 Apple 合并发布（`v<版本>-apple.<N>`）中的 `LinkDownloader-<版本>-ios.<N>-unsigned.ipa`（或按文末步骤在本机编译生成）。
 2. 使用 **SideStore**、**AltStore** 或 **Sideloadly** 导入该 `.ipa` 并使用自己的 Apple ID 签名安装到 iPhone。
 3. 在 **设置 → 通用 → VPN 与设备管理** 中信任证书后即可打开使用。
 
@@ -73,6 +73,6 @@ ios/Scripts/build_local.sh
 
 构建完成后产出：
 - 归档包：`ios/Build/LinkDownloader.xcarchive`
-- 未签名侧载安装包：`ios/Build/LinkDownloader-<版本>-apple.<N>-ios-unsigned.ipa`
+- 未签名侧载安装包：`ios/Build/LinkDownloader-<版本>-ios.<N>-unsigned.ipa`
 
 逐项自动化与真机验收用例表见 [ios/TESTING.md](../ios/TESTING.md)；整体架构与模块设计见 [ios/PLAN.md](../ios/PLAN.md)。

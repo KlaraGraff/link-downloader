@@ -266,13 +266,13 @@ class IosBridgeUnitTests(unittest.TestCase):
         fake_rel = {
             "version": "2.8.1-apple.4",
             "page": "https://github.com/KlaraGraff/link-downloader/releases/tag/v2.8.1-apple.4",
-            "download": "https://github.com/KlaraGraff/link-downloader/releases/download/v2.8.1-apple.4/LinkDownloader-2.8.1-apple.4-ios-unsigned.ipa",
+            "download": "https://github.com/KlaraGraff/link-downloader/releases/download/v2.8.1-apple.4/LinkDownloader-2.8.1-ios.4-unsigned.ipa",
             "notes": "### 新功能\n- iOS 测试",
             "sections": [{"title": "新功能", "items": ["iOS 测试"]}],
             "published": "2026-12-16T00:00:00Z",
             "size": 12345,
             "digest": "",
-            "name": "LinkDownloader-2.8.1-apple.4-ios-unsigned.ipa",
+            "name": "LinkDownloader-2.8.1-ios.4-unsigned.ipa",
             "mirror": "",
             "mirror_zip": "",
         }

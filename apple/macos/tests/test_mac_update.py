@@ -8,6 +8,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -22,8 +23,8 @@ from apple.shared import app_update_apple, core_policy  # noqa: E402
 
 def combined_release(ver="2.8.1", rel=3, **extra):
     tag = f"v{ver}-apple.{rel}"
-    dmg_name = f"LinkDownloader-{ver}-apple.{rel}-macos-arm64.dmg"
-    ipa_name = f"LinkDownloader-{ver}-apple.{rel}-ios-unsigned.ipa"
+    dmg_name = f"LinkDownloader-{ver}-mac.{rel}-macos-arm64.dmg"
+    ipa_name = f"LinkDownloader-{ver}-ios.{rel}-unsigned.ipa"
     base = {
         "tag_name": tag,
         "html_url": f"https://github.com/KlaraGraff/link-downloader/releases/tag/{tag}",
@@ -174,12 +175,12 @@ class MacUpdateTests(unittest.TestCase):
             rel_mac = app_update_apple.parse_release(combined_release("2.8.1", 4), "macos")
             self.assertIsNotNone(rel_mac)
             self.assertEqual(rel_mac["version"], "2.8.1-apple.4")
-            self.assertEqual(rel_mac["name"], "LinkDownloader-2.8.1-apple.4-macos-arm64.dmg")
+            self.assertEqual(rel_mac["name"], "LinkDownloader-2.8.1-mac.4-macos-arm64.dmg")
             self.assertEqual(rel_mac["mirror"], "")
             rel_ios = app_update_apple.parse_release(combined_release("2.8.1", 4), "ios")
             self.assertIsNotNone(rel_ios)
             self.assertEqual(rel_ios["version"], "2.8.1-apple.4")
-            self.assertEqual(rel_ios["name"], "LinkDownloader-2.8.1-apple.4-ios-unsigned.ipa")
+            self.assertEqual(rel_ios["name"], "LinkDownloader-2.8.1-ios.4-unsigned.ipa")
 
     def test_combined_release_upgrades_legacy_macos_and_ios_clients(self):
         rel = combined_release("2.8.1", 3)
@@ -189,7 +190,7 @@ class MacUpdateTests(unittest.TestCase):
             got = app_update_apple.parse_release(rel, "macos", current=old_mac)
             self.assertIsNotNone(got, old_mac)
             self.assertEqual(got["version"], "2.8.1-apple.3")
-            self.assertEqual(got["name"], "LinkDownloader-2.8.1-apple.3-macos-arm64.dmg")
+            self.assertEqual(got["name"], "LinkDownloader-2.8.1-mac.3-macos-arm64.dmg")
             self.assertEqual(got["digest"], "ab" * 32)
 
         # Installed ios 2.8.1 / ios-v2.8.1 / 2.8.1-ios.1 sees combined v2.8.1-apple.3 IPA
@@ -197,7 +198,7 @@ class MacUpdateTests(unittest.TestCase):
             got = app_update_apple.parse_release(rel, "ios", current=old_ios)
             self.assertIsNotNone(got, old_ios)
             self.assertEqual(got["version"], "2.8.1-apple.3")
-            self.assertEqual(got["name"], "LinkDownloader-2.8.1-apple.3-ios-unsigned.ipa")
+            self.assertEqual(got["name"], "LinkDownloader-2.8.1-ios.3-unsigned.ipa")
             self.assertEqual(got["digest"], "cd" * 32)
 
         # Already on 2.8.1-apple.3 -> no update for either platform
@@ -206,12 +207,74 @@ class MacUpdateTests(unittest.TestCase):
         self.assertIsNone(app_update_apple.parse_release(rel, "macos", current="v2.8.1-apple.3"))
         self.assertIsNone(app_update_apple.parse_release(rel, "ios", current="v2.8.1-apple.3"))
 
+        # New checker also still accepts -apple.N asset names if encountered
+        alt_rel = combined_release(
+            "2.8.1",
+            4,
+            assets=[
+                {
+                    "name": "LinkDownloader-2.8.1-apple.4-macos-arm64.dmg",
+                    "browser_download_url": "https://example.invalid/apple4.dmg",
+                    "size": 100,
+                },
+                {
+                    "name": "LinkDownloader-2.8.1-apple.4-ios-unsigned.ipa",
+                    "browser_download_url": "https://example.invalid/apple4.ipa",
+                    "size": 100,
+                },
+            ],
+        )
+        self.assertEqual(app_update_apple.parse_release(alt_rel, "macos", "2.8.1-apple.3")["version"], "2.8.1-apple.4")
+        self.assertEqual(app_update_apple.parse_release(alt_rel, "ios", "2.8.1-apple.3")["version"], "2.8.1-apple.4")
+
         # Version ordering across old & new schemes
         self.assertGreater(app_update_apple.norm_version("2.8.1-apple.3"), app_update_apple.norm_version("2.8.1-mac.2"))
         self.assertGreater(app_update_apple.norm_version("2.8.1-apple.3"), app_update_apple.norm_version("ios-v2.8.1"))
         self.assertGreater(app_update_apple.norm_version("2.8.1-apple.10"), app_update_apple.norm_version("2.8.1-apple.3"))
         self.assertGreater(app_update_apple.norm_version("2.8.2-apple.4"), app_update_apple.norm_version("2.8.1-apple.10"))
         self.assertGreater(app_update_apple.norm_version("2.8.2-apple.1"), app_update_apple.norm_version("2.8.1-apple.3"))
+
+    def test_shipped_92760cb_checker_offers_v281_apple3_to_both_platforms(self):
+        """Run the actual shipped checker from commit 92760cb (v2.8.1-mac.2 / ios-v2.8.1)
+        against a simulated v2.8.1-apple.3 combined release and verify both platforms get offered the update.
+        """
+        proc = subprocess.run(
+            ["git", "show", "92760cb:apple/shared/app_update_apple.py"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            self.skipTest("commit 92760cb not present in shallow git history")
+
+        old_mod = types.ModuleType("_shipped_92760cb_app_update_apple")
+        old_mod.__file__ = os.path.join(ROOT, "apple", "shared", "app_update_apple.py")
+        exec(compile(proc.stdout, "92760cb:apple/shared/app_update_apple.py", "exec"), old_mod.__dict__)
+
+        rel = combined_release("2.8.1", 3)
+
+        # Exact shipped v2.8.1-mac.2 state: APP_VERSION='2.8.1', MAC_RELEASE=2
+        old_mod.APP_VERSION = "2.8.1"
+        old_mod.MAC_RELEASE = 2
+        self.assertEqual(old_mod.current_version("macos"), "2.8.1-mac.2")
+        mac_update = old_mod.parse_release(rel, "macos")
+        self.assertIsNotNone(mac_update, "shipped v2.8.1-mac.2 must be offered v2.8.1-apple.3 DMG")
+        self.assertEqual(mac_update["version"], "2.8.1-mac.3")
+        self.assertEqual(mac_update["name"], "LinkDownloader-2.8.1-mac.3-macos-arm64.dmg")
+        self.assertTrue(
+            mac_update["download"].endswith("/releases/download/v2.8.1-apple.3/LinkDownloader-2.8.1-mac.3-macos-arm64.dmg")
+        )
+
+        # Exact shipped ios-v2.8.1 state: current='2.8.1'
+        self.assertEqual(old_mod.current_version("ios"), "2.8.1")
+        ios_update = old_mod.parse_release(rel, "ios", current="2.8.1")
+        self.assertIsNotNone(ios_update, "shipped ios-v2.8.1 must be offered v2.8.1-apple.3 IPA")
+        self.assertEqual(ios_update["version"], "2.8.1-ios.3")
+        self.assertEqual(ios_update["name"], "LinkDownloader-2.8.1-ios.3-unsigned.ipa")
+        self.assertTrue(
+            ios_update["download"].endswith("/releases/download/v2.8.1-apple.3/LinkDownloader-2.8.1-ios.3-unsigned.ipa")
+        )
 
     def test_legacy_ios_ver_ios_unsigned_ipa_matches_directly(self):
         rel = app_update_apple.parse_release(
@@ -338,7 +401,7 @@ class MacUpdateTests(unittest.TestCase):
         self.assertEqual(versions[0]["size"], 46_123_456)
         self.assertEqual(
             versions[0]["downloadURL"],
-            "https://github.com/KlaraGraff/link-downloader/releases/download/v2.8.1-apple.3/LinkDownloader-2.8.1-apple.3-ios-unsigned.ipa",
+            "https://github.com/KlaraGraff/link-downloader/releases/download/v2.8.1-apple.3/LinkDownloader-2.8.1-ios.3-unsigned.ipa",
         )
         self.assertEqual(versions[1]["downloadURL"], live_versions[0]["downloadURL"])
 
@@ -359,8 +422,8 @@ class MacUpdateTests(unittest.TestCase):
         ver, rel, _repo = update_altstore_source.read_apple_meta()
         with tempfile.TemporaryDirectory() as td:
             td_path = pathlib.Path(td)
-            dmg = td_path / f"LinkDownloader-{ver}-apple.{rel}-macos-arm64.dmg"
-            ipa = td_path / f"LinkDownloader-{ver}-apple.{rel}-ios-unsigned.ipa"
+            dmg = td_path / f"LinkDownloader-{ver}-mac.{rel}-macos-arm64.dmg"
+            ipa = td_path / f"LinkDownloader-{ver}-ios.{rel}-unsigned.ipa"
             dmg.write_bytes(b"fake-dmg-payload")
             ipa.write_bytes(b"fake-ipa-payload")
 

@@ -7,17 +7,18 @@
 - **唯一递增计数**：`apple/version.json` 中的 `apple_release`（正整数，**全局单调递增，永不回退**；当前已发布 `v2.8.1-mac.2` 与 TestFlight build `2`，下一版从 `3` 开始）。
   - 即使上游 `app/__init__.py` 的 `APP_VERSION` 升级（例如 `2.8.1` → `2.8.2`），`apple_release` 也继续单调加 1（如 `v2.8.2-apple.4`），确保 iOS `CFBundleVersion`（`CURRENT_PROJECT_VERSION`）对 TestFlight 与 AltStore 始终严格递增。
 - **Git 标签**：`v<APP_VERSION>-apple.<apple_release>`（例如 `v2.8.1-apple.3`）。
-- **同一 Release 下的两个附件**：
-  - macOS（Apple Silicon，已签名公证）：`LinkDownloader-<APP_VERSION>-apple.<apple_release>-macos-arm64.dmg`
-  - iOS（未签名侧载包）：`LinkDownloader-<APP_VERSION>-apple.<apple_release>-ios-unsigned.ipa`
+- **同一 Release 下的两个附件（共用同一个 `<apple_release>` 编号 `N`）**：
+  - macOS（Apple Silicon，已签名公证）：`LinkDownloader-<APP_VERSION>-mac.<apple_release>-macos-arm64.dmg`（例如 `LinkDownloader-2.8.1-mac.3-macos-arm64.dmg`）
+  - iOS（未签名侧载包）：`LinkDownloader-<APP_VERSION>-ios.<apple_release>-unsigned.ipa`（例如 `LinkDownloader-2.8.1-ios.3-unsigned.ipa`）
 
 ### 版本比较与旧版兼容
 
 - `apple/shared/app_update_apple.py` 的 `norm_version()` 统一解析 `-apple.N` / `-mac.N` / `-ios.N` 后缀为 `(base_tuple, N)`：
-  - `2.8.1-apple.3` (`((2, 8, 1), 3)`) > `2.8.1-mac.2` (`((2, 8, 1), 2)`) > `2.8.1` / `ios-v2.8.1` (`((2, 8, 1), 0)`)。
+  - `2.8.1-apple.3` / `2.8.1-mac.3` / `2.8.1-ios.3` 均为 `((2, 8, 1), 3)`，严格大于 `2.8.1-mac.2` (`((2, 8, 1), 2)`) 与 `2.8.1` / `ios-v2.8.1` (`((2, 8, 1), 0)`)。
   - GitHub `/releases/latest` 按发布时间选取最新正式 Release（而非按标签字母序）。
-- 已安装的 `ios-v2.8.1` 客户端内置 `_IOS_FALLBACK_IPA` 兜底规则，能直接识别 `v2.8.1-apple.3` 中的 `LinkDownloader-2.8.1-apple.3-ios-unsigned.ipa` 并提示更新。
-- 一次性过渡说明：已发布的旧版 `v2.8.1-mac.2` 客户端内嵌的 DMG 正则仅匹配 `-mac.N`（无兜底规则），从 `v2.8.1-mac.2` 升级到 `v2.8.1-apple.3` 需在 Releases 页面手动下载一次；从 `v2.8.1-apple.3` 起两端均带兜底规则，后续版本均可自动检测到更新。
+- **已发布的旧版两端均可自动检测到新版本**：
+  - 已安装的 `v2.8.1-mac.2` 客户端通过 `^LinkDownloader-(\d+(?:\.\d+)*(?:-mac\.\d+)?)-macos-arm64\.dmg$` 匹配 `LinkDownloader-2.8.1-mac.3-macos-arm64.dmg`，比较 `2.8.1-mac.3 > 2.8.1-mac.2` 并直接提示更新。
+  - 已安装的 `ios-v2.8.1` 客户端通过 `^LinkDownloader-(\d+(?:\.\d+)*(?:-ios\.\d+)?)(?:-unsigned)?\.ipa$` 匹配 `LinkDownloader-2.8.1-ios.3-unsigned.ipa`，比较 `2.8.1-ios.3 > 2.8.1` 并直接提示更新。
 
 ## 发布步骤（本地构建 + 草稿 Release + 人工发布）
 
@@ -29,12 +30,12 @@
    apple/macos/package.sh
    SIGN_ID='Developer ID Application: ...' apple/macos/sign_and_notarize.sh
    ```
-   产物：`dist/LinkDownloader-<ver>-apple.<N>-macos-arm64.dmg`。
+   产物：`dist/LinkDownloader-<ver>-mac.<N>-macos-arm64.dmg`。
 3. **构建 iOS 未签名侧载 IPA 并更新 AltStore 源**
    ```bash
    ios/Scripts/package_sideload.sh
    ```
-   产物：`ios/Build/LinkDownloader-<ver>-apple.<N>-ios-unsigned.ipa`，并自动调用 `apple/release/update_altstore_source.py` 在 `ios/altstore-source.json` 顶部写入新版本条目（保留历史 `ios-v2.8.1` 条目完整有效）。
+   产物：`ios/Build/LinkDownloader-<ver>-ios.<N>-unsigned.ipa`，并自动调用 `apple/release/update_altstore_source.py` 在 `ios/altstore-source.json` 顶部写入新版本条目（保留历史 `ios-v2.8.1` 条目完整有效）。
    如需同步出 TestFlight 包，运行 `ios/Scripts/archive_testflight.sh` 后手动上传 App Store Connect。
 4. **演练检查（不访问 GitHub）**
    ```bash

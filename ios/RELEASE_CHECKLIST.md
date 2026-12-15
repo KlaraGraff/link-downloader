@@ -121,7 +121,7 @@ ios/Scripts/package_sideload.sh
 ```
 
 脚本会以 `LD_DISTRIBUTION=sideload` 归档未签名 Release 包，产出：
-- 未签名侧载包：`ios/Build/LinkDownloader-<版本>-apple.<N>-ios-unsigned.ipa`
+- 未签名侧载包：`ios/Build/LinkDownloader-<版本>-ios.<N>-unsigned.ipa`
 - 自动按实际构建的 `Info.plist` 版本号与 IPA 字节数，将新合并发布条目置顶写入本地 `ios/altstore-source.json`（保留历史 `ios-v2.8.1` 条目，仅修改本地文件，不推送、不发 Release）。
 
 ### 2. 安装到真机（本地离线即可）

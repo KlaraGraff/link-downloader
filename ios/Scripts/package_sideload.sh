@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Builds the unsigned sideload IPA (LD_DISTRIBUTION=sideload) locally with the
-# combined Apple release filename (LinkDownloader-<ver>-apple.<N>-ios-unsigned.ipa)
+# combined Apple release filename (LinkDownloader-<ver>-ios.<N>-unsigned.ipa)
 # and updates ios/altstore-source.json via apple/release/update_altstore_source.py
 # while preserving older release entries.
 # Local only: never publishes a GitHub Release or uploads anything.
@@ -43,7 +43,7 @@ PY
 APP_VER="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '1p')"
 APPLE_REL="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '2p')"
 FORK_REPO="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '3p')"
-IPA_NAME="LinkDownloader-${APP_VER}-apple.${APPLE_REL}-ios-unsigned.ipa"
+IPA_NAME="LinkDownloader-${APP_VER}-ios.${APPLE_REL}-unsigned.ipa"
 IPA_PATH="$BUILD_DIR/$IPA_NAME"
 
 UPDATE_SOURCE=1

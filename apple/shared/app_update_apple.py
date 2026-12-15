@@ -174,8 +174,11 @@ def parse_release(data: dict[str, Any], platform: str, current: str | None = Non
         v: str | None = None
         if m:
             v = m.group(1)
-            if tag and norm_version(tag)[0] == norm_version(v)[0] and norm_version(tag) > norm_version(v):
-                v = tag
+            if tag and norm_version(tag)[0] == norm_version(v)[0]:
+                if norm_version(tag) > norm_version(v) or (
+                    norm_version(tag) == norm_version(v) and "-apple." in tag.lower()
+                ):
+                    v = tag
         elif platform == "macos" and _MAC_FALLBACK_DMG.match(name) and tag and norm_version(tag)[0]:
             v = tag
         elif platform == "ios" and _IOS_FALLBACK_IPA.match(name) and tag and norm_version(tag)[0]:

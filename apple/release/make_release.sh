@@ -22,8 +22,8 @@ usage() {
 Usage: apple/release/make_release.sh [options]
 
 Options:
-  --dmg PATH         Path to signed/notarized macOS DMG (default: dist/LinkDownloader-<ver>-apple.<N>-macos-<arch>.dmg)
-  --ipa PATH         Path to unsigned iOS sideload IPA (default: ios/Build/LinkDownloader-<ver>-apple.<N>-ios-unsigned.ipa)
+  --dmg PATH         Path to signed/notarized macOS DMG (default: dist/LinkDownloader-<ver>-mac.<N>-macos-<arch>.dmg)
+  --ipa PATH         Path to unsigned iOS sideload IPA (default: ios/Build/LinkDownloader-<ver>-ios.<N>-unsigned.ipa)
   --notes-file PATH  Custom release notes Markdown file (optional; generates default template if omitted)
   --target REF       Optional git commit/branch for tag creation (passed to `gh release create --target`)
   --dry-run          Print resolved metadata, notes preview, and exact `gh` command without calling GitHub
@@ -94,8 +94,8 @@ APPLE_REL="$(printf '%s\n' "$META_OUT" | sed -n '2p')"
 FORK_REPO="$(printf '%s\n' "$META_OUT" | sed -n '3p')"
 
 TAG="v${VER}-apple.${APPLE_REL}"
-EXPECTED_DMG_NAME="LinkDownloader-${VER}-apple.${APPLE_REL}-macos-${ARCH}.dmg"
-EXPECTED_IPA_NAME="LinkDownloader-${VER}-apple.${APPLE_REL}-ios-unsigned.ipa"
+EXPECTED_DMG_NAME="LinkDownloader-${VER}-mac.${APPLE_REL}-macos-${ARCH}.dmg"
+EXPECTED_IPA_NAME="LinkDownloader-${VER}-ios.${APPLE_REL}-unsigned.ipa"
 
 if [[ -z "$DMG_PATH" ]]; then
   DMG_PATH="$ROOT_DIR/dist/$EXPECTED_DMG_NAME"

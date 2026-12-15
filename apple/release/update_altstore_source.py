@@ -2,7 +2,7 @@
 """Update ios/altstore-source.json for a combined Apple GitHub Release.
 
 Prepends (or updates in-place) a version entry pointing at:
-  https://github.com/<fork_repo>/releases/download/v<ver>-apple.<N>/LinkDownloader-<ver>-apple.<N>-ios-unsigned.ipa
+  https://github.com/<fork_repo>/releases/download/v<ver>-apple.<N>/LinkDownloader-<ver>-ios.<N>-unsigned.ipa
 
 Existing historical version entries (such as the initial ios-v2.8.1 release)
 are preserved untouched so installed AltStore / SideStore users retain valid
@@ -47,7 +47,7 @@ def combined_tag(version: str, apple_release: int) -> str:
 
 
 def combined_ipa_name(version: str, apple_release: int) -> str:
-    return f"LinkDownloader-{version}-apple.{apple_release}-ios-unsigned.ipa"
+    return f"LinkDownloader-{version}-ios.{apple_release}-unsigned.ipa"
 
 
 def combined_ipa_url(repo: str, version: str, apple_release: int) -> str:

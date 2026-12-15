@@ -1,5 +1,5 @@
 #!/bin/bash
-# 打包 macOS 版：生成 dist/链接解析下载器.app 和 dist/LinkDownloader-版本-apple.N-macos-芯片.dmg
+# 打包 macOS 版：生成 dist/链接解析下载器.app 和 dist/LinkDownloader-版本-mac.N-macos-芯片.dmg（N 来自 apple/version.json 的 apple_release）
 # 先准备好（见 使用文档/Mac版说明.md）：.venv（Python 3.13）、Go、ffmpeg/ 里的 ffmpeg 和 ffprobe
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -63,7 +63,7 @@ mkdir -p build/dmg
 touch build/dmg/.metadata_never_index
 ditto "dist/$NAME.app" "build/dmg/$NAME.app"
 ln -s /Applications build/dmg/Applications
-DMG="dist/LinkDownloader-$VER-apple.$APPLE_REL-macos-$ARCH.dmg"
+DMG="dist/LinkDownloader-$VER-mac.$APPLE_REL-macos-$ARCH.dmg"
 hdiutil create -quiet -volname "$NAME" -srcfolder build/dmg -fs HFS+ -format UDZO -ov "$DMG"
 rm -rf build
 echo "完成：$DMG"

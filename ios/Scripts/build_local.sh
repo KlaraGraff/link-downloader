@@ -26,7 +26,7 @@ PY
 )"
 APP_VER="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '1p')"
 APPLE_REL="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '2p')"
-IPA_PATH="$BUILD_DIR/LinkDownloader-${APP_VER}-apple.${APPLE_REL}-ios-unsigned.ipa"
+IPA_PATH="$BUILD_DIR/LinkDownloader-${APP_VER}-ios.${APPLE_REL}-unsigned.ipa"
 
 SKIP_TESTS="${SKIP_TESTS:-0}"
 SKIP_ARCHIVE="${SKIP_ARCHIVE:-0}"
