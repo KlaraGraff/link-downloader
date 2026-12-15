@@ -96,6 +96,8 @@ struct LoginView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: vm.statusMessage)
+        .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: vm.errorMessage)
         .refreshable {
             await vm.reload()
         }

@@ -9,6 +9,7 @@ struct DownloadOptionsPopover: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let areaOptions: [(Int, String)] = [
         (25, "1/4 屏"),
@@ -110,6 +111,7 @@ struct DownloadOptionsPopover: View {
             }
             .scrollContentBackground(.hidden)
             .background(palette.background.ignoresSafeArea())
+            .animation(Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion), value: flags.danmaku)
             .navigationTitle("下载选项")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

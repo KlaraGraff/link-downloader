@@ -256,6 +256,9 @@ struct LibraryView: View {
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
         .background(palette.background.ignoresSafeArea())
+        .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: vm.mode)
+        .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: vm.historyItems.map(\.id))
+        .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: vm.parseRecords.map(\.id))
         .refreshable {
             await reloadAndSync()
         }
@@ -276,8 +279,10 @@ struct LibraryView: View {
         .overlay {
             if isCurrentModeEmpty(vm) && !vm.isLoading {
                 emptyStateView(vm)
+                    .transition(.opacity)
             }
         }
+        .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: isCurrentModeEmpty(vm))
     }
 
     private func sectionFilterBar(_ vm: LibraryViewModel) -> some View {

@@ -157,6 +157,10 @@ struct TaskRowView: View {
             Spacer(minLength: 4)
 
             actionButtons
+                .animation(
+                    Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion),
+                    value: row.statusLabel
+                )
         }
     }
 

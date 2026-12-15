@@ -43,6 +43,9 @@ struct RuntimeSelfCheckView: View {
         }
         .scrollContentBackground(.hidden)
         .background(palette.background.ignoresSafeArea())
+        .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: viewModel.statusMessage)
+        .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: viewModel.errorMessage)
+        .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: viewModel.isUpdatingCore)
         .navigationTitle(viewModel.allowsOnlineCoreUpdate ? "内核自检与更新" : "内核自检")
         .navigationBarTitleDisplayMode(.inline)
         .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)

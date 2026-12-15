@@ -207,6 +207,7 @@ struct GalleryPickerSheet: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(isSelected ? palette.accent : palette.border, lineWidth: isSelected ? 2.5 : 1)
         )
+        .animation(Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion), value: isSelected)
         .contentShape(Rectangle())
         .onTapGesture {
             toggle(item.index)

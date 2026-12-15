@@ -78,11 +78,24 @@ struct TasksView: View {
                 Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion),
                 value: viewModel.filteredRows.map(\.id)
             )
+            .animation(
+                Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion),
+                value: viewModel.activeCount > 0
+            )
+            .animation(
+                Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion),
+                value: viewModel.heldByNetworkCount > 0
+            )
             .overlay {
                 if viewModel.filteredRows.isEmpty {
                     emptyStateView
+                        .transition(.opacity)
                 }
             }
+            .animation(
+                Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion),
+                value: viewModel.filteredRows.isEmpty
+            )
             .navigationTitle("下载")
             .navigationBarTitleDisplayMode(.large)
             .toolbar {
