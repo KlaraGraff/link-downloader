@@ -12,6 +12,8 @@ struct PanCaptchaSheet: View {
 
     @State private var codeInput: String = ""
     @State private var isSubmitting: Bool = false
+    @State private var submitFeedbackCount: Int = 0
+    @State private var warningFeedbackCount: Int = 0
 
     var body: some View {
         NavigationStack {
@@ -68,6 +70,8 @@ struct PanCaptchaSheet: View {
             }
             .padding(20)
             .background(palette.background.ignoresSafeArea())
+            .sensoryFeedback(Motion.Feedback.buttonTap, trigger: submitFeedbackCount)
+            .sensoryFeedback(Motion.Feedback.warning, trigger: warningFeedbackCount)
             .navigationTitle("安全验证")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -116,6 +120,7 @@ struct PanCaptchaSheet: View {
     private func submit() {
         let code = codeInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty, !isSubmitting else { return }
+        submitFeedbackCount += 1
         isSubmitting = true
         Task {
             defer { isSubmitting = false }
@@ -124,23 +129,27 @@ struct PanCaptchaSheet: View {
                 codeInput = ""
                 dismiss()
             } catch {
+                warningFeedbackCount += 1
                 router.showToast("验证码提交失败：\(error.localizedDescription)")
             }
         }
     }
 
     private func refresh() {
+        submitFeedbackCount += 1
         Task {
             do {
                 codeInput = ""
                 try await viewModel.refreshCaptcha()
             } catch {
+                warningFeedbackCount += 1
                 router.showToast("刷新验证码失败：\(error.localizedDescription)")
             }
         }
     }
 
     private func cancel() {
+        warningFeedbackCount += 1
         Task {
             _ = try? await viewModel.cancelCaptcha()
             dismiss()

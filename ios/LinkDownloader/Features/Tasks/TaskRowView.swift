@@ -15,6 +15,7 @@ struct TaskRowView: View {
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var actionFeedbackCount: Int = 0
+    @State private var warningFeedbackCount: Int = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -30,6 +31,7 @@ struct TaskRowView: View {
         }
         .padding(.vertical, 4)
         .sensoryFeedback(Motion.Feedback.buttonTap, trigger: actionFeedbackCount)
+        .sensoryFeedback(Motion.Feedback.warning, trigger: warningFeedbackCount)
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             if row.isPausable {
                 Button {
@@ -61,7 +63,7 @@ struct TaskRowView: View {
             if row.isActive {
                 if row.isCancellable {
                     Button(role: .destructive) {
-                        actionFeedbackCount += 1
+                        warningFeedbackCount += 1
                         onCancel()
                     } label: {
                         Label("取消", systemImage: "xmark.circle")
@@ -69,7 +71,7 @@ struct TaskRowView: View {
                 }
             } else {
                 Button(role: .destructive) {
-                    actionFeedbackCount += 1
+                    warningFeedbackCount += 1
                     onRemove()
                 } label: {
                     Label("删除", systemImage: "trash")
@@ -179,7 +181,7 @@ struct TaskRowView: View {
 
                 if row.isCancellable {
                     Button {
-                        actionFeedbackCount += 1
+                        warningFeedbackCount += 1
                         onCancel()
                     } label: {
                         Image(systemName: "xmark")
@@ -200,7 +202,7 @@ struct TaskRowView: View {
                 }
             } else if row.isPaused {
                 Button {
-                    actionFeedbackCount += 1
+                    warningFeedbackCount += 1
                     onCancel()
                 } label: {
                     Image(systemName: "xmark")
@@ -249,7 +251,7 @@ struct TaskRowView: View {
                 }
             } else if row.isFailed {
                 Button {
-                    actionFeedbackCount += 1
+                    warningFeedbackCount += 1
                     onRemove()
                 } label: {
                     Image(systemName: "trash")
@@ -272,7 +274,7 @@ struct TaskRowView: View {
                 .controlSize(.small)
             } else {
                 Button {
-                    actionFeedbackCount += 1
+                    warningFeedbackCount += 1
                     onRemove()
                 } label: {
                     Label("删除", systemImage: "trash")

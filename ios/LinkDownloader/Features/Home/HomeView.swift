@@ -17,6 +17,8 @@ struct HomeView: View {
     @State private var greetingSlot: String = Greetings.slot()
     @State private var pasteTriggerCount: Int = 0
     @State private var submitTriggerCount: Int = 0
+    @State private var selectionTriggerCount: Int = 0
+    @State private var warningTriggerCount: Int = 0
     @State private var isDownloadOptionsPresented: Bool = false
     @FocusState private var isInputFocused: Bool
 
@@ -48,6 +50,8 @@ struct HomeView: View {
                     .padding(.bottom, 10)
             }
             .background(palette.background.ignoresSafeArea())
+            .sensoryFeedback(Motion.Feedback.selection, trigger: selectionTriggerCount)
+            .sensoryFeedback(Motion.Feedback.warning, trigger: warningTriggerCount)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if showsMenuButton {
@@ -375,6 +379,7 @@ struct HomeView: View {
 
             if viewModel.failedRetryableCount > 1 {
                 Button {
+                    selectionTriggerCount += 1
                     Task { await viewModel.retryAllFailed() }
                 } label: {
                     Image(systemName: "arrow.clockwise")
@@ -383,11 +388,12 @@ struct HomeView: View {
                         .frame(width: 34, height: 34)
                         .background(palette.subtle, in: Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ClaudePressButtonStyle())
                 .accessibilityLabel("重试全部失败项")
             }
 
             Button {
+                warningTriggerCount += 1
                 Task { await viewModel.clearAllCards() }
             } label: {
                 Image(systemName: "trash")
@@ -396,7 +402,7 @@ struct HomeView: View {
                     .frame(width: 34, height: 34)
                     .background(palette.subtle, in: Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ClaudePressButtonStyle())
             .accessibilityLabel("清空结果列表")
 
             Button {
@@ -540,6 +546,7 @@ struct HomeView: View {
 
                 // Download flags pill button
                 Button {
+                    selectionTriggerCount += 1
                     isDownloadOptionsPresented = true
                 } label: {
                     HStack(spacing: 4) {

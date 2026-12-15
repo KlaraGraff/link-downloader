@@ -11,6 +11,9 @@ struct CommentsExportSheet: View {
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var startFeedbackCount: Int = 0
+    @State private var stopFeedbackCount: Int = 0
+
     private static let maxMainPresets: [(Int, String)] = [
         (100, "100 条"),
         (200, "200 条"),
@@ -90,6 +93,9 @@ struct CommentsExportSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(palette.background.ignoresSafeArea())
+            .sensoryFeedback(Motion.Feedback.buttonTap, trigger: startFeedbackCount)
+            .sensoryFeedback(Motion.Feedback.warning, trigger: stopFeedbackCount)
+            .sensoryFeedback(Motion.Feedback.success, trigger: viewModel.commentResult?.key)
             .navigationTitle("导出评论区")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -129,6 +135,7 @@ struct CommentsExportSheet: View {
                     }
 
                     Button(role: .destructive) {
+                        stopFeedbackCount += 1
                         Task { await viewModel.stopCommentsExport() }
                     } label: {
                         Label("停止并保存已抓取内容", systemImage: "stop.circle")
@@ -177,6 +184,7 @@ struct CommentsExportSheet: View {
                 }
 
                 Button {
+                    startFeedbackCount += 1
                     Task {
                         await viewModel.startCommentsExport(for: cardID)
                     }

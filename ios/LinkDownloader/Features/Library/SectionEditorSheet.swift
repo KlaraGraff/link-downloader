@@ -14,7 +14,9 @@ struct SectionEditorSheet: View {
     @State private var isCreatingNew: Bool = false
     @State private var editingSection: LibrarySection?
     @State private var pendingDeleteSection: LibrarySection?
-    @State private var feedbackTrigger: Int = 0
+    @State private var selectionFeedbackTrigger: Int = 0
+    @State private var successFeedbackTrigger: Int = 0
+    @State private var warningFeedbackTrigger: Int = 0
 
     static let iconChoices: [String] = [
         "folder", "star", "film", "music.note",
@@ -49,7 +51,9 @@ struct SectionEditorSheet: View {
                     .fontWeight(.semibold)
                 }
             }
-            .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
+            .sensoryFeedback(Motion.Feedback.selection, trigger: selectionFeedbackTrigger)
+            .sensoryFeedback(Motion.Feedback.success, trigger: successFeedbackTrigger)
+            .sensoryFeedback(Motion.Feedback.warning, trigger: warningFeedbackTrigger)
             .sheet(isPresented: $isCreatingNew) {
                 SectionFormSheet(
                     title: "新建分区",
@@ -62,7 +66,7 @@ struct SectionEditorSheet: View {
                         do {
                             try await viewModel.createSection(name: name, iconName: icon, kind: kind)
                             onSectionsChanged()
-                            feedbackTrigger += 1
+                            successFeedbackTrigger += 1
                             router.showToast("已创建分区「\(name)」")
                         } catch {
                             router.showToast("创建分区失败：\(error.localizedDescription)")
@@ -82,7 +86,7 @@ struct SectionEditorSheet: View {
                         do {
                             try await viewModel.updateSection(id: section.id, name: name, iconName: icon)
                             onSectionsChanged()
-                            feedbackTrigger += 1
+                            successFeedbackTrigger += 1
                             router.showToast("已更新分区")
                         } catch {
                             router.showToast("更新分区失败：\(error.localizedDescription)")
@@ -101,6 +105,7 @@ struct SectionEditorSheet: View {
                 Button("删除分区", role: .destructive) {
                     guard let target = pendingDeleteSection else { return }
                     pendingDeleteSection = nil
+                    warningFeedbackTrigger += 1
                     Task {
                         do {
                             try await viewModel.deleteSection(id: target.id)
@@ -189,7 +194,7 @@ struct SectionEditorSheet: View {
                         do {
                             try await viewModel.setSectionHidden(id: section.id, hidden: !section.isHidden)
                             onSectionsChanged()
-                            feedbackTrigger += 1
+                            selectionFeedbackTrigger += 1
                         } catch {
                             router.showToast("切换显示状态失败：\(error.localizedDescription)")
                         }
@@ -243,6 +248,7 @@ private struct SectionFormSheet: View {
     @State private var name: String
     @State private var iconName: String
     @State private var kind: SectionKind
+    @State private var iconSelectCount: Int = 0
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
 
@@ -286,6 +292,7 @@ private struct SectionFormSheet: View {
                             let selected = iconName == symbol
                             Button {
                                 iconName = symbol
+                                iconSelectCount += 1
                             } label: {
                                 Image(systemName: symbol)
                                     .font(.title3)
@@ -297,7 +304,7 @@ private struct SectionFormSheet: View {
                                         in: RoundedRectangle(cornerRadius: 10)
                                     )
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(ClaudePressButtonStyle())
                             .accessibilityLabel(symbol)
                         }
                     }
@@ -306,6 +313,7 @@ private struct SectionFormSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(palette.background.ignoresSafeArea())
+            .sensoryFeedback(Motion.Feedback.selection, trigger: iconSelectCount)
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

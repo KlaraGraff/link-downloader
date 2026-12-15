@@ -15,6 +15,8 @@ struct HistoryDetailSheet: View {
     @Environment(\.palette) private var palette
     @Environment(AppRouter.self) private var router
 
+    @State private var copySuccessCount: Int = 0
+
     var body: some View {
         NavigationStack {
             List {
@@ -29,6 +31,7 @@ struct HistoryDetailSheet: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(palette.background.ignoresSafeArea())
+            .sensoryFeedback(Motion.Feedback.success, trigger: copySuccessCount)
             .navigationTitle("详细信息")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -276,6 +279,7 @@ struct HistoryDetailSheet: View {
             }
         }
         UIPasteboard.general.string = lines.joined(separator: "\n")
+        copySuccessCount += 1
         router.showToast("已复制全部详细信息")
     }
 }

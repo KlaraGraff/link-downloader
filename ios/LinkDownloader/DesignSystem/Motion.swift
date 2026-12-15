@@ -55,8 +55,11 @@ enum Motion {
     enum Feedback {
         static let drawerToggle: SensoryFeedback = .impact(weight: .light, intensity: 0.7)
         static let buttonTap: SensoryFeedback = .impact(flexibility: .soft, intensity: 0.65)
+        static let selection: SensoryFeedback = .selection
         static let pasteSuccess: SensoryFeedback = .selection
         static let submitLink: SensoryFeedback = .impact(weight: .medium, intensity: 0.8)
+        static let success: SensoryFeedback = .success
+        static let warning: SensoryFeedback = .warning
     }
 }
 

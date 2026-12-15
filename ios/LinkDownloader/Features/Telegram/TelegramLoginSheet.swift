@@ -29,6 +29,8 @@ struct TelegramLoginSheet: View {
     @State private var isBusy: Bool = false
     @State private var localError: String?
     @State private var qrPollTask: Task<Void, Never>?
+    @State private var submitFeedbackCount: Int = 0
+    @State private var warningFeedbackCount: Int = 0
 
     init(
         viewModel: TelegramViewModel,
@@ -75,6 +77,8 @@ struct TelegramLoginSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(palette.background.ignoresSafeArea())
+            .sensoryFeedback(Motion.Feedback.buttonTap, trigger: submitFeedbackCount)
+            .sensoryFeedback(Motion.Feedback.warning, trigger: warningFeedbackCount)
             .navigationTitle("登录 Telegram")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -317,14 +321,17 @@ struct TelegramLoginSheet: View {
         let trimmedID = apiIDInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let numericID = Int(trimmedID), numericID > 0 else {
             localError = "API ID 必须是大于 0 的数字"
+            warningFeedbackCount += 1
             return
         }
         let hash = apiHashInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !hash.isEmpty else {
             localError = "请输入有效的 API Hash"
+            warningFeedbackCount += 1
             return
         }
 
+        submitFeedbackCount += 1
         isBusy = true
         Task {
             defer { isBusy = false }
@@ -390,6 +397,7 @@ struct TelegramLoginSheet: View {
 
     private func sendPhoneCode() {
         localError = nil
+        submitFeedbackCount += 1
         isBusy = true
         Task {
             defer { isBusy = false }
@@ -418,6 +426,7 @@ struct TelegramLoginSheet: View {
 
     private func submitVerificationCode() {
         localError = nil
+        submitFeedbackCount += 1
         isBusy = true
         Task {
             defer { isBusy = false }
@@ -436,6 +445,7 @@ struct TelegramLoginSheet: View {
 
     private func submit2FAPassword() {
         localError = nil
+        submitFeedbackCount += 1
         isBusy = true
         Task {
             defer { isBusy = false }

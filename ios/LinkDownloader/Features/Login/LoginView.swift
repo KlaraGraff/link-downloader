@@ -15,6 +15,7 @@ struct LoginView: View {
     @State private var isClearAllConfirmPresented = false
     @State private var isBiliLogoutConfirmPresented = false
     @State private var feedbackTrigger = 0
+    @State private var warningFeedbackTrigger = 0
 
     var body: some View {
         NavigationStack {
@@ -46,6 +47,7 @@ struct LoginView: View {
                 }
             }
             .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
+            .sensoryFeedback(Motion.Feedback.warning, trigger: warningFeedbackTrigger)
             .task {
                 if viewModel == nil {
                     let vm = LoginViewModel(authService: env.core.authService)
@@ -123,7 +125,7 @@ struct LoginView: View {
             titleVisibility: .visible
         ) {
             Button("清除全部", role: .destructive) {
-                feedbackTrigger += 1
+                warningFeedbackTrigger += 1
                 Task { await vm.clearCookiesAndUpdateStatus(site: nil) }
             }
             Button("取消", role: .cancel) {}
@@ -136,7 +138,7 @@ struct LoginView: View {
             titleVisibility: .visible
         ) {
             Button("退出登录", role: .destructive) {
-                feedbackTrigger += 1
+                warningFeedbackTrigger += 1
                 Task { await vm.logoutBili() }
             }
             Button("取消", role: .cancel) {}

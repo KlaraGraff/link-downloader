@@ -24,6 +24,8 @@ struct ResultCardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var downloadTapCount: Int = 0
+    @State private var selectionFeedbackCount: Int = 0
+    @State private var warningFeedbackCount: Int = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -50,7 +52,9 @@ struct ResultCardView: View {
         )
         .shadow(color: .black.opacity(palette.isDark ? 0.18 : 0.04), radius: 8, y: 2)
         .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: card.state)
-        .sensoryFeedback(Motion.Feedback.buttonTap, trigger: downloadTapCount)
+        .sensoryFeedback(Motion.Feedback.success, trigger: downloadTapCount)
+        .sensoryFeedback(Motion.Feedback.selection, trigger: selectionFeedbackCount)
+        .sensoryFeedback(Motion.Feedback.warning, trigger: warningFeedbackCount)
     }
 
     // MARK: - Parsing State
@@ -174,7 +178,10 @@ struct ResultCardView: View {
                     }
 
                     if HomeFormatting.supportsComments(platform: media.platform, url: media.sourceURL) {
-                        Button(action: onOpenCommentsSheet) {
+                        Button {
+                            selectionFeedbackCount += 1
+                            onOpenCommentsSheet()
+                        } label: {
                             Label(
                                 media.commentCount > 0 ? "评论 \(HomeFormatting.count(media.commentCount))" : "评论导出",
                                 systemImage: "text.bubble"
@@ -189,6 +196,7 @@ struct ResultCardView: View {
 
                     if let collection = media.collection {
                         Button {
+                            selectionFeedbackCount += 1
                             onOpenCollection(media.key)
                         } label: {
                             Label(collectionChipLabel(collection), systemImage: "list.bullet")
@@ -209,7 +217,10 @@ struct ResultCardView: View {
 
             // Quality selector row button
             if let selectedOption {
-                Button(action: onOpenQualityPicker) {
+                Button {
+                    selectionFeedbackCount += 1
+                    onOpenQualityPicker()
+                } label: {
                     HStack(spacing: 8) {
                         Text(HomeFormatting.optionDisplayLabel(option: selectedOption, media: media, pickedImages: pickedImages))
                             .font(.subheadline)
@@ -253,7 +264,10 @@ struct ResultCardView: View {
             // Bottom action row
             HStack(spacing: 8) {
                 if media.coverURL != nil && !media.isGallery {
-                    Button(action: onSaveCover) {
+                    Button {
+                        selectionFeedbackCount += 1
+                        onSaveCover()
+                    } label: {
                         Group {
                             if card.isSavingCover {
                                 ProgressView()
@@ -267,31 +281,37 @@ struct ResultCardView: View {
                         .frame(width: 36, height: 36)
                         .background(palette.subtle, in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ClaudePressButtonStyle())
                     .disabled(card.isSavingCover)
                     .accessibilityLabel("保存封面")
                 }
 
                 if selectedOption?.kind == .video || selectedOption?.kind == .audio {
-                    Button(action: onOpenClipSheet) {
+                    Button {
+                        selectionFeedbackCount += 1
+                        onOpenClipSheet()
+                    } label: {
                         Image(systemName: "scissors")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(card.lastClipRange != nil ? palette.accent : palette.textSecondary)
                             .frame(width: 36, height: 36)
                             .background(card.lastClipRange != nil ? palette.tintAccent : palette.subtle, in: Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ClaudePressButtonStyle())
                     .accessibilityLabel("只下一段")
                 }
 
-                Button(action: onRemove) {
+                Button {
+                    warningFeedbackCount += 1
+                    onRemove()
+                } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(palette.textTertiary)
                         .frame(width: 36, height: 36)
                         .background(palette.subtle, in: Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ClaudePressButtonStyle())
                 .accessibilityLabel("移除卡片")
 
                 Spacer(minLength: 4)
@@ -406,7 +426,15 @@ struct ResultCardView: View {
     }
 
     private func flagToggleChip(title: String, systemImage: String, isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
+        Toggle(
+            isOn: Binding(
+                get: { isOn.wrappedValue },
+                set: { newVal in
+                    isOn.wrappedValue = newVal
+                    selectionFeedbackCount += 1
+                }
+            )
+        ) {
             Label(title, systemImage: isOn.wrappedValue ? "checkmark.circle.fill" : systemImage)
                 .font(.caption.weight(.medium))
         }
@@ -457,19 +485,23 @@ struct ResultCardView: View {
             }
 
             HStack {
-                Button(action: onRemove) {
+                Button {
+                    warningFeedbackCount += 1
+                    onRemove()
+                } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(palette.textTertiary)
                         .frame(width: 36, height: 36)
                         .background(palette.subtle, in: Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ClaudePressButtonStyle())
                 .accessibilityLabel("移除卡片")
 
                 Spacer()
 
                 Button {
+                    selectionFeedbackCount += 1
                     onOpenPlaylist(sheet)
                 } label: {
                     Label("选择视频（\(sheet.entries.count)）", systemImage: "list.bullet")

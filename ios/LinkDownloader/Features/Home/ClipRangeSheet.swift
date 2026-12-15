@@ -22,6 +22,8 @@ struct ClipRangeSheet: View {
     @State private var endHourText: String = "00"
     @State private var endMinuteText: String = "00"
     @State private var endSecondText: String = "00"
+    @State private var sliderFeedbackCount: Int = 0
+    @State private var confirmFeedbackCount: Int = 0
 
     private var totalDuration: Double {
         max(0, media.durationSeconds ?? 0)
@@ -108,8 +110,11 @@ struct ClipRangeSheet: View {
                                     get: { min(startSeconds, totalDuration) },
                                     set: { newVal in
                                         let rounded = newVal.rounded()
-                                        startSeconds = rounded
-                                        syncFieldsFromStart()
+                                        if rounded != startSeconds {
+                                            startSeconds = rounded
+                                            sliderFeedbackCount += 1
+                                            syncFieldsFromStart()
+                                        }
                                     }
                                 ),
                                 in: 0...max(1, totalDuration),
@@ -138,8 +143,11 @@ struct ClipRangeSheet: View {
                                     get: { min(endSeconds, totalDuration) },
                                     set: { newVal in
                                         let rounded = newVal.rounded()
-                                        endSeconds = rounded
-                                        syncFieldsFromEnd()
+                                        if rounded != endSeconds {
+                                            endSeconds = rounded
+                                            sliderFeedbackCount += 1
+                                            syncFieldsFromEnd()
+                                        }
                                     }
                                 ),
                                 in: 0...max(1, totalDuration),
@@ -193,6 +201,8 @@ struct ClipRangeSheet: View {
             }
             .scrollContentBackground(.hidden)
             .background(palette.background.ignoresSafeArea())
+            .sensoryFeedback(Motion.Feedback.selection, trigger: sliderFeedbackCount)
+            .sensoryFeedback(Motion.Feedback.success, trigger: confirmFeedbackCount)
             .navigationTitle("只下一段")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -204,6 +214,7 @@ struct ClipRangeSheet: View {
                         syncStartFromFields()
                         syncEndFromFields()
                         guard validationError == nil else { return }
+                        confirmFeedbackCount += 1
                         onConfirm(TimeRangeSeconds(start: startSeconds, end: endSeconds))
                         dismiss()
                     }
