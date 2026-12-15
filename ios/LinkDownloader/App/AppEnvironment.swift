@@ -620,11 +620,7 @@ final class AppEnvironment {
                             self?.scheduleSidebarMetadataRefresh(includeLibrary: false)
                         }
                     case .meteredGuardTriggered(let pausedCount):
-                        await MainActor.run { [weak self] in
-                            Task { [weak self] in
-                                await self?.presentMeteredPrompt(pausedCount: pausedCount)
-                            }
-                        }
+                        await self?.presentMeteredPrompt(pausedCount: pausedCount)
                     }
                 }
             }
