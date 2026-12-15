@@ -386,6 +386,66 @@ final class ParityGroupBTests: XCTestCase {
         XCTAssertEqual(SectionIconCatalog.systemImage(for: "nonexistent_custom_icon_xyz"), "folder")
     }
 
+    // MARK: - #46 Pan Sections Auto-Switch to .parses + Re-parse & Comments Routing
+
+    func testPanSectionOpensInParsesModeAndRestoresDownloadsOnVideoSection() async {
+        let videoSec = LibrarySection(id: 1, name: "B站", iconName: "brand_bilibili", kind: .video, itemCount: 1, isBuiltin: true)
+        let panSec = LibrarySection(id: 7, name: "百度网盘", iconName: "brand_baidupan", kind: .pan, itemCount: 1, isBuiltin: true)
+        let panParse = ParseRecord(
+            id: 101,
+            kind: .pan,
+            parseKey: "pan:baidu:abc",
+            title: "设计素材合集",
+            platform: "百度网盘",
+            sourceURL: "https://pan.baidu.com/s/1abc",
+            sectionID: 7
+        )
+        let library = FakeLibrary(history: [], parseRecords: [panParse], sections: [videoSec, panSec])
+
+        // Opening directly into a pan section switches mode to .parses on reload.
+        let vm = LibraryViewModel(library: library, mediaSaver: FakeMediaSaver(), muxer: FakeMuxer(), initialSectionID: 7)
+        await vm.reload()
+        XCTAssertTrue(vm.isPanSectionActive)
+        XCTAssertEqual(vm.mode, .parses)
+        XCTAssertEqual(vm.parseRecords.map(\.id), [101])
+
+        // Switching from pan section back to a video section restores .downloads mode.
+        vm.selectSection(1)
+        XCTAssertFalse(vm.isPanSectionActive)
+        XCTAssertEqual(vm.mode, .downloads)
+
+        // Manual switch to .parses on a video section is preserved across reload().
+        vm.mode = .parses
+        await vm.reload()
+        XCTAssertEqual(vm.mode, .parses)
+
+        // Switching back to pan section forces .parses again.
+        vm.selectSection(7)
+        XCTAssertTrue(vm.isPanSectionActive)
+        XCTAssertEqual(vm.mode, .parses)
+    }
+
+    func testLibraryReparseRoutesAndCommentEligibility() {
+        XCTAssertEqual(
+            LibraryViewModel.reparseRoute(sourceURL: "https://www.bilibili.com/video/BV1GJ411x7h7", kind: .video, platform: "B站"),
+            .home(url: "https://www.bilibili.com/video/BV1GJ411x7h7", autoSubmit: true)
+        )
+        XCTAssertEqual(
+            LibraryViewModel.reparseRoute(sourceURL: "https://pan.baidu.com/s/1xyz", kind: .pan, platform: "百度网盘"),
+            .pan(url: "https://pan.baidu.com/s/1xyz")
+        )
+        XCTAssertEqual(
+            LibraryViewModel.reparseRoute(sourceURL: "https://t.me/swift_news/42", kind: .pan, platform: "Telegram"),
+            .telegram(url: "https://t.me/swift_news/42")
+        )
+        XCTAssertNil(LibraryViewModel.reparseRoute(sourceURL: "   ", kind: .video, platform: "B站"))
+
+        XCTAssertTrue(LibraryViewModel.canFetchComments(platform: "B站", sourceURL: "https://www.bilibili.com/video/BV1GJ411x7h7"))
+        XCTAssertTrue(LibraryViewModel.canFetchComments(platform: "YouTube", sourceURL: "https://youtu.be/dQw4w9WgXcQ"))
+        XCTAssertFalse(LibraryViewModel.canFetchComments(platform: "百度网盘", sourceURL: "https://pan.baidu.com/s/1xyz"))
+        XCTAssertFalse(LibraryViewModel.canFetchComments(platform: "B站", sourceURL: ""))
+    }
+
     private func makeTestCoreServices(
         downloadQueue: any DownloadQueue = FakeDownloadQueue(),
         netGuard: any NetGuard = FakeNetGuard(),

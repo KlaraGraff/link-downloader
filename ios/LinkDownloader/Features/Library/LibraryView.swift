@@ -24,6 +24,13 @@ private struct ExportableMediaDocument: FileDocument {
     }
 }
 
+private struct LibraryCommentsTarget: Identifiable {
+    let id = UUID().uuidString
+    let media: ParsedMedia
+    let viewModel: HomeViewModel
+    let cardID: String
+}
+
 /// History & sections screen with native `List`, `.searchable`, `.quickLookPreview`, `VideoPlayer`, `ShareLink`, and `.fileExporter`.
 struct LibraryView: View {
     let initialSectionID: Int64?
@@ -42,6 +49,7 @@ struct LibraryView: View {
     @State private var quickLookURL: URL?
     @State private var playerTarget: MediaPlayerTarget?
     @State private var detailItem: HistoryItem?
+    @State private var commentsTarget: LibraryCommentsTarget?
     @State private var isSectionEditorPresented: Bool = false
 
     @State private var preparedExport: PreparedMediaExport?
@@ -129,6 +137,15 @@ struct LibraryView: View {
                 )
             }
         }
+        .sheet(item: $commentsTarget) { target in
+            CommentsExportSheet(
+                media: target.media,
+                viewModel: target.viewModel,
+                cardID: target.cardID
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $isSectionEditorPresented) {
             if let vm = viewModel {
                 SectionEditorSheet(viewModel: vm) {
@@ -208,7 +225,7 @@ struct LibraryView: View {
         }
         .onChange(of: initialSectionID) { _, newValue in
             guard let vm = viewModel else { return }
-            vm.selectedSectionID = newValue
+            vm.selectSection(newValue)
             Task { await reloadAndSync() }
         }
         .onChange(of: initiallyFocusSearch) { _, shouldFocus in
@@ -231,13 +248,15 @@ struct LibraryView: View {
 
         List {
             Section {
-                Picker("记录类型", selection: $bindableVM.mode) {
-                    Text("下载记录 (\(vm.counts.downloads))").tag(LibraryDisplayMode.downloads)
-                    Text("解析记录 (\(vm.counts.all))").tag(LibraryDisplayMode.parses)
+                if !vm.isPanSectionActive {
+                    Picker("记录类型", selection: $bindableVM.mode) {
+                        Text("下载记录 (\(vm.counts.downloads))").tag(LibraryDisplayMode.downloads)
+                        Text("解析记录 (\(vm.counts.all))").tag(LibraryDisplayMode.parses)
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 }
-                .pickerStyle(.segmented)
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
 
                 sectionFilterBar(vm)
                     .listRowBackground(Color.clear)
@@ -286,7 +305,7 @@ struct LibraryView: View {
                     isSelected: vm.selectedSectionID == nil
                 ) {
                     withAnimation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)) {
-                        vm.selectedSectionID = nil
+                        vm.selectSection(nil)
                     }
                     feedbackTrigger += 1
                     Task { await vm.reload() }
@@ -299,7 +318,7 @@ struct LibraryView: View {
                         isSelected: vm.selectedSectionID == section.id
                     ) {
                         withAnimation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)) {
-                            vm.selectedSectionID = (vm.selectedSectionID == section.id) ? nil : section.id
+                            vm.selectSection((vm.selectedSectionID == section.id) ? nil : section.id)
                         }
                         feedbackTrigger += 1
                         Task { await vm.reload() }
@@ -461,6 +480,22 @@ struct LibraryView: View {
             Label("详细信息", systemImage: "info.circle")
         }
 
+        if !item.sourceURL.isEmpty {
+            Button {
+                reparse(sourceURL: item.sourceURL, kind: item.kind, platform: item.platform)
+            } label: {
+                Label("重新解析", systemImage: "arrow.uturn.left.circle")
+            }
+        }
+
+        if LibraryViewModel.canFetchComments(platform: item.platform, sourceURL: item.sourceURL) {
+            Button {
+                openCommentsExport(title: item.title, platform: item.platform, sourceURL: item.sourceURL)
+            } label: {
+                Label("抓取评论", systemImage: "text.bubble")
+            }
+        }
+
         if let shareURL = shareableURL(for: item) {
             ShareLink(item: shareURL, subject: Text(item.title)) {
                 Label("分享", systemImage: "square.and.arrow.up")
@@ -527,7 +562,7 @@ struct LibraryView: View {
                         .listRowBackground(palette.surface)
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            sendParseRecordToHome(record)
+                            reparse(sourceURL: record.sourceURL, kind: record.kind, platform: record.platform)
                         }
                         .contextMenu {
                             parseContextMenu(record, vm: vm)
@@ -541,7 +576,7 @@ struct LibraryView: View {
                         }
                 }
             } header: {
-                Text("点击任意记录一键送回首页重新解析")
+                Text(vm.isPanSectionActive ? "点击任意记录一键重新解析网盘分享" : "点击任意记录一键重新解析")
                     .font(AppTypography.sectionHeader)
             }
         }
@@ -605,9 +640,17 @@ struct LibraryView: View {
     @ViewBuilder
     private func parseContextMenu(_ record: ParseRecord, vm: LibraryViewModel) -> some View {
         Button {
-            sendParseRecordToHome(record)
+            reparse(sourceURL: record.sourceURL, kind: record.kind, platform: record.platform)
         } label: {
-            Label("送回首页重新解析", systemImage: "arrow.uturn.left.circle")
+            Label("重新解析", systemImage: "arrow.uturn.left.circle")
+        }
+
+        if LibraryViewModel.canFetchComments(platform: record.platform, sourceURL: record.sourceURL) {
+            Button {
+                openCommentsExport(title: record.title, platform: record.platform, sourceURL: record.sourceURL)
+            } label: {
+                Label("抓取评论", systemImage: "text.bubble")
+            }
         }
 
         if !record.sourceURL.isEmpty {
@@ -679,7 +722,7 @@ struct LibraryView: View {
             } actions: {
                 if vm.selectedSectionID != nil {
                     Button("查看全部记录") {
-                        vm.selectedSectionID = nil
+                        vm.selectSection(nil)
                         Task { await vm.reload() }
                     }
                     .buttonStyle(.bordered)
@@ -776,11 +819,57 @@ struct LibraryView: View {
         }
     }
 
-    private func sendParseRecordToHome(_ record: ParseRecord) {
+    private func reparse(sourceURL: String, kind: SectionKind, platform: String) {
+        guard let route = LibraryViewModel.reparseRoute(sourceURL: sourceURL, kind: kind, platform: platform) else {
+            router.showToast("记录缺少原始链接")
+            return
+        }
         feedbackTrigger += 1
-        router.pendingInputText = record.sourceURL
-        router.navigate(to: .home)
-        router.showToast("已送回首页，准备重新解析")
+        switch route {
+        case .home(let url, let autoSubmit):
+            router.pendingInputText = url
+            router.pendingAutoSubmit = autoSubmit
+            router.navigate(to: .home)
+            router.showToast("正在重新解析")
+        case .pan(let url):
+            router.pendingInputText = url
+            router.navigate(to: .pan)
+            router.showToast("正在重新解析网盘分享")
+        case .telegram(let url):
+            router.pendingInputText = url
+            router.navigate(to: .telegram)
+            router.showToast("正在重新打开 Telegram 链接")
+        }
+    }
+
+    private func openCommentsExport(title: String, platform: String, sourceURL: String) {
+        let trimmed = sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        feedbackTrigger += 1
+        let media = ParsedMedia(
+            id: "lib-\(abs(trimmed.hashValue))",
+            key: "lib-\(abs(trimmed.hashValue))",
+            title: title,
+            platform: platform,
+            sourceURL: trimmed
+        )
+        let card = HomeResultCard(
+            sourceURL: trimmed,
+            batchNumber: 0,
+            orderInBatch: 0,
+            state: .video(media, selectedOptionIndex: 0, pickedImages: nil)
+        )
+        let commentsVM = HomeViewModel(
+            parseService: env.core.parseService,
+            downloadQueue: env.core.downloadQueue,
+            panEngine: env.panEngine,
+            library: env.core.library,
+            preferencesStore: env.core.preferencesStore,
+            mediaSaver: env.core.mediaSaver,
+            storagePaths: env.core.paths
+        )
+        commentsVM.cards = [card]
+        commentsTarget = LibraryCommentsTarget(media: media, viewModel: commentsVM, cardID: card.id)
     }
 
     private func moveParseRecord(_ record: ParseRecord, to sectionID: Int64?, vm: LibraryViewModel) {
@@ -862,7 +951,9 @@ struct LibraryView: View {
 
     private func syncEnvironment(from vm: LibraryViewModel) {
         env.sections = vm.sections.filter { !$0.isHidden }
-        env.recentDownloads = Array(vm.historyItems.prefix(12))
+        if vm.selectedSectionID == nil && vm.searchQuery.isEmpty {
+            env.recentDownloads = Array(vm.historyItems.prefix(12))
+        }
     }
 }
 

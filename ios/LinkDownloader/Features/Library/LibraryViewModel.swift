@@ -46,6 +46,8 @@ final class LibraryViewModel {
     var isPreparingExport: Bool = false
     var errorMessage: String?
 
+    private var previousActiveSectionKind: SectionKind?
+
     init(
         library: any Library = FakeLibrary(),
         mediaSaver: any MediaSaver = FakeMediaSaver(),
@@ -66,6 +68,25 @@ final class LibraryViewModel {
     var activeSection: LibrarySection? {
         guard let selectedSectionID else { return nil }
         return sections.first { $0.id == selectedSectionID }
+    }
+
+    var isPanSectionActive: Bool {
+        activeSection?.kind == .pan
+    }
+
+    func selectSection(_ sectionID: Int64?) {
+        selectedSectionID = sectionID
+        applySectionModeIfNeeded()
+    }
+
+    private func applySectionModeIfNeeded() {
+        let currentKind = activeSection?.kind
+        defer { previousActiveSectionKind = currentKind }
+        if currentKind == .pan {
+            mode = .parses
+        } else if previousActiveSectionKind == .pan && currentKind != .pan {
+            mode = .downloads
+        }
     }
 
     func sectionName(for sectionID: Int64?) -> String? {
@@ -91,6 +112,7 @@ final class LibraryViewModel {
         )
 
         sections = await fetchedSections
+        applySectionModeIfNeeded()
         counts = await fetchedCounts
         historyItems = await fetchedHistory
         parseRecords = await fetchedParses
@@ -260,6 +282,32 @@ final class LibraryViewModel {
     static func formatBytes(_ bytes: Int64) -> String {
         guard bytes > 0 else { return "" }
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    enum ReparseRoute: Equatable, Sendable {
+        case home(url: String, autoSubmit: Bool)
+        case pan(url: String)
+        case telegram(url: String)
+    }
+
+    static func reparseRoute(sourceURL: String, kind: SectionKind, platform: String) -> ReparseRoute? {
+        let trimmed = sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if kind == .pan {
+            let lowerURL = trimmed.lowercased()
+            let lowerPlatform = platform.lowercased()
+            if lowerPlatform.contains("telegram") || lowerURL.contains("t.me/") || lowerURL.contains("tg://") {
+                return .telegram(url: trimmed)
+            }
+            return .pan(url: trimmed)
+        }
+        return .home(url: trimmed, autoSubmit: true)
+    }
+
+    static func canFetchComments(platform: String, sourceURL: String) -> Bool {
+        let trimmed = sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return HomeFormatting.supportsComments(platform: platform, url: trimmed)
     }
 
     private func exportPhotoLibraryAsset(localIdentifier: String, fallbackBaseName: String) async throws -> PreparedMediaExport {
