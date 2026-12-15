@@ -1,0 +1,198 @@
+diff --git a/app/config.py b/app/config.py
+index b87f45d..ce6ae81 100644
+--- a/app/config.py
++++ b/app/config.py
+@@ -4,6 +4,8 @@ import shutil
+ import sys
+ from dataclasses import asdict, dataclass, field, fields
+ 
++_EXE = '.exe' if os.name == 'nt' else ''
++
+ 
+ def app_root():
+     """程序所在目录：源码运行时为项目根目录，打包后为 exe 所在目录。只放程序文件（ffmpeg、网盘引擎等），不写数据。"""
+@@ -247,6 +249,6 @@ class Settings:
+ 
+ def ffmpeg_dir():
+     for d in (os.path.join(ROOT, 'ffmpeg'), os.path.join(getattr(sys, '_MEIPASS', ROOT), 'ffmpeg')):
+-        if os.path.isfile(os.path.join(d, 'ffmpeg.exe')):
++        if os.path.isfile(os.path.join(d, 'ffmpeg' + _EXE)):
+             return d
+     return None
+diff --git a/app/danmaku.py b/app/danmaku.py
+index 2b20c0e..7563ea3 100644
+--- a/app/danmaku.py
++++ b/app/danmaku.py
+@@ -53,7 +53,11 @@ def parse_xml(data):
+     return items
+ 
+ 
+-def to_ass(items, width=1920, height=1080, font='Microsoft YaHei', base_size=None, area=AREA):
++DANMAKU_FONT = 'Microsoft YaHei'
++
++
++def to_ass(items, width=1920, height=1080, font=None, base_size=None, area=AREA):
++    font = font or DANMAKU_FONT
+     width, height = int(width or 1920), int(height or 1080)
+     base = base_size or _base_size(width, height)
+     alpha = f'{round((1 - OPACITY) * 255):02X}'
+@@ -210,6 +214,8 @@ import tempfile      # noqa: E402
+ import threading     # noqa: E402
+ import time          # noqa: E402
+ 
++_EXE = '.exe' if os.name == 'nt' else ''  # noqa: E402
++
+ _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+ # 生成弹幕版要把整个视频重新编码一遍，会把 CPU 占满：ffmpeg 用「低于正常」的优先级跑，
+ # 这样电脑上别的程序和软件自己的界面不会跟着变卡（空闲的 CPU 它照样全用上，速度基本不受影响）
+@@ -265,13 +271,13 @@ def burn(ffmpeg, video, ass_file, out_path, fps=60, duration=None, on_progress=N
+         # ass 滤镜对路径里的盘符冒号、方括号等很敏感：复制成简单文件名，并在临时目录里运行
+         shutil.copyfile(ass_file, os.path.join(work, 'dm.ass'))
+         tmp_out = os.path.join(work, 'out.mp4')
+-        has_cover = _has_cover(os.path.join(os.path.dirname(ffmpeg), 'ffprobe.exe'), os.path.abspath(video))
++        has_cover = _has_cover(os.path.join(os.path.dirname(ffmpeg), 'ffprobe' + _EXE), os.path.abspath(video))
+         # 弹幕只画到主画面上；原视频里嵌的封面（attached_pic）原样带过去，资源管理器里照样显示封面
+         maps = ['-map', '0:v:0', '-map', '0:a?'] + (
+             ['-map', '0:v:1', '-c:v:1', 'copy', '-disposition:v:1', 'attached_pic'] if has_cover else [])
+         cmd = [ffmpeg, '-hide_banner', '-v', 'error', '-y', '-i', os.path.abspath(video), *maps,
+                '-filter:v:0', f'fps={fps},ass=dm.ass',
+-               *_encoder_args(os.path.join(os.path.dirname(ffmpeg), 'ffprobe.exe'), os.path.abspath(video), fps),
++               *_encoder_args(os.path.join(os.path.dirname(ffmpeg), 'ffprobe' + _EXE), os.path.abspath(video), fps),
+                '-c:a', 'copy', '-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', tmp_out]
+         proc = subprocess.Popen(cmd, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 creationflags=_NO_WINDOW | _LOW_PRIORITY, text=True, encoding='utf-8', errors='replace')
+diff --git a/app/gif.py b/app/gif.py
+index 36b4efe..c2b84c4 100644
+--- a/app/gif.py
++++ b/app/gif.py
+@@ -12,6 +12,8 @@ import tempfile
+ 
+ from .proc_job import run_ffmpeg
+ 
++_EXE = '.exe' if os.name == 'nt' else ''
++
+ LIMIT = 1_000_000
+ MAX_FPS = 25           # GIF 的帧间隔以 1/100 秒计，间隔太短时各家软件放出来的速度不一样；25 帧（4/100 秒）最稳
+ MIN_FPS = 10
+@@ -52,7 +54,7 @@ def note(w, h, fps, gw, gh, gif_fps):
+ 
+ 
+ def _probe(ffmpeg, src):
+-    out = subprocess.run([os.path.join(os.path.dirname(ffmpeg), 'ffprobe.exe'), '-v', 'error', '-select_streams', 'v:0', '-show_entries',
++    out = subprocess.run([os.path.join(os.path.dirname(ffmpeg), 'ffprobe' + _EXE), '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                           'stream=width,height,avg_frame_rate:format=duration', '-of', 'json', src],
+                          capture_output=True, creationflags=_NO_WINDOW, timeout=60).stdout
+     d = json.loads(out)
+diff --git a/app/library_ui.py b/app/library_ui.py
+index 6ab2fad..3ba6c0e 100644
+--- a/app/library_ui.py
++++ b/app/library_ui.py
+@@ -20,13 +20,15 @@ from .config import DATA, ffmpeg_dir
+ from .theme import c
+ from .widgets import compose_thumb
+ 
++_EXE = '.exe' if os.name == 'nt' else ''
++
+ _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+ _IMAGES = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.bmp')
+ 
+ 
+ def probe(path):
+     """从文件里读分辨率、编码、时长……（details.rows 的 media）。图文文件夹、读不出来的返回空的。"""
+-    ff = os.path.join(ffmpeg_dir() or '', 'ffprobe.exe')
++    ff = os.path.join(ffmpeg_dir() or '', 'ffprobe' + _EXE)
+     if not os.path.isfile(path or '') or not os.path.isfile(ff) or os.path.splitext(path)[1].lower() in _IMAGES[:4]:
+         return {}
+     try:
+@@ -124,7 +126,7 @@ class LibraryCovers(QObject):
+ 
+     @staticmethod
+     def _from_video(path, meta):
+-        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe')
++        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE)
+         if not os.path.isfile(ff):
+             return None
+         at = min(10.0, (meta.get('dur') or 0) * 0.1)
+diff --git a/tools/test_core_offline.py b/tools/test_core_offline.py
+index 747bb53..1c8dfd2 100644
+--- a/tools/test_core_offline.py
++++ b/tools/test_core_offline.py
+@@ -35,6 +35,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ 
+ from app import comments, core, fastdl, ffdl, fragfix, gdrive, help_guide, page_sniff, task_store  # noqa: E402
+ 
++_EXE = '.exe' if os.name == 'nt' else ''
++
+ 
+ # ---------------------------------------------------------------- 工具
+ 
+@@ -1971,7 +1973,7 @@ class XGifTest(unittest.TestCase):
+ 
+     def test_fix_ctts(self):
+         from app import extractors
+-        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg.exe')
++        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg' + _EXE)
+         if not os.path.isfile(ff):
+             self.skipTest('没有 ffmpeg')
+         path = os.path.join(_TMP, 'x.mp4')
+@@ -1999,7 +2001,7 @@ class XGifTest(unittest.TestCase):
+ 
+     def test_make_gif(self):
+         from app import gif, proc_job
+-        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg.exe')
++        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg' + _EXE)
+         if not os.path.isfile(ff):
+             self.skipTest('没有 ffmpeg')
+         src, dst = os.path.join(_TMP, 'g.mp4'), os.path.join(_TMP, 'g.gif')
+@@ -2289,7 +2291,7 @@ class ClipTest(unittest.TestCase):
+ 
+     def test_mp4_start(self):
+         from app import clip
+-        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg.exe')
++        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg' + _EXE)
+         if not os.path.isfile(ff):
+             self.skipTest('没有 ffmpeg')
+         d = tempfile.mkdtemp(dir=_TMP)
+@@ -3611,13 +3613,13 @@ class EmbedSubsTest(unittest.TestCase):
+     FF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg')
+ 
+     def setUp(self):
+-        if not os.path.isfile(os.path.join(self.FF, 'ffmpeg.exe')):
++        if not os.path.isfile(os.path.join(self.FF, 'ffmpeg' + _EXE)):
+             self.skipTest('没有 ffmpeg')
+         self.dir = tempfile.mkdtemp(dir=_TMP)
+         self.logs = []
+ 
+     def ff(self, *args):
+-        subprocess.run([os.path.join(self.FF, 'ffmpeg.exe'), '-v', 'error', '-y', *args], check=True, cwd=self.dir)
++        subprocess.run([os.path.join(self.FF, 'ffmpeg' + _EXE), '-v', 'error', '-y', *args], check=True, cwd=self.dir)
+ 
+     def make(self, name='片 [1080p].mp4', codec=('libx264', 'aac')):
+         """和真下载的一样：先有视频，再把封面放进去（封面只有 MP4 有）"""
+@@ -3639,7 +3641,7 @@ class EmbedSubsTest(unittest.TestCase):
+         return path
+ 
+     def streams(self, path):
+-        out = subprocess.run([os.path.join(self.FF, 'ffprobe.exe'), '-v', 'error', '-show_streams', '-of', 'json', path],
++        out = subprocess.run([os.path.join(self.FF, 'ffprobe' + _EXE), '-v', 'error', '-show_streams', '-of', 'json', path],
+                              capture_output=True, check=True).stdout
+         return json.loads(out)['streams']
+ 
+@@ -3647,7 +3649,7 @@ class EmbedSubsTest(unittest.TestCase):
+         return [x for x in self.streams(path) if x['codec_type'] == 'subtitle']
+ 
+     def md5(self, path):
+-        return subprocess.run([os.path.join(self.FF, 'ffmpeg.exe'), '-v', 'error', '-i', path, '-map', '0:v:0', '-map', '0:a', '-c', 'copy',
++        return subprocess.run([os.path.join(self.FF, 'ffmpeg' + _EXE), '-v', 'error', '-i', path, '-map', '0:v:0', '-map', '0:a', '-c', 'copy',
+                                '-f', 'streamhash', '-hash', 'md5', '-'], capture_output=True, check=True).stdout
+ 
+     def embed(self, video, langs, autos=(), burned=''):
+@@ -5348,7 +5350,7 @@ while not quit.is_set() and not (mode == 'done' and n == 10):
+         self.assertLess(time.monotonic() - t0, 6)
+ 
+ 
+-_FFMPEG = os.path.join(core.ffmpeg_dir() or '', 'ffmpeg.exe')
++_FFMPEG = os.path.join(core.ffmpeg_dir() or '', 'ffmpeg' + _EXE)
+ 
+ 
+ @unittest.skipUnless(importlib.util.find_spec('yt_dlp') and os.path.isfile(_FFMPEG), '要用到自带的 ffmpeg')

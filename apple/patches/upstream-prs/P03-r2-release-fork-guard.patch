@@ -1,0 +1,14 @@
+diff --git a/.github/workflows/r2-release.yml b/.github/workflows/r2-release.yml
+index c71289e..5b5fcac 100644
+--- a/.github/workflows/r2-release.yml
++++ b/.github/workflows/r2-release.yml
+@@ -19,7 +19,8 @@ concurrency:
+ 
+ jobs:
+   mirror:
+-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
++    # fork 里没有 R2 凭据，只在原仓库运行
++    if: github.repository == 'MoyerZhang-Claude/link-downloader' && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
+     runs-on: ubuntu-latest
+     timeout-minutes: 20
+     steps:

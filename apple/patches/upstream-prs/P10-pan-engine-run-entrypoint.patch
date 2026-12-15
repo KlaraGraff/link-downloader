@@ -1,0 +1,98 @@
+diff --git a/pan/cmd/pan-engine/main.go b/pan/cmd/pan-engine/main.go
+index 0b435f0..c9d21b5 100644
+--- a/pan/cmd/pan-engine/main.go
++++ b/pan/cmd/pan-engine/main.go
+@@ -46,43 +46,50 @@ func main() {
+ 	flag.Parse()
+ 	log.SetOutput(os.Stderr)
+ 	log.SetFlags(log.Ltime)
++	if err := Run(*dataDir, *downloadDir, *appVersion, os.Stdin, os.Stdout); err != nil {
++		os.Exit(2)
++	}
++}
+ 
+-	out := &writer{w: bufio.NewWriter(os.Stdout)}
+-	fatal := func(msg string) {
++// Run runs the JSON-Lines pan-engine loop over the given stdin/stdout streams.
++// Emits a "fatal" event before returning a non-nil error.
++func Run(dataDir, downloadDir, appVersion string, stdin io.Reader, stdout io.Writer) error {
++	out := &writer{w: bufio.NewWriter(stdout)}
++	fatal := func(msg string) error {
+ 		out.send(event{Event: "fatal", Data: msg})
+-		os.Exit(2)
++		return errors.New(msg)
+ 	}
+-	if *dataDir == "" {
+-		fatal("缺少 -data 参数")
++	if dataDir == "" {
++		return fatal("缺少 -data 参数")
+ 	}
+-	if *downloadDir == "" {
++	if downloadDir == "" {
+ 		home, _ := os.UserHomeDir()
+-		*downloadDir = filepath.Join(home, "Downloads")
++		downloadDir = filepath.Join(home, "Downloads")
+ 	}
+-	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
+-		fatal("无法创建数据目录：" + err.Error())
++	if err := os.MkdirAll(dataDir, 0o755); err != nil {
++		return fatal("无法创建数据目录：" + err.Error())
+ 	}
+-	unlock, err := lockDir(*dataDir)
++	unlock, err := lockDir(dataDir)
+ 	if err != nil {
+-		fatal("网盘下载数据正被另一个窗口使用，请先关闭它")
++		return fatal("网盘下载数据正被另一个窗口使用，请先关闭它")
+ 	}
+ 	defer unlock()
+ 
+ 	prot, err := keyProtectorFromEnv()
+ 	if err != nil {
+-		fatal("账号加密密钥不对：" + err.Error())
++		return fatal("账号加密密钥不对：" + err.Error())
+ 	}
+ 	bridge := newBridge(out)
+ 	c, err := core.New(core.Options{
+ 		Interactive: true,
+-		DataDir:     *dataDir,
+-		Defaults:    config.Defaults(*downloadDir),
++		DataDir:     dataDir,
++		Defaults:    config.Defaults(downloadDir),
+ 		Events:      bridge,
+ 		Protector:   prot, // nil = 本平台默认（Windows 为 DPAPI）
+-		AppVersion:  *appVersion,
++		AppVersion:  appVersion,
+ 	})
+ 	if err != nil {
+-		fatal("网盘下载核心启动失败：" + err.Error())
++		return fatal("网盘下载核心启动失败：" + err.Error())
+ 	}
+ 	c.Telegram.SetEvents(bridge)
+ 	c.Start()
+@@ -90,7 +97,7 @@ func main() {
+ 	s.base, s.stop = context.WithCancel(context.Background())
+ 	out.send(event{Event: "ready", Data: map[string]any{"version": version, "settings": c.Queue.Settings()}})
+ 
+-	in := bufio.NewReaderSize(os.Stdin, 1<<20)
++	in := bufio.NewReaderSize(stdin, 1<<20)
+ 	for {
+ 		line, err := in.ReadBytes('\n')
+ 		if len(line) > 0 {
+@@ -100,7 +107,7 @@ func main() {
+ 			} else if req.Method == "shutdown" {
+ 				s.shutdown(bridge)
+ 				out.send(reply{ID: req.ID, Result: true})
+-				return
++				return nil
+ 			} else {
+ 				s.handle(req)
+ 			}
+@@ -110,7 +117,7 @@ func main() {
+ 				log.Printf("读取请求失败：%v", err)
+ 			}
+ 			s.shutdown(bridge) // 界面已经退出：保存进度
+-			return
++			return nil
+ 		}
+ 	}
+ }

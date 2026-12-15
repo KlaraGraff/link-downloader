@@ -1,0 +1,188 @@
+diff --git a/app/core.py b/app/core.py
+index 2f10280..374217c 100644
+--- a/app/core.py
++++ b/app/core.py
+@@ -19,6 +19,9 @@ from dataclasses import dataclass, field
+ from . import bilibili, clip, collection, core_update, danmaku, explain, fastdl, fragfix, login_check, runtime_update, secure_store
+ from .config import DATA, FILENAME_TEMPLATES, ROOT, ffmpeg_dir
+ 
++DESKTOP = os.name == 'nt'
++_EXE = '.exe' if os.name == 'nt' else ''
++
+ # yt-dlp 首次导入较慢（冷启动可达数秒），延迟到第一次使用或后台预加载时再导入，让窗口先显示出来
+ _yt = None
+ _yt_lock = threading.Lock()
+@@ -239,8 +242,8 @@ def needs_login(raw):
+ 
+ def site_cookies_fresh(url, log=None, force=False):
+     """解析 / 下载之前：这个网站是用内置浏览器登录的话，Cookie 有一阵没读了就从浏览器再读一次（见 site_login.py）。
+-    返回是否重新读了。只有 Windows 电脑版有内置浏览器。"""
+-    if os.name != 'nt':
++    返回是否重新读了。只有电脑版有内置浏览器。"""
++    if not DESKTOP:
+         return False
+     try:
+         from . import site_login
+@@ -252,7 +255,7 @@ def site_cookies_fresh(url, log=None, force=False):
+ 
+ 
+ def site_logged_in(url):
+-    if os.name != 'nt':
++    if not DESKTOP:
+         return False
+     try:
+         from . import site_login
+@@ -388,7 +391,7 @@ def _find_js_runtimes(verify=True):
+     for name in ('deno', 'node', 'bun'):
+         if name in runtimes:
+             continue
+-        bundled = os.path.join(ROOT, 'runtime', f'{name}.exe')
++        bundled = os.path.join(ROOT, 'runtime', name + _EXE)
+         if os.path.isfile(bundled):
+             runtimes[name] = {'path': bundled}
+         elif shutil.which(name):
+@@ -2373,7 +2376,7 @@ class DownloadManager:
+         """把下载好的字幕放进视频文件（不重新编码），放好后删掉单独的字幕文件；失败时字幕文件原样留着。
+         第一条（中文优先，见 pick_subtitles）设为默认，播放器打开就显示。"""
+         from .proc_job import run_ffmpeg
+-        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe')
++        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE)
+         videos = [p for p in dict.fromkeys((task.filepath, task.burned_path)) if p and os.path.isfile(p)]
+         bases = [os.path.splitext(p)[0] for p in videos]
+         files = []                      # 字幕文件和其中一个视频同名（只留弹幕版时已经改成和弹幕版同名）
+@@ -2432,7 +2435,7 @@ class DownloadManager:
+         self.on_update(task)
+         t0 = time.monotonic()
+         try:
+-            w, h, size, task.note = gif.make(os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe'), src, out, task.option.limit,
++            w, h, size, task.note = gif.make(os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE), src, out, task.option.limit,
+                                              should_stop=lambda: bool(task._stop))
+         except InterruptedError:
+             if task._stop == 'cancel':
+@@ -2453,7 +2456,7 @@ class DownloadManager:
+             task.burned_path = out
+             task.extras.append('burned')
+             return
+-        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg.exe')
++        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE)
+         if not os.path.isfile(ff):
+             return
+         fps = s.danmaku_fps if s.danmaku_fps in (60, 120) else 60
+diff --git a/app/pan.py b/app/pan.py
+index 86892d0..f9838c2 100644
+--- a/app/pan.py
++++ b/app/pan.py
+@@ -24,6 +24,9 @@ from . import APP_VERSION
+ from .bilibili import DATA_DIR as USER_DIR
+ from .config import ROOT
+ 
++_EXE = '.exe' if os.name == 'nt' else ''
++_extra_env = None
++
+ log = logging.getLogger(__name__)
+ 
+ DATA_DIR = os.path.join(USER_DIR, 'pan')
+@@ -78,8 +81,8 @@ def magnet_links(text):
+ def engine_path():
+     """打包版在 _internal 里；源码运行时在 pan/bin（用 编译网盘引擎.bat 生成）。"""
+     if getattr(sys, 'frozen', False):
+-        return os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(sys.executable)), 'pan-engine.exe')
+-    return os.path.join(ROOT, 'pan', 'bin', 'pan-engine.exe')
++        return os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(sys.executable)), 'pan-engine' + _EXE)
++    return os.path.join(ROOT, 'pan', 'bin', 'pan-engine' + _EXE)
+ 
+ 
+ def migrate_pandl_accounts():
+@@ -148,9 +151,10 @@ class Engine(QObject):
+         migrate_pandl_accounts()
+         os.makedirs(DATA_DIR, exist_ok=True)
+         try:
++            env = _extra_env() if _extra_env else None
+             self.proc = subprocess.Popen(
+                 [exe, '-data', DATA_DIR, '-download', download_dir, '-app-version', APP_VERSION],
+-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
++                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+         except OSError as e:
+             self._fail(f'网盘解析组件启动失败：{e}')
+diff --git a/app/runtime_update.py b/app/runtime_update.py
+index 355372c..c436ca2 100644
+--- a/app/runtime_update.py
++++ b/app/runtime_update.py
+@@ -18,8 +18,12 @@ import zipfile
+ 
+ from .config import DATA
+ 
++_EXE = '.exe' if os.name == 'nt' else ''
++_asset_resolver = None
++_supported_check = None
++
+ RUNTIME_DIR = os.path.join(DATA, 'runtime')
+-DENO = os.path.join(RUNTIME_DIR, 'deno.exe')
++DENO = os.path.join(RUNTIME_DIR, 'deno' + _EXE)
+ META = os.path.join(RUNTIME_DIR, 'runtime.json')
+ CHECK_EVERY = 7 * 86400
+ 
+@@ -40,12 +44,16 @@ def _log(level, msg):
+ 
+ 
+ def _asset_name():
++    if _asset_resolver is not None:
++        return _asset_resolver()
+     arch = 'aarch64' if platform.machine().upper() in ('ARM64', 'AARCH64') else 'x86_64'
+     return f'deno-{arch}-pc-windows-msvc.zip'
+ 
+ 
+ def supported():
+-    """只有 Windows 电脑版需要（安卓版用系统 WebView 的 V8）。"""
++    """只有电脑版需要（安卓版用系统 WebView 的 V8）。"""
++    if _supported_check is not None:
++        return bool(_supported_check())
+     return os.name == 'nt' and platform.machine().upper() in ('AMD64', 'X86_64', 'ARM64', 'AARCH64')
+ 
+ 
+@@ -158,9 +166,10 @@ def install(progress=None, proxy=''):
+         if h.hexdigest().lower() != sha:
+             raise RuntimeError('下载的 YouTube 组件校验不通过（可能下载不完整），请重试')
+         tmp_exe = DENO + '.new'
+-        with zipfile.ZipFile(part) as z, z.open('deno.exe') as src, open(tmp_exe, 'wb') as dst:
++        with zipfile.ZipFile(part) as z, z.open('deno' + _EXE) as src, open(tmp_exe, 'wb') as dst:
+             while chunk := src.read(1024 * 1024):
+                 dst.write(chunk)
++        os.chmod(tmp_exe, 0o755)
+         exe_sha = _sha256(tmp_exe)
+         os.replace(tmp_exe, DENO)           # 正在被使用时会失败：下次再装
+     finally:
+diff --git a/app/theme.py b/app/theme.py
+index 85a06f4..197546b 100644
+--- a/app/theme.py
++++ b/app/theme.py
+@@ -102,7 +102,9 @@ STATUS_ROLE = {'running': 'brand', 'merging': 'info', 'done': 'ok', 'exists': 'o
+ # Claude 的「周一快乐，Moyer」就是中文黑体 + 英文衬线。
+ SERIF = 'VDSerif'
+ LATIN = 'VDSans'
+-SANS = 'Microsoft YaHei UI'
++DEFAULT_LATIN = 'Segoe UI'
++DEFAULT_SANS = SANS = 'Microsoft YaHei UI'
++MONO = 'Consolas'
+ 
+ # 字体设置（设置 → 字体）：整体字号、侧边栏字号（在整体的基础上再调）、自选字体。启动时由 set_font_prefs 设好，改了要重启。
+ FONT = {'scale': 1.0, 'side': 1.0, 'latin': '', 'cjk': '', 'serif': ''}
+@@ -196,7 +198,7 @@ def load_fonts():
+     if 'VDSerif' not in fams:
+         SERIF = 'Georgia'
+     if 'VDSans' not in fams:
+-        LATIN = 'Segoe UI'
++        LATIN = DEFAULT_LATIN
+     # 设置里选了电脑上装的字体（比如自己装的 Anthropic Sans）：装了才用，卸掉了就退回默认
+     global SANS
+     installed = set(QFontDatabase.families())
+@@ -390,7 +392,7 @@ QPlainTextEdit#composer {{
+ }}
+ QPlainTextEdit#log {{
+     background: transparent; border: none; padding: 4px; color: {p['text2']};
+-    font-family: Consolas, "{SANS}"; font-size: 12px; selection-background-color: {p['selection']};
++    font-family: {MONO}, "{SANS}"; font-size: 12px; selection-background-color: {p['selection']};
+ }}
+ QSpinBox::up-button, QSpinBox::down-button {{ width: 0; border: none; }}
+ 
