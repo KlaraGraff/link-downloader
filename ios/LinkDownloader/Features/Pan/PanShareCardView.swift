@@ -378,30 +378,33 @@ struct PanShareCardView: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                HStack(spacing: 6) {
-                    Image(systemName: iconForFile(node.name))
-                        .font(.subheadline)
-                        .foregroundStyle(palette.textSecondary)
-                        .frame(width: 18)
-
-                    Text(node.name)
-                        .font(.subheadline)
-                        .foregroundStyle(palette.text)
-                        .lineLimit(2)
-
-                    Spacer(minLength: 4)
-
-                    if node.sizeBytes >= 0 {
-                        Text(ByteCountFormatter.string(fromByteCount: node.sizeBytes, countStyle: .file))
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(palette.textTertiary)
-                    }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
+                Button {
                     feedbackTrigger += 1
                     Task { await viewModel.toggleCheck(shareID: share.id, nodeID: node.id) }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: iconForFile(node.name))
+                            .font(.subheadline)
+                            .foregroundStyle(palette.textSecondary)
+                            .frame(width: 18)
+
+                        Text(node.name)
+                            .font(.subheadline)
+                            .foregroundStyle(palette.text)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+
+                        Spacer(minLength: 4)
+
+                        if node.sizeBytes >= 0 {
+                            Text(ByteCountFormatter.string(fromByteCount: node.sizeBytes, countStyle: .file))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(palette.textTertiary)
+                        }
+                    }
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
         }
         .padding(.leading, CGFloat(min(node.depth, 6)) * 18)

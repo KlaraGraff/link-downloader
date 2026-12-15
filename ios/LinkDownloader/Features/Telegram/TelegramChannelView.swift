@@ -225,13 +225,13 @@ struct TelegramChannelView: View {
                 .listRowBackground(Color.clear)
             } else {
                 ForEach(items) { item in
-                    mediaItemRow(item)
-                        .listRowBackground(palette.surface)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            feedbackTrigger += 1
-                            viewModel.toggleSelection(itemID: item.id)
-                        }
+                    Button {
+                        feedbackTrigger += 1
+                        viewModel.toggleSelection(itemID: item.id)
+                    } label: {
+                        mediaItemRow(item)
+                    }
+                    .listRowBackground(palette.surface)
                 }
 
                 if let scan = viewModel.currentScanResult, !scan.done, !viewModel.isScanning {

@@ -329,8 +329,8 @@ struct TelegramView: View {
                         .listRowBackground(palette.surface)
                 } else {
                     ForEach(vm.filteredDialogs) { dialog in
-                        Button {
-                            openDialog(dialog, vm: vm)
+                        NavigationLink {
+                            TelegramDialogDestinationView(dialog: dialog, viewModel: vm)
                         } label: {
                             dialogRow(dialog)
                         }
@@ -402,11 +402,7 @@ struct TelegramView: View {
                 }
             }
 
-            Spacer()
-
-            Image(systemName: "chevron.right")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(palette.textQuaternary)
+            Spacer(minLength: 0)
         }
         .padding(.vertical, 2)
     }
@@ -423,20 +419,6 @@ struct TelegramView: View {
                 }
             } catch {
                 router.showToast("打开频道失败：\(error.localizedDescription)")
-            }
-        }
-    }
-
-    private func openDialog(_ dialog: TelegramDialog, vm: TelegramViewModel) {
-        feedbackTrigger += 1
-        Task {
-            do {
-                try await vm.openChannel(url: dialog.url)
-                if vm.activeChannel != nil {
-                    isChannelPresented = true
-                }
-            } catch {
-                router.showToast("打开对话失败：\(error.localizedDescription)")
             }
         }
     }
@@ -486,6 +468,53 @@ struct TelegramView: View {
         case "group", "supergroup": return "群组"
         case "bot": return "机器人"
         default: return "对话"
+        }
+    }
+}
+
+/// Native push destination that opens a Telegram dialog asynchronously on appear so tapping a row pushes immediately.
+private struct TelegramDialogDestinationView: View {
+    let dialog: TelegramDialog
+    @Bindable var viewModel: TelegramViewModel
+
+    @Environment(\.palette) private var palette
+    @State private var loadError: String?
+
+    var body: some View {
+        Group {
+            if let channel = viewModel.activeChannel, channel.url == dialog.url {
+                TelegramChannelView(channel: channel, viewModel: viewModel)
+            } else if let loadError {
+                ContentUnavailableView {
+                    Label("打开对话失败", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(loadError)
+                } actions: {
+                    Button("重试") {
+                        Task { await loadDialog() }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .background(palette.background.ignoresSafeArea())
+            } else {
+                ProgressView("正在打开对话…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.background.ignoresSafeArea())
+            }
+        }
+        .navigationTitle(dialog.title.isEmpty ? "频道媒体" : dialog.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .task(id: dialog.url) {
+            await loadDialog()
+        }
+    }
+
+    private func loadDialog() async {
+        loadError = nil
+        do {
+            try await viewModel.openChannel(url: dialog.url)
+        } catch {
+            loadError = error.localizedDescription
         }
     }
 }

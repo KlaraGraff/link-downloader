@@ -352,30 +352,30 @@ struct LibraryView: View {
         if !vm.historyItems.isEmpty {
             Section {
                 ForEach(vm.historyItems) { item in
-                    downloadRow(item, vm: vm)
-                        .listRowBackground(palette.surface)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            openHistoryItem(item, vm: vm)
+                    Button {
+                        openHistoryItem(item, vm: vm)
+                    } label: {
+                        downloadRow(item, vm: vm)
+                    }
+                    .listRowBackground(palette.surface)
+                    .contextMenu {
+                        downloadContextMenu(item, vm: vm)
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            deleteHistoryItem(item, vm: vm)
+                        } label: {
+                            Label("删除", systemImage: "trash")
                         }
-                        .contextMenu {
-                            downloadContextMenu(item, vm: vm)
+                    }
+                    .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                        Button {
+                            showDetails(for: item, vm: vm)
+                        } label: {
+                            Label("详情", systemImage: "info.circle")
                         }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                deleteHistoryItem(item, vm: vm)
-                            } label: {
-                                Label("删除", systemImage: "trash")
-                            }
-                        }
-                        .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                            Button {
-                                showDetails(for: item, vm: vm)
-                            } label: {
-                                Label("详情", systemImage: "info.circle")
-                            }
-                            .tint(palette.accent)
-                        }
+                        .tint(palette.accent)
+                    }
                 }
             } header: {
                 Text("共 \(vm.historyItems.count) 条")
@@ -522,22 +522,22 @@ struct LibraryView: View {
         if !vm.parseRecords.isEmpty {
             Section {
                 ForEach(vm.parseRecords) { record in
-                    parseRecordRow(record, vm: vm)
-                        .listRowBackground(palette.surface)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            sendParseRecordToHome(record)
+                    Button {
+                        sendParseRecordToHome(record)
+                    } label: {
+                        parseRecordRow(record, vm: vm)
+                    }
+                    .listRowBackground(palette.surface)
+                    .contextMenu {
+                        parseContextMenu(record, vm: vm)
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            deleteParseRecord(record, vm: vm)
+                        } label: {
+                            Label("删除", systemImage: "trash")
                         }
-                        .contextMenu {
-                            parseContextMenu(record, vm: vm)
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                deleteParseRecord(record, vm: vm)
-                            } label: {
-                                Label("删除", systemImage: "trash")
-                            }
-                        }
+                    }
                 }
             } header: {
                 Text("点击任意记录一键送回首页重新解析")
