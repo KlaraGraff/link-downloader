@@ -1,0 +1,1197 @@
+import Foundation
+
+/// Closure-based bridge into `MediaKit` (`Muxer`, `TSRemuxer`, `GifMaker`, `ClipReader`, `DanmakuComposer`),
+/// keeping `CoreKit` and `MediaKit` free of circular dependencies (PLAN.md §15.2 / WO-02).
+public struct MediaPostProcessor: Sendable {
+    public typealias MergeHandler = @Sendable (
+        _ videoURL: URL,
+        _ audioURL: URL,
+        _ outputURL: URL,
+        _ onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL
+
+    public typealias TSCheckHandler = @Sendable (_ fileURL: URL) -> Bool
+    public typealias TSRemuxHandler = @Sendable (_ inputURL: URL, _ outputURL: URL) async throws -> URL
+    public typealias GifHandler = @Sendable (
+        _ sourceVideoURL: URL,
+        _ outputGIFURL: URL,
+        _ maxBytes: Int,
+        _ onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> (url: URL, note: String)
+
+    public typealias ClipHandler = @Sendable (
+        _ taskID: String,
+        _ mediaKey: String,
+        _ optionIndex: Int,
+        _ range: TimeRangeSeconds,
+        _ workDir: URL,
+        _ onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> ClipPostProcessOutput?
+
+    public typealias DanmakuBurnHandler = @Sendable (
+        _ videoURL: URL,
+        _ layoutJSONURL: URL,
+        _ outputURL: URL,
+        _ fps: Int,
+        _ areaPercent: Int,
+        _ onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> (url: URL, note: String)
+
+    public struct ClipPostProcessOutput: Sendable {
+        public let outputURL: URL
+        public let title: String
+        public let tag: String
+        public let optionIndex: Int
+        public let fileExtension: String
+        public let note: String
+
+        public init(
+            outputURL: URL,
+            title: String,
+            tag: String,
+            optionIndex: Int,
+            fileExtension: String = "mp4",
+            note: String = ""
+        ) {
+            self.outputURL = outputURL
+            self.title = title
+            self.tag = tag
+            self.optionIndex = optionIndex
+            self.fileExtension = fileExtension
+            self.note = note
+        }
+    }
+
+    public var merge: MergeHandler
+    public var isMPEGTS: TSCheckHandler
+    public var remuxTS: TSRemuxHandler
+    public var makeGIF: GifHandler
+    public var exportClip: ClipHandler?
+    public var burnDanmaku: DanmakuBurnHandler?
+
+    public init(
+        merge: @escaping MergeHandler = { try await MediaPostProcessor.defaultMerge(videoURL: $0, audioURL: $1, outputURL: $2, onProgress: $3) },
+        isMPEGTS: @escaping TSCheckHandler = { MediaPostProcessor.defaultIsMPEGTS(fileURL: $0) },
+        remuxTS: @escaping TSRemuxHandler = { try await MediaPostProcessor.defaultRemuxTS(inputURL: $0, outputURL: $1) },
+        makeGIF: @escaping GifHandler = { try await MediaPostProcessor.defaultMakeGIF(sourceVideoURL: $0, outputGIFURL: $1, maxBytes: $2, onProgress: $3) },
+        exportClip: ClipHandler? = nil,
+        burnDanmaku: DanmakuBurnHandler? = nil
+    ) {
+        self.merge = merge
+        self.isMPEGTS = isMPEGTS
+        self.remuxTS = remuxTS
+        self.makeGIF = makeGIF
+        self.exportClip = exportClip
+        self.burnDanmaku = burnDanmaku
+    }
+
+    public static let passthrough = MediaPostProcessor()
+
+    public static func defaultMerge(
+        videoURL: URL,
+        audioURL: URL,
+        outputURL: URL,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        try await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: outputURL.path) {
+                try fm.removeItem(at: outputURL)
+            }
+            try fm.copyItem(at: videoURL, to: outputURL)
+            onProgress(1.0)
+            return outputURL
+        }.value
+    }
+
+    public static func defaultIsMPEGTS(fileURL: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return fileURL.pathExtension.lowercased() == "ts"
+        }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 564), data.count >= 377 else {
+            return fileURL.pathExtension.lowercased() == "ts"
+        }
+        return data[0] == 0x47 && data[188] == 0x47 && data[376] == 0x47
+    }
+
+    public static func defaultRemuxTS(inputURL: URL, outputURL: URL) async throws -> URL {
+        try await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: outputURL.path) {
+                try fm.removeItem(at: outputURL)
+            }
+            try fm.copyItem(at: inputURL, to: outputURL)
+            return outputURL
+        }.value
+    }
+
+    public static func defaultMakeGIF(
+        sourceVideoURL: URL,
+        outputGIFURL: URL,
+        maxBytes: Int,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> (url: URL, note: String) {
+        try await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: outputGIFURL.path) {
+                try fm.removeItem(at: outputGIFURL)
+            }
+            try fm.copyItem(at: sourceVideoURL, to: outputGIFURL)
+            onProgress(1.0)
+            return (outputGIFURL, "")
+        }.value
+    }
+}
+
+/// Persistent download queue actor enforcing `DownloadStateMachine`, bounded concurrency (1–3, default 2),
+/// restart recovery, NetGuard pausing/resuming, media post-processing, saving, history logging,
+/// work-directory cleanup (`isExcludedFromBackup = true`), and local notifications (PLAN.md §7 / §15.2).
+public actor LiveDownloadQueue: DownloadQueue {
+    private let store: any DownloadStore
+    private let progressStore: any ProgressStore
+    private let pythonRuntime: any PythonRuntime
+    private let mediaSaver: any MediaSaver
+    private let library: any Library
+    private let backgroundTransfer: any BackgroundTransfer
+    private let netGuard: any NetGuard
+    private let preferencesStore: any PreferencesStore
+    private let paths: StoragePaths
+    private let postProcessor: MediaPostProcessor
+    private let notifier: any NotificationDelivering
+    private let maxConcurrencyOverride: Int?
+
+    private var tasksByID: [String: DownloadTaskRecord] = [:]
+    private var orderedIDs: [String] = [] // newest first
+    private var runningHandles: [String: Task<Void, Never>] = [:]
+    private var pausingIDs: Set<String> = []
+    private var cancellingIDs: Set<String> = []
+    private var continuations: [UUID: AsyncStream<DownloadQueueEvent>.Continuation] = [:]
+    private var netGuardObserverTask: Task<Void, Never>?
+
+    public init(
+        store: any DownloadStore,
+        progressStore: any ProgressStore,
+        pythonRuntime: any PythonRuntime,
+        mediaSaver: any MediaSaver,
+        library: any Library,
+        backgroundTransfer: any BackgroundTransfer,
+        netGuard: any NetGuard,
+        preferencesStore: any PreferencesStore,
+        paths: StoragePaths = .live(),
+        postProcessor: MediaPostProcessor = .passthrough,
+        notifier: any NotificationDelivering = LocalNotifier(),
+        maxConcurrentDownloads: Int? = nil
+    ) {
+        self.store = store
+        self.progressStore = progressStore
+        self.pythonRuntime = pythonRuntime
+        self.mediaSaver = mediaSaver
+        self.library = library
+        self.backgroundTransfer = backgroundTransfer
+        self.netGuard = netGuard
+        self.preferencesStore = preferencesStore
+        self.paths = paths
+        self.postProcessor = postProcessor
+        self.notifier = notifier
+        if let maxConcurrentDownloads {
+            self.maxConcurrencyOverride = min(max(maxConcurrentDownloads, 1), 3)
+        } else {
+            self.maxConcurrencyOverride = nil
+        }
+    }
+
+    deinit {
+        netGuardObserverTask?.cancel()
+        for handle in runningHandles.values {
+            handle.cancel()
+        }
+        for continuation in continuations.values {
+            continuation.finish()
+        }
+    }
+
+    // MARK: - DownloadQueue Protocol
+
+    public func tasks() async -> [DownloadTaskRecord] {
+        orderedTasks()
+    }
+
+    public func enqueue(
+        media: ParsedMedia,
+        optionIndex: Int,
+        flags: DownloadFlags,
+        clipRange: TimeRangeSeconds?,
+        pickedImageIndices: [Int]?
+    ) async throws -> DownloadTaskRecord {
+        ensureNetGuardObserverStarted()
+
+        let opt = media.options.indices.contains(optionIndex) ? media.options[optionIndex] : nil
+        let baseLabel = opt?.label ?? "默认清晰度"
+        let id = UUID().uuidString
+        let workDirURL = paths.workDirectory(forTaskID: id)
+        let now = Date()
+
+        let record = DownloadTaskRecord(
+            id: id,
+            title: media.title,
+            platform: media.platform,
+            optionLabel: baseLabel,
+            status: .queued,
+            flags: flags,
+            errorMessage: nil,
+            createdAt: now,
+            mediaKey: media.key,
+            sourceURL: media.sourceURL,
+            optionIndex: optionIndex,
+            savedTag: opt?.tag ?? baseLabel,
+            clipRange: clipRange,
+            pickedImageIndices: pickedImageIndices?.sorted(),
+            heldByNetwork: false,
+            exemptFromNetworkGuard: false,
+            workDirectory: workDirURL.path,
+            downloadedBytes: 0,
+            totalBytes: opt?.sizeBytes,
+            savedURI: nil,
+            savedWhere: nil,
+            note: nil,
+            updatedAt: now
+        )
+
+        try await store.upsertTask(record)
+        tasksByID[record.id] = record
+        orderedIDs.insert(record.id, at: 0)
+        broadcast(.taskUpdated(record))
+
+        await scheduleNextIfNeeded()
+        return tasksByID[record.id] ?? record
+    }
+
+    public func pause(taskID: String, reason: PauseReason) async {
+        guard let current = tasksByID[taskID] else { return }
+        if reason == .meteredNetwork && current.exemptFromNetworkGuard {
+            return
+        }
+        // Only pause queued or active cancellable stages (never `.finishing`).
+        guard DownloadStateMachine.canTransition(from: current.status, to: .paused) else {
+            return
+        }
+
+        let heldByNet = (reason == .meteredNetwork) ? true : current.heldByNetwork
+
+        if current.status == .queued {
+            await persistTransition(
+                taskID: taskID,
+                to: .paused,
+                heldByNetwork: heldByNet
+            )
+            return
+        }
+
+        // Currently running / post-processing: mark pausing, stop Python, and cancel the worker task.
+        pausingIDs.insert(taskID)
+        cancellingIDs.remove(taskID)
+        if heldByNet != current.heldByNetwork {
+            let updated = current.updating(heldByNetwork: heldByNet)
+            tasksByID[taskID] = updated
+            try? await store.upsertTask(updated)
+            broadcast(.taskUpdated(updated))
+        }
+        await pythonRuntime.cancelTask(taskID: taskID)
+        runningHandles[taskID]?.cancel()
+    }
+
+    public func resume(taskID: String, bypassMeteredGuard: Bool) async {
+        ensureNetGuardObserverStarted()
+        guard let current = tasksByID[taskID] else { return }
+        guard current.status == .paused,
+              DownloadStateMachine.canTransition(from: current.status, to: .queued) else {
+            return
+        }
+
+        pausingIDs.remove(taskID)
+        cancellingIDs.remove(taskID)
+
+        let exempt = bypassMeteredGuard ? true : current.exemptFromNetworkGuard
+        let updated = current.updating(
+            status: .queued,
+            heldByNetwork: false,
+            exemptFromNetworkGuard: exempt,
+            errorMessage: nil
+        )
+        tasksByID[taskID] = updated
+        try? await store.upsertTask(updated)
+        broadcast(.taskUpdated(updated))
+
+        await scheduleNextIfNeeded()
+    }
+
+    public func cancel(taskID: String) async {
+        guard let current = tasksByID[taskID] else { return }
+        // Hard invariant: `.finishing` cannot be cancelled (`DownloadStatus.finishing.isCancellable == false`).
+        guard DownloadStateMachine.canTransition(from: current.status, to: .cancelled) else {
+            return
+        }
+
+        pausingIDs.remove(taskID)
+        cancellingIDs.insert(taskID)
+
+        if runningHandles[taskID] != nil {
+            await pythonRuntime.cancelTask(taskID: taskID)
+            runningHandles[taskID]?.cancel()
+            // Worker will observe `cancellingIDs` and finalize `.cancelled` + cleanup.
+            return
+        }
+
+        await persistTransition(taskID: taskID, to: .cancelled, heldByNetwork: false, errorMessage: "已取消")
+        await cleanupWorkArtifacts(for: current)
+        await progressStore.remove(taskID: taskID)
+        await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
+        cancellingIDs.remove(taskID)
+    }
+
+    public func retry(taskID: String) async {
+        ensureNetGuardObserverStarted()
+        guard let current = tasksByID[taskID] else { return }
+        guard current.status == .failed,
+              DownloadStateMachine.canTransition(from: current.status, to: .queued) else {
+            return
+        }
+
+        pausingIDs.remove(taskID)
+        cancellingIDs.remove(taskID)
+
+        let cleared = DownloadTaskRecord(
+            id: current.id,
+            title: current.title,
+            platform: current.platform,
+            optionLabel: current.optionLabel,
+            status: .queued,
+            flags: current.flags,
+            errorMessage: nil,
+            createdAt: current.createdAt,
+            mediaKey: current.mediaKey,
+            sourceURL: current.sourceURL,
+            optionIndex: current.optionIndex,
+            savedTag: current.savedTag,
+            clipRange: current.clipRange,
+            pickedImageIndices: current.pickedImageIndices,
+            heldByNetwork: false,
+            exemptFromNetworkGuard: current.exemptFromNetworkGuard,
+            workDirectory: current.workDirectory,
+            downloadedBytes: current.downloadedBytes,
+            totalBytes: current.totalBytes,
+            savedURI: current.savedURI,
+            savedWhere: current.savedWhere,
+            note: nil,
+            updatedAt: Date()
+        )
+        tasksByID[taskID] = cleared
+        try? await store.upsertTask(cleared)
+        broadcast(.taskUpdated(cleared))
+
+        await scheduleNextIfNeeded()
+    }
+
+    public func remove(taskID: String) async {
+        guard let current = tasksByID[taskID], !current.status.isActive else { return }
+        tasksByID.removeValue(forKey: taskID)
+        orderedIDs.removeAll { $0 == taskID }
+        try? await store.deleteTask(id: taskID)
+        await cleanupWorkArtifacts(for: current)
+        await progressStore.remove(taskID: taskID)
+        broadcast(.taskRemoved(taskID))
+    }
+
+    public func clearFinished() async {
+        let finishedIDs = orderedIDs.filter { id in
+            guard let status = tasksByID[id]?.status else { return false }
+            return status == .done || status == .cancelled
+        }
+        for id in finishedIDs {
+            if let record = tasksByID.removeValue(forKey: id) {
+                await cleanupWorkArtifacts(for: record)
+            }
+            orderedIDs.removeAll { $0 == id }
+            try? await store.deleteTask(id: id)
+            await progressStore.remove(taskID: id)
+            broadcast(.taskRemoved(id))
+        }
+    }
+
+    public func recoverAfterLaunch() async {
+        _ = try? await store.resetInterruptedTasksToPaused()
+        let persisted = (try? await store.fetchAllTasks()) ?? []
+        tasksByID.removeAll(keepingCapacity: true)
+        orderedIDs = []
+        for record in persisted {
+            tasksByID[record.id] = record
+            orderedIDs.append(record.id)
+        }
+        // Reconcile any background URLSession chunks that completed while the app was terminated.
+        _ = try? await backgroundTransfer.reconcilePendingChunks()
+
+        if let liveTransfer = backgroundTransfer as? LiveBackgroundTransfer {
+            liveTransfer.setTier3PauseHandler { [weak self] taskID in
+                await self?.pause(taskID: taskID, reason: .backgroundSuspended)
+            }
+        }
+        ensureNetGuardObserverStarted()
+        broadcast(.snapshot(orderedTasks()))
+    }
+
+    public func pauseAll(reason: PauseReason) async {
+        var pausedCount = 0
+        var remainingBytes: Int64 = 0
+
+        for id in orderedIDs {
+            guard let record = tasksByID[id] else { continue }
+            guard record.status == .queued || record.status == .running else { continue }
+            if reason == .meteredNetwork && record.exemptFromNetworkGuard { continue }
+            await pause(taskID: id, reason: reason)
+            pausedCount += 1
+            if let total = record.totalBytes, total > record.downloadedBytes {
+                remainingBytes += (total - record.downloadedBytes)
+            }
+        }
+
+        if reason == .meteredNetwork && pausedCount > 0 {
+            broadcast(.meteredGuardTriggered(pausedCount: pausedCount))
+            await notifier.notifyMeteredPaused(pausedCount: pausedCount, remainingBytes: remainingBytes)
+        }
+    }
+
+    public func resumeHeldByNetwork() async {
+        await notifier.cancelMeteredNotification()
+        for id in orderedIDs.reversed() {
+            guard let record = tasksByID[id],
+                  record.status == .paused,
+                  record.heldByNetwork else {
+                continue
+            }
+            await resume(taskID: id, bypassMeteredGuard: false)
+        }
+    }
+
+    public func events() async -> AsyncStream<DownloadQueueEvent> {
+        let id = UUID()
+        let snapshot = orderedTasks()
+        return AsyncStream { continuation in
+            continuations[id] = continuation
+            continuation.yield(.snapshot(snapshot))
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeContinuation(id: id) }
+            }
+        }
+    }
+
+    // MARK: - Scheduling & Concurrency Control
+
+    private func concurrencyLimit() async -> Int {
+        if let maxConcurrencyOverride {
+            return maxConcurrencyOverride
+        }
+        let prefs = await preferencesStore.load()
+        return min(max(prefs.maxConcurrentDownloads, 1), 3)
+    }
+
+    private func scheduleNextIfNeeded() async {
+        let limit = await concurrencyLimit()
+        while runningHandles.count < limit {
+            // FIFO scheduling among queued tasks (orderedIDs is newest-first, so scan reversed).
+            guard let nextID = orderedIDs.reversed().first(where: { id in
+                tasksByID[id]?.status == .queued && runningHandles[id] == nil
+            }) else {
+                break
+            }
+
+            guard let record = tasksByID[nextID] else { break }
+
+            // Metered network guard check before launching download.
+            if await netGuard.isBlocked && !record.exemptFromNetworkGuard {
+                await persistTransition(taskID: nextID, to: .paused, heldByNetwork: true)
+                broadcast(.meteredGuardTriggered(pausedCount: 1))
+                let rem = max(0, (record.totalBytes ?? 0) - record.downloadedBytes)
+                await notifier.notifyMeteredPaused(pausedCount: 1, remainingBytes: rem)
+                continue
+            }
+
+            pausingIDs.remove(nextID)
+            cancellingIDs.remove(nextID)
+            await persistTransition(taskID: nextID, to: .running)
+
+            let worker = Task.detached(priority: .utility) { [weak self] in
+                guard let self else { return }
+                await self.runTaskPipeline(taskID: nextID)
+                await self.finishWorkerSlot(taskID: nextID)
+            }
+            runningHandles[nextID] = worker
+        }
+    }
+
+    // MARK: - Task Execution Pipeline (PLAN.md §7)
+
+    private func runTaskPipeline(taskID: String) async {
+        guard let initialRecord = tasksByID[taskID] else { return }
+        let workDir = URL(fileURLWithPath: initialRecord.workDirectory, isDirectory: true)
+
+        var failedDuringDownload = true
+        var finalStatus: DownloadStatus = initialRecord.status
+
+        do {
+            try await prepareWorkDirectory(workDir)
+            await backgroundTransfer.beginContinuedProcessing(taskID: taskID, title: initialRecord.title)
+
+            // Reconcile any background chunks before resuming Python download.
+            _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
+
+            if isStopping(taskID: taskID) {
+                throw QueueControlError.interrupted
+            }
+
+            // 1. Download (or Clip extraction if clipRange + postProcessor.exportClip is configured).
+            if let clipRange = initialRecord.clipRange,
+               let clipHandler = postProcessor.exportClip,
+               let clipResult = try await clipHandler(
+                   taskID,
+                   initialRecord.mediaKey,
+                   initialRecord.optionIndex,
+                   clipRange,
+                   workDir,
+                   { [progressStore, backgroundTransfer] fraction in
+                       Task.detached(priority: .utility) {
+                           await progressStore.update(TaskProgress(
+                               taskID: LiveProgressStore.videoKey(for: taskID),
+                               fractionCompleted: fraction,
+                               downloadedBytes: 0,
+                               totalBytes: nil,
+                               speedBytesPerSecond: 0,
+                               stageLabel: "裁剪片段"
+                           ))
+                           await backgroundTransfer.updateContinuedProgress(
+                               taskID: taskID,
+                               completedBytes: Int64(fraction * 1000),
+                               totalBytes: 1000
+                           )
+                       }
+                   }
+               ) {
+                failedDuringDownload = false
+                try await completeVideoPipeline(
+                    taskID: taskID,
+                    record: initialRecord,
+                    workDir: workDir,
+                    outputURL: clipResult.outputURL,
+                    title: clipResult.title,
+                    tag: clipResult.tag,
+                    usedIndex: clipResult.optionIndex,
+                    fileExtension: clipResult.fileExtension,
+                    subs: [],
+                    danmakuXML: nil,
+                    burnedDanmaku: false,
+                    notes: clipResult.note.isEmpty ? [] : [clipResult.note]
+                )
+                finalStatus = .done
+                return
+            }
+
+            let pickString = (initialRecord.pickedImageIndices ?? []).map(String.init).joined(separator: ",")
+            let downloadArgs: [String: Any] = [
+                "task_id": taskID,
+                "key": initialRecord.mediaKey,
+                "index": initialRecord.optionIndex,
+                "out_dir": workDir.path,
+                "want_subs": initialRecord.flags.subtitles,
+                "pick": pickString
+            ]
+            let argsJSON = try BridgeJSONCodec.encodeObject(downloadArgs)
+            let rawResponse = try await pythonRuntime.call(function: PythonBridgeFunction.download, argsJSON: argsJSON)
+            let response = try BridgeJSONCodec.decodePayload(RawDownloadResult.self, from: rawResponse)
+
+            if let errorText = response.error, !errorText.isEmpty {
+                if response.cancelled == true || isStopping(taskID: taskID) {
+                    throw QueueControlError.interrupted
+                }
+                throw QueueControlError.downloadFailed(errorText)
+            }
+
+            if isStopping(taskID: taskID) {
+                throw QueueControlError.interrupted
+            }
+
+            // Download stage succeeded; failures from here on are post-processing/saving failures.
+            failedDuringDownload = false
+
+            let files = (response.files ?? []).map { URL(fileURLWithPath: $0) }
+            let resolvedTitle = (response.title?.isEmpty == false) ? response.title! : initialRecord.title
+            let resolvedTag = (response.tag?.isEmpty == false) ? response.tag! : (initialRecord.savedTag ?? initialRecord.optionLabel)
+            let usedIndex = response.index ?? initialRecord.optionIndex
+
+            // 2. Gallery + Live Photos branch.
+            if response.gallery == true {
+                try await completeGalleryPipeline(
+                    taskID: taskID,
+                    record: initialRecord,
+                    files: files,
+                    livePairs: (response.live_pairs ?? []).map {
+                        LivePhotoPairPath(photoURL: URL(fileURLWithPath: $0.photo), videoURL: URL(fileURLWithPath: $0.video))
+                    },
+                    title: resolvedTitle,
+                    tag: resolvedTag,
+                    usedIndex: usedIndex,
+                    imageCount: response.images ?? response.count ?? max(files.count, response.live_pairs?.count ?? 0)
+                )
+                finalStatus = .done
+                return
+            }
+
+            guard !files.isEmpty else {
+                throw QueueControlError.downloadFailed("下载结果缺少媒体文件")
+            }
+
+            var outputURL = files[0]
+            var ext = (response.ext?.isEmpty == false) ? response.ext! : (outputURL.pathExtension.isEmpty ? "mp4" : outputURL.pathExtension)
+            var notes: [String] = []
+            if let fallback = response.fallback, !fallback.isEmpty {
+                notes.append("\(fallback) 下载失败，已自动改为 \(resolvedTag)")
+            }
+            if let responseNote = response.note, !responseNote.isEmpty {
+                notes.append(responseNote)
+            }
+
+            // 3. Merge dual streams (video + audio) via MediaPostProcessor.merge.
+            if files.count >= 2 {
+                await persistTransition(taskID: taskID, to: .merging)
+                updateStageProgress(taskID: taskID, fraction: 0, stage: "合并音视频")
+                let mergedURL = workDir.appendingPathComponent("merged.mp4", isDirectory: false)
+                outputURL = try await postProcessor.merge(files[0], files[1], mergedURL) { [weak self] fraction in
+                    guard let self else { return }
+                    Task.detached(priority: .utility) {
+                        await self.reportPostProcessProgress(taskID: taskID, fraction: fraction, stage: "合并音视频")
+                    }
+                }
+                ext = "mp4"
+                if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+            } else if postProcessor.isMPEGTS(outputURL) {
+                // 4. HLS MPEG-TS -> MP4 remux.
+                await persistTransition(taskID: taskID, to: .converting)
+                updateStageProgress(taskID: taskID, fraction: 0, stage: "转封装 MP4")
+                let remuxURL = workDir.appendingPathComponent("remux.mp4", isDirectory: false)
+                do {
+                    outputURL = try await postProcessor.remuxTS(outputURL, remuxURL)
+                    ext = "mp4"
+                } catch is CancellationError {
+                    throw QueueControlError.interrupted
+                } catch {
+                    try? FileManager.default.removeItem(at: remuxURL)
+                    ext = "ts"
+                }
+                if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+            }
+
+            // 5. GIF conversion (X animated GIF).
+            if let gifMaxBytes = response.gif, gifMaxBytes > 0 {
+                await persistTransition(taskID: taskID, to: .converting)
+                updateStageProgress(taskID: taskID, fraction: 0, stage: "转成 GIF")
+                let gifURL = workDir.appendingPathComponent("out.gif", isDirectory: false)
+                do {
+                    let gifResult = try await postProcessor.makeGIF(outputURL, gifURL, gifMaxBytes) { [weak self] fraction in
+                        guard let self else { return }
+                        Task.detached(priority: .utility) {
+                            await self.reportPostProcessProgress(taskID: taskID, fraction: fraction, stage: "转成 GIF")
+                        }
+                    }
+                    outputURL = gifResult.url
+                    ext = "gif"
+                    if !gifResult.note.isEmpty {
+                        notes.append(gifResult.note)
+                    }
+                } catch is CancellationError {
+                    throw QueueControlError.interrupted
+                } catch {
+                    try? FileManager.default.removeItem(at: gifURL)
+                    notes.append("转成 GIF 失败，已存成 MP4 视频（\(error.localizedDescription)）")
+                }
+                if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+            }
+
+            // 6. Optional danmaku burning (if enabled and composer wired).
+            var danmakuXML: URL?
+            var burnedDanmaku = false
+            if initialRecord.flags.danmaku, let burnHandler = postProcessor.burnDanmaku {
+                await persistTransition(taskID: taskID, to: .burning)
+                updateStageProgress(taskID: taskID, fraction: 0, stage: "生成弹幕版")
+                do {
+                    let dmDir = workDir.appendingPathComponent("dm", isDirectory: true)
+                    let dmArgs = try BridgeJSONCodec.encodeObject([
+                        "key": initialRecord.mediaKey,
+                        "index": usedIndex,
+                        "out_dir": dmDir.path,
+                        "start": initialRecord.clipRange?.start ?? 0.0,
+                        "end": initialRecord.clipRange?.end ?? 0.0,
+                        "area": initialRecord.flags.danmakuAreaPercent
+                    ])
+                    let dmRaw = try await pythonRuntime.call(function: PythonBridgeFunction.danmakuPrepare, argsJSON: dmArgs)
+                    let dmResult = try BridgeJSONCodec.decodePayload(RawDanmakuPrepare.self, from: dmRaw)
+                    if let err = dmResult.error, !err.isEmpty {
+                        throw QueueControlError.downloadFailed(err)
+                    }
+                    if let layoutPath = dmResult.layout, let xmlPath = dmResult.xml {
+                        let burnedOut = workDir.appendingPathComponent("danmaku.mp4", isDirectory: false)
+                        let burned = try await burnHandler(
+                            outputURL,
+                            URL(fileURLWithPath: layoutPath),
+                            burnedOut,
+                            initialRecord.flags.danmakuFPS,
+                            initialRecord.flags.danmakuAreaPercent
+                        ) { [weak self] fraction in
+                            guard let self else { return }
+                            Task.detached(priority: .utility) {
+                                await self.reportPostProcessProgress(taskID: taskID, fraction: fraction, stage: "生成弹幕版")
+                            }
+                        }
+                        outputURL = burned.url
+                        danmakuXML = URL(fileURLWithPath: xmlPath)
+                        ext = "mp4"
+                        burnedDanmaku = true
+                        if !burned.note.isEmpty {
+                            notes.append(burned.note)
+                        }
+                    }
+                } catch is CancellationError {
+                    throw QueueControlError.interrupted
+                } catch {
+                    notes.append("弹幕版生成失败，已保存原视频（\(error.localizedDescription)）")
+                }
+                if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+            }
+
+            // 7. Save -> Finishing (non-cancellable!) -> History -> Done.
+            try await completeVideoPipeline(
+                taskID: taskID,
+                record: initialRecord,
+                workDir: workDir,
+                outputURL: outputURL,
+                title: resolvedTitle,
+                tag: resolvedTag,
+                usedIndex: usedIndex,
+                fileExtension: ext,
+                subs: response.subs ?? [],
+                danmakuXML: danmakuXML,
+                burnedDanmaku: burnedDanmaku,
+                notes: notes
+            )
+            finalStatus = .done
+        } catch QueueControlError.interrupted {
+            if pausingIDs.contains(taskID) {
+                finalStatus = .paused
+                await persistTransition(taskID: taskID, to: .paused)
+            } else {
+                finalStatus = .cancelled
+                await persistTransition(taskID: taskID, to: .cancelled, heldByNetwork: false, errorMessage: "已取消")
+            }
+            await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
+        } catch is CancellationError {
+            if pausingIDs.contains(taskID) {
+                finalStatus = .paused
+                await persistTransition(taskID: taskID, to: .paused)
+            } else {
+                finalStatus = .cancelled
+                await persistTransition(taskID: taskID, to: .cancelled, heldByNetwork: false, errorMessage: "已取消")
+            }
+            await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
+        } catch {
+            finalStatus = .failed
+            let message = error.localizedDescription
+            await persistTransition(taskID: taskID, to: .failed, errorMessage: message)
+            await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
+            await notifier.notifyDownloadFailed(taskID: taskID, title: initialRecord.title, error: message)
+        }
+
+        // Cleanup work directory strictly according to `DownloadStateMachine.preservesWorkDirectory`.
+        if !DownloadStateMachine.preservesWorkDirectory(on: finalStatus, failedDuringDownload: failedDuringDownload) {
+            await cleanupWorkArtifacts(for: initialRecord)
+        }
+        await progressStore.remove(taskID: taskID)
+        pausingIDs.remove(taskID)
+        cancellingIDs.remove(taskID)
+    }
+
+    private func completeVideoPipeline(
+        taskID: String,
+        record: DownloadTaskRecord,
+        workDir: URL,
+        outputURL: URL,
+        title: String,
+        tag: String,
+        usedIndex: Int,
+        fileExtension: String,
+        subs: [RawSubtitleItem],
+        danmakuXML: URL?,
+        burnedDanmaku: Bool,
+        notes: [String]
+    ) async throws {
+        if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+
+        await persistTransition(taskID: taskID, to: .saving)
+        updateStageProgress(taskID: taskID, fraction: 1.0, stage: "正在保存")
+
+        let safeTitle = mediaSaver.safeFilename(title, maxLength: 80)
+        let baseName = burnedDanmaku ? "\(safeTitle) [\(tag)] [弹幕版]" : "\(safeTitle) [\(tag)]"
+        let suggestedFilename = "\(baseName).\(fileExtension)"
+
+        let prefs = await preferencesStore.load()
+        let saved = try await mediaSaver.saveVideo(
+            fileURL: outputURL,
+            suggestedFilename: suggestedFilename,
+            destination: prefs.saveDestination
+        )
+
+        // POINT OF NO RETURN: `.finishing` cannot be cancelled or paused.
+        await persistTransition(
+            taskID: taskID,
+            to: .finishing,
+            savedTag: tag,
+            downloadedBytes: saved.fileSizeBytes,
+            totalBytes: saved.fileSizeBytes,
+            savedURI: saved.primaryURI,
+            savedWhere: saved.locationDescription,
+            note: notes.isEmpty ? nil : notes.joined(separator: "；")
+        )
+        pausingIDs.remove(taskID)
+        cancellingIDs.remove(taskID)
+        updateStageProgress(taskID: taskID, fraction: 1.0, stage: "收尾处理")
+
+        // Save extra files (subtitles, danmaku XML, cover) best-effort without failing the saved video.
+        if let danmakuXML {
+            _ = try? await mediaSaver.saveExtra(
+                fileURL: danmakuXML,
+                category: .danmaku,
+                filename: "\(baseName).xml"
+            )
+        }
+
+        var savedSubCount = 0
+        for sub in subs {
+            let subURL = URL(fileURLWithPath: sub.path)
+            let subExt = (sub.ext?.isEmpty == false) ? sub.ext! : "srt"
+            let subFilename = "\(baseName).\(sub.lang).\(subExt)"
+            if (try? await mediaSaver.saveExtra(fileURL: subURL, category: .subtitles, filename: subFilename)) != nil {
+                savedSubCount += 1
+            }
+        }
+
+        var coverSaved = false
+        if record.flags.cover {
+            let coverDir = workDir.appendingPathComponent("cover", isDirectory: true)
+            if let coverArgs = try? BridgeJSONCodec.encodeObject(["key": record.mediaKey, "out_dir": coverDir.path]),
+               let coverRaw = try? await pythonRuntime.call(function: PythonBridgeFunction.cover, argsJSON: coverArgs),
+               let coverResp = try? BridgeJSONCodec.decodePayload(RawCoverResult.self, from: coverRaw),
+               let coverPath = coverResp.path {
+                let coverExt = (coverResp.ext?.isEmpty == false) ? coverResp.ext! : "jpg"
+                let coverName = "\(safeTitle) [封面].\(coverExt)"
+                if (try? await mediaSaver.saveExtra(
+                    fileURL: URL(fileURLWithPath: coverPath),
+                    category: .covers,
+                    filename: coverName
+                )) != nil {
+                    coverSaved = true
+                }
+            }
+        }
+
+        let qualitySuffix = burnedDanmaku ? " 弹幕版" : ""
+        try? await library.recordDownload(
+            mediaKey: record.mediaKey,
+            optionIndex: usedIndex,
+            savedURI: saved.primaryURI,
+            sizeBytes: saved.fileSizeBytes,
+            qualitySuffix: qualitySuffix
+        )
+
+        await persistTransition(
+            taskID: taskID,
+            to: .done,
+            savedTag: tag,
+            downloadedBytes: saved.fileSizeBytes,
+            totalBytes: saved.fileSizeBytes,
+            savedURI: saved.primaryURI,
+            savedWhere: saved.locationDescription,
+            note: notes.isEmpty ? nil : notes.joined(separator: "；")
+        )
+
+        await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: true)
+
+        if let doneRecord = tasksByID[taskID] {
+            var extras: [String] = []
+            if burnedDanmaku { extras.append("弹幕版") }
+            if savedSubCount > 0 { extras.append("\(savedSubCount) 个字幕") }
+            if coverSaved { extras.append("封面") }
+            let extraSuffix = extras.isEmpty ? "" : "（\(extras.joined(separator: "、"))）"
+            let toast = "✓ 已保存到\(saved.locationDescription)\(extraSuffix)"
+            broadcast(.taskCompleted(doneRecord, toastMessage: toast))
+            await notifier.notifyDownloadCompleted(
+                taskID: taskID,
+                title: doneRecord.title,
+                tag: tag,
+                savedWhere: saved.locationDescription
+            )
+        }
+    }
+
+    private func completeGalleryPipeline(
+        taskID: String,
+        record: DownloadTaskRecord,
+        files: [URL],
+        livePairs: [LivePhotoPairPath],
+        title: String,
+        tag: String,
+        usedIndex: Int,
+        imageCount: Int
+    ) async throws {
+        if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+
+        await persistTransition(taskID: taskID, to: .saving)
+        updateStageProgress(taskID: taskID, fraction: 1.0, stage: "正在保存")
+
+        let safeTitle = mediaSaver.safeFilename(title, maxLength: 40)
+        let saved = try await mediaSaver.saveGallery(
+            files: files,
+            livePhotoPairs: livePairs,
+            albumTitle: imageCount > 1 ? safeTitle : nil
+        )
+
+        // POINT OF NO RETURN: `.finishing` cannot be cancelled.
+        await persistTransition(
+            taskID: taskID,
+            to: .finishing,
+            savedTag: tag,
+            downloadedBytes: saved.fileSizeBytes,
+            totalBytes: saved.fileSizeBytes,
+            savedURI: saved.primaryURI,
+            savedWhere: saved.locationDescription
+        )
+        pausingIDs.remove(taskID)
+        cancellingIDs.remove(taskID)
+
+        try? await library.recordDownload(
+            mediaKey: record.mediaKey,
+            optionIndex: usedIndex,
+            savedURI: saved.primaryURI,
+            sizeBytes: saved.fileSizeBytes,
+            qualitySuffix: ""
+        )
+
+        await persistTransition(
+            taskID: taskID,
+            to: .done,
+            savedTag: tag,
+            downloadedBytes: saved.fileSizeBytes,
+            totalBytes: saved.fileSizeBytes,
+            savedURI: saved.primaryURI,
+            savedWhere: saved.locationDescription
+        )
+
+        await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: true)
+
+        if let doneRecord = tasksByID[taskID] {
+            let toast = "✓ 已保存 \(max(1, imageCount)) 张图片到\(saved.locationDescription)"
+            broadcast(.taskCompleted(doneRecord, toastMessage: toast))
+            await notifier.notifyDownloadCompleted(
+                taskID: taskID,
+                title: doneRecord.title,
+                tag: tag,
+                savedWhere: saved.locationDescription
+            )
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func finishWorkerSlot(taskID: String) async {
+        runningHandles.removeValue(forKey: taskID)
+        await scheduleNextIfNeeded()
+    }
+
+    private func isStopping(taskID: String) -> Bool {
+        Task.isCancelled || pausingIDs.contains(taskID) || cancellingIDs.contains(taskID)
+    }
+
+    private func updateStageProgress(taskID: String, fraction: Double, stage: String) {
+        let key = LiveProgressStore.videoKey(for: taskID)
+        let downloaded = tasksByID[taskID]?.downloadedBytes ?? 0
+        let total = tasksByID[taskID]?.totalBytes
+        Task.detached(priority: .utility) { [progressStore] in
+            await progressStore.update(TaskProgress(
+                taskID: key,
+                fractionCompleted: fraction,
+                downloadedBytes: downloaded,
+                totalBytes: total,
+                speedBytesPerSecond: 0,
+                stageLabel: stage
+            ))
+        }
+    }
+
+    private func reportPostProcessProgress(taskID: String, fraction: Double, stage: String) async {
+        let clamped = min(max(fraction, 0), 1)
+        await progressStore.update(TaskProgress(
+            taskID: LiveProgressStore.videoKey(for: taskID),
+            fractionCompleted: clamped,
+            downloadedBytes: 0,
+            totalBytes: nil,
+            speedBytesPerSecond: 0,
+            stageLabel: stage
+        ))
+        await backgroundTransfer.updateContinuedProgress(
+            taskID: taskID,
+            completedBytes: Int64(clamped * 1000),
+            totalBytes: 1000
+        )
+    }
+
+    private func persistTransition(
+        taskID: String,
+        to nextStatus: DownloadStatus,
+        savedTag: String? = nil,
+        heldByNetwork: Bool? = nil,
+        exemptFromNetworkGuard: Bool? = nil,
+        downloadedBytes: Int64? = nil,
+        totalBytes: Int64? = nil,
+        savedURI: String? = nil,
+        savedWhere: String? = nil,
+        note: String? = nil,
+        errorMessage: String? = nil
+    ) async {
+        guard let current = tasksByID[taskID] else { return }
+        guard DownloadStateMachine.canTransition(from: current.status, to: nextStatus) else {
+            return
+        }
+        let updated = current.updating(
+            status: nextStatus,
+            savedTag: savedTag,
+            heldByNetwork: heldByNetwork,
+            exemptFromNetworkGuard: exemptFromNetworkGuard,
+            downloadedBytes: downloadedBytes,
+            totalBytes: totalBytes,
+            savedURI: savedURI,
+            savedWhere: savedWhere,
+            note: note,
+            errorMessage: errorMessage
+        )
+        tasksByID[taskID] = updated
+        try? await store.upsertTask(updated)
+        broadcast(.taskUpdated(updated))
+    }
+
+    private func prepareWorkDirectory(_ url: URL) async throws {
+        try await Task.detached(priority: .utility) {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            var mutableURL = url
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? mutableURL.setResourceValues(values)
+        }.value
+    }
+
+    private func cleanupWorkArtifacts(for record: DownloadTaskRecord) async {
+        let workPath = record.workDirectory
+        if !workPath.isEmpty {
+            await Task.detached(priority: .utility) {
+                let url = URL(fileURLWithPath: workPath, isDirectory: true)
+                if FileManager.default.fileExists(atPath: url.path) {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }.value
+        }
+        try? await store.deleteChunks(taskID: record.id)
+    }
+
+    private func ensureNetGuardObserverStarted() {
+        guard netGuardObserverTask == nil else { return }
+        netGuardObserverTask = Task.detached(priority: .utility) { [weak self, netGuard] in
+            let stream = await netGuard.stateStream()
+            for await _ in stream {
+                guard !Task.isCancelled, let self else { break }
+                let blocked = await netGuard.isBlocked
+                if blocked {
+                    await self.pauseAll(reason: .meteredNetwork)
+                } else {
+                    await self.resumeHeldByNetwork()
+                }
+            }
+        }
+    }
+
+    private func orderedTasks() -> [DownloadTaskRecord] {
+        orderedIDs.compactMap { tasksByID[$0] }
+    }
+
+    private func removeContinuation(id: UUID) {
+        continuations.removeValue(forKey: id)
+    }
+
+    private func broadcast(_ event: DownloadQueueEvent) {
+        for continuation in continuations.values {
+            continuation.yield(event)
+        }
+    }
+}
+
+// MARK: - Private Wire Types & Errors
+
+private enum QueueControlError: Error, LocalizedError {
+    case interrupted
+    case downloadFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .interrupted:
+            return "已中断"
+        case .downloadFailed(let message):
+            return message
+        }
+    }
+}
+
+private struct RawDownloadResult: Decodable {
+    let files: [String]?
+    let subs: [RawSubtitleItem]?
+    let title: String?
+    let tag: String?
+    let index: Int?
+    let fallback: String?
+    let ext: String?
+    let note: String?
+    let gallery: Bool?
+    let count: Int?
+    let images: Int?
+    let gif: Int?
+    let live_pairs: [RawLivePhotoPair]?
+    let error: String?
+    let cancelled: Bool?
+}
+
+private struct RawSubtitleItem: Decodable {
+    let path: String
+    let lang: String
+    let ext: String?
+}
+
+private struct RawLivePhotoPair: Decodable {
+    let photo: String
+    let video: String
+}
+
+private struct RawCoverResult: Decodable {
+    let path: String?
+    let ext: String?
+    let error: String?
+}
+
+private struct RawDanmakuPrepare: Decodable {
+    let xml: String?
+    let layout: String?
+    let count: Int?
+    let error: String?
+}
