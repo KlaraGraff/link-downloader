@@ -606,7 +606,7 @@ final class AppEnvironment {
     func startBackgroundEventObservers() {
         if queueEventsTask == nil {
             let queue = core.downloadQueue
-            queueEventsTask = Task.detached(priority: .utility) { [weak self] in
+            queueEventsTask = Task.detached(priority: .userInitiated) { [weak self] in
                 let stream = await queue.events()
                 for await event in stream {
                     if Task.isCancelled { break }
@@ -628,7 +628,7 @@ final class AppEnvironment {
 
         if netGuardEventsTask == nil {
             let netGuard = core.netGuard
-            netGuardEventsTask = Task.detached(priority: .utility) { [weak self] in
+            netGuardEventsTask = Task.detached(priority: .userInitiated) { [weak self] in
                 let stream = await netGuard.stateStream()
                 for await state in stream {
                     if Task.isCancelled { break }
