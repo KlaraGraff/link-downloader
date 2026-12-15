@@ -24,7 +24,7 @@ import threading
 from contextlib import contextmanager
 from ctypes import wintypes
 
-from .osutil import MAC
+from apple.macos.wording import MAC
 
 _job = None
 _local = threading.local()
@@ -129,7 +129,7 @@ def install():
 
 def _install_mac():
     global _job
-    from . import mac
+    from apple.macos import mac_native as mac
     mac.start_watchdog()
     _job = mac
     original = subprocess.Popen.__init__
@@ -193,7 +193,7 @@ def stay_awake(active=True):
     """告诉系统「还在干活」：下载、录直播、合并期间阻止空闲睡眠（屏幕照常会关）；
     不再需要时传 active=False 释放（Windows 单次重置空闲计时，无需显式释放）。"""
     if MAC:
-        from . import mac
+        from apple.macos import mac_native as mac
         mac.stay_awake(active)
     elif active and os.name == 'nt':
         ctypes.windll.kernel32.SetThreadExecutionState(1)        # ES_SYSTEM_REQUIRED

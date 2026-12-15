@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 
 from . import icons, theme, ui
 from .history import PAN
-from .osutil import wording
+from apple.macos.wording import wording
 from .pan import fmt_bytes
 from .tg import (  # noqa: F401  （is_tg_url 等给 gui.py 用）
     KIND_ICONS, KIND_NAMES, KINDS, MY_TELEGRAM, NAME, PRIVATE_KINDS, PROVIDER, SAVED_URL, SCAN_BATCH, fmt_count, fmt_dur,

@@ -15,11 +15,12 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QGridLayout, QLabel, QSizePolicy, QWidget
 
-from . import details, icons, osutil, ui
+from . import details, icons, ui
 from .config import DATA, ffmpeg_dir
-from .osutil import EXE
 from .theme import c
 from .widgets import compose_thumb
+
+_EXE = '.exe' if os.name == 'nt' else ''
 
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 _IMAGES = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.bmp')
@@ -27,7 +28,7 @@ _IMAGES = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.bmp')
 
 def probe(path):
     """从文件里读分辨率、编码、时长……（details.rows 的 media）。图文文件夹、读不出来的返回空的。"""
-    ff = os.path.join(ffmpeg_dir() or '', 'ffprobe' + EXE)
+    ff = os.path.join(ffmpeg_dir() or '', 'ffprobe' + _EXE)
     if not os.path.isfile(path or '') or not os.path.isfile(ff) or os.path.splitext(path)[1].lower() in _IMAGES[:4]:
         return {}
     try:
@@ -125,7 +126,7 @@ class LibraryCovers(QObject):
 
     @staticmethod
     def _from_video(path, meta):
-        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg' + EXE)
+        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE)
         if not os.path.isfile(ff):
             return None
         at = min(10.0, (meta.get('dur') or 0) * 0.1)
@@ -213,7 +214,8 @@ class VideoCard(QWidget):
     def mouseReleaseEvent(self, e):
         if e.button() == Qt.LeftButton and self._on_cover(e.position()):
             if self.exists and os.path.exists(self.rec['filepath']):
-                osutil.open_path(self.rec['filepath'])
+                from apple.macos.wording import open_path
+                open_path(self.rec['filepath'])
             else:
                 self.win.notify('文件已不在原来的位置（被移动或删除了），可以右键「重新解析」再下一次', 'error')
 

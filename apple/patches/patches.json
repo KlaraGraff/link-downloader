@@ -12,22 +12,8 @@
     "使用文档/iOS版说明.md",
     "MODULAR_PLAN.md"
   ],
-  "pending_mac_moves": [
-    "app/mac.py",
-    "app/osutil.py",
-    "build_mac.spec",
-    "requirements-mac.txt",
-    "打包-mac.sh",
-    "mac_resources/en.lproj/InfoPlist.strings",
-    "mac_resources/zh-Hans.lproj/InfoPlist.strings",
-    "mac_resources/zh-Hant.lproj/InfoPlist.strings",
-    "scripts/entitlements.plist",
-    "scripts/sign_and_notarize.sh",
-    "tools/test_mac.py"
-  ],
+  "pending_mac_moves": [],
   "pending_removal": [
-    ".gitignore",
-    "android/app/build.gradle.kts",
     "app/__init__.py",
     "app/app_update.py",
     "app/bili_dialog.py",

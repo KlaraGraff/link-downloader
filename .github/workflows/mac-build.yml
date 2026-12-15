@@ -25,18 +25,18 @@ jobs:
           cache: pip
           cache-dependency-path: |
             requirements.txt
-            requirements-mac.txt
+            apple/macos/requirements-mac.txt
 
       - uses: actions/setup-go@v5
         with:
           go-version-file: pan/go.mod
           cache-dependency-path: pan/go.sum
 
-      # 打包-mac.sh 使用 .venv/bin/python；平台相关依赖由依赖文件内的环境标记处理
+      # apple/macos/package.sh 使用 .venv/bin/python；平台相关依赖由依赖文件内的环境标记处理
       - name: 创建虚拟环境并安装 Python 依赖
         run: |
           python -m venv .venv
-          .venv/bin/python -m pip install -r requirements.txt -r requirements-mac.txt pyinstaller
+          .venv/bin/python -m pip install -r requirements.txt -r apple/macos/requirements-mac.txt pyinstaller
 
       # 下载带 libass 滤镜的静态 arm64 ffmpeg 和 ffprobe（用于弹幕版视频压制）
       - name: 下载静态版 ffmpeg 和 ffprobe
@@ -58,7 +58,7 @@ jobs:
         run: go test -tags nowebtorrent,purego_utp ./...
 
       - name: 打包 .app 与 DMG
-        run: bash ./打包-mac.sh
+        run: bash apple/macos/package.sh
 
       - name: 上传 DMG 构建产物
         uses: actions/upload-artifact@v4

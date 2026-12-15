@@ -32,7 +32,7 @@ class SingleInstance:
         self.primary = True
         self._lock = None
         if sys.platform == 'darwin':
-            from .mac import InstanceLock
+            from apple.macos.mac_native import InstanceLock
             self._lock = InstanceLock()
             self.primary = self._lock.primary
         if sys.platform != 'win32':

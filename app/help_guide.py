@@ -12,7 +12,7 @@
 import json
 import re
 
-from .osutil import MAC, wording
+from apple.macos.wording import MAC, wording
 
 QQ_GROUP = '1139904997'
 QQ_TEXT = f'还有问题？加 QQ 交流群 {QQ_GROUP}，和其他用户、作者一起交流'

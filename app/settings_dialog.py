@@ -13,12 +13,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_NAME, DISPLAY_VERSION, avatar, bilibili, core_update, hotkey, osutil, pan, theme, ui
+from . import APP_NAME, DISPLAY_VERSION, avatar, bilibili, core_update, hotkey, pan, theme, ui
 from .config import (
     BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DANMAKU_AREAS, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
     SUBFOLDER_MODES, has_legacy_data, import_legacy,
 )
-from .osutil import MAC, wording
+from apple.macos import wording as osutil
+from apple.macos.wording import MAC, wording
 from .ui import Combo, HLine, IconButton, NavItem, Segmented, Toggle
 
 PAGES = [('general', '常规', 'settings'), ('fonts', '字体', 'type'), ('download', '下载', 'download'), ('danmaku', '字幕与弹幕', 'subtitles'),

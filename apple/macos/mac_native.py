@@ -15,7 +15,7 @@ import os
 import subprocess
 import threading
 
-from .config import DATA
+from app.config import DATA
 
 # ---------------------------------------------------------------- 钥匙串里的密钥
 # 登录信息本身还是一个个加密文件，钥匙串里只放一把 32 字节的随机密钥。

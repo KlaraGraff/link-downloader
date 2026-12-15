@@ -36,7 +36,6 @@ local.properties
 /build/
 /build_single_instance/
 /ffmpeg/
-/pan/bin/
 *.apk
 *.aab
 *.zip
@@ -65,14 +64,3 @@ pan/internal/provider/telegram/builtin/api.txt
 
 # 开发交接记录（本地用，含测试账号/链接说明）
 /开发交接/
-
-# iOS XcodeGen generated project, build outputs, and local signing overrides
-/ios/LinkDownloader.xcodeproj/
-/ios/*.xcodeproj/
-/ios/*.xcworkspace/
-/ios/Build/
-/ios/Config/Local.xcconfig
-xcuserdata/
-*.xcuserstate
-DerivedData/
-

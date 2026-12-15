@@ -1,4 +1,4 @@
-"""macOS 移植部分的测试（只在 macOS 上跑）：.venv/bin/python tools/test_mac.py
+"""macOS 移植部分的测试（只在 macOS 上跑）：.venv/bin/python apple/macos/tests/test_mac.py
 数据目录指到临时文件夹，钥匙串里用的也是另一把密钥，跑完删掉，不碰正式的数据。"""
 import os
 import ssl
@@ -10,13 +10,14 @@ import unittest
 
 if sys.platform != 'darwin':
     sys.exit('只能在 macOS 上运行')
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 sys.path.insert(0, ROOT)
 _tmp = tempfile.TemporaryDirectory()
 os.environ['APPDATA'] = os.path.realpath(_tmp.name)
 
-from app import browser, danmaku, gdrive, help_guide, logsafe, mac, osutil, proc_job, secure_store  # noqa: E402
+from app import browser, danmaku, gdrive, help_guide, logsafe, proc_job, secure_store  # noqa: E402
 from app.config import DATA, ffmpeg_dir  # noqa: E402
+from apple.macos import mac_native as mac, wording as osutil  # noqa: E402
 
 
 def alive(pid):

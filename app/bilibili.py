@@ -14,7 +14,7 @@ import time
 
 from . import secure_store
 from .config import ROOT
-from .osutil import data_base
+from apple.macos.wording import data_base
 
 DATA_DIR = os.path.join(data_base(), 'VideoDownloader')
 COOKIE_PATH = os.path.join(DATA_DIR, 'bilibili.bin')

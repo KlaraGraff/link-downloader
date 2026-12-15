@@ -30,7 +30,6 @@
     "comments.py",
     "comment_page.py",
     "help_guide.py",
-    "osutil.py",
     "fonts/VDSans-Regular.ttf",
     "fonts/VDSans-SemiBold.ttf",
     "fonts/VDSerif-Regular.ttf",

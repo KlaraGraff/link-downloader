@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from . import (
     collection, comments, explain, help_guide,
-    APP_NAME, APP_VERSION, DISPLAY_VERSION, avatar, bilibili, browser, core, core_update, greetings, icons, osutil, pan, proc_job, runtime_update,
+    APP_NAME, APP_VERSION, DISPLAY_VERSION, avatar, bilibili, browser, core, core_update, greetings, icons, pan, proc_job, runtime_update,
     logsafe, task_store, theme, ui,
 )
 from .bili_dialog import BiliLoginDialog
@@ -38,7 +38,8 @@ from .pan_ui import PanMixin
 from .search_panel import SearchPanel
 from .history import PAN, VIDEO, History, video_key
 from .hotkey import GlobalHotkey
-from .osutil import MAC, wording
+from apple.macos import wording as osutil
+from apple.macos.wording import MAC, wording
 from .section_dialog import SectionDialog
 from .settings_dialog import SettingsPanel
 from .theme import c
@@ -3616,7 +3617,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.raise_()
         self.activateWindow()
         if MAC:
-            from .mac import activate
+            from apple.macos.mac_native import activate
             activate()
 
     @staticmethod
@@ -4456,7 +4457,7 @@ def run(instance=None):
         app.installEventFilter(app._quit_filter)
     win.show()
     if MAC:
-        from .mac import translate_menu
+        from apple.macos.mac_native import translate_menu
         QTimer.singleShot(0, translate_menu)
     if instance is not None:
         activation_timer = QTimer(win)

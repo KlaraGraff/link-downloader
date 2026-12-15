@@ -15,7 +15,8 @@ from PySide6.QtWidgets import (
     QCheckBox, QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from . import bilibili, comments, osutil
+from . import bilibili, comments
+from apple.macos import wording as osutil
 from .ui import Combo, spark_paths
 from .widgets import ElidedLabel
 

@@ -14,7 +14,7 @@ HOTKEY_ID = 0xB17E
 def parse(seq):
     """'Ctrl+Alt+D' → (修饰键, 虚拟键码)；格式不对返回 None。"""
     if sys.platform == 'darwin':
-        from .mac import parse_hotkey
+        from apple.macos.mac_native import parse_hotkey
         return parse_hotkey(seq)
     parts = [p.strip().lower() for p in (seq or '').replace(' ', '').split('+') if p.strip()]
     if len(parts) < 2:
@@ -58,7 +58,7 @@ class GlobalHotkey(QObject):
         self.current = ''
         self._filter = self._mac = None
         if sys.platform == 'darwin':
-            from .mac import HotKey
+            from apple.macos.mac_native import HotKey
             self._mac = HotKey(self.activated.emit)
         if sys.platform == 'win32':
             self._filter = _Filter(self)

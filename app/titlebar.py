@@ -154,7 +154,7 @@ class Frameless(QObject):
     def apply(self):
         """窗口第一次显示后调用：让系统重新计算边框（去掉标题栏）"""
         if MAC:
-            from .mac import hide_title
+            from apple.macos.mac_native import hide_title
             for w in self.win.findChildren(QWidget):        # 内容铺到窗口最顶上，不给标题栏留空
                 w.setAttribute(Qt.WA_ContentsMarginsRespectsSafeArea, False)
             hide_title(self.win)

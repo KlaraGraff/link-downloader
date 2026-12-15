@@ -16,7 +16,8 @@ from PySide6.QtWidgets import (
     QPushButton, QSizePolicy, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from . import icons, osutil, theme, ui
+from . import icons, theme, ui
+from apple.macos import wording as osutil
 from .folder_dialog import TextDialog
 from .history import PAN
 from .pan import (

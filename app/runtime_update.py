@@ -11,16 +11,20 @@ import json
 import os
 import platform
 import re
+import sys
 import threading
 import time
 import urllib.request
 import zipfile
 
 from .config import DATA
-from .osutil import DESKTOP, EXE, MAC
+
+_EXE = '.exe' if os.name == 'nt' else ''
+_MAC = sys.platform == 'darwin'
+_DESKTOP = os.name == 'nt' or _MAC
 
 RUNTIME_DIR = os.path.join(DATA, 'runtime')
-DENO = os.path.join(RUNTIME_DIR, 'deno' + EXE)
+DENO = os.path.join(RUNTIME_DIR, 'deno' + _EXE)
 META = os.path.join(RUNTIME_DIR, 'runtime.json')
 CHECK_EVERY = 7 * 86400
 
@@ -42,12 +46,12 @@ def _log(level, msg):
 
 def _asset_name():
     arch = 'aarch64' if platform.machine().upper() in ('ARM64', 'AARCH64') else 'x86_64'
-    return f'deno-{arch}-apple-darwin.zip' if MAC else f'deno-{arch}-pc-windows-msvc.zip'
+    return f'deno-{arch}-apple-darwin.zip' if _MAC else f'deno-{arch}-pc-windows-msvc.zip'
 
 
 def supported():
     """只有电脑版需要（安卓版用系统 WebView 的 V8）。"""
-    return DESKTOP and platform.machine().upper() in ('AMD64', 'X86_64', 'ARM64', 'AARCH64')
+    return _DESKTOP and platform.machine().upper() in ('AMD64', 'X86_64', 'ARM64', 'AARCH64')
 
 
 def _opener(proxy=''):
@@ -159,7 +163,7 @@ def install(progress=None, proxy=''):
         if h.hexdigest().lower() != sha:
             raise RuntimeError('下载的 YouTube 组件校验不通过（可能下载不完整），请重试')
         tmp_exe = DENO + '.new'
-        with zipfile.ZipFile(part) as z, z.open('deno' + EXE) as src, open(tmp_exe, 'wb') as dst:
+        with zipfile.ZipFile(part) as z, z.open('deno' + _EXE) as src, open(tmp_exe, 'wb') as dst:
             while chunk := src.read(1024 * 1024):
                 dst.write(chunk)
         os.chmod(tmp_exe, 0o755)

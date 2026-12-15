@@ -149,7 +149,7 @@ def file_md5(path, cancelled=lambda: False):
 def to_recycle_bin(path):
     """移到回收站（可以恢复）；失败返回 False。"""
     if sys.platform == 'darwin':
-        from . import mac
+        from apple.macos import mac_native as mac
         return mac.trash(path)
     if os.name != 'nt':
         return False

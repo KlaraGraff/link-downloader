@@ -1,0 +1,10 @@
+# iOS XcodeGen generated project, build outputs, and local signing overrides
+LinkDownloader.xcodeproj/
+*.xcodeproj/
+*.xcworkspace/
+Build/
+Config/Local.xcconfig
+xcuserdata/
+*.xcuserstate
+DerivedData/
+Packages/*/Package.resolved

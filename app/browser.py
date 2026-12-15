@@ -16,11 +16,14 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 
 from .config import DATA
-from .osutil import DESKTOP, MAC
+
+MAC = sys.platform == 'darwin'
+DESKTOP = os.name == 'nt' or MAC
 
 PROFILE_DIR = os.path.join(DATA, 'browser')
 _OWNER = 'vd_browser.txt'           # 配置目录里记着它是哪个浏览器的
@@ -398,7 +401,7 @@ def plain_open():
     mains = [pid for pid, main in profile_processes() if main]
     if not MAC or not mains:
         return bool(mains)
-    from .mac import windows
+    from apple.macos.mac_native import windows
     every = set()
     for pid in mains:
         shown, ids = windows(pid)

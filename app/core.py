@@ -18,7 +18,9 @@ from dataclasses import dataclass, field
 
 from . import bilibili, clip, collection, core_update, danmaku, explain, fastdl, fragfix, login_check, runtime_update, secure_store
 from .config import DATA, FILENAME_TEMPLATES, ROOT, ffmpeg_dir
-from .osutil import DESKTOP, EXE
+
+DESKTOP = os.name == 'nt' or sys.platform == 'darwin'
+_EXE = '.exe' if os.name == 'nt' else ''
 
 # yt-dlp 首次导入较慢（冷启动可达数秒），延迟到第一次使用或后台预加载时再导入，让窗口先显示出来
 _yt = None
@@ -389,7 +391,7 @@ def _find_js_runtimes(verify=True):
     for name in ('deno', 'node', 'bun'):
         if name in runtimes:
             continue
-        bundled = os.path.join(ROOT, 'runtime', name + EXE)
+        bundled = os.path.join(ROOT, 'runtime', name + _EXE)
         if os.path.isfile(bundled):
             runtimes[name] = {'path': bundled}
         elif shutil.which(name):
@@ -2374,7 +2376,7 @@ class DownloadManager:
         """把下载好的字幕放进视频文件（不重新编码），放好后删掉单独的字幕文件；失败时字幕文件原样留着。
         第一条（中文优先，见 pick_subtitles）设为默认，播放器打开就显示。"""
         from .proc_job import run_ffmpeg
-        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg' + EXE)
+        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE)
         videos = [p for p in dict.fromkeys((task.filepath, task.burned_path)) if p and os.path.isfile(p)]
         bases = [os.path.splitext(p)[0] for p in videos]
         files = []                      # 字幕文件和其中一个视频同名（只留弹幕版时已经改成和弹幕版同名）
@@ -2433,7 +2435,7 @@ class DownloadManager:
         self.on_update(task)
         t0 = time.monotonic()
         try:
-            w, h, size, task.note = gif.make(os.path.join(ffmpeg_dir() or '', 'ffmpeg' + EXE), src, out, task.option.limit,
+            w, h, size, task.note = gif.make(os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE), src, out, task.option.limit,
                                              should_stop=lambda: bool(task._stop))
         except InterruptedError:
             if task._stop == 'cancel':
@@ -2454,7 +2456,7 @@ class DownloadManager:
             task.burned_path = out
             task.extras.append('burned')
             return
-        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg' + EXE)
+        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE)
         if not os.path.isfile(ff):
             return
         fps = s.danmaku_fps if s.danmaku_fps in (60, 120) else 60

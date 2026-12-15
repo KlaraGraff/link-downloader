@@ -19,7 +19,7 @@ MAGIC_PLAIN = b'VDS0'       # 这个平台没有可用的加密（只在开发�
 _backend = None             # (加密函数, 解密函数)：bytes -> bytes
 _lock = threading.Lock()
 if sys.platform == 'darwin':
-    from . import mac
+    from apple.macos import mac_native as mac
     _backend = (mac.encrypt, mac.decrypt)
 
 

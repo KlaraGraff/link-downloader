@@ -1,11 +1,11 @@
 #!/bin/bash
 # 使用 Apple Developer ID 对 macOS 版进行签名、重新打包 DMG、公证并装订票据
-# 用法：SIGN_ID='Developer ID Application: 名称 (TEAMID)' scripts/sign_and_notarize.sh [dist/链接解析下载器.app]
+# 用法：SIGN_ID='Developer ID Application: 名称 (TEAMID)' apple/macos/sign_and_notarize.sh [dist/链接解析下载器.app]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-ENTITLEMENTS="$ROOT_DIR/scripts/entitlements.plist"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+ENTITLEMENTS="$SCRIPT_DIR/entitlements.plist"
 
 SIGN_ID="${SIGN_ID:-}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-linkdownloader-notary}"
@@ -20,7 +20,7 @@ if [ -z "$SIGN_ID" ]; then
     echo "   xcrun notarytool store-credentials linkdownloader-notary --apple-id <email> --team-id <TEAMID>"
     echo ""
     echo "3. 设置 SIGN_ID 后重新运行本脚本："
-    echo "   SIGN_ID='Developer ID Application: 名称 (TEAMID)' scripts/sign_and_notarize.sh"
+    echo "   SIGN_ID='Developer ID Application: 名称 (TEAMID)' apple/macos/sign_and_notarize.sh"
     exit 1
 fi
 
@@ -43,7 +43,7 @@ APP_PATH="${APP_PATH%/}"
 cd "$ROOT_DIR"
 
 if [ ! -d "$APP_PATH/Contents" ]; then
-    echo "找不到应用包：${APP_PATH}（请先运行 ./打包-mac.sh）"
+    echo "找不到应用包：${APP_PATH}（请先运行 ./apple/macos/package.sh）"
     exit 1
 fi
 
@@ -53,9 +53,9 @@ if [ ! -f "$ENTITLEMENTS" ]; then
 fi
 
 VER=$(sed -n "s/^APP_VERSION = '\(.*\)'/\1/p" app/__init__.py)
-MAC_REL=$(sed -n "s/^MAC_RELEASE = \([0-9][0-9]*\).*/\1/p" app/__init__.py)
+MAC_REL=$(python3 -c "import json; print(json.load(open('apple/version.json', encoding='utf-8'))['mac_release'])")
 if [ -z "$VER" ] || [ -z "$MAC_REL" ]; then
-    echo "无法从 app/__init__.py 读取版本号"
+    echo "无法从 app/__init__.py / apple/version.json 读取版本号"
     exit 1
 fi
 ARCH=$(uname -m)
@@ -120,6 +120,7 @@ codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
 echo "重新生成 DMG …"
 mkdir -p dist "$TMP_DIR/dmg"
+touch dist/.metadata_never_index "$TMP_DIR/dmg/.metadata_never_index"
 ditto "$APP_PATH" "$TMP_DIR/dmg/$APP_NAME"
 ln -s /Applications "$TMP_DIR/dmg/Applications"
 DMG="dist/LinkDownloader-$VER-mac.$MAC_REL-macos-$ARCH.dmg"

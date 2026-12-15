@@ -1,14 +1,17 @@
 #!/bin/bash
-# 打包 macOS 版：生成 dist/链接解析下载器.app 和 dist/LinkDownloader-版本-macos-芯片.dmg
+# 打包 macOS 版：生成 dist/链接解析下载器.app 和 dist/LinkDownloader-版本-mac.N-macos-芯片.dmg
 # 先准备好（见 使用文档/Mac版说明.md）：.venv（Python 3.13）、Go、ffmpeg/ 里的 ffmpeg 和 ffprobe
 set -euo pipefail
-cd "$(dirname "$0")"
-PY=.venv/bin/python
-GO=${GO:-go}
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+cd "$ROOT_DIR"
+
+PY="${PY:-.venv/bin/python}"
+GO="${GO:-go}"
 NAME=链接解析下载器
 VER=$(sed -n "s/^APP_VERSION = '\(.*\)'/\1/p" app/__init__.py)
-MAC_REL=$(sed -n "s/^MAC_RELEASE = \([0-9][0-9]*\).*/\1/p" app/__init__.py)
-[ -n "$VER" ] && [ -n "$MAC_REL" ] || { echo "无法从 app/__init__.py 读取版本号"; exit 1; }
+MAC_REL=$("$PY" -c "import json; print(json.load(open('apple/version.json', encoding='utf-8'))['mac_release'])")
+[ -n "$VER" ] && [ -n "$MAC_REL" ] || { echo "无法读取版本号（app/__init__.py / apple/version.json）"; exit 1; }
 ARCH=$(uname -m)
 
 for f in "$PY" ffmpeg/ffmpeg ffmpeg/ffprobe; do
@@ -16,12 +19,15 @@ for f in "$PY" ffmpeg/ffmpeg ffmpeg/ffprobe; do
 done
 [[ $(./ffmpeg/ffmpeg -hide_banner -filters 2>/dev/null) == *' ass '* ]] || { echo "这个 ffmpeg 没有 ass 滤镜（libass），做不了弹幕版，换一个"; exit 1; }
 
+# 构建前清理旧产物，并放 .metadata_never_index 避免 Spotlight / Launchpad 索引构建出的 .app 副本
+rm -rf build dist
+mkdir -p build/icon.iconset dist
+touch build/.metadata_never_index dist/.metadata_never_index
+
 echo "编译网盘引擎 …"
-(cd pan && "$GO" build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o bin/pan-engine ./cmd/pan-engine)
+(cd pan && "$GO" build -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" -o "$ROOT_DIR/build/pan-engine" ./cmd/pan-engine)
 
 echo "生成图标 …"
-rm -rf build dist
-mkdir -p build/icon.iconset
 # macOS 的图标四周要留空（1024 的画布里图形占 824），不然在程序坞里比别的图标大一圈
 QT_QPA_PLATFORM=offscreen "$PY" - <<'PY'
 from PySide6.QtCore import QRectF, Qt
@@ -43,10 +49,10 @@ PY
 iconutil -c icns build/icon.iconset -o build/icon.icns
 
 echo "打包 …"
-"$PY" -m PyInstaller build_mac.spec --noconfirm --log-level WARN
+"$PY" -m PyInstaller apple/macos/build_mac.spec --workpath build --distpath dist --noconfirm --log-level WARN
 rm -rf dist/LinkDownloader
 # 本地化的 App 名（InfoPlist.strings），要在签名前放进去
-ditto mac_resources "dist/$NAME.app/Contents/Resources"
+ditto apple/macos/resources "dist/$NAME.app/Contents/Resources"
 
 # 没有苹果开发者证书：用临时签名（Apple 芯片的 Mac 上没有签名的程序不能运行）
 codesign --force --deep --sign "${SIGN_ID:--}" "dist/$NAME.app"
@@ -54,6 +60,7 @@ codesign --verify --deep --strict "dist/$NAME.app"
 
 echo "生成 DMG …"
 mkdir -p build/dmg
+touch build/dmg/.metadata_never_index
 ditto "dist/$NAME.app" "build/dmg/$NAME.app"
 ln -s /Applications build/dmg/Applications
 DMG="dist/LinkDownloader-$VER-mac.$MAC_REL-macos-$ARCH.dmg"
