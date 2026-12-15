@@ -1,0 +1,249 @@
+import Foundation
+import XCTest
+@testable import CoreKit
+
+private actor StubPythonRuntime: PythonRuntime {
+    private var responses: [String: String]
+    private var onCall: (@Sendable (_ fn: String, _ argsJSON: String) async -> Void)?
+
+    init(
+        responses: [String: String] = [:],
+        onCall: (@Sendable (_ fn: String, _ argsJSON: String) async -> Void)? = nil
+    ) {
+        self.responses = responses
+        self.onCall = onCall
+    }
+
+    func start() async throws {}
+
+    func preload() async throws -> RuntimeDiagnostics {
+        await diagnostics()
+    }
+
+    func call(function: String, argsJSON: String) async throws -> String {
+        if let onCall {
+            await onCall(function, argsJSON)
+        }
+        guard let raw = responses[function] else {
+            throw PythonBridgeError.unknownFunction(function)
+        }
+        return raw
+    }
+
+    func diagnostics() async -> RuntimeDiagnostics {
+        RuntimeDiagnostics(
+            pythonVersion: "3.13.3",
+            ytdlpVersion: "2026.12.12",
+            extractorCount: 1700,
+            preloadDurationMs: 250,
+            isReady: true
+        )
+    }
+}
+
+final class PythonServicesTests: XCTestCase {
+    func testParseServiceDecodesVideoGalleryCollectionAndError() async throws {
+        let host = HostServicesImpl(keychainStore: KeychainStore(inMemoryKeyData: nil))
+        let singleVideoEnvelope = """
+        {
+          "ok": true,
+          "data": {
+            "key": "BiliBili:BV1GJ411x7h7",
+            "url": "https://www.bilibili.com/video/BV1GJ411x7h7",
+            "title": "测试视频标题",
+            "platform": "B站",
+            "uploader": "测试 UP 主",
+            "duration": 212.5,
+            "thumbnail": "https://i0.hdslb.com/cover.jpg",
+            "locked": "4K 需大会员",
+            "subs": ["中文", "English (自动)"],
+            "danmaku": true,
+            "comment_count": 321,
+            "history": [{"quality": "1080P", "uri": "photos://id-1", "ts": 1734000000}],
+            "collection": {"kind": "分P", "title": "系列合集", "current": 0, "count": 5, "pos": "1/5"},
+            "gallery": "2 张图片",
+            "images": [
+              [1, "https://img/1_thumb.jpg", true, "https://img/1.jpg"],
+              [2, "https://img/2_thumb.jpg", false, "https://img/2.jpg"]
+            ],
+            "options": [
+              {"label": "1080P · H.264 · 40 MB", "tag": "1080P", "kind": "video", "size": 41943040, "res": 1080, "streams": 2, "save": ""},
+              {"label": "仅音频 · M4A · 4 MB", "tag": "音频", "kind": "audio", "size": 4194304, "res": 0, "streams": 1, "save": ""}
+            ]
+          }
+        }
+        """
+
+        let runtime = StubPythonRuntime(
+            responses: [
+                PythonBridgeFunction.unwrapLinks: "{\"ok\":true,\"data\":{\"text\":\"https://www.bilibili.com/video/BV1GJ411x7h7\"}}",
+                PythonBridgeFunction.extractURLs: "{\"ok\":true,\"data\":{\"urls\":[\"https://www.bilibili.com/video/BV1GJ411x7h7\"]}}",
+                PythonBridgeFunction.noLinkReason: "{\"ok\":true,\"data\":{\"reason\":\"不支持 ed2k 链接\"}}",
+                PythonBridgeFunction.needsQueue: "{\"ok\":true,\"data\":{\"needs_queue\":false}}",
+                PythonBridgeFunction.parse: singleVideoEnvelope
+            ],
+            onCall: { fn, _ in
+                if fn == PythonBridgeFunction.parse {
+                    _ = await host.handleParseNote(cardID: "c1", text: "正在重试")
+                }
+            }
+        )
+
+        let service = PythonParseService(runtime: runtime, hostServices: host)
+
+        let unwrapped = await service.unwrapLinks(in: "raw")
+        XCTAssertEqual(unwrapped, "https://www.bilibili.com/video/BV1GJ411x7h7")
+        let urls = await service.extractURLs(from: unwrapped)
+        XCTAssertEqual(urls, ["https://www.bilibili.com/video/BV1GJ411x7h7"])
+        let reason = await service.noLinkReason(for: "ed2k://foo")
+        XCTAssertEqual(reason, "不支持 ed2k 链接")
+
+        let noteBox = NSLock()
+        var notes: [String] = []
+        let outcome = try await service.parseOutcome(
+            url: urls[0],
+            probeCollection: true,
+            cardID: "c1",
+            onNote: { text in
+                noteBox.lock()
+                notes.append(text)
+                noteBox.unlock()
+                return true
+            }
+        )
+
+        noteBox.lock()
+        XCTAssertEqual(notes, ["正在重试"])
+        noteBox.unlock()
+
+        guard case .video(let media) = outcome else {
+            return XCTFail("Expected .video outcome")
+        }
+        XCTAssertEqual(media.key, "BiliBili:BV1GJ411x7h7")
+        XCTAssertEqual(media.platform, "B站")
+        XCTAssertEqual(media.options.count, 2)
+        XCTAssertEqual(media.options[0].container, "mp4")
+        XCTAssertEqual(media.options[1].container, "m4a")
+        XCTAssertEqual(media.galleryImages.count, 2)
+        XCTAssertTrue(media.galleryImages[0].isLivePhoto)
+        XCTAssertEqual(media.collection?.positionLabel, "1/5")
+        XCTAssertEqual(media.historyHits.first?.uri, "photos://id-1")
+
+        // Verify ParseErrorInfo mapping
+        let errorRuntime = StubPythonRuntime(responses: [
+            PythonBridgeFunction.needsQueue: "{\"ok\":true,\"data\":{\"needs_queue\":false}}",
+            PythonBridgeFunction.parse: """
+            {
+              "ok": true,
+              "data": {
+                "error": "需要登录 YouTube",
+                "body": "请在设置里导入 cookies.txt",
+                "act": "import",
+                "site": "youtube.com",
+                "dead": false,
+                "help": "YouTube 提示人机验证",
+                "outdated": true,
+                "latest_error": "已是最新内核",
+                "raw": "Sign in to confirm you're not a bot",
+                "log": "warning line"
+              }
+            }
+            """
+        ])
+        let errorService = PythonParseService(runtime: errorRuntime)
+        do {
+            _ = try await errorService.parse(url: "https://youtu.be/abc")
+            XCTFail("Expected ParseErrorInfo")
+        } catch let err as ParseErrorInfo {
+            XCTAssertEqual(err.title, "需要登录 YouTube")
+            XCTAssertEqual(err.action, .importCookies)
+            XCTAssertEqual(err.site, "youtube.com")
+            XCTAssertTrue(err.isOutdated)
+            XCTAssertFalse(err.isDead)
+            XCTAssertTrue(err.rawLog.contains("not a bot"))
+        }
+    }
+
+    func testAuthCoreUpdateAndHelpServicesDecodeResponses() async throws {
+        let host = HostServicesImpl(keychainStore: KeychainStore(inMemoryKeyData: nil))
+        let runtime = StubPythonRuntime(
+            responses: [
+                PythonBridgeFunction.biliStatus: "{\"ok\":true,\"data\":{\"logged_in\":true,\"name\":\"Maple\",\"vip\":true,\"vip_label\":\"年度大会员\"}}",
+                PythonBridgeFunction.qrPoll: "{\"ok\":true,\"data\":{\"status\":\"success\",\"msg\":\"登录成功\",\"logged_in\":true,\"name\":\"Maple\",\"vip\":true,\"vip_label\":\"年度大会员\"}}",
+                PythonBridgeFunction.cookiesStatus: "{\"ok\":true,\"data\":{\"sites\":[{\"site\":\"youtube.com\",\"name\":\"YouTube\",\"count\":14,\"age_days\":3,\"expires\":1900000000}]}}",
+                PythonBridgeFunction.loginsCheck: "{\"ok\":true,\"data\":{\"youtube.com\":{\"state\":\"ok\",\"text\":\"登录有效\"}}}",
+                PythonBridgeFunction.coreInfo: "{\"ok\":true,\"data\":{\"version\":\"2026.12.12\",\"bundled\":\"2026.12.12\",\"downloaded\":\"\",\"active\":false,\"error\":\"\"}}",
+                PythonBridgeFunction.coreLatest: "{\"ok\":true,\"data\":{\"ok\":true,\"latest\":\"2026.12.20\",\"newer\":true,\"uptodate\":false}}",
+                PythonBridgeFunction.coreUpdate: "{\"ok\":true,\"data\":{\"ok\":true,\"old\":\"2026.12.12\",\"new\":\"2026.12.20\",\"updated\":true,\"pending\":true}}",
+                PythonBridgeFunction.appCheck: "{\"ok\":true,\"data\":{\"ok\":true,\"version\":\"2.9.0\",\"page\":\"https://github.com/KlaraGraff/link-downloader/releases/latest\",\"notes\":\"修复解析\",\"published\":\"2026-12-15\"}}",
+                PythonBridgeFunction.helpJSON: """
+                {
+                  "ok": true,
+                  "data": {
+                    "qq": "1139904997",
+                    "tour": [["第一步", "复制并粘贴链接"]],
+                    "groups": [
+                      ["最常遇到的问题", [["解析失败怎么办？", "检查网络或登录状态"]]],
+                      ["用法", [["选清晰度", "点清晰度行展开列表"]]],
+                      ["其它问题", [["关于隐私", "所有数据仅存本地"]]]
+                    ]
+                  }
+                }
+                """
+            ],
+            onCall: { fn, _ in
+                if fn == PythonBridgeFunction.coreUpdate {
+                    await host.handleCoreUpdateProgress(0.5)
+                    await host.handleCoreUpdateProgress(1.0)
+                }
+            }
+        )
+
+        let auth = PythonAuthService(runtime: runtime)
+        let bili = await auth.biliStatus()
+        XCTAssertTrue(bili.loggedIn)
+        XCTAssertEqual(bili.name, "Maple")
+        XCTAssertTrue(bili.isVIP)
+
+        let poll = await auth.pollBiliQR()
+        XCTAssertEqual(poll.state, .success)
+        XCTAssertEqual(poll.account?.name, "Maple")
+
+        let sites = await auth.cookieSites()
+        XCTAssertEqual(sites.count, 1)
+        XCTAssertEqual(sites[0].displayName, "YouTube")
+
+        let checks = await auth.checkAllLogins(force: true)
+        XCTAssertEqual(checks["youtube.com"]?.state, .ok)
+
+        let coreUpdate = PythonCoreUpdateService(runtime: runtime, hostServices: host)
+        let info = await coreUpdate.info()
+        XCTAssertEqual(info.currentVersion, "2026.12.12")
+        let latest = try await coreUpdate.checkLatest(channel: .stable)
+        XCTAssertTrue(latest.hasUpdate)
+
+        let progLock = NSLock()
+        var fractions: [Double] = []
+        let updateRes = try await coreUpdate.installUpdate(channel: .stable) { frac in
+            progLock.lock()
+            fractions.append(frac)
+            progLock.unlock()
+        }
+        XCTAssertTrue(updateRes.updated)
+        XCTAssertTrue(updateRes.pendingRestart)
+        progLock.lock()
+        XCTAssertEqual(fractions, [0.5, 1.0])
+        progLock.unlock()
+
+        let appRel = try await coreUpdate.checkAppUpdate(currentVersion: "2.8.1")
+        XCTAssertTrue(appRel.hasNewVersion)
+        XCTAssertEqual(appRel.version, "2.9.0")
+
+        let help = PythonHelpService(runtime: runtime)
+        let guide = try await help.loadHelpGuide()
+        XCTAssertEqual(guide.tour.count, 1)
+        XCTAssertEqual(guide.usage.count, 1)
+        XCTAssertEqual(guide.faq.count, 2)
+        XCTAssertEqual(guide.faq.first?.title, "解析失败怎么办？")
+    }
+}

@@ -22,7 +22,7 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
-    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
     STRING_CATALOG_GENERATE_SYMBOLS: NO
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
@@ -38,17 +38,46 @@ targets:
     sources:
       - path: LinkDownloader
         excludes:
-          - "Python/**"
+          - "Python/README.md"
+          - "Python/ios_bridge.py"
+          - "Python/test_ios_bridge.py"
           - "Resources/Info.plist"
     settings:
       base:
         INFOPLIST_FILE: LinkDownloader/Resources/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: LinkDownloader/Python/PyHost.h
         CODE_SIGN_STYLE: Automatic
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
     dependencies:
       - package: CoreKit
       - package: PanKit
       - package: MediaKit
+      - framework: Build/Python.xcframework
+        embed: true
+        codeSign: true
+      - sdk: CFNetwork.framework
+      - sdk: CoreFoundation.framework
+    postBuildScripts:
+      - name: "Sync Python Core & Pure-Python Packages"
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          "$PROJECT_DIR/Scripts/sync_python.sh" --dest "$CODESIGNING_FOLDER_PATH/python"
+      - name: "Install BeeWare Python Stdlib & Binary Extensions"
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          if [ -z "${EXPANDED_CODE_SIGN_IDENTITY:-}" ] || [ "${CODE_SIGNING_ALLOWED:-YES}" = "NO" ]; then
+            export EXPANDED_CODE_SIGN_IDENTITY="-"
+            export EXPANDED_CODE_SIGN_IDENTITY_NAME="Ad-Hoc"
+          fi
+          if [ -z "${PLATFORM_FAMILY_NAME:-}" ]; then
+            export PLATFORM_FAMILY_NAME="iOS"
+          fi
+          # BeeWare utils.sh indexes lib-$ARCHS; when building multi-arch, pick the active/first arch.
+          export ARCHS="${ARCHS%% *}"
+          source "$PROJECT_DIR/Build/Python.xcframework/build/utils.sh"
+          install_python "Build/Python.xcframework"
 
   LinkDownloaderTests:
     type: bundle.unit-test

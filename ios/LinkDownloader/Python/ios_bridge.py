@@ -1,0 +1,1298 @@
+"""iOS Python adapter layer (PLAN.md §5.1 / §5.3 / §8 / §15.1).
+
+Keeps upstream `app/*.py` and `android_bridge.py` completely unmodified:
+- Single JSON entrypoint `dispatch(fn, args_json)` with strict whitelist.
+- Reverse host callbacks via built-in `_ldhost.call(kind, payload_json)` (GIL released in PyHost.c).
+- Pure-Python `threading.Event` cancellation (zero cross-language polling overhead).
+- Level-1 progress throttling (0.25 s, immediate on stage change).
+- Overrides `android_bridge._join_motion` to emit `live_pairs` for iOS Live Photos.
+- Background URLSession handoff (`handoff_export` / `handoff_import`) over `fastdl.py` `.part.vdstate`.
+- Registers `IosJscJCP` YouTube JS Challenge provider backed by Swift JavaScriptCore.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+import threading
+import time
+from typing import Any, Callable
+
+try:
+    import _ldhost  # type: ignore[import-not-found]
+except ImportError:
+    _ldhost = None
+
+_bridge = None
+_state_lock = threading.Lock()
+_task_cancels: dict[str, threading.Event] = {}
+_parse_cancels: dict[str, threading.Event] = {}
+_comment_cancels: dict[str, threading.Event] = {}
+_active_downloads: dict[str, dict[str, Any]] = {}
+
+_preload_duration_ms: int = 0
+_extractor_count: int = 0
+_jsc_registered: bool = False
+_motion_patched: bool = False
+_tls = threading.local()
+
+# Optional test hook replacing `_ldhost.call(kind, payload_json)` on host Python 3.
+_host_call_override: Callable[[str, str], str] | None = None
+
+DEFAULT_MAX_CHUNK_BYTES = 8 * 1024 * 1024
+
+
+def _set_host_call_for_test(fn: Callable[[str, str], str] | None) -> None:
+    global _host_call_override
+    _host_call_override = fn
+
+
+def _host_call(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+    raw_in = json.dumps(payload, ensure_ascii=False)
+    if _host_call_override is not None:
+        raw_out = _host_call_override(kind, raw_in)
+    elif _ldhost is not None:
+        raw_out = _ldhost.call(kind, raw_in)
+    else:
+        return {"ok": False, "error": "_ldhost module unavailable"}
+    if not raw_out:
+        return {"ok": False, "error": "empty host response"}
+    try:
+        parsed = json.loads(raw_out)
+        return parsed if isinstance(parsed, dict) else {"ok": True, "value": parsed}
+    except ValueError as exc:
+        return {"ok": False, "error": f"invalid host JSON: {exc}"}
+
+
+def _ensure_bridge():
+    global _bridge
+    if _bridge is None:
+        import android_bridge  # type: ignore[import-not-found]
+
+        _bridge = android_bridge
+    return _bridge
+
+
+def _ok(data: Any) -> str:
+    return json.dumps({"ok": True, "data": data}, ensure_ascii=False)
+
+
+def _err(code: str, message: str) -> str:
+    return json.dumps({"ok": False, "code": code, "error": message}, ensure_ascii=False)
+
+
+def _parse_json_str(raw: Any) -> Any:
+    if isinstance(raw, str):
+        return json.loads(raw)
+    return raw
+
+
+# ---------------------------------------------------------------------------
+# Proxy objects replacing Android Kotlin objects (PLAN.md §5.1 / §15.1)
+# ---------------------------------------------------------------------------
+
+
+class _Crypto:
+    def encrypt(self, b64_plain: str) -> str:
+        res = _host_call("crypto.encrypt", {"b64": b64_plain})
+        if not res.get("ok"):
+            raise OSError(res.get("error") or "iOS keychain encrypt failed")
+        return str(res["b64"])
+
+    def decrypt(self, b64_cipher: str) -> str:
+        res = _host_call("crypto.decrypt", {"b64": b64_cipher})
+        if not res.get("ok"):
+            raise OSError(res.get("error") or "iOS keychain decrypt failed")
+        return str(res["b64"])
+
+
+class _Caps:
+    def __init__(self) -> None:
+        self._cache: dict[tuple[str, int, int, int, bool], str] = {}
+        self._lock = threading.Lock()
+
+    def container_for(self, codec: str, width: int, height: int, fps: float, hdr: bool = False) -> str:
+        fam = str(codec or "").lower()
+        # iOS AVFoundation cannot open WebM or decode VP9; always filter VP9 out.
+        if fam == "vp9":
+            return ""
+        key = (fam, int(width or 0), int(height or 0), int(round(float(fps or 0))), bool(hdr))
+        with self._lock:
+            cached = self._cache.get(key)
+        if cached is not None:
+            return cached
+        res = _host_call(
+            "caps.container_for",
+            {
+                "codec": fam,
+                "width": key[1],
+                "height": key[2],
+                "fps": float(fps or 0),
+                "hdr": key[4],
+            },
+        )
+        container = str(res.get("container") or "")
+        if container == "webm":
+            container = ""
+        with self._lock:
+            self._cache[key] = container
+        return container
+
+
+class _Js:
+    def available(self) -> bool:
+        res = _host_call("js.available", {})
+        return bool(res.get("available", res.get("ok", False)))
+
+    def evaluate(self, script: str, timeout_sec: int = 120) -> str:
+        res = _host_call("js.evaluate", {"script": script, "timeoutSec": int(timeout_sec)})
+        if not res.get("ok"):
+            raise RuntimeError(res.get("error") or "iOS JavaScriptCore evaluation failed")
+        return str(res.get("output") or "")
+
+
+class _Pages:
+    def fetch(self, url: str, marks: str = "") -> str:
+        mark_list = [m for m in str(marks or "").split("\n") if m]
+        res = _host_call("page.fetch", {"url": str(url or ""), "marks": mark_list})
+        return str(res.get("html") or "")
+
+    def watch(self, url: str, autoplay_script: str = "") -> str:
+        res = _host_call("page.watch", {"url": str(url or ""), "script": str(autoplay_script or "")})
+        return json.dumps(
+            {
+                "title": str(res.get("title") or ""),
+                "url": str(res.get("url") or url or ""),
+                "html": str(res.get("html") or ""),
+                "ua": str(res.get("ua") or ""),
+                "drm": bool(res.get("drm", False)),
+                "hits": res.get("hits") if isinstance(res.get("hits"), list) else [],
+            },
+            ensure_ascii=False,
+        )
+
+
+class _Progress:
+    """DownloadCallback proxy: 0.25 s throttle (immediate on stage change), local Event cancel."""
+
+    THROTTLE_SEC = 0.25
+
+    def __init__(self, task_id: str, cancel_event: threading.Event) -> None:
+        self._task_id = task_id
+        self._cancel = cancel_event
+        self._last_sent = 0.0
+        self._last_stage = ""
+        self._lock = threading.Lock()
+
+    def on_progress(self, done: int, total: int, speed: int, stage: str = "") -> None:
+        now = time.monotonic()
+        stage_text = str(stage or "")
+        with self._lock:
+            stage_changed = stage_text != self._last_stage
+            if not stage_changed and (now - self._last_sent) < self.THROTTLE_SEC:
+                return
+            self._last_sent = now
+            self._last_stage = stage_text
+        _host_call(
+            "progress.download",
+            {
+                "task_id": self._task_id,
+                "done": int(done or 0),
+                "total": int(total or 0),
+                "speed": int(speed or 0),
+                "stage": stage_text,
+            },
+        )
+
+    def on_retry(self, text: str) -> None:
+        _host_call("clip.retry", {"task_id": self._task_id, "text": str(text or "")})
+
+    def is_cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+
+class _Note:
+    def __init__(self, card_id: str, cancel_event: threading.Event) -> None:
+        self._card_id = card_id
+        self._cancel = cancel_event
+
+    def show(self, text: str) -> bool:
+        if self._cancel.is_set():
+            return False
+        res = _host_call("parse.note", {"card_id": self._card_id, "text": str(text or "")})
+        return bool(res.get("alive", True))
+
+
+class _CoreUpdateProgress:
+    def on_progress(self, fraction: float) -> None:
+        _host_call("progress.core_update", {"fraction": float(fraction)})
+
+
+class _CommentsCallback:
+    def __init__(self, job_id: str, cancel_event: threading.Event) -> None:
+        self._job_id = job_id
+        self._cancel = cancel_event
+
+    def on_progress(self, payload_json: str) -> None:
+        try:
+            d = json.loads(payload_json or "{}")
+        except ValueError:
+            d = {}
+        _host_call(
+            "progress.comments",
+            {
+                "job_id": self._job_id,
+                "stage": str(d.get("stage") or ""),
+                "fetched_main": int(d.get("main") or 0),
+                "fetched_sub": int(d.get("sub") or 0),
+                "fetched_pictures": int(d.get("media") or 0),
+            },
+        )
+
+    def is_cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+
+# ---------------------------------------------------------------------------
+# YouTube JS Challenge provider: IosJscJCP (PLAN.md §5.3)
+# ---------------------------------------------------------------------------
+
+
+def _register_ios_jsc_provider(js_engine: _Js) -> None:
+    global _jsc_registered
+    if _jsc_registered:
+        return
+    ab = _ensure_bridge()
+    from yt_dlp.extractor.youtube.jsc._builtin.ejs import EJSBaseJCP  # type: ignore[import-not-found]
+    from yt_dlp.extractor.youtube.jsc.provider import (  # type: ignore[import-not-found]
+        JsChallengeProviderError,
+        register_preference,
+        register_provider,
+    )
+
+    class _IosJscRuntimeInfo:
+        name = "ios-jsc"
+        path = ""
+        version = "1"
+        version_tuple = (1,)
+        supported = True
+
+    @register_provider
+    class IosJscJCP(EJSBaseJCP):
+        PROVIDER_NAME = "ios-jsc"
+        JS_RUNTIME_NAME = "ios-jsc"
+        PROVIDER_VERSION = "1.0"
+        BUG_REPORT_LOCATION = "链接解析下载器"
+
+        @property
+        def runtime_info(self):
+            return _IosJscRuntimeInfo()
+
+        def is_available(self):
+            try:
+                return self._available and bool(js_engine.available())
+            except Exception:  # noqa: BLE001
+                return False
+
+        def _run_js_runtime(self, stdin, /):
+            try:
+                out = js_engine.evaluate(ab.v8_script(stdin))
+            except Exception as exc:  # noqa: BLE001
+                raise JsChallengeProviderError(f"iOS JS 引擎执行失败：{exc}") from exc
+            if not out:
+                raise JsChallengeProviderError("iOS JS 引擎没有返回结果")
+            return str(out)
+
+    @register_preference(IosJscJCP)
+    def _ios_jsc_preference(provider, requests):
+        return 1000
+
+    ab._js_engine = js_engine
+    _jsc_registered = True
+
+
+# ---------------------------------------------------------------------------
+# Live Photo pairing override (replaces android_bridge._join_motion without modifying upstream)
+# ---------------------------------------------------------------------------
+
+
+def _ios_join_motion(jobs, files):
+    """Records (photo, video) pairs for iOS Live Photos instead of synthesizing Google Motion Photo."""
+    photo_by_idx: dict[Any, str] = {}
+    paired_photo_paths: set[str] = set()
+    paired_video_paths: set[str] = set()
+    live_pairs: list[dict[str, str]] = []
+
+    for job, path in zip(jobs, files):
+        if not path:
+            continue
+        item_idx = job[0]
+        is_live_video = bool(job[4])
+        if not is_live_video:
+            photo_by_idx[item_idx] = path
+        elif item_idx in photo_by_idx:
+            photo_path = photo_by_idx[item_idx]
+            live_pairs.append({"photo": photo_path, "video": path})
+            paired_photo_paths.add(photo_path)
+            paired_video_paths.add(path)
+
+    standalone = [p for p in files if p and p not in paired_photo_paths and p not in paired_video_paths]
+    _tls.live_pairs = live_pairs
+    _tls.standalone_files = standalone
+    # Return non-empty list so android_bridge.download()'s `files[0]` extension inspection succeeds.
+    return [p for p in files if p]
+
+
+def _install_motion_patch() -> None:
+    global _motion_patched
+    if _motion_patched:
+        return
+    ab = _ensure_bridge()
+    ab._join_motion = _ios_join_motion
+    _motion_patched = True
+
+
+# ---------------------------------------------------------------------------
+# Background Handoff over fastdl.py `.part.vdstate` (PLAN.md §8 / §15.1)
+# ---------------------------------------------------------------------------
+
+
+def _subtract_intervals(
+    remaining: list[tuple[int, int]],
+    done_ranges: list[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Subtracts half-open [ds, de) ranges from remaining [s, e) ranges."""
+    current = [(s, e) for s, e in remaining if e > s]
+    for ds, de in done_ranges:
+        if de <= ds:
+            continue
+        nxt: list[tuple[int, int]] = []
+        for s, e in current:
+            if de <= s or ds >= e:
+                nxt.append((s, e))
+            else:
+                if ds > s:
+                    nxt.append((s, ds))
+                if de < e:
+                    nxt.append((de, e))
+        current = nxt
+    current.sort()
+    # Merge any touching or overlapping intervals.
+    merged: list[tuple[int, int]] = []
+    for s, e in current:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _read_vdstate_remaining(state_path: str, stream_index: int) -> tuple[int, list[dict[str, Any]]]:
+    with open(state_path, encoding="utf-8") as fh:
+        st = json.load(fh)
+    total = int(st.get("total") or 0)
+    ranges: list[dict[str, Any]] = []
+    for seg in st.get("segments") or []:
+        if len(seg) < 3:
+            continue
+        start, end, done = int(seg[0]), int(seg[1]), int(seg[2])
+        pos = start + done
+        if pos < end:
+            ranges.append(
+                {
+                    "streamIndex": stream_index,
+                    "startOffset": pos,
+                    "endOffset": end,
+                }
+            )
+    return total, ranges
+
+
+def _cookie_header_for_url(ydl: Any, url: str) -> str:
+    try:
+        import urllib.request
+
+        jar = getattr(ydl, "cookiejar", None)
+        if jar is None:
+            return ""
+        req = urllib.request.Request(url)
+        jar.add_cookie_header(req)
+        return req.get_header("Cookie") or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def handoff_export(
+    task_id: str,
+    work_dir: str | None = None,
+    key: str | None = None,
+    index: int | None = None,
+) -> dict[str, Any]:
+    """Exports remaining direct-stream byte ranges from `.part.vdstate` for iOS URLSession background handoff."""
+    with _state_lock:
+        meta = dict(_active_downloads.get(task_id) or {})
+
+    resolved_work_dir = work_dir or meta.get("work_dir") or ""
+    resolved_key = key if key is not None else meta.get("key")
+    resolved_index = index if index is not None else meta.get("index")
+
+    info = None
+    options = None
+    if resolved_key is not None and _bridge is not None:
+        with _bridge._lock:
+            info, options = _bridge._infos.get(resolved_key, (None, None))
+
+    if info is not None and options is not None and resolved_index is not None:
+        idx = int(resolved_index)
+        if not (0 <= idx < len(options)):
+            return {
+                "taskID": task_id,
+                "supportsBackgroundHandoff": False,
+                "reason": "无效的清晰度索引",
+                "streams": [],
+            }
+        opt = options[idx]
+        if getattr(opt, "kind", "") == "gallery":
+            return {
+                "taskID": task_id,
+                "supportsBackgroundHandoff": False,
+                "reason": "图文任务不支持后台 URLSession 交接",
+                "streams": [],
+            }
+        fmts = {f.get("format_id"): f for f in info.get("formats") or []}
+        stream_plans: list[dict[str, Any]] = []
+        non_direct = False
+
+        ydl_ctx = None
+        try:
+            if _bridge._core is not None:
+                ydl_ctx = _bridge._core.new_ydl(_bridge._core.base_options(_bridge._settings(), _bridge._core._Logger()))
+        except Exception:  # noqa: BLE001
+            ydl_ctx = None
+
+        try:
+            for stream_idx, (fid, _est) in enumerate(opt.streams):
+                f = fmts.get(fid) or {}
+                if not _bridge._is_direct(f):
+                    non_direct = True
+                    continue
+                final_path = _bridge._fast_path(info, f, fid, resolved_work_dir)
+                if os.path.exists(final_path):
+                    continue
+                part_path = final_path + ".part"
+                state_path = part_path + ".vdstate"
+
+                total = 0
+                remaining: list[dict[str, Any]] = []
+                if os.path.exists(state_path):
+                    try:
+                        total, remaining = _read_vdstate_remaining(state_path, stream_idx)
+                    except (OSError, ValueError, TypeError):
+                        total, remaining = 0, []
+                elif os.path.exists(part_path):
+                    hint = int(f.get("filesize") or f.get("filesize_approx") or 0)
+                    part_size = os.path.getsize(part_path)
+                    if hint > part_size:
+                        total = hint
+                        remaining = [{"streamIndex": stream_idx, "startOffset": part_size, "endOffset": hint}]
+                else:
+                    hint = int(f.get("filesize") or f.get("filesize_approx") or 0)
+                    if hint > 0:
+                        total = hint
+                        remaining = [{"streamIndex": stream_idx, "startOffset": 0, "endOffset": hint}]
+
+                if not remaining:
+                    continue
+
+                urls = list(dict.fromkeys(u for u in (f.get("url_candidates") or [f.get("url")]) if u))
+                if not urls:
+                    continue
+                headers = dict(_bridge._headers(info, f))
+                headers.setdefault("Accept-Encoding", "identity")
+                if ydl_ctx is not None:
+                    cookie_val = _cookie_header_for_url(ydl_ctx, urls[0])
+                    if cookie_val:
+                        headers["Cookie"] = cookie_val
+
+                http_chunk = int((f.get("downloader_options") or {}).get("http_chunk_size") or 0)
+                max_chunk = http_chunk if 0 < http_chunk <= DEFAULT_MAX_CHUNK_BYTES else (
+                    http_chunk if http_chunk > 0 else DEFAULT_MAX_CHUNK_BYTES
+                )
+
+                stream_plans.append(
+                    {
+                        "streamIndex": stream_idx,
+                        "urlCandidates": urls,
+                        "headers": headers,
+                        "partFilePath": part_path,
+                        "stateFilePath": state_path,
+                        "totalBytes": total,
+                        "maxChunkBytes": max_chunk,
+                        "remainingRanges": remaining,
+                    }
+                )
+        finally:
+            if ydl_ctx is not None:
+                try:
+                    ydl_ctx.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if non_direct and not stream_plans:
+            return {
+                "taskID": task_id,
+                "supportsBackgroundHandoff": False,
+                "reason": "HLS / DASH 分片流不支持后台 URLSession 交接",
+                "streams": [],
+            }
+        return {
+            "taskID": task_id,
+            "supportsBackgroundHandoff": bool(stream_plans),
+            "reason": None if stream_plans else "没有可交接的剩余直链区间",
+            "streams": stream_plans,
+        }
+
+    # Fallback: scan `.part.vdstate` files directly inside `resolved_work_dir` (e.g. offline/unit tests).
+    if not resolved_work_dir or not os.path.isdir(resolved_work_dir):
+        return {
+            "taskID": task_id,
+            "supportsBackgroundHandoff": False,
+            "reason": "未找到任务工作目录",
+            "streams": [],
+        }
+
+    stream_plans = []
+    state_files = sorted(f for f in os.listdir(resolved_work_dir) if f.endswith(".part.vdstate"))
+    for stream_idx, name in enumerate(state_files):
+        state_path = os.path.join(resolved_work_dir, name)
+        part_path = state_path[: -len(".vdstate")]
+        try:
+            total, remaining = _read_vdstate_remaining(state_path, stream_idx)
+        except (OSError, ValueError, TypeError):
+            continue
+        if not remaining:
+            continue
+        stream_plans.append(
+            {
+                "streamIndex": stream_idx,
+                "urlCandidates": [],
+                "headers": {"Accept-Encoding": "identity"},
+                "partFilePath": part_path,
+                "stateFilePath": state_path,
+                "totalBytes": total,
+                "maxChunkBytes": DEFAULT_MAX_CHUNK_BYTES,
+                "remainingRanges": remaining,
+            }
+        )
+
+    return {
+        "taskID": task_id,
+        "supportsBackgroundHandoff": bool(stream_plans),
+        "reason": None if stream_plans else "未找到可交接的 .part.vdstate 文件",
+        "streams": stream_plans,
+    }
+
+
+def handoff_import(task_id: str, done_ranges: list[dict[str, Any]]) -> dict[str, Any]:
+    """Atomically deducts completed byte ranges from `.part.vdstate`, finalizing `.part` when complete."""
+    by_part: dict[str, list[tuple[int, int]]] = {}
+    for item in done_ranges or []:
+        part_path = item.get("partFilePath") or item.get("part_file_path") or ""
+        start = int(item.get("startOffset", item.get("start_offset", 0)))
+        end = int(item.get("endOffset", item.get("end_offset", 0)))
+        if part_path and end > start:
+            by_part.setdefault(part_path, []).append((start, end))
+
+    updated_files = 0
+    completed_files: list[str] = []
+    remaining_bytes = 0
+
+    for part_path, ranges in by_part.items():
+        state_path = part_path + ".vdstate"
+        if not os.path.exists(state_path):
+            continue
+        with open(state_path, encoding="utf-8") as fh:
+            st = json.load(fh)
+        total = int(st.get("total") or 0)
+        current_remaining: list[tuple[int, int]] = []
+        for seg in st.get("segments") or []:
+            if len(seg) < 3:
+                continue
+            s, e, d = int(seg[0]), int(seg[1]), int(seg[2])
+            if s + d < e:
+                current_remaining.append((s + d, e))
+
+        new_remaining = _subtract_intervals(current_remaining, ranges)
+        updated_files += 1
+
+        if not new_remaining:
+            for p in (state_path, state_path + ".tmp"):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            if part_path.endswith(".part") and os.path.exists(part_path):
+                final_path = part_path[: -len(".part")]
+                os.replace(part_path, final_path)
+                completed_files.append(final_path)
+            else:
+                completed_files.append(part_path)
+        else:
+            new_segments = [[s, e, 0] for s, e in new_remaining]
+            remaining_bytes += sum(e - s for s, e in new_remaining)
+            tmp_path = state_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump({"total": total, "segments": new_segments}, fh)
+            os.replace(tmp_path, state_path)
+
+    return {
+        "taskID": task_id,
+        "updatedFiles": updated_files,
+        "completedFiles": completed_files,
+        "remainingBytes": remaining_bytes,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Whitelisted dispatch handlers (PLAN.md §15.1)
+# ---------------------------------------------------------------------------
+
+
+def _fn_init(args: dict[str, Any]) -> Any:
+    ab = _ensure_bridge()
+    files_dir = str(args.get("files_dir") or args.get("app_support") or os.environ.get("APPDATA") or "")
+    cache_dir = str(args.get("cache_dir") or args.get("caches") or os.environ.get("TMPDIR") or "")
+    if not files_dir or not cache_dir:
+        raise ValueError("files_dir and cache_dir are required")
+
+    os.makedirs(files_dir, exist_ok=True)
+    os.makedirs(cache_dir, exist_ok=True)
+
+    # Ensure certifi CA bundle is visible to stdlib urllib/ssl when available.
+    if not os.environ.get("SSL_CERT_FILE"):
+        try:
+            import certifi  # type: ignore[import-not-found]
+
+            os.environ["SSL_CERT_FILE"] = certifi.where()
+        except Exception:  # noqa: BLE001
+            pass
+
+    ab.init(files_dir, cache_dir, _Crypto())
+    _install_motion_patch()
+    ab.set_media_caps(_Caps())
+    ab.set_page_fetcher(_Pages())
+    ab._js_engine = _Js()
+    return _fn_diagnostics({})
+
+
+def _ensure_jsc_registered() -> None:
+    if not _jsc_registered:
+        _register_ios_jsc_provider(_Js())
+
+
+def _fn_preload(_args: dict[str, Any]) -> Any:
+    global _preload_duration_ms, _extractor_count
+    ab = _ensure_bridge()
+    t0 = time.monotonic()
+    ab.preload()
+    _ensure_jsc_registered()
+    try:
+        from yt_dlp.extractor import gen_extractor_classes  # type: ignore[import-not-found]
+
+        _extractor_count = len(list(gen_extractor_classes()))
+    except Exception:  # noqa: BLE001
+        pass
+    _preload_duration_ms = int(round((time.monotonic() - t0) * 1000))
+    return _fn_diagnostics({})
+
+
+def _fn_diagnostics(_args: dict[str, Any]) -> Any:
+    ab = _ensure_bridge()
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    ytdlp_ver = ""
+    try:
+        from app import core_update as cu  # type: ignore[import-not-found]
+
+        ytdlp_ver = str(cu.current_version(block=False) or cu.bundled_version() or "")
+    except Exception:  # noqa: BLE001
+        try:
+            import yt_dlp  # type: ignore[import-not-found]
+
+            ytdlp_ver = str(getattr(yt_dlp.version, "__version__", ""))
+        except Exception:  # noqa: BLE001
+            ytdlp_ver = ""
+
+    err = ab._core_override_error[0] if getattr(ab, "_core_override_error", None) else ""
+    return {
+        "pythonVersion": py_ver,
+        "ytdlpVersion": ytdlp_ver,
+        "extractorCount": int(_extractor_count),
+        "preloadDurationMs": int(_preload_duration_ms),
+        "isReady": bool(getattr(ab, "_ready", False)),
+        "coreOverrideActive": bool(getattr(ab, "_core_override", False)),
+        "coreOverrideError": err or None,
+    }
+
+
+def _fn_set_codec_pref(args: dict[str, Any]) -> Any:
+    _ensure_bridge().set_codec_pref(str(args.get("pref") or "compat"))
+    return {"ok": True}
+
+
+def _fn_set_show_hdr(args: dict[str, Any]) -> Any:
+    _ensure_bridge().set_show_hdr(bool(args.get("on", True)))
+    return {"ok": True}
+
+
+def _fn_set_connections(args: dict[str, Any]) -> Any:
+    _ensure_bridge().set_connections(int(args.get("n", 8)))
+    return {"ok": True}
+
+
+def _fn_set_proxy(args: dict[str, Any]) -> Any:
+    proxy = str(args.get("proxy") or "").strip()
+    if proxy:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            os.environ[key] = proxy
+    else:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+            os.environ.pop(key, None)
+    return {"ok": True, "proxy": proxy}
+
+
+def _fn_unwrap_links(args: dict[str, Any]) -> Any:
+    return {"text": str(_ensure_bridge().unwrap_links(str(args.get("text") or "")))}
+
+
+def _fn_extract_urls(args: dict[str, Any]) -> Any:
+    urls = _parse_json_str(_ensure_bridge().extract_urls(str(args.get("text") or "")))
+    return {"urls": urls if isinstance(urls, list) else []}
+
+
+def _fn_no_link_reason(args: dict[str, Any]) -> Any:
+    reason = str(_ensure_bridge().no_link_reason(str(args.get("text") or "")) or "")
+    return {"reason": reason}
+
+
+def _fn_needs_queue(args: dict[str, Any]) -> Any:
+    return {"needs_queue": bool(_ensure_bridge().needs_queue(str(args.get("url") or "")))}
+
+
+def _fn_parse(args: dict[str, Any]) -> Any:
+    ab = _ensure_bridge()
+    _ensure_jsc_registered()
+    url = str(args.get("url") or "")
+    probe = bool(args.get("probe", True))
+    card_id = str(args.get("card_id") or "")
+    cancel_ev = threading.Event()
+    if card_id:
+        with _state_lock:
+            _parse_cancels[card_id] = cancel_ev
+    note = _Note(card_id, cancel_ev) if card_id else None
+    try:
+        raw = ab.parse(url, probe, note)
+        return _parse_json_str(raw)
+    finally:
+        if card_id:
+            with _state_lock:
+                if _parse_cancels.get(card_id) is cancel_ev:
+                    _parse_cancels.pop(card_id, None)
+
+
+def _fn_cancel_parse(args: dict[str, Any]) -> Any:
+    card_id = str(args.get("card_id") or "")
+    with _state_lock:
+        ev = _parse_cancels.get(card_id)
+    if ev is not None:
+        ev.set()
+    return {"cancelled": ev is not None}
+
+
+def _fn_collection_entries(args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().collection_entries(str(args.get("key") or "")))
+
+
+def _fn_collection_switch(args: dict[str, Any]) -> Any:
+    return _parse_json_str(
+        _ensure_bridge().collection_switch(str(args.get("key") or ""), str(args.get("source") or ""))
+    )
+
+
+def _fn_bili_favorites(_args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().bili_favorites())
+
+
+def _fn_download(args: dict[str, Any]) -> Any:
+    ab = _ensure_bridge()
+    _install_motion_patch()
+    _ensure_jsc_registered()
+    task_id = str(args.get("task_id") or "")
+    key = str(args.get("key") or "")
+    index = int(args.get("index", 0))
+    out_dir = str(args.get("out_dir") or args.get("work_dir") or "")
+    want_subs = bool(args.get("want_subs", True))
+    pick = str(args.get("pick") or "")
+
+    cancel_ev = threading.Event()
+    if task_id:
+        with _state_lock:
+            _task_cancels[task_id] = cancel_ev
+            _active_downloads[task_id] = {"key": key, "index": index, "work_dir": out_dir}
+
+    cb = _Progress(task_id, cancel_ev)
+    _tls.live_pairs = None
+    _tls.standalone_files = None
+    try:
+        res = _parse_json_str(ab.download(key, index, out_dir, cb, want_subs, pick))
+        if isinstance(res, dict) and _tls.live_pairs:
+            res["live_pairs"] = _tls.live_pairs
+            res["files"] = list(_tls.standalone_files or [])
+        return res
+    finally:
+        _tls.live_pairs = None
+        _tls.standalone_files = None
+        if task_id:
+            with _state_lock:
+                if _task_cancels.get(task_id) is cancel_ev:
+                    _task_cancels.pop(task_id, None)
+
+
+def _fn_cancel_task(args: dict[str, Any]) -> Any:
+    task_id = str(args.get("task_id") or "")
+    with _state_lock:
+        ev = _task_cancels.get(task_id)
+    if ev is not None:
+        ev.set()
+    return {"cancelled": ev is not None}
+
+
+def _fn_handoff_export(args: dict[str, Any]) -> Any:
+    return handoff_export(
+        task_id=str(args.get("task_id") or args.get("taskID") or ""),
+        work_dir=args.get("work_dir") or args.get("workDir"),
+        key=args.get("key"),
+        index=args.get("index"),
+    )
+
+
+def _fn_handoff_import(args: dict[str, Any]) -> Any:
+    return handoff_import(
+        task_id=str(args.get("task_id") or args.get("taskID") or ""),
+        done_ranges=args.get("done_ranges") or args.get("doneRanges") or [],
+    )
+
+
+def _fn_clip_prepare(args: dict[str, Any]) -> Any:
+    ab = _ensure_bridge()
+    task_id = str(args.get("task_id") or "")
+    cancel_ev = threading.Event()
+    if task_id:
+        with _state_lock:
+            _task_cancels[task_id] = cancel_ev
+    cb = _Progress(task_id, cancel_ev)
+    try:
+        raw = ab.clip_prepare(
+            str(args.get("key") or ""),
+            int(args.get("index", 0)),
+            float(args.get("start", 0.0)),
+            float(args.get("end", 0.0)),
+            str(args.get("out_dir") or args.get("work_dir") or ""),
+            cb,
+        )
+        return _parse_json_str(raw)
+    finally:
+        if task_id:
+            with _state_lock:
+                if _task_cancels.get(task_id) is cancel_ev:
+                    _task_cancels.pop(task_id, None)
+
+
+def _fn_clip_read(args: dict[str, Any]) -> Any:
+    data = _ensure_bridge().clip_read(
+        int(args.get("id", args.get("reader_id", 0))),
+        int(args.get("start", 0)),
+        int(args.get("end", 0)),
+    )
+    raw_bytes = bytes(data) if data else b""
+    return {"b64": base64.b64encode(raw_bytes).decode("ascii"), "length": len(raw_bytes)}
+
+
+def _fn_clip_error(args: dict[str, Any]) -> Any:
+    raw = _ensure_bridge().clip_error(int(args.get("id", args.get("reader_id", 0))))
+    return _parse_json_str(raw) if raw else {}
+
+
+def _fn_clip_close(args: dict[str, Any]) -> Any:
+    _ensure_bridge().clip_close(int(args.get("id", args.get("reader_id", 0))))
+    return {"ok": True}
+
+
+def _fn_cover(args: dict[str, Any]) -> Any:
+    return _parse_json_str(
+        _ensure_bridge().cover(str(args.get("key") or ""), str(args.get("out_dir") or ""))
+    )
+
+
+def _fn_comments_fetch(args: dict[str, Any]) -> Any:
+    ab = _ensure_bridge()
+    job_id = str(args.get("job_id") or "")
+    cancel_ev = threading.Event()
+    if job_id:
+        with _state_lock:
+            _comment_cancels[job_id] = cancel_ev
+    cb = _CommentsCallback(job_id, cancel_ev)
+    opts = args.get("opts_json")
+    if opts is None:
+        opts = json.dumps(args.get("options") or {}, ensure_ascii=False)
+    elif not isinstance(opts, str):
+        opts = json.dumps(opts, ensure_ascii=False)
+    try:
+        raw = ab.comments_fetch(
+            str(args.get("url") or ""),
+            opts,
+            str(args.get("out_root") or ""),
+            cb,
+            str(args.get("yt_key") or ""),
+        )
+        return _parse_json_str(raw)
+    finally:
+        if job_id:
+            with _state_lock:
+                if _comment_cancels.get(job_id) is cancel_ev:
+                    _comment_cancels.pop(job_id, None)
+
+
+def _fn_cancel_comments(args: dict[str, Any]) -> Any:
+    job_id = str(args.get("job_id") or "")
+    with _state_lock:
+        ev = _comment_cancels.get(job_id)
+    if ev is not None:
+        ev.set()
+    return {"cancelled": ev is not None}
+
+
+def _fn_danmaku_prepare(args: dict[str, Any]) -> Any:
+    return _parse_json_str(
+        _ensure_bridge().danmaku_prepare(
+            str(args.get("key") or ""),
+            int(args.get("index", 0)),
+            str(args.get("out_dir") or ""),
+            float(args.get("start", 0.0)),
+            float(args.get("end", 0.0)),
+            int(args.get("area", 75)),
+        )
+    )
+
+
+def _fn_history_add(args: dict[str, Any]) -> Any:
+    _ensure_bridge().history_add(
+        str(args.get("key") or ""),
+        int(args.get("index", 0)),
+        str(args.get("uri") or ""),
+        int(args.get("size", 0)),
+        str(args.get("suffix") or ""),
+    )
+    return {"ok": True}
+
+
+def _fn_history_list(args: dict[str, Any]) -> Any:
+    return _parse_json_str(
+        _ensure_bridge().history_list(str(args.get("search") or ""), int(args.get("section", -1)))
+    )
+
+
+def _fn_history_details(args: dict[str, Any]) -> Any:
+    return _parse_json_str(
+        _ensure_bridge().history_details(
+            int(args.get("row_id", args.get("id", 0))),
+            str(args.get("media_json") or "{}"),
+            str(args.get("where") or ""),
+        )
+    )
+
+
+def _fn_history_rename(args: dict[str, Any]) -> Any:
+    _ensure_bridge().history_rename(int(args.get("row_id", args.get("id", 0))), str(args.get("title") or ""))
+    return {"ok": True}
+
+
+def _fn_history_move(args: dict[str, Any]) -> Any:
+    _ensure_bridge().history_move(
+        int(args.get("row_id", args.get("id", 0))),
+        int(args.get("section_id", -1)),
+    )
+    return {"ok": True}
+
+
+def _fn_history_delete(args: dict[str, Any]) -> Any:
+    _ensure_bridge().history_delete(int(args.get("row_id", args.get("id", 0))))
+    return {"ok": True}
+
+
+def _fn_history_clear(_args: dict[str, Any]) -> Any:
+    _ensure_bridge().history_clear()
+    return {"ok": True}
+
+
+def _fn_history_sections(_args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().history_sections())
+
+
+def _fn_section_create(args: dict[str, Any]) -> Any:
+    sid = _ensure_bridge().section_create(
+        str(args.get("name") or ""),
+        str(args.get("icon") or ""),
+        str(args.get("kind") or "video"),
+    )
+    return {"id": int(sid)}
+
+
+def _fn_section_update(args: dict[str, Any]) -> Any:
+    _ensure_bridge().section_update(
+        int(args.get("section_id", args.get("id", 0))),
+        str(args.get("name") or ""),
+        str(args.get("icon") or ""),
+    )
+    return {"ok": True}
+
+
+def _fn_section_hidden(args: dict[str, Any]) -> Any:
+    _ensure_bridge().section_hidden(
+        int(args.get("section_id", args.get("id", 0))),
+        bool(args.get("hidden", False)),
+    )
+    return {"ok": True}
+
+
+def _fn_section_delete(args: dict[str, Any]) -> Any:
+    deleted = _ensure_bridge().section_delete(int(args.get("section_id", args.get("id", 0))))
+    return {"deleted": bool(deleted)}
+
+
+def _fn_parse_add(args: dict[str, Any]) -> Any:
+    rid = _ensure_bridge().parse_add(
+        str(args.get("kind") or "video"),
+        str(args.get("pkey") or ""),
+        str(args.get("title") or ""),
+        str(args.get("platform") or ""),
+        str(args.get("uploader") or ""),
+        str(args.get("url") or ""),
+        str(args.get("info") or ""),
+        int(args.get("count", 0)),
+        int(args.get("size", 0)),
+    )
+    return {"id": int(rid)}
+
+
+def _fn_parse_list(args: dict[str, Any]) -> Any:
+    return _parse_json_str(
+        _ensure_bridge().parse_list(
+            str(args.get("search") or ""),
+            str(args.get("kind") or ""),
+            int(args.get("section", -1)),
+            int(args.get("limit", 500)),
+        )
+    )
+
+
+def _fn_parse_counts(_args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().parse_counts())
+
+
+def _fn_parse_rename(args: dict[str, Any]) -> Any:
+    _ensure_bridge().parse_rename(int(args.get("row_id", args.get("id", 0))), str(args.get("title") or ""))
+    return {"ok": True}
+
+
+def _fn_parse_move(args: dict[str, Any]) -> Any:
+    _ensure_bridge().parse_move(
+        int(args.get("row_id", args.get("id", 0))),
+        int(args.get("section_id", -1)),
+    )
+    return {"ok": True}
+
+
+def _fn_parse_delete(args: dict[str, Any]) -> Any:
+    _ensure_bridge().parse_delete(int(args.get("row_id", args.get("id", 0))))
+    return {"ok": True}
+
+
+def _fn_parse_clear(args: dict[str, Any]) -> Any:
+    _ensure_bridge().parse_clear(str(args.get("kind") or ""))
+    return {"ok": True}
+
+
+def _fn_bili_status(_args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().bili_status())
+
+
+def _fn_bili_logout(_args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().bili_logout())
+
+
+def _fn_save_bilibili_cookies(args: dict[str, Any]) -> Any:
+    return _parse_json_str(
+        _ensure_bridge().save_bilibili_cookies(str(args.get("cookie_header") or ""))
+    )
+
+
+def _fn_qr_start(args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().qr_start(str(args.get("out_png") or "")))
+
+
+def _fn_qr_poll(_args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().qr_poll())
+
+
+def _fn_cookies_import(args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().cookies_import(str(args.get("src_path") or "")))
+
+
+def _fn_cookies_status(_args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().cookies_status())
+
+
+def _fn_cookies_clear(args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().cookies_clear(str(args.get("site") or "")))
+
+
+def _fn_site_cookies_save(args: dict[str, Any]) -> Any:
+    cookies_json = args.get("cookies_json")
+    if cookies_json is None:
+        cookies_json = json.dumps(args.get("cookies_by_domain") or {}, ensure_ascii=False)
+    elif not isinstance(cookies_json, str):
+        cookies_json = json.dumps(cookies_json, ensure_ascii=False)
+    return _parse_json_str(
+        _ensure_bridge().site_cookies_save(str(args.get("site") or ""), cookies_json)
+    )
+
+
+def _fn_logins_check(args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().logins_check(bool(args.get("force", False))))
+
+
+def _fn_login_test(args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().login_test(str(args.get("site") or "")))
+
+
+def _fn_core_info(_args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().core_info())
+
+
+def _fn_core_latest(args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().core_latest(str(args.get("channel") or "stable")))
+
+
+def _fn_core_update(args: dict[str, Any]) -> Any:
+    return _parse_json_str(
+        _ensure_bridge().core_update(_CoreUpdateProgress(), str(args.get("channel") or "stable"))
+    )
+
+
+def _fn_core_reset(_args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().core_reset())
+
+
+def _fn_app_check(args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().app_check(str(args.get("current") or "")))
+
+
+def _fn_help_json(_args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().help_json())
+
+
+DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
+    # Lifecycle & settings
+    "init": _fn_init,
+    "preload": _fn_preload,
+    "diagnostics": _fn_diagnostics,
+    "set_codec_pref": _fn_set_codec_pref,
+    "set_show_hdr": _fn_set_show_hdr,
+    "set_connections": _fn_set_connections,
+    "set_proxy": _fn_set_proxy,
+    # Link intake & parse
+    "unwrap_links": _fn_unwrap_links,
+    "extract_urls": _fn_extract_urls,
+    "no_link_reason": _fn_no_link_reason,
+    "needs_queue": _fn_needs_queue,
+    "parse": _fn_parse,
+    "cancel_parse": _fn_cancel_parse,
+    "collection_entries": _fn_collection_entries,
+    "collection_switch": _fn_collection_switch,
+    "bili_favorites": _fn_bili_favorites,
+    # Download, cancel & background handoff
+    "download": _fn_download,
+    "cancel_task": _fn_cancel_task,
+    "handoff_export": _fn_handoff_export,
+    "handoff_import": _fn_handoff_import,
+    # Clip, cover, comments & danmaku
+    "clip_prepare": _fn_clip_prepare,
+    "clip_read": _fn_clip_read,
+    "clip_error": _fn_clip_error,
+    "clip_close": _fn_clip_close,
+    "cover": _fn_cover,
+    "comments_fetch": _fn_comments_fetch,
+    "cancel_comments": _fn_cancel_comments,
+    "danmaku_prepare": _fn_danmaku_prepare,
+    # History, parse records & sections
+    "history_add": _fn_history_add,
+    "history_list": _fn_history_list,
+    "history_details": _fn_history_details,
+    "history_rename": _fn_history_rename,
+    "history_move": _fn_history_move,
+    "history_delete": _fn_history_delete,
+    "history_clear": _fn_history_clear,
+    "history_sections": _fn_history_sections,
+    "section_create": _fn_section_create,
+    "section_update": _fn_section_update,
+    "section_hidden": _fn_section_hidden,
+    "section_delete": _fn_section_delete,
+    "parse_add": _fn_parse_add,
+    "parse_list": _fn_parse_list,
+    "parse_counts": _fn_parse_counts,
+    "parse_rename": _fn_parse_rename,
+    "parse_move": _fn_parse_move,
+    "parse_delete": _fn_parse_delete,
+    "parse_clear": _fn_parse_clear,
+    # Auth & cookies
+    "bili_status": _fn_bili_status,
+    "bili_logout": _fn_bili_logout,
+    "save_bilibili_cookies": _fn_save_bilibili_cookies,
+    "qr_start": _fn_qr_start,
+    "qr_poll": _fn_qr_poll,
+    "cookies_import": _fn_cookies_import,
+    "cookies_status": _fn_cookies_status,
+    "cookies_clear": _fn_cookies_clear,
+    "site_cookies_save": _fn_site_cookies_save,
+    "logins_check": _fn_logins_check,
+    "login_test": _fn_login_test,
+    # Core update & help
+    "core_info": _fn_core_info,
+    "core_latest": _fn_core_latest,
+    "core_update": _fn_core_update,
+    "core_reset": _fn_core_reset,
+    "app_check": _fn_app_check,
+    "help_json": _fn_help_json,
+}
+
+
+def dispatch(fn: str, args_json: str = "{}") -> str:
+    handler = DISPATCH.get(fn)
+    if handler is None:
+        return _err("unknown_function", f"Function '{fn}' is not registered in ios_bridge")
+    try:
+        args = json.loads(args_json or "{}")
+        if not isinstance(args, dict):
+            return _err("invalid_args", "args_json must be a JSON object")
+    except ValueError as exc:
+        return _err("invalid_json", f"Invalid args_json: {exc}")
+
+    try:
+        result = handler(args)
+        return _ok(result)
+    except KeyError as exc:
+        return _err("key_error", str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return _err(type(exc).__name__, str(exc) or type(exc).__name__)
