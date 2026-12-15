@@ -499,7 +499,9 @@ struct LoginView: View {
                 switch tempCopy {
                 case .success(let localURL):
                     await vm.importCookiesFile(at: localURL)
-                    try? FileManager.default.removeItem(at: localURL)
+                    Task.detached(priority: .utility) {
+                        try? FileManager.default.removeItem(at: localURL)
+                    }
                 case .failure(let error):
                     vm.errorMessage = "读取 cookies.txt 失败：\(error.localizedDescription)"
                 }

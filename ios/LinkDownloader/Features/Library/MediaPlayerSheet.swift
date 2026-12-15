@@ -102,8 +102,10 @@ struct MediaPlayerSheet: View {
                 return
             }
 
-            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
-            guard let asset = fetched.firstObject else {
+            let asset: PHAsset? = await Task.detached(priority: .userInitiated) {
+                PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject
+            }.value
+            guard let asset else {
                 errorMessage = "在系统相册中找不到该项目（可能已被删除）。"
                 return
             }

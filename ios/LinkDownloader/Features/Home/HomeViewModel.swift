@@ -611,7 +611,9 @@ final class HomeViewModel {
         defer { card.isSavingCover = false }
 
         let coversDir = storagePaths.documentsCategoryDir(.covers)
-        try? FileManager.default.createDirectory(at: coversDir, withIntermediateDirectories: true)
+        await Task.detached(priority: .utility) {
+            try? FileManager.default.createDirectory(at: coversDir, withIntermediateDirectories: true)
+        }.value
         let downloadedURL = try await parseService.downloadCover(mediaKey: media.key, outputDirectory: coversDir)
         if let mediaSaver {
             let safeName = mediaSaver.safeFilename(media.title, maxLength: 60)
@@ -649,7 +651,9 @@ final class HomeViewModel {
         activeCommentJobID = jobID
 
         let outputRoot = storagePaths.documentsCategoryDir(.comments)
-        try? FileManager.default.createDirectory(at: outputRoot, withIntermediateDirectories: true)
+        await Task.detached(priority: .utility) {
+            try? FileManager.default.createDirectory(at: outputRoot, withIntermediateDirectories: true)
+        }.value
 
         do {
             let result = try await parseService.fetchComments(

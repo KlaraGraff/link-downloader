@@ -145,7 +145,10 @@ struct LibraryView: View {
             let current = preparedExport
             preparedExport = nil
             if let current, current.shouldDeleteTempFileOnCompletion {
-                try? FileManager.default.removeItem(at: current.fileURL)
+                let tempURL = current.fileURL
+                Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
             }
             switch result {
             case .success:

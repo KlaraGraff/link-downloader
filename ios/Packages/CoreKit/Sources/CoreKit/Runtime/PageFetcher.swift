@@ -256,8 +256,14 @@ private final class PageFetchSession: NSObject, WKNavigationDelegate {
                     if finishedNavigation {
                         return html
                     }
-                } else if marks.allSatisfy({ html.contains($0) }) {
-                    return html
+                } else {
+                    let targetMarks = marks
+                    let allMatched = await Task.detached(priority: .utility) {
+                        targetMarks.allSatisfy { html.contains($0) }
+                    }.value
+                    if allMatched {
+                        return html
+                    }
                 }
             }
             try? await Task.sleep(nanoseconds: 400_000_000)
@@ -372,18 +378,24 @@ private final class PageWatchSession: NSObject, WKNavigationDelegate, WKScriptMe
         })
         """
         let rawSnap = (try? await wv.evaluateJavaScript(snapshotJS) as? String) ?? "{}"
-        var dict = (try? JSONSerialization.jsonObject(with: Data(rawSnap.utf8)) as? [String: Any]) ?? [:]
-        if (dict["url"] as? String)?.isEmpty ?? true {
-            dict["url"] = url.absoluteString
-        }
-        dict["drm"] = detectedDRM
-        dict["hits"] = hitsOrder.compactMap { hitsByKey[$0] }
+        let fallbackURL = url.absoluteString
+        let isDRM = detectedDRM
+        let hits = hitsOrder.compactMap { hitsByKey[$0] }
 
-        guard let data = try? JSONSerialization.data(withJSONObject: dict),
-              let json = String(data: data, encoding: .utf8) else {
-            return PageFetcher.emptyWatchJSON(url: url.absoluteString)
-        }
-        return json
+        return await Task.detached(priority: .utility) {
+            var dict = (try? JSONSerialization.jsonObject(with: Data(rawSnap.utf8)) as? [String: Any]) ?? [:]
+            if (dict["url"] as? String)?.isEmpty ?? true {
+                dict["url"] = fallbackURL
+            }
+            dict["drm"] = isDRM
+            dict["hits"] = hits
+
+            guard let data = try? JSONSerialization.data(withJSONObject: dict),
+                  let json = String(data: data, encoding: .utf8) else {
+                return PageFetcher.emptyWatchJSON(url: fallbackURL)
+            }
+            return json
+        }.value
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {

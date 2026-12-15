@@ -22,6 +22,8 @@ struct CommentsExportSheet: View {
         HomeFormatting.isYouTube(platform: media.platform, url: media.sourceURL)
     }
 
+    @State private var shareFileURL: URL?
+
     private var hasExportFormat: Bool {
         viewModel.commentOptions.exportHTML
             || viewModel.commentOptions.exportCSV
@@ -150,7 +152,7 @@ struct CommentsExportSheet: View {
                             .font(.caption)
                             .foregroundStyle(palette.textTertiary)
 
-                        if let shareFileURL = firstExistingExportFile(from: result) {
+                        if let shareFileURL {
                             ShareLink(item: shareFileURL) {
                                 Label("分享导出文件", systemImage: "square.and.arrow.up")
                             }
@@ -158,6 +160,13 @@ struct CommentsExportSheet: View {
                         }
                     }
                     .padding(.vertical, 4)
+                    .task(id: "\(result.outputDirectory)|\(result.files.count)") {
+                        let resolved = await Task.detached(priority: .utility) {
+                            Self.firstExistingExportFile(from: result)
+                        }.value
+                        guard !Task.isCancelled else { return }
+                        shareFileURL = resolved
+                    }
                 }
 
                 Button {
@@ -189,7 +198,7 @@ struct CommentsExportSheet: View {
         return parts.joined(separator: " · ")
     }
 
-    private func firstExistingExportFile(from result: CommentFetchResult) -> URL? {
+    private nonisolated static func firstExistingExportFile(from result: CommentFetchResult) -> URL? {
         let dir = URL(fileURLWithPath: result.outputDirectory)
         for key in ["html", "xlsx", "csv"] {
             if let name = result.files[key], !name.isEmpty {

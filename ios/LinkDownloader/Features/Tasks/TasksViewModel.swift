@@ -580,7 +580,10 @@ final class TasksViewModel {
             return .photoLibrary(localIdentifier: String(savedURI.dropFirst("photos://".count)))
         }
         if let url = URL(string: savedURI), url.isFileURL {
-            return .localFile(url)
+            let exists = await Task.detached(priority: .utility) {
+                FileManager.default.fileExists(atPath: url.path)
+            }.value
+            return exists ? .localFile(url) : .missing
         }
         return .missing
     }
