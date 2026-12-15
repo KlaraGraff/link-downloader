@@ -1,0 +1,548 @@
+import CoreImage
+import CoreKit
+import UIKit
+import XCTest
+@testable import LinkDownloader
+
+// MARK: - Test Doubles
+
+private actor MockAuthService: AuthService {
+    var biliState: BiliAccountStatus
+    var pollSequence: [QRLoginPollStatus]
+    var pollCallCount = 0
+    var sites: [CookieSiteStatus]
+    var checkAllResults: [String: LoginCheckResult]
+    var testResults: [String: LoginCheckResult]
+
+    init(
+        biliState: BiliAccountStatus = BiliAccountStatus(loggedIn: false),
+        pollSequence: [QRLoginPollStatus] = [],
+        sites: [CookieSiteStatus] = [],
+        checkAllResults: [String: LoginCheckResult] = [:],
+        testResults: [String: LoginCheckResult] = [:]
+    ) {
+        self.biliState = biliState
+        self.pollSequence = pollSequence
+        self.sites = sites
+        self.checkAllResults = checkAllResults
+        self.testResults = testResults
+    }
+
+    func biliStatus() async -> BiliAccountStatus { biliState }
+
+    func startBiliQR(outputPNGURL: URL) async throws -> URL {
+        try Data([0x89, 0x50, 0x4E, 0x47]).write(to: outputPNGURL)
+        return outputPNGURL
+    }
+
+    func pollBiliQR() async -> QRLoginPollStatus {
+        defer { pollCallCount += 1 }
+        guard !pollSequence.isEmpty else {
+            return QRLoginPollStatus(state: .waiting, message: "等待扫码")
+        }
+        let idx = min(pollCallCount, pollSequence.count - 1)
+        let status = pollSequence[idx]
+        if status.state == .success, let acc = status.account {
+            biliState = acc
+        }
+        return status
+    }
+
+    func saveBiliCookies(cookieHeader: String) async throws -> BiliAccountStatus {
+        let ok = cookieHeader.contains("SESSDATA=")
+        biliState = BiliAccountStatus(
+            loggedIn: ok,
+            name: ok ? "测试UP主" : "",
+            isVIP: ok,
+            vipLabel: ok ? "年度大会员" : "",
+            errorMessage: ok ? nil : "缺少 SESSDATA"
+        )
+        return biliState
+    }
+
+    func logoutBili() async -> BiliAccountStatus {
+        biliState = BiliAccountStatus(loggedIn: false)
+        return biliState
+    }
+
+    func cookieSites() async -> [CookieSiteStatus] { sites }
+
+    func importCookiesFile(at fileURL: URL) async throws -> [String] {
+        let imported = CookieSiteStatus(site: "youtube.com", displayName: "YouTube", cookieCount: 18, ageDays: 0)
+        sites.removeAll { $0.site == imported.site }
+        sites.append(imported)
+        return ["YouTube"]
+    }
+
+    func saveSiteCookies(site: String, cookiesByDomain: [String: [String: String]]) async throws -> [CookieSiteStatus] {
+        let count = cookiesByDomain.values.reduce(0) { $0 + $1.count }
+        sites.removeAll { $0.site == site }
+        sites.append(CookieSiteStatus(site: site, displayName: site, cookieCount: count, ageDays: 0))
+        return sites
+    }
+
+    func clearCookies(site: String?) async throws -> [CookieSiteStatus] {
+        if let site, !site.isEmpty {
+            sites.removeAll { $0.site == site }
+        } else {
+            sites.removeAll()
+        }
+        return sites
+    }
+
+    func checkAllLogins(force: Bool) async -> [String: LoginCheckResult] {
+        checkAllResults
+    }
+
+    func testLogin(site: String) async -> LoginCheckResult {
+        testResults[site] ?? LoginCheckResult(state: .saved, text: "已保存")
+    }
+}
+
+private actor MockPythonRuntime: PythonRuntime {
+    var appliedPreferences: [AppPreferences] = []
+    var startCount = 0
+    var preloadCount = 0
+
+    func start() async throws {
+        startCount += 1
+    }
+
+    func preload() async throws -> RuntimeDiagnostics {
+        preloadCount += 1
+        return RuntimeDiagnostics(
+            pythonVersion: "3.13.3",
+            ytdlpVersion: "2026.12.12",
+            extractorCount: 1842,
+            preloadDurationMs: 412,
+            isReady: true,
+            coreOverrideActive: false
+        )
+    }
+
+    func call(function: String, argsJSON: String) async throws -> String {
+        "{\"ok\":true}"
+    }
+
+    func applyPreferences(_ prefs: AppPreferences) async {
+        appliedPreferences.append(prefs)
+    }
+
+    func diagnostics() async -> RuntimeDiagnostics {
+        RuntimeDiagnostics(
+            pythonVersion: "3.13.3",
+            ytdlpVersion: "2026.12.12",
+            extractorCount: preloadCount > 0 ? 1842 : 0,
+            preloadDurationMs: preloadCount > 0 ? 412 : 0,
+            isReady: startCount > 0
+        )
+    }
+}
+
+private actor MockCoreUpdateService: CoreUpdateService {
+    var currentInfo = CoreUpdateInfo(currentVersion: "2026.12.12", bundledVersion: "2026.12.12")
+    var checkedChannels: [CoreUpdateChannel] = []
+    var resetCalled = false
+    var nextRelease = AppReleaseInfo(
+        version: "0.2.0",
+        pageURL: URL(string: "https://github.com/KlaraGraff/link-downloader/releases/tag/v0.2.0"),
+        notes: "修复解析与性能优化",
+        publishedAt: "2026-12-15"
+    )
+
+    func info() async -> CoreUpdateInfo { currentInfo }
+
+    func checkLatest(channel: CoreUpdateChannel) async throws -> CoreLatestCheck {
+        checkedChannels.append(channel)
+        let latest = channel == .nightly ? "2026.12.15.nightly" : "2026.12.14"
+        return CoreLatestCheck(latestVersion: latest, hasUpdate: true, isUpToDate: false)
+    }
+
+    func installUpdate(
+        channel: CoreUpdateChannel,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> CoreUpdateResult {
+        onProgress(0.35)
+        onProgress(0.80)
+        onProgress(1.0)
+        let newVersion = channel == .nightly ? "2026.12.15.nightly" : "2026.12.14"
+        currentInfo = CoreUpdateInfo(
+            currentVersion: "2026.12.12",
+            bundledVersion: "2026.12.12",
+            downloadedVersion: newVersion,
+            isOverrideActive: true
+        )
+        return CoreUpdateResult(oldVersion: "2026.12.12", newVersion: newVersion, updated: true, pendingRestart: true)
+    }
+
+    func resetOverride() async throws {
+        resetCalled = true
+        currentInfo = CoreUpdateInfo(currentVersion: "2026.12.12", bundledVersion: "2026.12.12")
+    }
+
+    func checkAppUpdate(currentVersion: String) async throws -> AppReleaseInfo {
+        nextRelease
+    }
+}
+
+private struct MockHelpService: HelpService {
+    let result: Result<HelpGuideContent, Error>
+
+    func loadHelpGuide() async throws -> HelpGuideContent {
+        try result.get()
+    }
+}
+
+// MARK: - WO-07 Test Suite
+
+@MainActor
+final class LoginSettingsQRHelpTests: XCTestCase {
+
+    // MARK: - Login Tests
+
+    func testLoginBiliQRPollingCompletesAndUpdatesAccount() async {
+        let vipAccount = BiliAccountStatus(loggedIn: true, name: "小电视用户", isVIP: true, vipLabel: "大会员")
+        let auth = MockAuthService(pollSequence: [
+            QRLoginPollStatus(state: .waiting, message: "等待扫码"),
+            QRLoginPollStatus(state: .scanned, message: "已扫码"),
+            QRLoginPollStatus(state: .success, message: "登录成功", account: vipAccount)
+        ])
+        let vm = LoginViewModel(authService: auth)
+
+        let qrURL = FileManager.default.temporaryDirectory.appendingPathComponent("test_qr_\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: qrURL) }
+
+        await vm.startBiliQR(outputPNGURL: qrURL)
+        XCTAssertEqual(vm.biliQRImageURL, qrURL)
+        XCTAssertEqual(vm.biliQRPollStatus?.state, .waiting)
+
+        vm.startBiliQRPolling(intervalNanoseconds: 10_000_000)
+        for _ in 0..<40 where !vm.biliAccount.loggedIn {
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+
+        XCTAssertTrue(vm.biliAccount.loggedIn)
+        XCTAssertEqual(vm.biliAccount.name, "小电视用户")
+        XCTAssertTrue(vm.biliAccount.isVIP)
+        XCTAssertEqual(vm.biliQRPollStatus?.state, .success)
+
+        await vm.logoutBili()
+        XCTAssertFalse(vm.biliAccount.loggedIn)
+        XCTAssertNil(vm.biliQRImageURL)
+    }
+
+    func testLoginCookieExtractionFilteringAndManagement() async throws {
+        let xCookie = HTTPCookie(properties: [
+            .domain: ".x.com",
+            .path: "/",
+            .name: "auth_token",
+            .value: "secret-x-token"
+        ])!
+        let twitterCookie = HTTPCookie(properties: [
+            .domain: "api.twitter.com",
+            .path: "/",
+            .name: "ct0",
+            .value: "csrf-val"
+        ])!
+        let unrelatedCookie = HTTPCookie(properties: [
+            .domain: ".example.org",
+            .path: "/",
+            .name: "sid",
+            .value: "ignore-me"
+        ])!
+        let biliCookie = HTTPCookie(properties: [
+            .domain: ".bilibili.com",
+            .path: "/",
+            .name: "SESSDATA",
+            .value: "bili-sess-123"
+        ])!
+
+        let groupedX = LoginViewModel.filterAndGroupCookies(
+            [xCookie, twitterCookie, unrelatedCookie],
+            forDomains: LoginViewModel.domains(for: "x.com")
+        )
+        XCTAssertEqual(groupedX["x.com"]?["auth_token"], "secret-x-token")
+        XCTAssertEqual(groupedX["twitter.com"]?["ct0"], "csrf-val")
+        XCTAssertNil(groupedX["example.org"])
+        XCTAssertTrue(LoginViewModel.hasKeyLoginCookie(in: groupedX, site: "x.com"))
+
+        let biliHeader = LoginViewModel.buildBiliCookieHeader(from: [biliCookie, unrelatedCookie])
+        XCTAssertEqual(biliHeader, "SESSDATA=bili-sess-123")
+        XCTAssertNil(LoginViewModel.buildBiliCookieHeader(from: [unrelatedCookie]))
+
+        let auth = MockAuthService(
+            checkAllResults: [
+                "x.com": LoginCheckResult(state: .ok, text: "有效"),
+                "youtube.com": LoginCheckResult(state: .bad, text: "已失效")
+            ],
+            testResults: [
+                "x.com": LoginCheckResult(state: .ok, text: "登录有效")
+            ]
+        )
+        let vm = LoginViewModel(authService: auth)
+
+        try await vm.saveSiteCookies(site: "x.com", cookiesByDomain: groupedX)
+        XCTAssertEqual(vm.cookieSites.count, 1)
+        XCTAssertEqual(vm.cookieSites.first?.cookieCount, 2)
+
+        let fakeFile = FileManager.default.temporaryDirectory.appendingPathComponent("cookies.txt")
+        await vm.importCookiesFile(at: fakeFile)
+        XCTAssertEqual(vm.cookieSites.count, 2)
+        XCTAssertTrue(vm.statusMessage?.contains("YouTube") ?? false)
+
+        await vm.checkAllLogins(force: true)
+        XCTAssertEqual(vm.loginCheckResults["x.com"]?.state, .ok)
+        XCTAssertEqual(vm.loginCheckResults["youtube.com"]?.state, .bad)
+
+        let tested = await vm.testLogin(site: "x.com")
+        XCTAssertEqual(tested.state, .ok)
+
+        try await vm.clearCookies(site: "youtube.com")
+        XCTAssertEqual(vm.cookieSites.map(\.site), ["x.com"])
+        XCTAssertNil(vm.loginCheckResults["youtube.com"])
+
+        try await vm.clearCookies(site: nil)
+        XCTAssertTrue(vm.cookieSites.isEmpty)
+        XCTAssertTrue(vm.loginCheckResults.isEmpty)
+    }
+
+    func testCustomWebLoginPresetParsing() {
+        let presetX = LoginViewModel.customWebLoginPreset(from: "mobile.twitter.com")
+        XCTAssertEqual(presetX?.site, "x.com")
+
+        let presetVimeo = LoginViewModel.customWebLoginPreset(from: "vimeo.com/log_in")
+        XCTAssertEqual(presetVimeo?.site, "vimeo.com")
+        XCTAssertEqual(presetVimeo?.loginURL.absoluteString, "https://vimeo.com/log_in")
+
+        let presetJP = LoginViewModel.customWebLoginPreset(from: "https://video.nicovideo.co.jp/watch")
+        XCTAssertEqual(presetJP?.site, "nicovideo.co.jp")
+
+        XCTAssertNil(LoginViewModel.customWebLoginPreset(from: "not a url"))
+        XCTAssertNil(LoginViewModel.customWebLoginPreset(from: "localhost"))
+    }
+
+    // MARK: - Settings Tests
+
+    func testSettingsPreferencesPersistenceClampingAndAvatarCropping() async throws {
+        let tempAvatarDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("test_avatars_\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempAvatarDir) }
+
+        let runtime = MockPythonRuntime()
+        let updater = MockCoreUpdateService()
+        let netGuard = FakeNetGuard(policy: .ask)
+        let prefsStore = FakePreferencesStore()
+        let vm = SettingsViewModel(
+            pythonRuntime: runtime,
+            coreUpdateService: updater,
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            avatarDirectoryURL: tempAvatarDir
+        )
+
+        await vm.load()
+        vm.preferences.nickname = "Maple"
+        vm.preferences.themeRawValue = AppThemeMode.dark.rawValue
+        vm.preferences.oledDark = true
+        vm.preferences.saveDestination = .both
+        vm.preferences.codecPreference = .quality
+        vm.preferences.showHDR = false
+        vm.preferences.connectionsPerFile = 99
+        vm.preferences.maxConcurrentDownloads = 10
+        vm.preferences.defaultDownloadFlags = DownloadFlags(subtitles: true, cover: true, danmaku: true)
+        vm.preferences.meteredPolicy = .wifiOnly
+
+        await vm.savePreferences()
+
+        XCTAssertEqual(vm.preferences.connectionsPerFile, 32)
+        XCTAssertEqual(vm.preferences.maxConcurrentDownloads, 3)
+
+        let stored = await prefsStore.load()
+        XCTAssertEqual(stored.nickname, "Maple")
+        XCTAssertEqual(stored.saveDestination, .both)
+        XCTAssertEqual(stored.codecPreference, .quality)
+        XCTAssertFalse(stored.showHDR)
+        XCTAssertTrue(stored.defaultDownloadFlags.danmaku)
+
+        let guardPolicy = await netGuard.policy
+        XCTAssertEqual(guardPolicy, .wifiOnly)
+        let appliedCount = await runtime.appliedPreferences.count
+        XCTAssertEqual(appliedCount, 1)
+
+        // Generate a non-square 200x100 PNG and verify background center-crop to 128x128 square PNG.
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 200, height: 100))
+        let rawPNG = renderer.pngData { ctx in
+            UIColor.systemOrange.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
+        }
+        await vm.saveAvatar(from: rawPNG, targetSize: 128)
+        XCTAssertEqual(vm.preferences.avatarFilename, "avatar.png")
+        XCTAssertNotNil(vm.avatarImageData)
+        let croppedImage = vm.avatarImageData.flatMap { UIImage(data: $0) }
+        XCTAssertEqual(Int(croppedImage?.size.width ?? 0), 128)
+        XCTAssertEqual(Int(croppedImage?.size.height ?? 0), 128)
+
+        await vm.removeAvatar()
+        XCTAssertNil(vm.preferences.avatarFilename)
+        XCTAssertNil(vm.avatarImageData)
+    }
+
+    func testSettingsRuntimeSelfCheckCoreUpdateAndAppReleaseCheck() async {
+        let runtime = MockPythonRuntime()
+        let updater = MockCoreUpdateService()
+        let vm = SettingsViewModel(
+            pythonRuntime: runtime,
+            coreUpdateService: updater,
+            netGuard: FakeNetGuard(),
+            preferencesStore: FakePreferencesStore()
+        )
+
+        await vm.load()
+        await vm.runRuntimeSelfCheck()
+        XCTAssertEqual(vm.diagnostics?.pythonVersion, "3.13.3")
+        XCTAssertEqual(vm.diagnostics?.ytdlpVersion, "2026.12.12")
+        XCTAssertEqual(vm.diagnostics?.extractorCount, 1842)
+        XCTAssertEqual(vm.diagnostics?.preloadDurationMs, 412)
+        XCTAssertTrue(vm.diagnostics?.isReady ?? false)
+
+        await vm.checkLatestCore(channel: .nightly)
+        XCTAssertEqual(vm.latestCoreCheck?.latestVersion, "2026.12.15.nightly")
+        XCTAssertTrue(vm.latestCoreCheck?.hasUpdate ?? false)
+
+        await vm.installCoreUpdate(channel: .nightly)
+        XCTAssertTrue(vm.coreInfo?.isOverrideActive ?? false)
+        XCTAssertEqual(vm.coreInfo?.downloadedVersion, "2026.12.15.nightly")
+        XCTAssertTrue(vm.statusMessage?.contains("重启 App 后生效") ?? false)
+
+        await vm.resetCoreOverride()
+        let didReset = await updater.resetCalled
+        XCTAssertTrue(didReset)
+        XCTAssertFalse(vm.coreInfo?.isOverrideActive ?? true)
+
+        await vm.checkAppUpdate(currentVersion: "0.1.0")
+        XCTAssertEqual(vm.latestAppRelease?.version, "0.2.0")
+        XCTAssertTrue(vm.latestAppRelease?.hasNewVersion ?? false)
+
+        // Verify PLAN.md §11 license coverage.
+        let names = Set(LicensesView.dependencies.map(\.name))
+        XCTAssertTrue(names.contains("CPython 3.13"))
+        XCTAssertTrue(names.contains("yt-dlp"))
+        XCTAssertTrue(names.contains("mediacommon"))
+        XCTAssertTrue(names.contains("GRDB.swift"))
+        XCTAssertTrue(names.contains("Nuke & NukeUI"))
+    }
+
+    // MARK: - QR Scanner Tests
+
+    func testQRVisionDecodesSyntheticQRImageAndExtractsLink() async throws {
+        let targetURL = "https://www.bilibili.com/video/BV1GJ411x7h7"
+        let qrPNG = try XCTUnwrap(makeSyntheticQRPNG(text: "分享给你 \(targetURL)"))
+
+        let decoded = try QRScannerViewModel.detectQRCodes(in: qrPNG)
+        XCTAssertEqual(decoded.first, "分享给你 \(targetURL)")
+
+        let vm = QRScannerViewModel(parseService: FakeParseService())
+        let extracted = await vm.scanPhotoData(qrPNG)
+        XCTAssertEqual(extracted, targetURL)
+        XCTAssertEqual(vm.extractedLinks, [targetURL])
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertNil(vm.detectedNonLinkText)
+    }
+
+    func testQRNonLinkPayloadAndBlankImageGracefulHandling() async throws {
+        let nonLinkQR = try XCTUnwrap(makeSyntheticQRPNG(text: "微信号：demo_user_123"))
+        let vm = QRScannerViewModel(parseService: FakeParseService())
+
+        let result = await vm.scanPhotoData(nonLinkQR)
+        XCTAssertNil(result)
+        XCTAssertEqual(vm.detectedNonLinkText, "微信号：demo_user_123")
+
+        let blankRenderer = UIGraphicsImageRenderer(size: CGSize(width: 120, height: 120))
+        let blankPNG = blankRenderer.pngData { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 120, height: 120))
+        }
+        let blankResult = await vm.scanPhotoData(blankPNG)
+        XCTAssertNil(blankResult)
+        XCTAssertNotNil(vm.errorMessage)
+
+        XCTAssertTrue(QRScannerViewModel.isRecognizedLinkText("magnet:?xt=urn:btih:0123456789abcdef"))
+        XCTAssertTrue(QRScannerViewModel.isRecognizedLinkText("BV1GJ411x7h7"))
+        XCTAssertFalse(QRScannerViewModel.isRecognizedLinkText("只是普通文字"))
+
+        vm.refreshCameraAvailability()
+        #if targetEnvironment(simulator)
+        XCTAssertFalse(vm.isCameraAvailable)
+        XCTAssertEqual(vm.cameraStatus, .unsupportedHardware)
+        #endif
+    }
+
+    // MARK: - Help Tests
+
+    func testHelpLoadsGuideSupportsMultiKeywordSearchAndTourNavigation() async {
+        let sampleGuide = HelpGuideContent(
+            tour: [
+                HelpGuideEntry(title: "复制链接即可下载", body: "点击首页**粘贴**按钮即可解析。"),
+                HelpGuideEntry(title: "文件保存位置", body: "默认保存到相册或「文件」App。")
+            ],
+            usage: [
+                HelpGuideEntry(title: "网站登录和 Cookie", body: "在登录页可导入 **cookies.txt** 或网页登录。")
+            ],
+            faq: [
+                HelpGuideEntry(title: "YouTube 提示人机验证", body: "导入登录信息并开启代理后重试。"),
+                HelpGuideEntry(title: "B站大会员 4K 画质", body: "在设置中扫码登录 B站账号。")
+            ]
+        )
+        let vm = HelpViewModel(helpService: MockHelpService(result: .success(sampleGuide)))
+
+        await vm.load()
+        XCTAssertEqual(vm.guide.tour.count, 2)
+        XCTAssertEqual(vm.guide.usage.count, 1)
+        XCTAssertEqual(vm.guide.faq.count, 2)
+        XCTAssertNil(vm.errorMessage)
+
+        // Multi-keyword search ignoring ** markdown markers.
+        vm.searchQuery = "cookies 网页"
+        XCTAssertTrue(vm.isSearching)
+        XCTAssertEqual(vm.filteredUsage.count, 1)
+        XCTAssertTrue(vm.filteredFAQ.isEmpty)
+        XCTAssertTrue(vm.isExpanded(sampleGuide.usage[0]))
+
+        // Full-width space search on FAQ.
+        vm.searchQuery = "B站　4K"
+        XCTAssertEqual(vm.filteredFAQ.map(\.title), ["B站大会员 4K 画质"])
+
+        // Clear search & verify manual expansion toggling.
+        vm.searchQuery = ""
+        XCTAssertFalse(vm.isExpanded(sampleGuide.faq[0]))
+        vm.setExpanded(true, for: sampleGuide.faq[0])
+        XCTAssertTrue(vm.isExpanded(sampleGuide.faq[0]))
+
+        // Tour step clamping.
+        vm.openTour(at: 99)
+        XCTAssertTrue(vm.isTourSheetPresented)
+        XCTAssertEqual(vm.activeTourStepIndex, 1)
+    }
+
+    // MARK: - Helper
+
+    private func makeSyntheticQRPNG(text: String) -> Data? {
+        guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+        filter.setValue(Data(text.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let outputImage = filter.outputImage else { return nil }
+        let scaled = outputImage.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        let context = CIContext()
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else { return nil }
+
+        // Add quiet-zone white margin so Vision barcode detector reliably recognizes it.
+        let margin: CGFloat = 24
+        let size = CGSize(width: CGFloat(cgImage.width) + margin * 2, height: CGFloat(cgImage.height) + margin * 2)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.pngData { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: size))
+            UIImage(cgImage: cgImage).draw(in: CGRect(x: margin, y: margin, width: CGFloat(cgImage.width), height: CGFloat(cgImage.height)))
+        }
+    }
+}

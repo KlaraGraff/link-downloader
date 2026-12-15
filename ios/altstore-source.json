@@ -1,0 +1,54 @@
+{
+  "name": "链接解析下载器（iOS 非官方源）",
+  "identifier": "io.github.klaragraff.linkdownloader.source",
+  "subtitle": "KlaraGraff/link-downloader 非官方 iOS 侧载发布源（GPL-3.0）",
+  "description": "基于 MoyerZhang-Claude/link-downloader（GPL-3.0）的非官方 iOS 移植分支。支持上千个视频与图文站点解析、原生 AVFoundation 无损合并、三层后台下载、网盘与 Telegram 频道下载。原作者不提供 iOS 支持，问题请仅在本 fork 仓库反馈。",
+  "sourceURL": "https://raw.githubusercontent.com/KlaraGraff/link-downloader/ios/ios/altstore-source.json",
+  "website": "https://github.com/KlaraGraff/link-downloader/tree/ios",
+  "tintColor": "#D97757",
+  "featuredApps": [
+    "io.github.klaragraff.linkdownloader"
+  ],
+  "apps": [
+    {
+      "name": "链接解析下载器",
+      "bundleIdentifier": "io.github.klaragraff.linkdownloader",
+      "developerName": "KlaraGraff（非官方 iOS 移植；原版 MoyerZhang-Claude）",
+      "subtitle": "全平台视频图文解析、无损合并与网盘下载",
+      "localizedDescription": "链接解析下载器 iOS 非官方移植版（GPL-3.0）。\n\n核心特性：\n- 内嵌 CPython 3.13 + yt-dlp，与电脑版、安卓版共用解析与下载核心\n- 原生 SwiftUI 界面，支持清晰度选择、合集选集、图文选图、只下一段、评论导出、实况照片与 GIF\n- AVFoundation 零重编码直通合并（H.264 / H.265 / AV1 + AAC）与 Go mediacommon HLS 转封装\n- 三层后台下载（iOS 26 BGContinuedProcessingTask + URLSession 后台分块交接 + 断点续传）与流量保护\n- 同进程 Go 网盘引擎（百度 / 夸克 / 123 / Mega / PikPak / Telegram / 磁力）\n\n重要声明：\n本软件为非官方 GPL-3.0 移植版，原作者明确不接受 iOS PR 且不提供 iOS 支持。源码公开于 https://github.com/KlaraGraff/link-downloader 。",
+      "iconURL": "https://raw.githubusercontent.com/KlaraGraff/link-downloader/ios/ios/LinkDownloader/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+      "tintColor": "#D97757",
+      "category": "utilities",
+      "versions": [
+        {
+          "version": "2.8.1",
+          "buildVersion": "1",
+          "date": "2026-12-15",
+          "localizedDescription": "首个 iOS 非官方完整装配测试版：完成 Python 3.13 嵌入、原生 SwiftUI 全功能界面、AVFoundation 无损合并、GRDB 持久化队列、三层后台下载与侧载归档模板。",
+          "downloadURL": "https://github.com/KlaraGraff/link-downloader/releases/download/ios-v2.8.1/LinkDownloader-unsigned.ipa",
+          "size": 47814569,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSCameraUsageDescription": "用于扫描视频或网盘分享链接的二维码",
+          "NSPhotoLibraryAddUsageDescription": "用于将下载的视频、图片和实况照片保存到系统「照片」相册",
+          "NSPhotoLibraryUsageDescription": "用于从相册选择二维码图片、设置头像以及播放已保存到相册的视频"
+        }
+      }
+    }
+  ],
+  "news": [
+    {
+      "identifier": "ios-v2.8.1-release-note",
+      "title": "iOS 非官方版侧载源已就绪",
+      "caption": "支持 AltStore / SideStore 订阅更新（发布正式 tag 后自动更新版本号与安装包大小）",
+      "date": "2026-12-15",
+      "tintColor": "#D97757",
+      "notify": false,
+      "url": "https://github.com/KlaraGraff/link-downloader/blob/ios/使用文档/iOS版说明.md"
+    }
+  ]
+}

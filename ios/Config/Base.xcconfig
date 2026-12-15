@@ -1,0 +1,22 @@
+// Shared base build settings for LinkDownloader iOS (single source of truth for app identity & variant).
+// Override locally by copying Local.xcconfig.example -> Local.xcconfig (gitignored).
+
+APP_DISPLAY_NAME = 链接解析下载器
+APP_BUNDLE_IDENTIFIER = io.github.klaragraff.linkdownloader
+APP_GROUP_IDENTIFIER = group.io.github.klaragraff.linkdownloader
+PRODUCT_BUNDLE_IDENTIFIER = $(APP_BUNDLE_IDENTIFIER)
+DEVELOPMENT_TEAM =
+
+// Distribution variant: sideload (default) | testflight
+LD_DISTRIBUTION = sideload
+
+#include? "Local.xcconfig"
+
+// Compile-time flags derived from LD_DISTRIBUTION (default: sideload).
+LD_SWIFT_FLAGS_sideload = LD_DISTRIBUTION_SIDELOAD
+LD_SWIFT_FLAGS_testflight = LD_DISTRIBUTION_TESTFLIGHT
+LD_GCC_DEFS_sideload = LD_DISTRIBUTION_SIDELOAD=1
+LD_GCC_DEFS_testflight = LD_DISTRIBUTION_TESTFLIGHT=1
+
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) $(LD_SWIFT_FLAGS_$(LD_DISTRIBUTION))
+GCC_PREPROCESSOR_DEFINITIONS = $(inherited) $(LD_GCC_DEFS_$(LD_DISTRIBUTION))

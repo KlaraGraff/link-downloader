@@ -1,0 +1,258 @@
+"""Host Python 3 unit tests for `ios_bridge.py` (WO-01):
+- Whitelist dispatch & error envelopes
+- `_Progress` 0.25 s throttling, immediate stage-change flush, local Event cancel
+- `_Caps` VP9 filtering & tuple caching
+- `_ios_join_motion` Live Photo pairing (mixed + all-live galleries)
+- `handoff_export` / `handoff_import` over real `fastdl.py` `.part.vdstate` files
+- `VDS1` encryption round-trip through `app/secure_store.py` + `_Crypto` proxy
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO_ROOT / "ios" / "LinkDownloader" / "Python"))
+sys.path.insert(0, str(REPO_ROOT / "android" / "app" / "src" / "main" / "python"))
+sys.path.insert(0, str(REPO_ROOT))
+
+import ios_bridge  # noqa: E402
+
+
+class IosBridgeUnitTests(unittest.TestCase):
+    def tearDown(self) -> None:
+        ios_bridge._set_host_call_for_test(None)
+
+    def test_dispatch_rejects_unknown_function(self) -> None:
+        raw = ios_bridge.dispatch("not_in_whitelist", "{}")
+        env = json.loads(raw)
+        self.assertFalse(env["ok"])
+        self.assertEqual(env["code"], "unknown_function")
+
+    def test_progress_throttling_stage_change_and_local_cancel(self) -> None:
+        calls: list[tuple[str, dict]] = []
+
+        def fake_host(kind: str, payload: str) -> str:
+            calls.append((kind, json.loads(payload)))
+            return '{"ok":true}'
+
+        ios_bridge._set_host_call_for_test(fake_host)
+        cancel_ev = threading.Event()
+        prog = ios_bridge._Progress("task-1", cancel_ev)
+
+        self.assertFalse(prog.is_cancelled())
+        prog.on_progress(100, 1000, 50, "视频 1/2")
+        # Same stage within 0.25 s must be throttled.
+        prog.on_progress(200, 1000, 50, "视频 1/2")
+        self.assertEqual(len(calls), 1)
+
+        # Stage change must flush immediately without waiting 0.25 s.
+        prog.on_progress(500, 1000, 80, "音频 2/2")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[-1][1]["stage"], "音频 2/2")
+
+        # After 0.26 s, same stage emits again.
+        time.sleep(0.26)
+        prog.on_progress(800, 1000, 90, "音频 2/2")
+        self.assertEqual(len(calls), 3)
+
+        cancel_ev.set()
+        self.assertTrue(prog.is_cancelled())
+
+    def test_caps_always_excludes_vp9_and_caches_results(self) -> None:
+        calls: list[dict] = []
+
+        def fake_host(kind: str, payload: str) -> str:
+            self.assertEqual(kind, "caps.container_for")
+            d = json.loads(payload)
+            calls.append(d)
+            return json.dumps({"container": "mp4" if d["codec"] == "av1" else ""})
+
+        ios_bridge._set_host_call_for_test(fake_host)
+        caps = ios_bridge._Caps()
+
+        # VP9 must short-circuit locally without even calling host.
+        self.assertEqual(caps.container_for("vp9", 3840, 2160, 60, False), "")
+        self.assertEqual(len(calls), 0)
+
+        # AV1 queries host once and caches.
+        self.assertEqual(caps.container_for("av1", 1920, 1080, 30, False), "mp4")
+        self.assertEqual(caps.container_for("av1", 1920, 1080, 30.2, False), "mp4")
+        self.assertEqual(len(calls), 1)
+
+    def test_ios_join_motion_pairs_live_photos_without_empty_files(self) -> None:
+        jobs = [
+            (1, ["u1"], {}, "jpg", False),
+            (1, ["v1"], {}, "mp4", True),
+            (2, ["u2"], {}, "jpg", False),
+        ]
+        files = ["/work/img_01.jpg", "/work/img_01.mp4", "/work/img_02.jpg"]
+
+        returned = ios_bridge._ios_join_motion(jobs, files)
+        # Non-empty return keeps android_bridge.download's `files[0]` safe.
+        self.assertEqual(returned, files)
+        self.assertEqual(
+            ios_bridge._tls.live_pairs,
+            [{"photo": "/work/img_01.jpg", "video": "/work/img_01.mp4"}],
+        )
+        self.assertEqual(ios_bridge._tls.standalone_files, ["/work/img_02.jpg"])
+
+    def test_handoff_export_and_import_partial_and_complete(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            part_path = os.path.join(tmp, "BV1test.137.mp4.part")
+            state_path = part_path + ".vdstate"
+            final_path = os.path.join(tmp, "BV1test.137.mp4")
+
+            # Prepare a 1000-byte sparse `.part` file and `.vdstate` with two unfinished segments.
+            with open(part_path, "wb") as fh:
+                fh.truncate(1000)
+            with open(state_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "total": 1000,
+                        "segments": [
+                            [0, 500, 100],   # remaining [100, 500)
+                            [500, 1000, 0],  # remaining [500, 1000)
+                        ],
+                    },
+                    fh,
+                )
+
+            # Export via dispatch
+            exp_env = json.loads(
+                ios_bridge.dispatch(
+                    "handoff_export",
+                    json.dumps({"task_id": "t-handoff", "work_dir": tmp}),
+                )
+            )
+            self.assertTrue(exp_env["ok"])
+            payload = exp_env["data"]
+            self.assertTrue(payload["supportsBackgroundHandoff"])
+            self.assertEqual(len(payload["streams"]), 1)
+            stream = payload["streams"][0]
+            self.assertEqual(stream["totalBytes"], 1000)
+            self.assertEqual(
+                stream["remainingRanges"],
+                [
+                    {"streamIndex": 0, "startOffset": 100, "endOffset": 500},
+                    {"streamIndex": 0, "startOffset": 500, "endOffset": 1000},
+                ],
+            )
+
+            # Partial import: middle split of [100, 500) -> leaves [100, 200) and [300, 500) plus [500, 1000) = [300, 1000)
+            imp1_env = json.loads(
+                ios_bridge.dispatch(
+                    "handoff_import",
+                    json.dumps(
+                        {
+                            "task_id": "t-handoff",
+                            "done_ranges": [
+                                {"partFilePath": part_path, "startOffset": 200, "endOffset": 300}
+                            ],
+                        }
+                    ),
+                )
+            )
+            self.assertTrue(imp1_env["ok"])
+            self.assertEqual(imp1_env["data"]["completedFiles"], [])
+            self.assertEqual(imp1_env["data"]["remainingBytes"], 800)
+            self.assertTrue(os.path.exists(state_path))
+            with open(state_path, encoding="utf-8") as fh:
+                st1 = json.load(fh)
+            self.assertEqual(st1["segments"], [[100, 200, 0], [300, 1000, 0]])
+
+            # Complete remaining ranges -> deletes .vdstate and atomically renames .part -> final file.
+            imp2_env = json.loads(
+                ios_bridge.dispatch(
+                    "handoff_import",
+                    json.dumps(
+                        {
+                            "task_id": "t-handoff",
+                            "done_ranges": [
+                                {"partFilePath": part_path, "startOffset": 100, "endOffset": 200},
+                                {"partFilePath": part_path, "startOffset": 300, "endOffset": 1000},
+                            ],
+                        }
+                    ),
+                )
+            )
+            self.assertTrue(imp2_env["ok"])
+            self.assertEqual(imp2_env["data"]["remainingBytes"], 0)
+            self.assertEqual(imp2_env["data"]["completedFiles"], [final_path])
+            self.assertFalse(os.path.exists(state_path))
+            self.assertFalse(os.path.exists(part_path))
+            self.assertTrue(os.path.exists(final_path))
+
+    def test_handoff_export_rejects_hls_streams(self) -> None:
+        ab = ios_bridge._ensure_bridge()
+        key = "TestHLS:123"
+        hls_fmt = {"format_id": "hls-1", "url": "https://cdn.example/master.m3u8", "protocol": "m3u8_native"}
+        opt = SimpleNamespace(kind="video", streams=[("hls-1", 0)])
+        with ab._lock:
+            ab._infos[key] = ({"id": "123", "formats": [hls_fmt]}, [opt])
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                res = ios_bridge.handoff_export("t-hls", work_dir=tmp, key=key, index=0)
+                self.assertFalse(res["supportsBackgroundHandoff"])
+                self.assertEqual(res["streams"], [])
+        finally:
+            with ab._lock:
+                ab._infos.pop(key, None)
+
+    def test_secure_store_vds1_roundtrip_via_crypto_proxy(self) -> None:
+        from app import secure_store
+
+        # Deterministic XOR stand-in for Swift AES-GCM callback in host Python test.
+        def fake_host(kind: str, payload: str) -> str:
+            raw = base64.b64decode(json.loads(payload)["b64"])
+            transformed = bytes(b ^ 0x5A for b in raw)
+            return json.dumps({"ok": True, "b64": base64.b64encode(transformed).decode("ascii")})
+
+        ios_bridge._set_host_call_for_test(fake_host)
+        crypto = ios_bridge._Crypto()
+        old_backend = secure_store._backend
+        try:
+            secure_store.set_backend(
+                lambda data: base64.b64decode(crypto.encrypt(base64.b64encode(data).decode("ascii"))),
+                lambda blob: base64.b64decode(crypto.decrypt(base64.b64encode(blob).decode("ascii"))),
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                bin_path = os.path.join(tmp, "youtube.com.bin")
+                secret = b"SESSDATA=ios_roundtrip_ok"
+                secure_store.write(bin_path, secret)
+                with open(bin_path, "rb") as fh:
+                    raw_disk = fh.read()
+                self.assertTrue(raw_disk.startswith(b"VDS1"))
+                self.assertNotIn(secret, raw_disk)
+                self.assertEqual(secure_store.read(bin_path), secret)
+        finally:
+            secure_store._backend = old_backend
+
+    def test_testflight_env_disables_online_core_update(self) -> None:
+        prev = os.environ.get("LD_DISABLE_CORE_UPDATE")
+        os.environ["LD_DISABLE_CORE_UPDATE"] = "1"
+        try:
+            for fn in ("core_latest", "core_update", "core_reset"):
+                raw = ios_bridge.dispatch(fn, json.dumps({"channel": "stable"}))
+                env = json.loads(raw)
+                self.assertTrue(env["ok"])
+                self.assertFalse(env["data"]["ok"])
+                self.assertIn("已禁用", env["data"]["error"])
+        finally:
+            if prev is None:
+                os.environ.pop("LD_DISABLE_CORE_UPDATE", None)
+            else:
+                os.environ["LD_DISABLE_CORE_UPDATE"] = prev
+
+
+if __name__ == "__main__":
+    unittest.main()

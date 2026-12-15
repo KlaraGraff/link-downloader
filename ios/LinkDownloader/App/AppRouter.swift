@@ -1,0 +1,175 @@
+import Foundation
+import Observation
+
+/// Top-level destinations mirroring the Android app's pages (PLAN.md §4 / §10).
+enum AppDestination: Hashable, Identifiable, Sendable {
+    case home
+    case tasks
+    case library(sectionID: Int64? = nil, focusSearch: Bool = false)
+    case pan
+    case telegram
+    case settings
+    case help
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .home: return "首页"
+        case .tasks: return "下载"
+        case .library: return "历史记录"
+        case .pan: return "网盘"
+        case .telegram: return "Telegram"
+        case .settings: return "设置"
+        case .help: return "新手帮助"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .home: return "sparkles"
+        case .tasks: return "arrow.down.circle"
+        case .library: return "clock.arrow.circlepath"
+        case .pan: return "externaldrive"
+        case .telegram: return "paperplane"
+        case .settings: return "gearshape"
+        case .help: return "questionmark.circle"
+        }
+    }
+
+    /// Stable persisted representation omitting transient `focusSearch` state.
+    struct PersistedState: Codable, Equatable, Sendable {
+        let kind: String
+        let sectionID: Int64?
+    }
+
+    var persistedState: PersistedState {
+        switch self {
+        case .home:
+            return PersistedState(kind: "home", sectionID: nil)
+        case .tasks:
+            return PersistedState(kind: "tasks", sectionID: nil)
+        case .library(let sectionID, _):
+            return PersistedState(kind: "library", sectionID: sectionID)
+        case .pan:
+            return PersistedState(kind: "pan", sectionID: nil)
+        case .telegram:
+            return PersistedState(kind: "telegram", sectionID: nil)
+        case .settings:
+            return PersistedState(kind: "settings", sectionID: nil)
+        case .help:
+            return PersistedState(kind: "help", sectionID: nil)
+        }
+    }
+
+    init(persisted: PersistedState) {
+        switch persisted.kind {
+        case "tasks":
+            self = .tasks
+        case "library":
+            self = .library(sectionID: persisted.sectionID, focusSearch: false)
+        case "pan":
+            self = .pan
+        case "telegram":
+            self = .telegram
+        case "settings":
+            self = .settings
+        case "help":
+            self = .help
+        default:
+            self = .home
+        }
+    }
+}
+
+enum AppSheet: Identifiable, Hashable, Sendable {
+    case login
+    case qrScanner
+
+    var id: Self { self }
+}
+
+/// Main-thread navigation & ephemeral UI state router with optional destination persistence.
+@Observable
+@MainActor
+final class AppRouter {
+    nonisolated static let persistedDestinationKey = "io.github.klaragraff.linkdownloader.router.destination.v1"
+
+    var destination: AppDestination = .home {
+        didSet {
+            persistDestinationIfConfigured()
+        }
+    }
+    var isSidebarOpen: Bool = false
+    var activeSheet: AppSheet?
+    var pendingInputText: String = ""
+    var toastMessage: String?
+
+    private let persistenceDefaults: UserDefaults?
+    private let persistenceKey: String
+    private var toastTask: Task<Void, Never>?
+
+    init(
+        userDefaults: UserDefaults? = nil,
+        persistenceKey: String = AppRouter.persistedDestinationKey,
+        restorePersistedDestination: Bool = false
+    ) {
+        self.persistenceDefaults = userDefaults
+        self.persistenceKey = persistenceKey
+        if restorePersistedDestination,
+           let defaults = userDefaults,
+           let data = defaults.data(forKey: persistenceKey),
+           let saved = try? JSONDecoder().decode(AppDestination.PersistedState.self, from: data) {
+            self.destination = AppDestination(persisted: saved)
+        }
+    }
+
+    func navigate(to target: AppDestination) {
+        destination = target
+        isSidebarOpen = false
+    }
+
+    func startNewLinkSession() {
+        destination = .home
+        isSidebarOpen = false
+    }
+
+    func showToast(_ message: String, durationSeconds: Double = 2.4) {
+        toastTask?.cancel()
+        toastMessage = message
+        toastTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(durationSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.toastMessage = nil
+        }
+    }
+
+    /// Handles `linkdl://parse?url=...` and `linkdl://open?tab=...` deep links (PLAN.md §7).
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == "linkdl" else { return }
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+
+        let host = (components.host ?? "").lowercased()
+        if host == "open",
+           let tab = components.queryItems?.first(where: { $0.name == "tab" })?.value?.lowercased() {
+            let restored = AppDestination(persisted: AppDestination.PersistedState(kind: tab, sectionID: nil))
+            navigate(to: restored)
+            return
+        }
+
+        if let rawTarget = components.queryItems?.first(where: { $0.name == "url" })?.value,
+           !rawTarget.isEmpty {
+            pendingInputText = rawTarget
+            destination = .home
+            isSidebarOpen = false
+            showToast("已接收链接，准备解析")
+        }
+    }
+
+    private func persistDestinationIfConfigured() {
+        guard let defaults = persistenceDefaults else { return }
+        if let data = try? JSONEncoder().encode(destination.persistedState) {
+            defaults.set(data, forKey: persistenceKey)
+        }
+    }
+}

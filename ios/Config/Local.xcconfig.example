@@ -1,0 +1,10 @@
+// Copy this file to Local.xcconfig (gitignored) to override display name, Bundle ID,
+// App Group, signing team, or default distribution variant locally.
+// Local.xcconfig is optionally included inside Base.xcconfig.
+
+// APP_DISPLAY_NAME = 链接解析下载器
+// APP_BUNDLE_IDENTIFIER = com.example.linkdownloader
+// APP_GROUP_IDENTIFIER = group.com.example.linkdownloader
+// DEVELOPMENT_TEAM = YOURTEAMID
+// CODE_SIGN_STYLE = Automatic
+// LD_DISTRIBUTION = sideload

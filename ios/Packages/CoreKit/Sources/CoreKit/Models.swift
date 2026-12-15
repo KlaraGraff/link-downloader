@@ -1,0 +1,1636 @@
+import Foundation
+
+// MARK: - Python Bridge & Diagnostics (PLAN.md §5.1 / §15.1)
+
+/// Result of `pythonRuntime.diagnostics()` and `preload()` self-check.
+public struct RuntimeDiagnostics: Sendable, Equatable, Codable {
+    public let pythonVersion: String
+    public let ytdlpVersion: String
+    public let extractorCount: Int
+    public let preloadDurationMs: Int
+    public let isReady: Bool
+    public let coreOverrideActive: Bool
+    public let coreOverrideError: String?
+
+    public init(
+        pythonVersion: String,
+        ytdlpVersion: String,
+        extractorCount: Int,
+        preloadDurationMs: Int,
+        isReady: Bool,
+        coreOverrideActive: Bool = false,
+        coreOverrideError: String? = nil
+    ) {
+        self.pythonVersion = pythonVersion
+        self.ytdlpVersion = ytdlpVersion
+        self.extractorCount = extractorCount
+        self.preloadDurationMs = preloadDurationMs
+        self.isReady = isReady
+        self.coreOverrideActive = coreOverrideActive
+        self.coreOverrideError = coreOverrideError
+    }
+}
+
+/// Errors thrown at the C/Python bridge boundary (`PyHost.c` / `ios_bridge.py`).
+public enum PythonBridgeError: Error, Sendable, Equatable, LocalizedError {
+    case notStarted
+    case startupFailed(String)
+    case encodingFailed(String)
+    case decodingFailed(String)
+    case unknownFunction(String)
+    case remoteError(code: String, message: String)
+    case cancelled
+
+    public var errorDescription: String? {
+        switch self {
+        case .notStarted:
+            return "Python 解析内核尚未初始化"
+        case .startupFailed(let msg):
+            return "Python 内核启动失败：\(msg)"
+        case .encodingFailed(let msg):
+            return "请求参数编码失败：\(msg)"
+        case .decodingFailed(let msg):
+            return "内核返回数据解析失败：\(msg)"
+        case .unknownFunction(let fn):
+            return "内核未注册方法：\(fn)"
+        case .remoteError(_, let message):
+            return message
+        case .cancelled:
+            return "已取消"
+        }
+    }
+}
+
+/// Standard JSON envelope returned by `ios_bridge.dispatch(fn, args_json)`.
+public struct PythonBridgeEnvelope<Payload: Decodable & Sendable>: Decodable, Sendable {
+    public let ok: Bool
+    public let data: Payload?
+    public let error: String?
+    public let code: String?
+}
+
+/// Whitelisted function names exposed by `ios_bridge.dispatch(fn, args_json)`.
+public enum PythonBridgeFunction {
+    // Lifecycle & runtime settings
+    public static let initialize = "init"
+    public static let preload = "preload"
+    public static let diagnostics = "diagnostics"
+    public static let setCodecPref = "set_codec_pref"
+    public static let setShowHDR = "set_show_hdr"
+    public static let setConnections = "set_connections"
+    public static let setProxy = "set_proxy"
+
+    // Link intake & parse
+    public static let unwrapLinks = "unwrap_links"
+    public static let extractURLs = "extract_urls"
+    public static let noLinkReason = "no_link_reason"
+    public static let needsQueue = "needs_queue"
+    public static let parse = "parse"
+    public static let cancelParse = "cancel_parse"
+    public static let collectionEntries = "collection_entries"
+    public static let collectionSwitch = "collection_switch"
+    public static let biliFavorites = "bili_favorites"
+
+    // Download, cancellation & background handoff
+    public static let download = "download"
+    public static let cancelTask = "cancel_task"
+    public static let handoffExport = "handoff_export"
+    public static let handoffImport = "handoff_import"
+
+    // Clip, cover, comments & danmaku
+    public static let clipPrepare = "clip_prepare"
+    public static let clipRead = "clip_read"
+    public static let clipError = "clip_error"
+    public static let clipClose = "clip_close"
+    public static let cover = "cover"
+    public static let commentsFetch = "comments_fetch"
+    public static let cancelComments = "cancel_comments"
+    public static let danmakuPrepare = "danmaku_prepare"
+
+    // History, parse records & sections
+    public static let historyAdd = "history_add"
+    public static let historyList = "history_list"
+    public static let historyDetails = "history_details"
+    public static let historyRename = "history_rename"
+    public static let historyMove = "history_move"
+    public static let historyDelete = "history_delete"
+    public static let historyClear = "history_clear"
+    public static let historySections = "history_sections"
+    public static let sectionCreate = "section_create"
+    public static let sectionUpdate = "section_update"
+    public static let sectionHidden = "section_hidden"
+    public static let sectionDelete = "section_delete"
+    public static let parseAdd = "parse_add"
+    public static let parseList = "parse_list"
+    public static let parseCounts = "parse_counts"
+    public static let parseRename = "parse_rename"
+    public static let parseMove = "parse_move"
+    public static let parseDelete = "parse_delete"
+    public static let parseClear = "parse_clear"
+
+    // Auth & cookies
+    public static let biliStatus = "bili_status"
+    public static let biliLogout = "bili_logout"
+    public static let saveBilibiliCookies = "save_bilibili_cookies"
+    public static let qrStart = "qr_start"
+    public static let qrPoll = "qr_poll"
+    public static let cookiesImport = "cookies_import"
+    public static let cookiesStatus = "cookies_status"
+    public static let cookiesClear = "cookies_clear"
+    public static let siteCookiesSave = "site_cookies_save"
+    public static let loginsCheck = "logins_check"
+    public static let loginTest = "login_test"
+
+    // Core update, version check & help
+    public static let coreInfo = "core_info"
+    public static let coreLatest = "core_latest"
+    public static let coreUpdate = "core_update"
+    public static let coreReset = "core_reset"
+    public static let appCheck = "app_check"
+    public static let helpJSON = "help_json"
+}
+
+/// Callback `kind` tokens passed from Python `_ldhost.call(kind, json)` into Swift `HostServices`.
+public enum HostCallbackKind {
+    public static let cryptoEncrypt = "crypto.encrypt"
+    public static let cryptoDecrypt = "crypto.decrypt"
+    public static let capsContainerFor = "caps.container_for"
+    public static let jsAvailable = "js.available"
+    public static let jsEvaluate = "js.evaluate"
+    public static let pageFetch = "page.fetch"
+    public static let pageWatch = "page.watch"
+    public static let progressDownload = "progress.download"
+    public static let progressCoreUpdate = "progress.core_update"
+    public static let progressComments = "progress.comments"
+    public static let parseNote = "parse.note"
+    public static let clipRetry = "clip.retry"
+}
+
+// MARK: - Parse & Format Models (PLAN.md §7 / §15.1)
+
+public enum MediaOptionKind: String, Sendable, Equatable, Codable {
+    case video
+    case audio
+    case gallery
+}
+
+public struct MediaOption: Identifiable, Sendable, Equatable, Codable {
+    public let id: Int
+    public let label: String
+    public let tag: String
+    public let kind: MediaOptionKind
+    public let container: String
+    public let sizeBytes: Int64?
+    public let resolution: Int
+    public let streamCount: Int
+    public let gallerySaveLabel: String
+
+    public init(
+        id: Int,
+        label: String,
+        container: String,
+        sizeBytes: Int64? = nil,
+        tag: String? = nil,
+        kind: MediaOptionKind = .video,
+        resolution: Int = 0,
+        streamCount: Int = 1,
+        gallerySaveLabel: String = ""
+    ) {
+        self.id = id
+        self.label = label
+        self.tag = tag ?? label
+        self.kind = kind
+        self.container = container
+        self.sizeBytes = sizeBytes
+        self.resolution = resolution
+        self.streamCount = streamCount
+        self.gallerySaveLabel = gallerySaveLabel
+    }
+
+    /// Compact label matching Android `QualityOpt.short` (drops bitrate when size is known).
+    public var shortLabel: String {
+        guard let sizeBytes, sizeBytes > 0 else { return label }
+        return label
+            .components(separatedBy: " · ")
+            .filter { !$0.hasSuffix("bps") }
+            .joined(separator: " · ")
+    }
+}
+
+public struct GalleryImageItem: Identifiable, Sendable, Equatable, Codable {
+    public let index: Int
+    public let thumbnailURL: String
+    public let isLivePhoto: Bool
+    public let originalURL: String
+
+    public var id: Int { index }
+
+    public init(index: Int, thumbnailURL: String, isLivePhoto: Bool, originalURL: String) {
+        self.index = index
+        self.thumbnailURL = thumbnailURL
+        self.isLivePhoto = isLivePhoto
+        self.originalURL = originalURL
+    }
+}
+
+public struct HistoryHit: Sendable, Equatable, Codable {
+    public let quality: String
+    public let uri: String
+    public let timestamp: Double
+
+    public init(quality: String, uri: String, timestamp: Double) {
+        self.quality = quality
+        self.uri = uri
+        self.timestamp = timestamp
+    }
+}
+
+public struct CollectionSummary: Sendable, Equatable, Codable {
+    public let kind: String
+    public let title: String
+    public let currentIndex: Int
+    public let count: Int
+    public let positionLabel: String
+
+    public init(kind: String, title: String, currentIndex: Int, count: Int, positionLabel: String = "") {
+        self.kind = kind
+        self.title = title
+        self.currentIndex = currentIndex
+        self.count = count
+        self.positionLabel = positionLabel
+    }
+}
+
+public struct EpisodeEntry: Identifiable, Sendable, Equatable, Codable {
+    public let index: Int
+    public let url: String
+    public let title: String
+    public let durationSeconds: Double
+    public let isInvalid: Bool
+    public let groupTitle: String
+    public let episodeNumber: Int
+    public let partNumber: Int
+
+    public var id: String { "\(index)-\(url)" }
+
+    public init(
+        index: Int,
+        url: String,
+        title: String,
+        durationSeconds: Double = 0,
+        isInvalid: Bool = false,
+        groupTitle: String = "",
+        episodeNumber: Int = 0,
+        partNumber: Int = 0
+    ) {
+        self.index = index
+        self.url = url
+        self.title = title
+        self.durationSeconds = durationSeconds
+        self.isInvalid = isInvalid
+        self.groupTitle = groupTitle
+        self.episodeNumber = episodeNumber
+        self.partNumber = partNumber
+    }
+}
+
+public struct EpisodeSource: Identifiable, Sendable, Equatable, Codable {
+    public let key: String
+    public let label: String
+    public let count: Int
+
+    public var id: String { key }
+
+    public init(key: String, label: String, count: Int) {
+        self.key = key
+        self.label = label
+        self.count = count
+    }
+}
+
+public struct PlaylistSheet: Sendable, Equatable, Codable {
+    public let key: String
+    public let kind: String
+    public let title: String
+    public let platform: String
+    public let uploader: String
+    public let label: String
+    public let summary: String
+    public let currentIndex: Int
+    public let entries: [EpisodeEntry]
+    public let episodeCount: Int
+    public let activeSource: String
+    public let sources: [EpisodeSource]
+
+    public init(
+        key: String,
+        kind: String,
+        title: String,
+        platform: String = "",
+        uploader: String = "",
+        label: String = "",
+        summary: String = "",
+        currentIndex: Int = -1,
+        entries: [EpisodeEntry] = [],
+        episodeCount: Int = 0,
+        activeSource: String = "",
+        sources: [EpisodeSource] = []
+    ) {
+        self.key = key
+        self.kind = kind
+        self.title = title
+        self.platform = platform
+        self.uploader = uploader
+        self.label = label
+        self.summary = summary
+        self.currentIndex = currentIndex
+        self.entries = entries
+        self.episodeCount = episodeCount
+        self.activeSource = activeSource
+        self.sources = sources
+    }
+}
+
+public struct ParsedMedia: Identifiable, Sendable, Equatable, Codable {
+    public let id: String
+    public let key: String
+    public let title: String
+    public let platform: String
+    public let uploader: String
+    public let sourceURL: String
+    public let durationSeconds: Double?
+    public let coverURL: URL?
+    public let options: [MediaOption]
+    public let lockedFormatsNote: String
+    public let subtitles: [String]
+    public let hasDanmaku: Bool
+    public let commentCount: Int
+    public let historyHits: [HistoryHit]
+    public let collection: CollectionSummary?
+    public let gallerySummary: String
+    public let galleryImages: [GalleryImageItem]
+
+    public init(
+        id: String,
+        key: String,
+        title: String,
+        platform: String,
+        sourceURL: String,
+        durationSeconds: Double? = nil,
+        coverURL: URL? = nil,
+        options: [MediaOption] = [],
+        uploader: String = "",
+        lockedFormatsNote: String = "",
+        subtitles: [String] = [],
+        hasDanmaku: Bool = false,
+        commentCount: Int = 0,
+        historyHits: [HistoryHit] = [],
+        collection: CollectionSummary? = nil,
+        gallerySummary: String = "",
+        galleryImages: [GalleryImageItem] = []
+    ) {
+        self.id = id
+        self.key = key
+        self.title = title
+        self.platform = platform
+        self.uploader = uploader
+        self.sourceURL = sourceURL
+        self.durationSeconds = durationSeconds
+        self.coverURL = coverURL
+        self.options = options
+        self.lockedFormatsNote = lockedFormatsNote
+        self.subtitles = subtitles
+        self.hasDanmaku = hasDanmaku
+        self.commentCount = commentCount
+        self.historyHits = historyHits
+        self.collection = collection
+        self.gallerySummary = gallerySummary
+        self.galleryImages = galleryImages
+    }
+
+    public var isGallery: Bool { !gallerySummary.isEmpty || !galleryImages.isEmpty }
+}
+
+/// Top-level result returned by `android_bridge.parse` / `ios_bridge.parse`.
+public enum ParseOutcome: Sendable, Equatable {
+    case video(ParsedMedia)
+    case multipleVideos([ParsedMedia])
+    case playlist(PlaylistSheet)
+    case videosAndPlaylist([ParsedMedia], PlaylistSheet)
+}
+
+/// Action suggested by `app/explain.py` when parsing fails.
+public enum ParseErrorAction: String, Sendable, Equatable, Codable {
+    case none = ""
+    case login
+    case loginAgain = "again"
+    case maybeLogin = "maybe"
+    case importCookies = "import"
+    case sniff
+}
+
+public struct ParseErrorInfo: Error, Sendable, Equatable, Codable, LocalizedError {
+    public let title: String
+    public let body: String
+    public let actionHint: String?
+    public let action: ParseErrorAction
+    public let site: String
+    public let isDead: Bool
+    public let helpTopic: String
+    public let isOutdated: Bool
+    public let latestError: String
+    public let rawLog: String
+
+    public init(
+        title: String,
+        body: String,
+        actionHint: String? = nil,
+        action: ParseErrorAction = .none,
+        site: String = "",
+        isDead: Bool = false,
+        helpTopic: String = "",
+        isOutdated: Bool = false,
+        latestError: String = "",
+        rawLog: String = ""
+    ) {
+        self.title = title
+        self.body = body
+        self.actionHint = actionHint
+        self.action = action
+        self.site = site
+        self.isDead = isDead
+        self.helpTopic = helpTopic
+        self.isOutdated = isOutdated
+        self.latestError = latestError
+        self.rawLog = rawLog
+    }
+
+    public var errorDescription: String? { title }
+}
+
+public struct CommentFetchOptions: Sendable, Equatable, Codable {
+    public var maxMainComments: Int
+    public var includeReplies: Bool
+    public var includePictures: Bool
+    public var exportHTML: Bool
+    public var exportCSV: Bool
+    public var exportXLSX: Bool
+    public var youtubeAPIKey: String
+
+    public init(
+        maxMainComments: Int = 200,
+        includeReplies: Bool = true,
+        includePictures: Bool = true,
+        exportHTML: Bool = true,
+        exportCSV: Bool = false,
+        exportXLSX: Bool = false,
+        youtubeAPIKey: String = ""
+    ) {
+        self.maxMainComments = maxMainComments
+        self.includeReplies = includeReplies
+        self.includePictures = includePictures
+        self.exportHTML = exportHTML
+        self.exportCSV = exportCSV
+        self.exportXLSX = exportXLSX
+        self.youtubeAPIKey = youtubeAPIKey
+    }
+}
+
+public struct CommentProgress: Sendable, Equatable, Codable {
+    public let stage: String
+    public let fetchedMain: Int
+    public let fetchedSub: Int
+    public let fetchedPictures: Int
+
+    public init(stage: String, fetchedMain: Int = 0, fetchedSub: Int = 0, fetchedPictures: Int = 0) {
+        self.stage = stage
+        self.fetchedMain = fetchedMain
+        self.fetchedSub = fetchedSub
+        self.fetchedPictures = fetchedPictures
+    }
+}
+
+public struct CommentFetchResult: Sendable, Equatable, Codable {
+    public let key: String
+    public let title: String
+    public let outputDirectory: String
+    public let folderName: String
+    public let files: [String: String]
+    public let pictureRelativePaths: [String]
+    public let mainCount: Int
+    public let subCount: Int
+    public let pictureCount: Int
+    public let stoppedEarly: Bool
+    public let notes: [String]
+
+    public init(
+        key: String,
+        title: String,
+        outputDirectory: String,
+        folderName: String,
+        files: [String: String],
+        pictureRelativePaths: [String] = [],
+        mainCount: Int = 0,
+        subCount: Int = 0,
+        pictureCount: Int = 0,
+        stoppedEarly: Bool = false,
+        notes: [String] = []
+    ) {
+        self.key = key
+        self.title = title
+        self.outputDirectory = outputDirectory
+        self.folderName = folderName
+        self.files = files
+        self.pictureRelativePaths = pictureRelativePaths
+        self.mainCount = mainCount
+        self.subCount = subCount
+        self.pictureCount = pictureCount
+        self.stoppedEarly = stoppedEarly
+        self.notes = notes
+    }
+}
+
+// MARK: - Download Queue & Task State Machine (PLAN.md §7 / §8 / §15.2)
+
+public enum DownloadStatus: String, Sendable, Equatable, CaseIterable, Codable {
+    case queued
+    case running
+    case merging
+    case converting
+    case burning
+    case saving
+    case finishing
+    case done
+    case paused
+    case failed
+    case cancelled
+
+    public var isActive: Bool {
+        switch self {
+        case .queued, .running, .merging, .converting, .burning, .saving, .finishing:
+            return true
+        case .done, .paused, .failed, .cancelled:
+            return false
+        }
+    }
+
+    /// Once in `.finishing`, the main video is already saved; cancellation is disallowed.
+    public var isCancellable: Bool {
+        isActive && self != .finishing
+    }
+
+    public var isTerminal: Bool {
+        self == .done || self == .cancelled
+    }
+
+    public var isResumable: Bool {
+        self == .paused
+    }
+
+    public var isRetryable: Bool {
+        self == .failed
+    }
+
+    public var localizedLabel: String {
+        switch self {
+        case .queued: return "排队中"
+        case .running: return "下载中"
+        case .merging: return "合并音视频"
+        case .converting: return "转换格式"
+        case .burning: return "生成弹幕版"
+        case .saving: return "正在保存"
+        case .finishing: return "收尾处理"
+        case .done: return "已完成"
+        case .paused: return "已暂停"
+        case .failed: return "下载失败"
+        case .cancelled: return "已取消"
+        }
+    }
+}
+
+/// Pure, deterministic state transition table shared by `DownloadQueue`, `BackgroundTransfer`, and unit tests.
+public enum DownloadStateMachine {
+    public static func canTransition(from current: DownloadStatus, to next: DownloadStatus) -> Bool {
+        if current == next { return true }
+        switch current {
+        case .queued:
+            return next == .running || next == .paused || next == .cancelled
+        case .running:
+            return next == .merging || next == .converting || next == .burning || next == .saving
+                || next == .paused || next == .failed || next == .cancelled
+        case .merging:
+            return next == .converting || next == .burning || next == .saving
+                || next == .paused || next == .failed || next == .cancelled
+        case .converting:
+            return next == .burning || next == .saving
+                || next == .paused || next == .failed || next == .cancelled
+        case .burning:
+            return next == .saving || next == .paused || next == .failed || next == .cancelled
+        case .saving:
+            return next == .finishing || next == .failed || next == .cancelled
+        case .finishing:
+            // Main file already persisted; never transition to cancelled or paused.
+            return next == .done || next == .failed
+        case .paused:
+            return next == .queued || next == .cancelled
+        case .failed:
+            return next == .queued || next == .cancelled
+        case .done, .cancelled:
+            return false
+        }
+    }
+
+    /// Maps persisted statuses when the app relaunches after process termination (PLAN.md §7).
+    public static func statusAfterAppRestart(from persisted: DownloadStatus, hasSavedURI: Bool) -> DownloadStatus {
+        switch persisted {
+        case .queued, .running, .merging, .converting, .burning, .saving:
+            return .paused
+        case .finishing:
+            return hasSavedURI ? .done : .paused
+        case .done, .paused, .failed, .cancelled:
+            return persisted
+        }
+    }
+
+    /// Whether `Application Support/work/<taskId>` must be preserved when stopping.
+    public static func preservesWorkDirectory(on status: DownloadStatus, failedDuringDownload: Bool) -> Bool {
+        switch status {
+        case .paused:
+            return true
+        case .failed:
+            return failedDuringDownload
+        default:
+            return false
+        }
+    }
+}
+
+public enum PauseReason: String, Sendable, Equatable, Codable {
+    case user
+    case meteredNetwork
+    case backgroundSuspended
+    case appRestartRecovery
+}
+
+public struct TimeRangeSeconds: Sendable, Equatable, Codable {
+    public let start: Double
+    public let end: Double
+
+    public init(start: Double, end: Double) {
+        self.start = start
+        self.end = end
+    }
+
+    public var duration: Double { max(0, end - start) }
+}
+
+public struct DownloadFlags: Sendable, Equatable, Codable {
+    public var subtitles: Bool
+    public var cover: Bool
+    public var danmaku: Bool
+    public var uploadToCloud: Bool
+    public var danmakuFPS: Int
+    public var danmakuAreaPercent: Int
+
+    public init(
+        subtitles: Bool = false,
+        cover: Bool = false,
+        danmaku: Bool = false,
+        uploadToCloud: Bool = false,
+        danmakuFPS: Int = 60,
+        danmakuAreaPercent: Int = 75
+    ) {
+        self.subtitles = subtitles
+        self.cover = cover
+        self.danmaku = danmaku
+        self.uploadToCloud = uploadToCloud
+        self.danmakuFPS = danmakuFPS
+        self.danmakuAreaPercent = danmakuAreaPercent
+    }
+}
+
+public struct TaskProgress: Sendable, Equatable, Codable {
+    public let taskID: String
+    public let fractionCompleted: Double
+    public let downloadedBytes: Int64
+    public let totalBytes: Int64?
+    public let speedBytesPerSecond: Int64
+    public let stageLabel: String
+
+    public init(
+        taskID: String,
+        fractionCompleted: Double,
+        downloadedBytes: Int64,
+        totalBytes: Int64? = nil,
+        speedBytesPerSecond: Int64 = 0,
+        stageLabel: String = ""
+    ) {
+        self.taskID = taskID
+        self.fractionCompleted = fractionCompleted
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.speedBytesPerSecond = speedBytesPerSecond
+        self.stageLabel = stageLabel
+    }
+}
+
+/// Persistent row model mirrored in GRDB table `downloads` (PLAN.md §7 / §9 / §15.3).
+public struct DownloadTaskRecord: Identifiable, Sendable, Equatable, Codable {
+    public let id: String
+    public let mediaKey: String
+    public let sourceURL: String
+    public let title: String
+    public let platform: String
+    public let optionIndex: Int
+    public let optionLabel: String
+    public let savedTag: String?
+    public let status: DownloadStatus
+    public let flags: DownloadFlags
+    public let clipRange: TimeRangeSeconds?
+    public let pickedImageIndices: [Int]?
+    public let heldByNetwork: Bool
+    public let exemptFromNetworkGuard: Bool
+    public let workDirectory: String
+    public let downloadedBytes: Int64
+    public let totalBytes: Int64?
+    public let savedURI: String?
+    public let savedWhere: String?
+    public let note: String?
+    public let errorMessage: String?
+    public let createdAt: Date
+    public let updatedAt: Date
+
+    public init(
+        id: String,
+        title: String,
+        platform: String,
+        optionLabel: String,
+        status: DownloadStatus,
+        flags: DownloadFlags = DownloadFlags(),
+        errorMessage: String? = nil,
+        createdAt: Date = Date(),
+        mediaKey: String = "",
+        sourceURL: String = "",
+        optionIndex: Int = 0,
+        savedTag: String? = nil,
+        clipRange: TimeRangeSeconds? = nil,
+        pickedImageIndices: [Int]? = nil,
+        heldByNetwork: Bool = false,
+        exemptFromNetworkGuard: Bool = false,
+        workDirectory: String = "",
+        downloadedBytes: Int64 = 0,
+        totalBytes: Int64? = nil,
+        savedURI: String? = nil,
+        savedWhere: String? = nil,
+        note: String? = nil,
+        updatedAt: Date? = nil
+    ) {
+        self.id = id
+        self.mediaKey = mediaKey
+        self.sourceURL = sourceURL
+        self.title = title
+        self.platform = platform
+        self.optionIndex = optionIndex
+        self.optionLabel = optionLabel
+        self.savedTag = savedTag
+        self.status = status
+        self.flags = flags
+        self.clipRange = clipRange
+        self.pickedImageIndices = pickedImageIndices
+        self.heldByNetwork = heldByNetwork
+        self.exemptFromNetworkGuard = exemptFromNetworkGuard
+        self.workDirectory = workDirectory
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.savedURI = savedURI
+        self.savedWhere = savedWhere
+        self.note = note
+        self.errorMessage = errorMessage
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+    }
+
+    public func updating(
+        status: DownloadStatus? = nil,
+        savedTag: String? = nil,
+        heldByNetwork: Bool? = nil,
+        exemptFromNetworkGuard: Bool? = nil,
+        downloadedBytes: Int64? = nil,
+        totalBytes: Int64? = nil,
+        savedURI: String? = nil,
+        savedWhere: String? = nil,
+        note: String? = nil,
+        errorMessage: String? = nil,
+        updatedAt: Date = Date()
+    ) -> DownloadTaskRecord {
+        DownloadTaskRecord(
+            id: id,
+            title: title,
+            platform: platform,
+            optionLabel: optionLabel,
+            status: status ?? self.status,
+            flags: flags,
+            errorMessage: errorMessage ?? self.errorMessage,
+            createdAt: createdAt,
+            mediaKey: mediaKey,
+            sourceURL: sourceURL,
+            optionIndex: optionIndex,
+            savedTag: savedTag ?? self.savedTag,
+            clipRange: clipRange,
+            pickedImageIndices: pickedImageIndices,
+            heldByNetwork: heldByNetwork ?? self.heldByNetwork,
+            exemptFromNetworkGuard: exemptFromNetworkGuard ?? self.exemptFromNetworkGuard,
+            workDirectory: workDirectory,
+            downloadedBytes: downloadedBytes ?? self.downloadedBytes,
+            totalBytes: totalBytes ?? self.totalBytes,
+            savedURI: savedURI ?? self.savedURI,
+            savedWhere: savedWhere ?? self.savedWhere,
+            note: note ?? self.note,
+            updatedAt: updatedAt
+        )
+    }
+}
+
+public enum DownloadQueueEvent: Sendable, Equatable {
+    case snapshot([DownloadTaskRecord])
+    case taskUpdated(DownloadTaskRecord)
+    case taskRemoved(String)
+    case taskCompleted(DownloadTaskRecord, toastMessage: String)
+    case meteredGuardTriggered(pausedCount: Int)
+}
+
+// MARK: - Background Handoff & GRDB bg_chunks (PLAN.md §8 / §15.2 / §15.3)
+
+public struct BackgroundChunkRange: Sendable, Equatable, Codable {
+    public let streamIndex: Int
+    public let startOffset: Int64
+    public let endOffset: Int64
+
+    public init(streamIndex: Int, startOffset: Int64, endOffset: Int64) {
+        self.streamIndex = streamIndex
+        self.startOffset = startOffset
+        self.endOffset = endOffset
+    }
+
+    public var length: Int64 { max(0, endOffset - startOffset) }
+}
+
+public struct HandoffStreamPlan: Sendable, Equatable, Codable {
+    public let streamIndex: Int
+    public let urlCandidates: [String]
+    public let headers: [String: String]
+    public let partFilePath: String
+    public let stateFilePath: String
+    public let totalBytes: Int64
+    public let maxChunkBytes: Int64
+    public let remainingRanges: [BackgroundChunkRange]
+
+    public init(
+        streamIndex: Int,
+        urlCandidates: [String],
+        headers: [String: String],
+        partFilePath: String,
+        stateFilePath: String,
+        totalBytes: Int64,
+        maxChunkBytes: Int64 = 8 * 1024 * 1024,
+        remainingRanges: [BackgroundChunkRange]
+    ) {
+        self.streamIndex = streamIndex
+        self.urlCandidates = urlCandidates
+        self.headers = headers
+        self.partFilePath = partFilePath
+        self.stateFilePath = stateFilePath
+        self.totalBytes = totalBytes
+        self.maxChunkBytes = maxChunkBytes
+        self.remainingRanges = remainingRanges
+    }
+}
+
+public struct HandoffExportPayload: Sendable, Equatable, Codable {
+    public let taskID: String
+    public let supportsBackgroundHandoff: Bool
+    public let reason: String?
+    public let streams: [HandoffStreamPlan]
+
+    public init(
+        taskID: String,
+        supportsBackgroundHandoff: Bool,
+        reason: String? = nil,
+        streams: [HandoffStreamPlan] = []
+    ) {
+        self.taskID = taskID
+        self.supportsBackgroundHandoff = supportsBackgroundHandoff
+        self.reason = reason
+        self.streams = streams
+    }
+}
+
+public struct HandoffDoneRange: Sendable, Equatable, Codable {
+    public let partFilePath: String
+    public let startOffset: Int64
+    public let endOffset: Int64
+
+    public init(partFilePath: String, startOffset: Int64, endOffset: Int64) {
+        self.partFilePath = partFilePath
+        self.startOffset = startOffset
+        self.endOffset = endOffset
+    }
+}
+
+public enum BackgroundChunkState: String, Sendable, Equatable, Codable {
+    case pending
+    case downloading
+    case completed
+    case reconciled
+    case failed
+}
+
+/// Persistent row model mirrored in GRDB table `bg_chunks` (PLAN.md §8 / §15.3).
+public struct BackgroundChunkRecord: Identifiable, Sendable, Equatable, Codable {
+    public let id: Int64
+    public let taskID: String
+    public let streamIndex: Int
+    public let partFilePath: String
+    public let startOffset: Int64
+    public let endOffset: Int64
+    public let state: BackgroundChunkState
+    public let localFilePath: String?
+    public let sessionTaskIdentifier: Int?
+    public let retryCount: Int
+    public let updatedAt: Date
+
+    public init(
+        id: Int64 = 0,
+        taskID: String,
+        streamIndex: Int,
+        partFilePath: String,
+        startOffset: Int64,
+        endOffset: Int64,
+        state: BackgroundChunkState = .pending,
+        localFilePath: String? = nil,
+        sessionTaskIdentifier: Int? = nil,
+        retryCount: Int = 0,
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.taskID = taskID
+        self.streamIndex = streamIndex
+        self.partFilePath = partFilePath
+        self.startOffset = startOffset
+        self.endOffset = endOffset
+        self.state = state
+        self.localFilePath = localFilePath
+        self.sessionTaskIdentifier = sessionTaskIdentifier
+        self.retryCount = retryCount
+        self.updatedAt = updatedAt
+    }
+}
+
+// MARK: - Storage Locations & Preferences (PLAN.md §9 / §15.3)
+
+public enum SaveDestination: String, Sendable, Equatable, CaseIterable, Codable {
+    case photos
+    case files
+    case both
+
+    public var displayName: String {
+        switch self {
+        case .photos: return "相册"
+        case .files: return "「文件」App"
+        case .both: return "相册 + 文件"
+        }
+    }
+}
+
+public enum ExtraFileCategory: String, Sendable, Equatable, CaseIterable, Codable {
+    case pan = "网盘"
+    case video = "视频"
+    case subtitles = "字幕"
+    case danmaku = "弹幕"
+    case comments = "评论"
+    case covers = "封面"
+}
+
+public enum CodecPreference: String, Sendable, Equatable, CaseIterable, Codable {
+    case compat
+    case quality
+    case best
+    case h264
+    case h265
+    case av1
+
+    public var displayName: String {
+        switch self {
+        case .compat: return "兼容优先（H.264）"
+        case .quality: return "体积优先（H.265 / AV1）"
+        case .best: return "画质优先"
+        case .h264: return "仅 H.264"
+        case .h265: return "优先 H.265"
+        case .av1: return "优先 AV1"
+        }
+    }
+}
+
+/// Canonical iOS sandbox directory contract shared across Python, Go, GRDB, and Library (PLAN.md §9 / §15.3).
+public struct StoragePaths: Sendable, Equatable {
+    public let applicationSupport: URL
+    public let documents: URL
+    public let caches: URL
+
+    public init(applicationSupport: URL, documents: URL, caches: URL) {
+        self.applicationSupport = applicationSupport
+        self.documents = documents
+        self.caches = caches
+    }
+
+    public static func live(fileManager: FileManager = .default) -> StoragePaths {
+        let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("ApplicationSupport", isDirectory: true)
+        let docs = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("Documents", isDirectory: true)
+        let cache = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("Caches", isDirectory: true)
+        return StoragePaths(applicationSupport: appSupport, documents: docs, caches: cache)
+    }
+
+    /// Passed to `android_bridge.init(files_dir, ...)` so `APPDATA` maps `app/config.DATA` to `VideoDownloader/`.
+    public var pythonAppDataRoot: URL { applicationSupport }
+    public var pythonVideoDownloaderDir: URL { applicationSupport.appendingPathComponent("VideoDownloader", isDirectory: true) }
+    public var pythonHistoryDB: URL { applicationSupport.appendingPathComponent("history.db", isDirectory: false) }
+    public var pythonCookiesDir: URL { applicationSupport.appendingPathComponent("cookies", isDirectory: true) }
+    public var panDataDir: URL { applicationSupport.appendingPathComponent("pan", isDirectory: true) }
+    public var iosDatabaseURL: URL { applicationSupport.appendingPathComponent("ios.sqlite", isDirectory: false) }
+    public var workRootDir: URL { applicationSupport.appendingPathComponent("work", isDirectory: true) }
+    public var documentsVisibleRoot: URL { documents.appendingPathComponent("链接解析下载器", isDirectory: true) }
+    public var pythonTempDir: URL { caches.appendingPathComponent("tmp", isDirectory: true) }
+
+    public func workDirectory(forTaskID taskID: String) -> URL {
+        workRootDir.appendingPathComponent(taskID, isDirectory: true)
+    }
+
+    public func backgroundChunksDirectory(forTaskID taskID: String) -> URL {
+        workDirectory(forTaskID: taskID).appendingPathComponent("bg", isDirectory: true)
+    }
+
+    public func documentsCategoryDir(_ category: ExtraFileCategory) -> URL {
+        documentsVisibleRoot.appendingPathComponent(category.rawValue, isDirectory: true)
+    }
+
+    /// Keychain service and account names (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+    public enum Keychain {
+        public static let service = "io.github.klaragraff.linkdownloader"
+        public static let pythonCryptoKeyAccount = "crypto.aes256.key"
+        public static let panEngineKeyAccount = "pan.engine.key"
+        public static let telegramAPICredsAccount = "telegram.api.creds"
+    }
+}
+
+public struct AppPreferences: Sendable, Equatable, Codable {
+    public var nickname: String
+    public var themeRawValue: String
+    public var oledDark: Bool
+    public var codecPreference: CodecPreference
+    public var showHDR: Bool
+    public var connectionsPerFile: Int
+    public var maxConcurrentDownloads: Int
+    public var saveDestination: SaveDestination
+    public var meteredPolicy: MeteredNetworkPolicy
+    public var defaultDownloadFlags: DownloadFlags
+    public var avatarFilename: String?
+
+    public init(
+        nickname: String = "",
+        themeRawValue: String = "system",
+        oledDark: Bool = false,
+        codecPreference: CodecPreference = .compat,
+        showHDR: Bool = true,
+        connectionsPerFile: Int = 8,
+        maxConcurrentDownloads: Int = 2,
+        saveDestination: SaveDestination = .photos,
+        meteredPolicy: MeteredNetworkPolicy = .ask,
+        defaultDownloadFlags: DownloadFlags = DownloadFlags(subtitles: true),
+        avatarFilename: String? = nil
+    ) {
+        self.nickname = nickname
+        self.themeRawValue = themeRawValue
+        self.oledDark = oledDark
+        self.codecPreference = codecPreference
+        self.showHDR = showHDR
+        self.connectionsPerFile = min(max(connectionsPerFile, 1), 32)
+        self.maxConcurrentDownloads = min(max(maxConcurrentDownloads, 1), 3)
+        self.saveDestination = saveDestination
+        self.meteredPolicy = meteredPolicy
+        self.defaultDownloadFlags = defaultDownloadFlags
+        self.avatarFilename = avatarFilename
+    }
+}
+
+// MARK: - Library, History & Sections (PLAN.md §7 / §9 / §15.4)
+
+public enum SectionKind: String, Sendable, Equatable, CaseIterable, Codable {
+    case video
+    case pan
+}
+
+public struct LibrarySection: Identifiable, Sendable, Equatable, Codable {
+    public let id: Int64
+    public let name: String
+    public let iconName: String
+    public let kind: SectionKind
+    public let itemCount: Int
+    public let isBuiltin: Bool
+    public let isHidden: Bool
+
+    public init(
+        id: Int64,
+        name: String,
+        iconName: String,
+        kind: SectionKind,
+        itemCount: Int,
+        isBuiltin: Bool = false,
+        isHidden: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.iconName = iconName
+        self.kind = kind
+        self.itemCount = itemCount
+        self.isBuiltin = isBuiltin
+        self.isHidden = isHidden
+    }
+}
+
+public struct HistoryItem: Identifiable, Sendable, Equatable, Codable {
+    public let id: Int64
+    public let title: String
+    public let originalTitle: String
+    public let platform: String
+    public let uploader: String
+    public let quality: String
+    public let sourceURL: String
+    public let savedURI: String
+    public let sizeBytes: Int64
+    public let createdAt: Date
+    public let sectionID: Int64?
+    public let kind: SectionKind
+    public let itemCount: Int
+    public let exists: Bool
+
+    public init(
+        id: Int64,
+        title: String,
+        platform: String,
+        sourceURL: String,
+        savedURI: String,
+        sizeBytes: Int64,
+        createdAt: Date = Date(),
+        sectionID: Int64? = nil,
+        exists: Bool = true,
+        originalTitle: String? = nil,
+        uploader: String = "",
+        quality: String = "",
+        kind: SectionKind = .video,
+        itemCount: Int = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.originalTitle = originalTitle ?? title
+        self.platform = platform
+        self.uploader = uploader
+        self.quality = quality
+        self.sourceURL = sourceURL
+        self.savedURI = savedURI
+        self.sizeBytes = sizeBytes
+        self.createdAt = createdAt
+        self.sectionID = sectionID
+        self.kind = kind
+        self.itemCount = itemCount
+        self.exists = exists
+    }
+}
+
+public struct ParseRecord: Identifiable, Sendable, Equatable, Codable {
+    public let id: Int64
+    public let kind: SectionKind
+    public let parseKey: String
+    public let title: String
+    public let originalTitle: String
+    public let platform: String
+    public let uploader: String
+    public let sourceURL: String
+    public let summaryInfo: String
+    public let count: Int
+    public let sizeBytes: Int64
+    public let createdAt: Date
+    public let sectionID: Int64?
+
+    public init(
+        id: Int64,
+        kind: SectionKind,
+        parseKey: String,
+        title: String,
+        originalTitle: String? = nil,
+        platform: String,
+        uploader: String = "",
+        sourceURL: String,
+        summaryInfo: String = "",
+        count: Int = 0,
+        sizeBytes: Int64 = 0,
+        createdAt: Date = Date(),
+        sectionID: Int64? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.parseKey = parseKey
+        self.title = title
+        self.originalTitle = originalTitle ?? title
+        self.platform = platform
+        self.uploader = uploader
+        self.sourceURL = sourceURL
+        self.summaryInfo = summaryInfo
+        self.count = count
+        self.sizeBytes = sizeBytes
+        self.createdAt = createdAt
+        self.sectionID = sectionID
+    }
+}
+
+public struct ParseRecordCounts: Sendable, Equatable, Codable {
+    public let all: Int
+    public let video: Int
+    public let pan: Int
+    public let downloads: Int
+
+    public init(all: Int = 0, video: Int = 0, pan: Int = 0, downloads: Int = 0) {
+        self.all = all
+        self.video = video
+        self.pan = pan
+        self.downloads = downloads
+    }
+}
+
+public struct HistoryDetailRow: Identifiable, Sendable, Equatable, Codable {
+    public let id: String
+    public let label: String
+    public let value: String
+    public let kind: String
+
+    public init(label: String, value: String, kind: String = "") {
+        self.id = "\(label)-\(kind)"
+        self.label = label
+        self.value = value
+        self.kind = kind
+    }
+}
+
+public struct SavedMediaResult: Sendable, Equatable, Codable {
+    public let primaryURI: String
+    public let secondaryFileURL: URL?
+    public let locationDescription: String
+    public let fileSizeBytes: Int64
+
+    public init(
+        primaryURI: String,
+        secondaryFileURL: URL? = nil,
+        locationDescription: String,
+        fileSizeBytes: Int64
+    ) {
+        self.primaryURI = primaryURI
+        self.secondaryFileURL = secondaryFileURL
+        self.locationDescription = locationDescription
+        self.fileSizeBytes = fileSizeBytes
+    }
+}
+
+public struct LivePhotoPairPath: Sendable, Equatable, Codable {
+    public let photoURL: URL
+    public let videoURL: URL
+
+    public init(photoURL: URL, videoURL: URL) {
+        self.photoURL = photoURL
+        self.videoURL = videoURL
+    }
+}
+
+public enum ResolvedMediaAsset: Sendable, Equatable {
+    case photoLibrary(localIdentifier: String)
+    case localFile(URL)
+    case missing
+}
+
+// MARK: - Network Guard (PLAN.md §8 / §15.2)
+
+public enum NetworkPathState: String, Sendable, Equatable, Codable {
+    case wifi
+    case cellular
+    case constrained
+    case offline
+}
+
+public enum MeteredNetworkPolicy: String, Sendable, Equatable, CaseIterable, Codable {
+    case ask
+    case allow
+    case wifiOnly
+}
+
+// MARK: - Auth & Cookies (PLAN.md §10 / M8 / §15.1)
+
+public struct BiliAccountStatus: Sendable, Equatable, Codable {
+    public let loggedIn: Bool
+    public let name: String
+    public let isVIP: Bool
+    public let vipLabel: String
+    public let expired: Bool
+    public let offline: Bool
+    public let errorMessage: String?
+
+    public init(
+        loggedIn: Bool = false,
+        name: String = "",
+        isVIP: Bool = false,
+        vipLabel: String = "",
+        expired: Bool = false,
+        offline: Bool = false,
+        errorMessage: String? = nil
+    ) {
+        self.loggedIn = loggedIn
+        self.name = name
+        self.isVIP = isVIP
+        self.vipLabel = vipLabel
+        self.expired = expired
+        self.offline = offline
+        self.errorMessage = errorMessage
+    }
+}
+
+public enum QRLoginPollState: String, Sendable, Equatable, Codable {
+    case waiting
+    case scanned
+    case expired
+    case success
+    case error
+}
+
+public struct QRLoginPollStatus: Sendable, Equatable, Codable {
+    public let state: QRLoginPollState
+    public let message: String
+    public let account: BiliAccountStatus?
+
+    public init(state: QRLoginPollState, message: String = "", account: BiliAccountStatus? = nil) {
+        self.state = state
+        self.message = message
+        self.account = account
+    }
+}
+
+public struct CookieSiteStatus: Identifiable, Sendable, Equatable, Codable {
+    public let site: String
+    public let displayName: String
+    public let cookieCount: Int
+    public let ageDays: Int
+    public let expiresUnixSeconds: Int64
+
+    public var id: String { site }
+
+    public var isExpired: Bool {
+        expiresUnixSeconds > 0 && Double(expiresUnixSeconds) < Date().timeIntervalSince1970
+    }
+
+    public init(site: String, displayName: String, cookieCount: Int, ageDays: Int, expiresUnixSeconds: Int64 = 0) {
+        self.site = site
+        self.displayName = displayName
+        self.cookieCount = cookieCount
+        self.ageDays = ageDays
+        self.expiresUnixSeconds = expiresUnixSeconds
+    }
+}
+
+public enum LoginCheckState: String, Sendable, Equatable, Codable {
+    case ok
+    case bad
+    case saved
+}
+
+public struct LoginCheckResult: Sendable, Equatable, Codable {
+    public let state: LoginCheckState
+    public let text: String
+    public let offline: Bool
+
+    public init(state: LoginCheckState, text: String, offline: Bool = false) {
+        self.state = state
+        self.text = text
+        self.offline = offline
+    }
+}
+
+public struct WebLoginSitePreset: Identifiable, Hashable, Sendable, Codable {
+    public let site: String
+    public let displayName: String
+    public let loginURL: URL
+
+    public var id: String { site }
+
+    public init(site: String, displayName: String, loginURL: URL) {
+        self.site = site
+        self.displayName = displayName
+        self.loginURL = loginURL
+    }
+
+    public static let presets: [WebLoginSitePreset] = [
+        WebLoginSitePreset(site: "bilibili.com", displayName: "B站", loginURL: URL(string: "https://passport.bilibili.com/login")!),
+        WebLoginSitePreset(site: "x.com", displayName: "X (Twitter)", loginURL: URL(string: "https://x.com/i/flow/login")!),
+        WebLoginSitePreset(site: "douyin.com", displayName: "抖音", loginURL: URL(string: "https://www.douyin.com/")!),
+        WebLoginSitePreset(site: "xiaohongshu.com", displayName: "小红书", loginURL: URL(string: "https://www.xiaohongshu.com/")!),
+        WebLoginSitePreset(site: "weibo.com", displayName: "微博", loginURL: URL(string: "https://m.weibo.cn/")!),
+        WebLoginSitePreset(site: "tencent.com", displayName: "腾讯元宝（视频号）", loginURL: URL(string: "https://yuanbao.tencent.com/")!)
+    ]
+}
+
+// MARK: - Core Update, App Version & Help (PLAN.md §10 / M11)
+
+public enum CoreUpdateChannel: String, Sendable, Equatable, CaseIterable, Codable {
+    case stable
+    case nightly
+
+    public var displayName: String {
+        switch self {
+        case .stable: return "稳定版"
+        case .nightly: return "预览版"
+        }
+    }
+}
+
+public struct CoreUpdateInfo: Sendable, Equatable, Codable {
+    public let currentVersion: String
+    public let bundledVersion: String
+    public let downloadedVersion: String
+    public let isOverrideActive: Bool
+    public let overrideError: String?
+
+    public init(
+        currentVersion: String,
+        bundledVersion: String,
+        downloadedVersion: String = "",
+        isOverrideActive: Bool = false,
+        overrideError: String? = nil
+    ) {
+        self.currentVersion = currentVersion
+        self.bundledVersion = bundledVersion
+        self.downloadedVersion = downloadedVersion
+        self.isOverrideActive = isOverrideActive
+        self.overrideError = overrideError
+    }
+}
+
+public struct CoreLatestCheck: Sendable, Equatable, Codable {
+    public let latestVersion: String
+    public let hasUpdate: Bool
+    public let isUpToDate: Bool
+
+    public init(latestVersion: String, hasUpdate: Bool, isUpToDate: Bool) {
+        self.latestVersion = latestVersion
+        self.hasUpdate = hasUpdate
+        self.isUpToDate = isUpToDate
+    }
+}
+
+public struct CoreUpdateResult: Sendable, Equatable, Codable {
+    public let oldVersion: String
+    public let newVersion: String
+    public let updated: Bool
+    public let pendingRestart: Bool
+
+    public init(oldVersion: String, newVersion: String, updated: Bool, pendingRestart: Bool) {
+        self.oldVersion = oldVersion
+        self.newVersion = newVersion
+        self.updated = updated
+        self.pendingRestart = pendingRestart
+    }
+}
+
+public struct AppReleaseInfo: Sendable, Equatable, Codable {
+    public let version: String
+    public let pageURL: URL?
+    public let notes: String
+    public let publishedAt: String
+
+    public init(version: String, pageURL: URL? = nil, notes: String = "", publishedAt: String = "") {
+        self.version = version
+        self.pageURL = pageURL
+        self.notes = notes
+        self.publishedAt = publishedAt
+    }
+
+    public var hasNewVersion: Bool { !version.isEmpty }
+}
+
+public struct HelpGuideEntry: Identifiable, Sendable, Equatable, Codable {
+    public let id: String
+    public let title: String
+    public let body: String
+
+    public init(title: String, body: String) {
+        self.id = title
+        self.title = title
+        self.body = body
+    }
+}
+
+public struct HelpGuideContent: Sendable, Equatable, Codable {
+    public let tour: [HelpGuideEntry]
+    public let usage: [HelpGuideEntry]
+    public let faq: [HelpGuideEntry]
+
+    public init(tour: [HelpGuideEntry] = [], usage: [HelpGuideEntry] = [], faq: [HelpGuideEntry] = []) {
+        self.tour = tour
+        self.usage = usage
+        self.faq = faq
+    }
+}
+
+// MARK: - Clip & Danmaku Bridge Payloads (PLAN.md §5.4 / §15.1)
+
+public enum ClipStreamKind: String, Sendable, Equatable, Codable {
+    case video
+    case audio
+    case both
+}
+
+public enum ClipStreamSourceDescriptor: Sendable, Equatable, Codable {
+    case remoteReader(kind: ClipStreamKind, readerID: Int, totalBytes: Int64)
+    case localFragmentedFile(kind: ClipStreamKind, filePath: String, startOffsetSeconds: Double)
+}
+
+public struct ClipPrepareResult: Sendable, Equatable, Codable {
+    public let title: String
+    public let tag: String
+    public let optionIndex: Int
+    public let fileExtension: String
+    public let note: String
+    public let streams: [ClipStreamSourceDescriptor]
+
+    public init(
+        title: String,
+        tag: String,
+        optionIndex: Int,
+        fileExtension: String,
+        note: String = "",
+        streams: [ClipStreamSourceDescriptor] = []
+    ) {
+        self.title = title
+        self.tag = tag
+        self.optionIndex = optionIndex
+        self.fileExtension = fileExtension
+        self.note = note
+        self.streams = streams
+    }
+}
+
+public struct DanmakuPrepareResult: Sendable, Equatable, Codable {
+    public let xmlPath: String
+    public let layoutJSONPath: String
+    public let itemCount: Int
+
+    public init(xmlPath: String, layoutJSONPath: String, itemCount: Int) {
+        self.xmlPath = xmlPath
+        self.layoutJSONPath = layoutJSONPath
+        self.itemCount = itemCount
+    }
+}
+
+// MARK: - Distribution Variant (PLAN.md §14)
+
+/// Build-time distribution channel controlling App Review compliance gates (App Review 2.5.2 / §14).
+public enum DistributionVariant: String, Sendable, Equatable, CaseIterable, Codable {
+    case sideload
+    case testflight
+
+    /// Compile-time default resolved from Swift active compilation conditions (`LD_DISTRIBUTION_TESTFLIGHT`).
+    public static var current: DistributionVariant {
+        #if LD_DISTRIBUTION_TESTFLIGHT
+        return .testflight
+        #else
+        return .sideload
+        #endif
+    }
+
+    /// App Review 2.5.2 forbids downloading and executing new interpreted/executable code
+    /// (online yt-dlp parser-core updates). Bundled yt-dlp remains fully enabled.
+    public var allowsOnlineCoreUpdate: Bool {
+        self == .sideload
+    }
+
+    /// Sideload-only AltStore / SideStore / GitHub IPA self-update prompts are hidden in TestFlight builds.
+    public var allowsSideloadAppUpdateCheck: Bool {
+        self == .sideload
+    }
+
+    public var displayName: String {
+        switch self {
+        case .sideload:
+            return "侧载版"
+        case .testflight:
+            return "TestFlight 版"
+        }
+    }
+}

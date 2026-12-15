@@ -1,0 +1,3 @@
+/* 主畫面上顯示的 App 名（中文系統） */
+"CFBundleDisplayName" = "链接解析下载器";
+"CFBundleName" = "链接解析下载器";

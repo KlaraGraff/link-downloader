@@ -1,0 +1,171 @@
+import XCTest
+@testable import CoreKit
+
+final class PythonLibraryServiceTests: XCTestCase {
+    func testHistoryParseAndSectionBridging() async throws {
+        let mockRuntime = LibraryMockPythonRuntime()
+        let service = PythonLibraryService(runtime: mockRuntime)
+
+        // 1. Download history add / search / details / rename / move / delete.
+        try await service.recordDownload(
+            mediaKey: "BiliBili:BV1GJ",
+            optionIndex: 0,
+            savedURI: "photos://local-1",
+            sizeBytes: 12_345,
+            qualitySuffix: ""
+        )
+        let history = await service.searchHistory(query: "测试", sectionID: nil)
+        XCTAssertEqual(history.count, 1)
+        XCTAssertEqual(history[0].id, 101)
+        XCTAssertEqual(history[0].title, "自定义标题")
+        XCTAssertEqual(history[0].originalTitle, "原标题")
+        XCTAssertEqual(history[0].savedURI, "photos://local-1")
+        XCTAssertTrue(history[0].exists)
+
+        let recent = await service.recentDownloads(limit: 1)
+        XCTAssertEqual(recent.count, 1)
+
+        let details = try await service.historyDetails(id: 101, mediaInfoJSON: "{\"width\":1920}", locationLabel: "系统相册")
+        XCTAssertEqual(details.count, 2)
+        XCTAssertEqual(details[0].label, "清晰度")
+        XCTAssertEqual(details[0].value, "1080P")
+        XCTAssertEqual(details[1].kind, "path")
+
+        try await service.renameHistory(id: 101, title: "新名字")
+        try await service.moveHistory(id: 101, sectionID: 3)
+        try await service.deleteHistory(id: 101)
+        try await service.clearHistory()
+
+        // 2. Parse records add / list / counts / mutate.
+        let parseID = try await service.addParseRecord(
+            kind: .pan,
+            parseKey: "pan:baidu:abc",
+            title: "分享合集",
+            platform: "百度网盘",
+            uploader: "UP",
+            sourceURL: "https://pan.baidu.com/s/abc",
+            summaryInfo: "3 个文件",
+            count: 3,
+            sizeBytes: 99_000
+        )
+        XCTAssertEqual(parseID, 77)
+
+        let parses = await service.listParseRecords(query: "", kind: .pan, sectionID: nil, limit: 50)
+        XCTAssertEqual(parses.count, 1)
+        XCTAssertEqual(parses[0].kind, .pan)
+        XCTAssertEqual(parses[0].parseKey, "pan:baidu:abc")
+
+        let counts = await service.parseCounts()
+        XCTAssertEqual(counts, ParseRecordCounts(all: 5, video: 3, pan: 2, downloads: 10))
+
+        try await service.renameParseRecord(id: 77, title: "重命名")
+        try await service.moveParseRecord(id: 77, sectionID: nil)
+        try await service.deleteParseRecord(id: 77)
+        try await service.clearParseRecords(kind: .pan)
+
+        // 3. Sections (verifies SQLite 0/1 ints AND booleans decode cleanly).
+        let sections = await service.sections()
+        XCTAssertEqual(sections.count, 2)
+        XCTAssertTrue(sections[0].isBuiltin)
+        XCTAssertFalse(sections[0].isHidden)
+        XCTAssertFalse(sections[1].isBuiltin)
+        XCTAssertTrue(sections[1].isHidden)
+
+        let createdSecID = try await service.createSection(name: "收藏", iconName: "star", kind: .video)
+        XCTAssertEqual(createdSecID, 9)
+        try await service.updateSection(id: 9, name: "精选", iconName: "heart")
+        try await service.setSectionHidden(id: 1, hidden: true)
+        let deletedBuiltin = try await service.deleteSection(id: 1)
+        XCTAssertFalse(deletedBuiltin)
+        let deletedCustom = try await service.deleteSection(id: 9)
+        XCTAssertTrue(deletedCustom)
+
+        // Verify expected bridge functions were invoked.
+        let calls = await mockRuntime.calledFunctions
+        XCTAssertTrue(calls.contains(PythonBridgeFunction.historyAdd))
+        XCTAssertTrue(calls.contains(PythonBridgeFunction.historyList))
+        XCTAssertTrue(calls.contains(PythonBridgeFunction.historyDetails))
+        XCTAssertTrue(calls.contains(PythonBridgeFunction.parseAdd))
+        XCTAssertTrue(calls.contains(PythonBridgeFunction.sectionDelete))
+    }
+
+    func testRemoteErrorEnvelopeThrowsPythonBridgeError() async {
+        let errorRuntime = FailingLibraryRuntime()
+        let service = PythonLibraryService(runtime: errorRuntime)
+
+        do {
+            _ = try await service.createSection(name: "Bad", iconName: "folder", kind: .video)
+            XCTFail("Expected PythonBridgeError.remoteError")
+        } catch let error as PythonBridgeError {
+            XCTAssertEqual(error, .remoteError(code: "db_locked", message: "数据库正忙"))
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+    }
+}
+
+private actor LibraryMockPythonRuntime: PythonRuntime {
+    private(set) var calledFunctions: [String] = []
+
+    func start() async throws {}
+    func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
+    func diagnostics() async -> RuntimeDiagnostics {
+        RuntimeDiagnostics(pythonVersion: "3.13", ytdlpVersion: "test", extractorCount: 1, preloadDurationMs: 1, isReady: true)
+    }
+
+    func call(function: String, argsJSON: String) async throws -> String {
+        calledFunctions.append(function)
+        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
+
+        switch function {
+        case PythonBridgeFunction.historyList:
+            // Simulate double-encoded JSON string inside envelope (like `android_bridge.py`'s `json.dumps`).
+            let inner = """
+            [{"id":101,"title":"自定义标题","orig_title":"原标题","platform":"B站","uploader":"UP主","url":"https://b23.tv/x","quality":"1080P","filepath":"photos://local-1","size":12345,"ts":1700000000,"section_id":1,"kind":"video","count":0}]
+            """
+            let escaped = try String(data: JSONEncoder().encode(inner), encoding: .utf8)!
+            return "{\"ok\":true,\"data\":\(escaped)}"
+
+        case PythonBridgeFunction.historyDetails:
+            return "{\"ok\":true,\"data\":[[\"清晰度\",\"1080P\",\"text\"],[\"保存位置\",\"系统相册\",\"path\"]]}"
+
+        case PythonBridgeFunction.parseAdd:
+            return "{\"ok\":true,\"data\":77}"
+
+        case PythonBridgeFunction.parseList:
+            return """
+            {"ok":true,"data":[{"id":77,"kind":"pan","pkey":"pan:baidu:abc","title":"分享合集","orig_title":"分享合集","platform":"百度网盘","uploader":"UP","url":"https://pan.baidu.com/s/abc","info":"3 个文件","count":3,"size":99000,"ts":1700000000,"section_id":null}]}
+            """
+
+        case PythonBridgeFunction.parseCounts:
+            return "{\"ok\":true,\"data\":{\"all\":5,\"video\":3,\"pan\":2,\"downloads\":10}}"
+
+        case PythonBridgeFunction.historySections:
+            return """
+            {"ok":true,"data":[{"id":1,"name":"B站","icon":"brand_bilibili","platform":"bilibili","builtin":1,"count":12,"kind":"video","hidden":0},{"id":9,"name":"自建","icon":"folder","platform":null,"builtin":false,"count":2,"kind":"video","hidden":true}]}
+            """
+
+        case PythonBridgeFunction.sectionCreate:
+            return "{\"ok\":true,\"data\":9}"
+
+        case PythonBridgeFunction.sectionDelete:
+            let sid = (args["section_id"] as? NSNumber)?.int64Value ?? 0
+            return sid == 1 ? "{\"ok\":true,\"data\":false}" : "{\"ok\":true,\"data\":true}"
+
+        default:
+            return "{\"ok\":true,\"data\":null}"
+        }
+    }
+}
+
+private actor FailingLibraryRuntime: PythonRuntime {
+    func start() async throws {}
+    func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
+    func diagnostics() async -> RuntimeDiagnostics {
+        RuntimeDiagnostics(pythonVersion: "3.13", ytdlpVersion: "test", extractorCount: 0, preloadDurationMs: 0, isReady: true)
+    }
+
+    func call(function: String, argsJSON: String) async throws -> String {
+        "{\"ok\":false,\"code\":\"db_locked\",\"error\":\"数据库正忙\"}"
+    }
+}

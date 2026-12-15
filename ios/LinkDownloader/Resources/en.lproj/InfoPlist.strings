@@ -1,0 +1,3 @@
+/* App name shown on the Home Screen (English and other languages) */
+"CFBundleDisplayName" = "LinkDownloader";
+"CFBundleName" = "LinkDownloader";
