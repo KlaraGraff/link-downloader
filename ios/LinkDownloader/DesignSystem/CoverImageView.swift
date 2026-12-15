@@ -66,6 +66,9 @@ struct CoverImageView: View {
     var cornerRadius: CGFloat = 10
     var contentMode: ContentMode = .fill
     var placeholderSymbol: String = "film"
+    var placeholderText: String? = nil
+    var fillContainer: Bool = false
+    var showsBorder: Bool = true
 
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -75,13 +78,19 @@ struct CoverImageView: View {
         size: CGSize = CGSize(width: 120, height: 68),
         cornerRadius: CGFloat = 10,
         contentMode: ContentMode = .fill,
-        placeholderSymbol: String = "film"
+        placeholderSymbol: String = "film",
+        placeholderText: String? = nil,
+        fillContainer: Bool = false,
+        showsBorder: Bool = true
     ) {
         self.url = url
         self.size = size
         self.cornerRadius = cornerRadius
         self.contentMode = contentMode
         self.placeholderSymbol = placeholderSymbol
+        self.placeholderText = placeholderText
+        self.fillContainer = fillContainer
+        self.showsBorder = showsBorder
     }
 
     var body: some View {
@@ -127,20 +136,37 @@ struct CoverImageView: View {
                 placeholderView(symbol: placeholderSymbol)
             }
         }
-        .frame(width: size.width, height: size.height)
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .stroke(palette.border.opacity(0.6), lineWidth: 0.5)
+        .frame(
+            width: fillContainer ? nil : size.width,
+            height: fillContainer ? nil : size.height
         )
+        .frame(
+            maxWidth: fillContainer ? .infinity : nil,
+            maxHeight: fillContainer ? .infinity : nil
+        )
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .overlay {
+            if showsBorder {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(palette.border.opacity(0.6), lineWidth: 0.5)
+            }
+        }
     }
 
     private func placeholderView(symbol: String) -> some View {
         ZStack {
             palette.subtle
-            Image(systemName: symbol)
-                .font(.system(size: min(size.width, size.height) * 0.28, weight: .regular))
-                .foregroundStyle(palette.textQuaternary)
+            if let placeholderText, !placeholderText.isEmpty {
+                Text(placeholderText)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(palette.textTertiary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 6)
+            } else {
+                Image(systemName: symbol)
+                    .font(.system(size: min(size.width, size.height) * 0.28, weight: .regular))
+                    .foregroundStyle(palette.textQuaternary)
+            }
         }
     }
 }

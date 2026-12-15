@@ -1,3 +1,4 @@
+import CoreGraphics
 import CoreKit
 import Foundation
 import Observation
@@ -710,8 +711,10 @@ final class HomeViewModel {
             switch outcome {
             case .video(let media):
                 card.state = .video(media, selectedOptionIndex: 0, pickedImages: nil)
+                prefetchCovers(for: [media])
                 recordParseIfNeeded(media: media)
             case .multipleVideos(let list):
+                prefetchCovers(for: list)
                 if let first = list.first {
                     card.state = .video(first, selectedOptionIndex: 0, pickedImages: nil)
                     recordParseIfNeeded(media: first)
@@ -734,6 +737,7 @@ final class HomeViewModel {
             case .playlist(let sheet):
                 card.state = .playlist(sheet)
             case .videosAndPlaylist(let list, let sheet):
+                prefetchCovers(for: list)
                 if let first = list.first {
                     card.state = .video(first, selectedOptionIndex: 0, pickedImages: nil)
                     recordParseIfNeeded(media: first)
@@ -750,6 +754,21 @@ final class HomeViewModel {
         } catch {
             guard activeCardRegistry.contains(cardID) else { return }
             card.state = .error(ParseErrorInfo(title: "解析失败", body: error.localizedDescription))
+        }
+    }
+
+    private func prefetchCovers(for items: [ParsedMedia]) {
+        let coverURLs = items.compactMap(\.coverURL)
+        if !coverURLs.isEmpty {
+            CoverImagePipeline.startPrefetching(urls: coverURLs, targetSize: CGSize(width: 112, height: 64))
+        }
+        let stripThumbURLs = items.flatMap { media in
+            media.galleryImages.prefix(4).compactMap { item in
+                URL(string: item.thumbnailURL.isEmpty ? item.originalURL : item.thumbnailURL)
+            }
+        }
+        if !stripThumbURLs.isEmpty {
+            CoverImagePipeline.startPrefetching(urls: stripThumbURLs, targetSize: CGSize(width: 36, height: 36))
         }
     }
 
