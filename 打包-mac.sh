@@ -45,6 +45,8 @@ iconutil -c icns build/icon.iconset -o build/icon.icns
 echo "打包 …"
 "$PY" -m PyInstaller build_mac.spec --noconfirm --log-level WARN
 rm -rf dist/LinkDownloader
+# 本地化的 App 名（InfoPlist.strings），要在签名前放进去
+ditto mac_resources "dist/$NAME.app/Contents/Resources"
 
 # 没有苹果开发者证书：用临时签名（Apple 芯片的 Mac 上没有签名的程序不能运行）
 codesign --force --deep --sign "${SIGN_ID:--}" "dist/$NAME.app"

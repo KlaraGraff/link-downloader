@@ -42,8 +42,10 @@ app = BUNDLE(
     info_plist={
         'CFBundleDisplayName': '链接解析下载器',
         'CFBundleName': '链接解析下载器',
-        'CFBundleDevelopmentRegion': 'zh_CN',
-        'CFBundleLocalizations': ['zh_CN'],             # 系统的「打开」「存储」对话框跟着显示中文
+        # 名字按系统语言显示：中文系统「链接解析下载器」，其他语言「LinkDownloader」（见 mac_resources/*.lproj）
+        'CFBundleDevelopmentRegion': 'en',
+        'CFBundleLocalizations': ['zh_CN', 'zh-Hans', 'zh-Hant', 'en'],   # 中文系统里「打开」「存储」对话框显示中文
+        'LSHasLocalizedDisplayName': True,
         'LSMinimumSystemVersion': '15.0',
         'LSApplicationCategoryType': 'public.app-category.utilities',
         'NSHighResolutionCapable': True,
