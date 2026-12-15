@@ -1,5 +1,7 @@
 # Mac 版说明（非官方移植）
 
+> 使用前请先读 [Apple 版使用条款与免责声明](Apple版使用条款与免责声明.md)：只限合法、合理的个人用途，严禁用于侵权和其他违法用途。
+
 在 [MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader) 2.8.1 的基础上移植，2026 年 12 月修改。Mac 移植由 [look00002a-web](https://github.com/look00002a-web/link-downloader) 完成，现在由 [KlaraGraff/link-downloader](https://github.com/KlaraGraff/link-downloader) 维护和发布。原作者不提供 Mac 版支持，Mac 上的问题请不要去原项目反馈。许可证仍是 GPL-3.0：把打包好的软件发给别人时，要同时提供这份修改过的源代码，保留原作者署名。
 
 ## 安装

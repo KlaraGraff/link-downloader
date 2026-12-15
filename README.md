@@ -3,6 +3,7 @@
 > **这是 KlaraGraff 维护的非官方 macOS 版（Apple 芯片）**，不是原作者发布的版本。
 > 基于 [MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader)（原作者 MoyerZhang-Claude）和 [look00002a-web](https://github.com/look00002a-web/link-downloader) 的 Mac 移植，所有原作者署名保留，许可证仍是 GPL-3.0。
 > Mac 版的 DMG 在 [本仓库的发布页](https://github.com/KlaraGraff/link-downloader/releases)，安装和区别见 [Mac 版说明](使用文档/Mac版说明.md)。Mac 上的问题请不要去原项目反馈。
+> **使用 Apple 版前请先读 [Apple 版使用条款与免责声明](使用文档/Apple版使用条款与免责声明.md)：只限合法、合理的个人用途，严禁用于侵权和其他违法用途。**
 > 下面是原项目的说明（其中的下载链接是原项目的 Windows / 安卓版）。
 
 把分享链接粘贴进来，就能下载里面的视频、图片和文件。抖音、B站、YouTube、X 等上千个网站，百度、夸克等网盘，还有磁力链接、Telegram 都行。

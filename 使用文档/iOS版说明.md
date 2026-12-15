@@ -1,5 +1,7 @@
 # iOS 版说明（非官方移植）
 
+> 使用前请先读 [Apple 版使用条款与免责声明](Apple版使用条款与免责声明.md)：只限合法、合理的个人用途，严禁用于侵权和其他违法用途。
+
 在 [MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader) 2.8.1 与 [look00002a-web](https://github.com/look00002a-web/link-downloader) 的 macOS 移植基础上进行非官方 iOS 移植（仓库分支：`KlaraGraff/link-downloader` `ios`）。
 
 > **重要非官方与 GPL-3.0 声明**
