@@ -281,7 +281,7 @@ private struct SidebarMenuView: View {
 
     @ViewBuilder
     private var avatarView: some View {
-        if let data = env.avatarImageData, let uiImage = UIImage(data: data) {
+        if let uiImage = env.avatarImage {
             Image(uiImage: uiImage)
                 .resizable()
                 .scaledToFill()

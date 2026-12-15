@@ -3,6 +3,7 @@ import Foundation
 import MediaKit
 import Observation
 import PanKit
+import UIKit
 import os
 
 /// Dependency container holding protocol-typed services so SwiftUI views stay decoupled for Previews (PLAN.md §4).
@@ -29,6 +30,7 @@ final class AppEnvironment {
     var oledDark: Bool = false
     var nickname: String = ""
     var avatarImageData: Data?
+    var avatarImage: UIImage?
 
     var isEngineReady: Bool
     var startupErrorMessage: String?
@@ -217,22 +219,29 @@ final class AppEnvironment {
         let keychain = KeychainStore()
 
         Task { [weak self] in
-            // 1. Load preferences & avatar off main thread and sync appearance immediately.
+            // 1. Load preferences & pre-decode avatar off main thread and sync appearance immediately.
             let initialPrefsAndAvatar = await Task.detached(priority: .userInitiated) {
                 let prefs = await coreServices.preferencesStore.load()
                 await coreServices.netGuard.setPolicy(prefs.meteredPolicy)
-                let avatarData: Data? = {
-                    guard let filename = prefs.avatarFilename, !filename.isEmpty else { return nil }
+                let avatarPair: (Data?, UIImage?) = {
+                    guard let filename = prefs.avatarFilename, !filename.isEmpty else { return (nil, nil) }
                     let avatarURL = coreServices.paths.applicationSupport
                         .appendingPathComponent("avatar", isDirectory: true)
                         .appendingPathComponent(filename)
-                    return try? Data(contentsOf: avatarURL)
+                    guard let data = try? Data(contentsOf: avatarURL) else { return (nil, nil) }
+                    let decoded = UIImage(data: data)
+                    let prepared = decoded?.preparingForDisplay() ?? decoded
+                    return (data, prepared)
                 }()
-                return (prefs, avatarData)
+                return (prefs, avatarPair.0, avatarPair.1)
             }.value
 
             if let self {
-                self.applyPreferencesToUI(initialPrefsAndAvatar.0, avatarData: initialPrefsAndAvatar.1)
+                self.applyPreferencesToUI(
+                    initialPrefsAndAvatar.0,
+                    avatarData: initialPrefsAndAvatar.1,
+                    avatarImage: initialPrefsAndAvatar.2
+                )
             }
 
             // 2. Serial core startup off the main thread:
@@ -353,13 +362,34 @@ final class AppEnvironment {
         }
     }
 
-    private func applyPreferencesToUI(_ prefs: AppPreferences, avatarData: Data?) {
+    func updateAvatar(data: Data?, predecodedImage: UIImage? = nil) {
+        avatarImageData = data
+        if let predecodedImage {
+            avatarImage = predecodedImage
+            return
+        }
+        guard let data else {
+            avatarImage = nil
+            return
+        }
+        Task { [weak self] in
+            let prepared: UIImage? = await Task.detached(priority: .userInitiated) {
+                let decoded = UIImage(data: data)
+                return decoded?.preparingForDisplay() ?? decoded
+            }.value
+            guard let self, self.avatarImageData == data else { return }
+            self.avatarImage = prepared
+        }
+    }
+
+    private func applyPreferencesToUI(_ prefs: AppPreferences, avatarData: Data?, avatarImage: UIImage?) {
         if let mode = AppThemeMode(rawValue: prefs.themeRawValue) {
             themeMode = mode
         }
         oledDark = prefs.oledDark
         nickname = prefs.nickname
         avatarImageData = avatarData
+        self.avatarImage = avatarImage
     }
 
     private func startBackgroundEventObservers() {
