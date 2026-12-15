@@ -25,9 +25,9 @@ with open('build/bundled_deps.json', 'w', encoding='utf-8') as f:
 
 a = Analysis(
     ['main.py'], pathex=['.'],
-    hiddenimports=collect_submodules('yt_dlp_ejs') + ['curl_cffi', 'zxingcpp', 'Security', 'Quartz', 'AppKit', 'Foundation'],
+    hiddenimports=collect_submodules('yt_dlp_ejs') + ['certifi', 'curl_cffi', 'zxingcpp', 'Security', 'Quartz', 'AppKit', 'Foundation'],
     datas=[('app/icon.ico', 'app'), ('app/fonts', 'app/fonts'), ('LICENSE', '.'), ('build/ytdlp_version.txt', '.'),
-           ('build/bundled_deps.json', '.')] + collect_data_files('yt_dlp_ejs'),
+           ('build/bundled_deps.json', '.')] + collect_data_files('yt_dlp_ejs') + collect_data_files('certifi'),
     binaries=[('pan/bin/pan-engine', '.'), ('ffmpeg/ffmpeg', 'ffmpeg'), ('ffmpeg/ffprobe', 'ffmpeg')],
     excludes=['tkinter', 'unittest', 'pydoc', 'PySide6.QtNetwork', 'PySide6.QtQml', 'PySide6.QtQuick', 'PySide6.QtSql',
               'PySide6.QtTest', 'PySide6.QtXml', 'PySide6.QtOpenGL', 'PySide6.QtPdf', 'PySide6.QtConcurrent',

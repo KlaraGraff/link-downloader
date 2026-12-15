@@ -292,6 +292,22 @@ class InstanceLock:
 
 
 # ---------------------------------------------------------------- 别的
+def ensure_ssl_certs():
+    """打包后的 Python 自带的 OpenSSL 不读系统钥匙串，也没有默认 CA 路径；
+    没配 SSL_CERT_FILE 时指到随包带进来的 certifi 根证书，让 urllib / ssl 等都能正常校验证书。"""
+    if os.environ.get('SSL_CERT_FILE'):
+        return os.environ['SSL_CERT_FILE']
+    try:
+        import certifi
+        ca = certifi.where()
+    except Exception:  # noqa: BLE001
+        return None
+    if ca and os.path.isfile(ca):
+        os.environ['SSL_CERT_FILE'] = ca
+        return ca
+    return None
+
+
 def trash(path):
     """移到废纸篓；失败返回 False"""
     from Foundation import NSURL, NSFileManager

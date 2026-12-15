@@ -1,6 +1,7 @@
 """macOS 移植部分的测试（只在 macOS 上跑）：.venv/bin/python tools/test_mac.py
 数据目录指到临时文件夹，钥匙串里用的也是另一把密钥，跑完删掉，不碰正式的数据。"""
 import os
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,25 @@ class Mac(unittest.TestCase):
     def tearDownClass(cls):
         mac.forget_key()
         _tmp.cleanup()
+
+    def test_ssl_certs(self):
+        """没配 SSL_CERT_FILE 时指到 certifi 根证书且默认 SSLContext 能加载出 CA；已配好的不覆盖"""
+        prev = os.environ.get('SSL_CERT_FILE')
+        try:
+            os.environ.pop('SSL_CERT_FILE', None)
+            ca = mac.ensure_ssl_certs()
+            self.assertTrue(ca)
+            self.assertEqual(os.environ.get('SSL_CERT_FILE'), ca)
+            self.assertTrue(os.path.isfile(ca))
+            self.assertGreater(ssl.create_default_context().cert_store_stats()['x509_ca'], 0)
+            os.environ['SSL_CERT_FILE'] = '/custom/ca.pem'
+            self.assertEqual(mac.ensure_ssl_certs(), '/custom/ca.pem')
+            self.assertEqual(os.environ['SSL_CERT_FILE'], '/custom/ca.pem')
+        finally:
+            if prev is None:
+                os.environ.pop('SSL_CERT_FILE', None)
+            else:
+                os.environ['SSL_CERT_FILE'] = prev
 
     def test_encrypt(self):
         self.assertNotEqual(mac._SERVICE, 'LinkDownloader')         # 测试不能用正式的密钥
