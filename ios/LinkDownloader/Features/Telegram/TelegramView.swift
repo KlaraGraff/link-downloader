@@ -323,10 +323,17 @@ struct TelegramView: View {
                     }
                     .listRowBackground(palette.surface)
                 } else if vm.filteredDialogs.isEmpty {
-                    Text(vm.dialogSearchQuery.isEmpty ? "暂无对话，可在上方直接输入 t.me 链接打开频道" : "没有找到匹配的对话")
-                        .font(.footnote)
-                        .foregroundStyle(palette.textTertiary)
-                        .listRowBackground(palette.surface)
+                    if vm.dialogSearchQuery.isEmpty {
+                        ContentUnavailableView {
+                            Label("暂无对话", systemImage: "paperplane")
+                        } description: {
+                            Text("可在上方直接输入 t.me 链接打开频道")
+                        }
+                        .listRowBackground(Color.clear)
+                    } else {
+                        ContentUnavailableView.search(text: vm.dialogSearchQuery)
+                            .listRowBackground(Color.clear)
+                    }
                 } else {
                     ForEach(vm.filteredDialogs) { dialog in
                         NavigationLink {

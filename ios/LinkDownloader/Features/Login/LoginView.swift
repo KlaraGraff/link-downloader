@@ -354,9 +354,8 @@ struct LoginView: View {
             .disabled(vm.isCheckingLogins || vm.cookieSites.isEmpty)
 
             if vm.cookieSites.isEmpty {
-                Text("暂无已保存的网站 Cookie")
-                    .font(.footnote)
-                    .foregroundStyle(palette.textTertiary)
+                ContentUnavailableView("暂无已保存的网站 Cookie", systemImage: "key.slash")
+                    .listRowBackground(Color.clear)
             } else {
                 ForEach(vm.cookieSites) { site in
                     savedSiteRow(site: site, vm: vm)

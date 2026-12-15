@@ -241,11 +241,13 @@ struct PanShareCardView: View {
 
             // Lazy directory tree rows
             if visible.isEmpty {
-                Text(share.trimmedLowerQuery.isEmpty ? "目录为空" : "没有找到匹配的文件")
-                    .font(.footnote)
-                    .foregroundStyle(palette.textTertiary)
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 14)
+                if share.trimmedLowerQuery.isEmpty {
+                    ContentUnavailableView("目录为空", systemImage: "folder")
+                        .padding(.vertical, 8)
+                } else {
+                    ContentUnavailableView.search(text: share.searchQuery)
+                        .padding(.vertical, 8)
+                }
             } else {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(visible) { node in
