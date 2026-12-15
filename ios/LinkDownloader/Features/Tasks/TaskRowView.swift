@@ -13,6 +13,7 @@ struct TaskRowView: View {
     let onOpen: () -> Void
 
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var actionFeedbackCount: Int = 0
 
     var body: some View {
@@ -116,16 +117,26 @@ struct TaskRowView: View {
             ProgressView(value: row.isCompleted ? 1.0 : row.fractionCompleted, total: 1.0)
                 .progressViewStyle(.linear)
                 .tint(accentTintColor)
+                .animation(
+                    Motion.resolve(Motion.progressBar, reduceMotion: reduceMotion),
+                    value: row.isCompleted ? 1.0 : row.fractionCompleted
+                )
         }
     }
 
     private var statusAndActionsRow: some View {
         HStack(alignment: .center, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(primaryStatusLine)
-                    .font(.caption.weight(.medium))
+                let statusText = primaryStatusLine
+                Text(statusText)
+                    .font(.caption.weight(.medium).monospacedDigit())
                     .foregroundStyle(accentTintColor)
                     .lineLimit(2)
+                    .contentTransition(.numericText())
+                    .animation(
+                        Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                        value: statusText
+                    )
 
                 let metrics = metricsLine
                 if !metrics.isEmpty {
@@ -133,6 +144,11 @@ struct TaskRowView: View {
                         .font(.caption2.monospacedDigit())
                         .foregroundStyle(palette.textTertiary)
                         .lineLimit(1)
+                        .contentTransition(.numericText())
+                        .animation(
+                            Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                            value: metrics
+                        )
                 }
             }
 

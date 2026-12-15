@@ -350,12 +350,22 @@ struct TelegramChannelView: View {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(viewModel.selectedItemIDs.isEmpty ? "勾选要下载的媒体" : "已选 \(viewModel.selectedItemIDs.count) 项")
-                        .font(.subheadline.weight(.semibold))
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
                         .foregroundStyle(palette.text)
+                        .contentTransition(.numericText())
+                        .animation(
+                            Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                            value: viewModel.selectedItemIDs.count
+                        )
                     if viewModel.selectedBytesTotal > 0 {
                         Text("预计 \(ByteCountFormatter.string(fromByteCount: viewModel.selectedBytesTotal, countStyle: .file))")
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(palette.textTertiary)
+                            .contentTransition(.numericText())
+                            .animation(
+                                Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                                value: viewModel.selectedBytesTotal
+                            )
                     }
                 }
 

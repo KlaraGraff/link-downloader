@@ -175,18 +175,29 @@ struct RuntimeSelfCheckView: View {
             }
 
             if viewModel.isUpdatingCore, let progress = viewModel.coreUpdateProgress {
+                let percent = Int((progress * 100).rounded())
+                let clamped = min(max(progress, 0), 1)
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("正在下载并验证解析内核…")
                             .font(.footnote)
                             .foregroundStyle(palette.textSecondary)
                         Spacer()
-                        Text("\(Int((progress * 100).rounded()))%")
+                        Text("\(percent)%")
                             .font(.footnote.monospacedDigit())
                             .foregroundStyle(palette.accent)
+                            .contentTransition(.numericText())
+                            .animation(
+                                Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                                value: percent
+                            )
                     }
-                    ProgressView(value: min(max(progress, 0), 1))
+                    ProgressView(value: clamped)
                         .tint(palette.accent)
+                        .animation(
+                            Motion.resolve(Motion.progressBar, reduceMotion: reduceMotion),
+                            value: clamped
+                        )
                 }
                 .padding(.vertical, 4)
             } else {
