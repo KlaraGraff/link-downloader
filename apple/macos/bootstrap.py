@@ -90,6 +90,7 @@ def install_gui_adapters() -> None:
     from app import gui, pan, settings_dialog, theme
     from apple.macos import mac_native, wording
     from apple.macos.adapters import (
+        about_terms as about_terms_adapter,
         app_update as app_update_adapter,
         hotkey as hotkey_adapter,
         pan_ui as pan_ui_adapter,
@@ -104,6 +105,7 @@ def install_gui_adapters() -> None:
     hotkey_adapter.install()
     pan_ui_adapter.install()
     app_update_adapter.install(gui=True)
+    about_terms_adapter.install()
 
     # Pan engine key injection & non-frozen build/pan-engine lookup.
     pan._extra_env = lambda: {**os.environ, "PAN_ENGINE_KEY": mac_native.engine_key()}

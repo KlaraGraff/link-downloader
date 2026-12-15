@@ -144,6 +144,50 @@ class UpstreamContractTests(unittest.TestCase):
         self.assertEqual(settings_dialog.APP_VERSION, DISPLAY_VERSION)
         self.assertEqual(update_ui.APP_VERSION, DISPLAY_VERSION)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_about_page_terms_disclaimer_offscreen(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
+        from app import settings_dialog, theme
+        from apple.macos.adapters import about_terms
+
+        app = QApplication.instance() or QApplication([])
+        theme.apply(app, "light")
+        bootstrap.install_gui_adapters()
+
+        class _StubPanel:
+            _section = settings_dialog.SettingsPanel._section
+            _row = settings_dialog.SettingsPanel._row
+            _toggle = lambda self, _key: QWidget()  # noqa: E731
+            _check_app = lambda self: None  # noqa: E731
+            _import_legacy = lambda self: None  # noqa: E731
+            show_page = lambda self, _key: None  # noqa: E731
+            win = type("_W", (), {"notify": lambda *a, **k: None})()
+
+        container = QWidget()
+        lay = QVBoxLayout(container)
+        panel = _StubPanel()
+        settings_dialog.SettingsPanel._page_about(panel, lay)
+
+        self.assertTrue(hasattr(panel, "about_terms_summary"))
+        self.assertTrue(hasattr(panel, "about_terms_link"))
+        summary_text = panel.about_terms_summary.text()
+        self.assertIn("合法个人用途", summary_text)
+        self.assertIn("DRM", summary_text)
+        self.assertIn("自行承担", summary_text)
+        self.assertIn("现状", summary_text)
+        self.assertEqual(panel.about_terms_link.text(), "完整的使用条款与免责声明")
+
+        md = about_terms.load_terms_markdown()
+        self.assertIn("# Apple 版（macOS / iOS）使用条款与免责声明", md)
+        self.assertIn("https://github.com/KlaraGraff/link-downloader/blob/apple/LICENSE", md)
+
+        host = QWidget()
+        host.resize(800, 600)
+        dlg = about_terms.build_terms_dialog(host, md)
+        self.assertIsNotNone(dlg)
+        self.assertIn("合理使用范围", dlg.terms_viewer.toPlainText())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

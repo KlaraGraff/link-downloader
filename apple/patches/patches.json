@@ -3,13 +3,15 @@
   "enforce_budgets": true,
   "apple_owned_prefixes": [
     "apple/",
-    "ios/"
+    "ios/",
+    "docs/screenshots/"
   ],
   "apple_owned_files": [
     ".github/workflows/mac-build.yml",
     ".github/workflows/ios-release.yml",
     "使用文档/Mac版说明.md",
     "使用文档/iOS版说明.md",
+    "使用文档/Apple版使用条款与免责声明.md",
     "MODULAR_PLAN.md"
   ],
   "pending_mac_moves": [],

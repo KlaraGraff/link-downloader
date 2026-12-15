@@ -1,5 +1,6 @@
 import CoreImage
 import CoreKit
+import SwiftUI
 import UIKit
 import XCTest
 @testable import LinkDownloader
@@ -430,6 +431,78 @@ final class LoginSettingsQRHelpTests: XCTestCase {
         XCTAssertTrue(names.contains("mediacommon"))
         XCTAssertTrue(names.contains("GRDB.swift"))
         XCTAssertTrue(names.contains("Nuke & NukeUI"))
+    }
+
+    func testTermsDisclaimerSummaryBundleAndMarkdownParsing() throws {
+        XCTAssertEqual(TermsDisclaimerContent.fullLinkTitle, "完整的使用条款与免责声明")
+        XCTAssertTrue((4...6).contains(TermsDisclaimerContent.summaryLines.count))
+        let joinedSummary = TermsDisclaimerContent.summaryLines.joined(separator: "\n")
+        XCTAssertTrue(joinedSummary.contains("合法个人用途"))
+        XCTAssertTrue(joinedSummary.contains("DRM"))
+        XCTAssertTrue(joinedSummary.contains("自行承担"))
+        XCTAssertTrue(joinedSummary.contains("现状"))
+        XCTAssertTrue(joinedSummary.contains("未签名"))
+        XCTAssertEqual(
+            TermsDisclaimerContent.githubURL.absoluteString,
+            "https://github.com/KlaraGraff/link-downloader/blob/apple/%E4%BD%BF%E7%94%A8%E6%96%87%E6%A1%A3/Apple%E7%89%88%E4%BD%BF%E7%94%A8%E6%9D%A1%E6%AC%BE%E4%B8%8E%E5%85%8D%E8%B4%A3%E5%A3%B0%E6%98%8E.md"
+        )
+
+        let bundled = try XCTUnwrap(TermsDisclaimerContent.loadBundledMarkdown())
+        XCTAssertTrue(bundled.contains("# Apple 版（macOS / iOS）使用条款与免责声明"))
+        XCTAssertTrue(bundled.contains("## 四、iOS 版的特别说明"))
+        XCTAssertTrue(bundled.contains("# Terms of use and disclaimer for the Apple builds (macOS / iOS)"))
+
+        let blocks = TermsDisclaimerContent.parseBlocks(bundled)
+        XCTAssertTrue(blocks.contains { if case .title(_, let t) = $0 { return t.contains("使用条款与免责声明") }; return false })
+        XCTAssertTrue(blocks.contains { if case .heading(_, let t) = $0 { return t.contains("严禁的用途") }; return false })
+        XCTAssertTrue(blocks.contains { if case .divider = $0 { return true }; return false })
+
+        let resolved = TermsDisclaimerContent.resolveRelativeLinks("[GPL-3.0](../LICENSE)")
+        XCTAssertTrue(resolved.contains("https://github.com/KlaraGraff/link-downloader/blob/apple/LICENSE"))
+    }
+
+    func testTermsDisclaimerViewsRenderInSimulator() async throws {
+        let size = CGSize(width: 393, height: 852)
+
+        func renderView<V: View>(_ view: V) async -> Data {
+            let host = UIHostingController(rootView: view.environment(\.palette, .light))
+            let window: UIWindow
+            if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+                window = UIWindow(windowScene: scene)
+                window.frame = scene.coordinateSpace.bounds
+            } else {
+                window = UIWindow(frame: CGRect(origin: .zero, size: size))
+            }
+            window.overrideUserInterfaceStyle = .light
+            window.backgroundColor = UIColor(red: 0.976, green: 0.976, blue: 0.969, alpha: 1.0)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            host.view.frame = window.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let renderer = UIGraphicsImageRenderer(size: window.bounds.size)
+            let data = renderer.pngData { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            window.isHidden = true
+            window.rootViewController = nil
+            return data
+        }
+
+        let aboutPNG = await renderView(NavigationStack { LicensesView() })
+        let fullTermsPNG = await renderView(NavigationStack { TermsDisclaimerView() })
+        XCTAssertGreaterThan(aboutPNG.count, 5_000)
+        XCTAssertGreaterThan(fullTermsPNG.count, 5_000)
+
+        if let outDir = ProcessInfo.processInfo.environment["LD_TERMS_SCREENSHOT_DIR"], !outDir.isEmpty {
+            let dirURL = URL(fileURLWithPath: outDir, isDirectory: true)
+            try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            try aboutPNG.write(to: dirURL.appendingPathComponent("ios-about-licenses.png"))
+            try fullTermsPNG.write(to: dirURL.appendingPathComponent("ios-terms-full.png"))
+        }
     }
 
     // MARK: - QR Scanner Tests
