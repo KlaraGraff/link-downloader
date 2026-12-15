@@ -124,4 +124,31 @@ final class GRDBDownloadStoreTests: XCTestCase {
         let remaining = try await store.fetchChunks(taskID: "task-bg", states: nil)
         XCTAssertTrue(remaining.isEmpty)
     }
+
+    func testLazyStoreDefersDiskIOUntilFirstAsyncOperation() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-GRDB-Lazy-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("ios.sqlite", isDirectory: false)
+        let store = GRDBDownloadStore(lazyDatabaseURL: dbURL, fallbackToInMemoryOnFailure: false)
+
+        // Init must perform zero directory creation or SQLite file opening.
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dbURL.path))
+        let openedBeforeQuery = await store.isDatabaseOpened
+        XCTAssertFalse(openedBeforeQuery)
+
+        // First async query opens, migrates, sets WAL & backup exclusion off the main thread.
+        let initialTasks = try await store.fetchAllTasks()
+        XCTAssertTrue(initialTasks.isEmpty)
+        let openedAfterQuery = await store.isDatabaseOpened
+        XCTAssertTrue(openedAfterQuery)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dbURL.path))
+
+        let mode = try await store.journalMode()
+        XCTAssertEqual(mode.lowercased(), "wal")
+        let resourceValues = try dbURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
+    }
 }

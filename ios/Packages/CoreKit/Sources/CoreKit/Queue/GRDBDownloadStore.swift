@@ -1,13 +1,65 @@
 import Foundation
 import GRDB
+import os
 
 /// GRDB-backed persistent store for `Application Support/ios.sqlite` (`downloads` & `bg_chunks`).
 /// Uses WAL mode via `DatabasePool` on disk and executes all database I/O off the main thread.
 public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
-    private let dbWriter: any DatabaseWriter
+    fileprivate static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "GRDBDownloadStore")
 
-    /// Opens or creates a WAL-mode SQLite database at `databaseURL` and runs Schema v1 migrations.
+    private let writerProvider: LazyDatabaseWriterProvider
+
+    /// Opens or creates a WAL-mode SQLite database at `databaseURL` and runs Schema v1 migrations synchronously.
     public init(databaseURL: URL) throws {
+        let pool = try Self.openOnDisk(databaseURL: databaseURL)
+        self.writerProvider = LazyDatabaseWriterProvider(eagerWriter: pool)
+    }
+
+    /// Convenience initializer using `StoragePaths.iosDatabaseURL`.
+    public convenience init(paths: StoragePaths) throws {
+        try self.init(databaseURL: paths.iosDatabaseURL)
+    }
+
+    /// Creates a store without performing any disk or SQLite I/O on the calling thread.
+    /// The underlying WAL `DatabasePool` is opened and migrated lazily off the main thread
+    /// on the first async query or `warmUp()` call.
+    public init(lazyDatabaseURL: URL, fallbackToInMemoryOnFailure: Bool = true) {
+        self.writerProvider = LazyDatabaseWriterProvider(
+            lazyDatabaseURL: lazyDatabaseURL,
+            fallbackToInMemoryOnFailure: fallbackToInMemoryOnFailure
+        )
+    }
+
+    /// Convenience lazy initializer using `StoragePaths.iosDatabaseURL` (zero main-thread I/O).
+    public convenience init(lazyPaths: StoragePaths, fallbackToInMemoryOnFailure: Bool = true) {
+        self.init(
+            lazyDatabaseURL: lazyPaths.iosDatabaseURL,
+            fallbackToInMemoryOnFailure: fallbackToInMemoryOnFailure
+        )
+    }
+
+    /// Creates an isolated in-memory database (ideal for fast unit tests).
+    public static func inMemory() throws -> GRDBDownloadStore {
+        GRDBDownloadStore(dbWriter: try openInMemory())
+    }
+
+    private init(dbWriter: any DatabaseWriter) {
+        self.writerProvider = LazyDatabaseWriterProvider(eagerWriter: dbWriter)
+    }
+
+    /// Eagerly opens and migrates the underlying database off the main thread.
+    public func warmUp() async throws {
+        _ = try await writerProvider.resolve()
+    }
+
+    /// Indicates whether the underlying SQLite writer has been opened yet.
+    public var isDatabaseOpened: Bool {
+        get async {
+            await writerProvider.isOpened
+        }
+    }
+
+    fileprivate static func openOnDisk(databaseURL: URL) throws -> DatabasePool {
         let directory = databaseURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
@@ -18,31 +70,21 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
 
         let pool = try DatabasePool(path: databaseURL.path, configuration: config)
         try Self.migrator.migrate(pool)
-        self.dbWriter = pool
 
         var excludedURL = databaseURL
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? excludedURL.setResourceValues(values)
+        return pool
     }
 
-    /// Convenience initializer using `StoragePaths.iosDatabaseURL`.
-    public convenience init(paths: StoragePaths) throws {
-        try self.init(databaseURL: paths.iosDatabaseURL)
-    }
-
-    /// Creates an isolated in-memory database (ideal for fast unit tests).
-    public static func inMemory() throws -> GRDBDownloadStore {
+    fileprivate static func openInMemory() throws -> DatabaseQueue {
         var config = Configuration()
         config.foreignKeysEnabled = true
         config.qos = .utility
         let queue = try DatabaseQueue(configuration: config)
         try Self.migrator.migrate(queue)
-        return GRDBDownloadStore(dbWriter: queue)
-    }
-
-    private init(dbWriter: any DatabaseWriter) {
-        self.dbWriter = dbWriter
+        return queue
     }
 
     // MARK: - Schema Migrations (PLAN.md §15.3)
@@ -101,7 +143,8 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     // MARK: - DownloadStore (downloads)
 
     public func fetchAllTasks() async throws -> [DownloadTaskRecord] {
-        try await dbWriter.read { db in
+        let dbWriter = try await writerProvider.resolve()
+        return try await dbWriter.read { db in
             let rows = try DownloadTaskRow.fetchAll(
                 db,
                 sql: "SELECT * FROM downloads ORDER BY created_at DESC"
@@ -111,7 +154,8 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     }
 
     public func fetchTask(id: String) async throws -> DownloadTaskRecord? {
-        try await dbWriter.read { db in
+        let dbWriter = try await writerProvider.resolve()
+        return try await dbWriter.read { db in
             try DownloadTaskRow.fetchOne(
                 db,
                 sql: "SELECT * FROM downloads WHERE id = ?",
@@ -121,6 +165,7 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     }
 
     public func upsertTask(_ record: DownloadTaskRecord) async throws {
+        let dbWriter = try await writerProvider.resolve()
         let row = DownloadTaskRow(from: record)
         try await dbWriter.write { db in
             try row.save(db)
@@ -128,13 +173,15 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     }
 
     public func deleteTask(id: String) async throws {
+        let dbWriter = try await writerProvider.resolve()
         try await dbWriter.write { db in
             try db.execute(sql: "DELETE FROM downloads WHERE id = ?", arguments: [id])
         }
     }
 
     public func resetInterruptedTasksToPaused() async throws -> [DownloadTaskRecord] {
-        try await dbWriter.write { db in
+        let dbWriter = try await writerProvider.resolve()
+        return try await dbWriter.write { db in
             let rows = try DownloadTaskRow.fetchAll(
                 db,
                 sql: "SELECT * FROM downloads ORDER BY created_at DESC"
@@ -162,6 +209,7 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
 
     public func insertChunks(_ chunks: [BackgroundChunkRecord]) async throws {
         guard !chunks.isEmpty else { return }
+        let dbWriter = try await writerProvider.resolve()
         try await dbWriter.write { db in
             for chunk in chunks {
                 var row = BackgroundChunkRow(from: chunk)
@@ -171,6 +219,7 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     }
 
     public func markChunkDownloading(chunkID: Int64, sessionTaskIdentifier: Int) async throws {
+        let dbWriter = try await writerProvider.resolve()
         let now = Date().timeIntervalSince1970
         try await dbWriter.write { db in
             try db.execute(
@@ -185,6 +234,7 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     }
 
     public func markChunkCompleted(chunkID: Int64, localFilePath: String) async throws {
+        let dbWriter = try await writerProvider.resolve()
         let now = Date().timeIntervalSince1970
         try await dbWriter.write { db in
             try db.execute(
@@ -199,6 +249,7 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     }
 
     public func markChunkFailed(chunkID: Int64) async throws {
+        let dbWriter = try await writerProvider.resolve()
         let now = Date().timeIntervalSince1970
         try await dbWriter.write { db in
             try db.execute(
@@ -213,7 +264,8 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     }
 
     public func fetchChunks(taskID: String, states: Set<BackgroundChunkState>?) async throws -> [BackgroundChunkRecord] {
-        try await dbWriter.read { db in
+        let dbWriter = try await writerProvider.resolve()
+        return try await dbWriter.read { db in
             let rows: [BackgroundChunkRow]
             if let states, !states.isEmpty {
                 let rawStates = states.map(\.rawValue).sorted()
@@ -248,6 +300,7 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
 
     public func markChunksReconciled(chunkIDs: [Int64]) async throws {
         guard !chunkIDs.isEmpty else { return }
+        let dbWriter = try await writerProvider.resolve()
         let now = Date().timeIntervalSince1970
         try await dbWriter.write { db in
             let placeholders = Array(repeating: "?", count: chunkIDs.count).joined(separator: ",")
@@ -261,6 +314,7 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     }
 
     public func deleteChunks(taskID: String) async throws {
+        let dbWriter = try await writerProvider.resolve()
         try await dbWriter.write { db in
             try db.execute(sql: "DELETE FROM bg_chunks WHERE task_id = ?", arguments: [taskID])
         }
@@ -271,6 +325,7 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     /// Returns distinct `task_id` values that have chunks in any of the given states.
     public func fetchTaskIDsWithChunks(states: Set<BackgroundChunkState>) async throws -> [String] {
         guard !states.isEmpty else { return [] }
+        let dbWriter = try await writerProvider.resolve()
         let rawStates = states.map(\.rawValue).sorted()
         return try await dbWriter.read { db in
             let placeholders = Array(repeating: "?", count: rawStates.count).joined(separator: ",")
@@ -284,8 +339,68 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
 
     /// Reads the current SQLite journal mode (for WAL verification in tests).
     public func journalMode() async throws -> String {
-        try await dbWriter.read { db in
+        let dbWriter = try await writerProvider.resolve()
+        return try await dbWriter.read { db in
             try String.fetchOne(db, sql: "PRAGMA journal_mode") ?? ""
+        }
+    }
+}
+
+private actor LazyDatabaseWriterProvider {
+    private var writer: (any DatabaseWriter)?
+    private let databaseURL: URL?
+    private let fallbackToInMemoryOnFailure: Bool
+    private var openingTask: Task<any DatabaseWriter, Error>?
+
+    init(eagerWriter: any DatabaseWriter) {
+        self.writer = eagerWriter
+        self.databaseURL = nil
+        self.fallbackToInMemoryOnFailure = false
+    }
+
+    init(lazyDatabaseURL: URL, fallbackToInMemoryOnFailure: Bool) {
+        self.writer = nil
+        self.databaseURL = lazyDatabaseURL
+        self.fallbackToInMemoryOnFailure = fallbackToInMemoryOnFailure
+    }
+
+    var isOpened: Bool {
+        writer != nil
+    }
+
+    func resolve() async throws -> any DatabaseWriter {
+        if let writer {
+            return writer
+        }
+        if let openingTask {
+            return try await openingTask.value
+        }
+        guard let databaseURL else {
+            let mem = try GRDBDownloadStore.openInMemory()
+            self.writer = mem
+            return mem
+        }
+        let allowFallback = fallbackToInMemoryOnFailure
+        let task = Task.detached(priority: .utility) { () throws -> any DatabaseWriter in
+            do {
+                return try GRDBDownloadStore.openOnDisk(databaseURL: databaseURL)
+            } catch {
+                guard allowFallback else { throw error }
+                GRDBDownloadStore.logger.error(
+                    "Failed to open GRDB database on disk (\(error.localizedDescription, privacy: .public)); falling back to in-memory store"
+                )
+                return try GRDBDownloadStore.openInMemory()
+            }
+        }
+        openingTask = task
+        do {
+            let resolved = try await task.value
+            self.writer = resolved
+            self.openingTask = nil
+            return resolved
+        } catch {
+            self.openingTask = nil
+            throw error
         }
     }
 }

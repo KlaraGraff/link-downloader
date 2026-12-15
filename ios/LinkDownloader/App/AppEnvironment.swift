@@ -141,13 +141,10 @@ final class AppEnvironment {
             }
         )
 
-        let downloadStore: any DownloadStore
-        do {
-            downloadStore = try GRDBDownloadStore(paths: paths)
-        } catch {
-            logger.error("Failed to open GRDB database on disk (\(error.localizedDescription, privacy: .public)); falling back to in-memory store")
-            downloadStore = (try? GRDBDownloadStore.inMemory()) ?? FakeDownloadStore()
-        }
+        let downloadStore: any DownloadStore = GRDBDownloadStore(
+            lazyPaths: paths,
+            fallbackToInMemoryOnFailure: true
+        )
 
         let backgroundTransfer = LiveBackgroundTransfer(
             store: downloadStore,
