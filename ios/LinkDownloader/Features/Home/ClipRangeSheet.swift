@@ -10,6 +10,7 @@ struct ClipRangeSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var startSeconds: Double
     @State private var endSeconds: Double
@@ -96,6 +97,11 @@ struct ClipRangeSheet: View {
                                 Text(HomeFormatting.clock(startSeconds))
                                     .font(.subheadline.monospacedDigit().weight(.medium))
                                     .foregroundStyle(palette.text)
+                                    .contentTransition(.numericText())
+                                    .animation(
+                                        Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                                        value: startSeconds
+                                    )
                             }
                             Slider(
                                 value: Binding(
@@ -121,6 +127,11 @@ struct ClipRangeSheet: View {
                                 Text(HomeFormatting.clock(endSeconds))
                                     .font(.subheadline.monospacedDigit().weight(.medium))
                                     .foregroundStyle(palette.text)
+                                    .contentTransition(.numericText())
+                                    .animation(
+                                        Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                                        value: endSeconds
+                                    )
                             }
                             Slider(
                                 value: Binding(
@@ -166,8 +177,13 @@ struct ClipRangeSheet: View {
                             "将下载 \(HomeFormatting.clock(startSeconds)) ～ \(HomeFormatting.clock(endSeconds))，共 \(HomeFormatting.clock(endSeconds - startSeconds))",
                             systemImage: "scissors"
                         )
-                        .font(.subheadline.weight(.medium))
+                        .font(.subheadline.weight(.medium).monospacedDigit())
                         .foregroundStyle(palette.text)
+                        .contentTransition(.numericText())
+                        .animation(
+                            Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                            value: "\(startSeconds)-\(endSeconds)"
+                        )
                     }
 
                     Text("仅按需下载这一段，不重新编码、画质不变；开头会从最近关键帧对齐，可能略早几秒。")

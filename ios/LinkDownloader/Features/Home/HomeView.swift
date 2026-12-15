@@ -66,8 +66,13 @@ struct HomeView: View {
                                 .foregroundStyle(palette.text)
                             if env.activeTaskCount > 0 {
                                 Text("\(env.activeTaskCount)")
-                                    .font(.system(size: 10, weight: .bold))
+                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
                                     .foregroundStyle(palette.onAccent)
+                                    .contentTransition(.numericText())
+                                    .animation(
+                                        Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                                        value: env.activeTaskCount
+                                    )
                                     .padding(.horizontal, 4)
                                     .background(palette.brand, in: Capsule())
                                     .offset(x: 6, y: -5)
@@ -342,8 +347,13 @@ struct HomeView: View {
                     .foregroundStyle(palette.text)
 
                 Text(resultSummaryLine)
-                    .font(.caption)
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(palette.textTertiary)
+                    .contentTransition(.numericText())
+                    .animation(
+                        Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                        value: resultSummaryLine
+                    )
             }
 
             Spacer()

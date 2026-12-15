@@ -190,8 +190,13 @@ struct TasksView: View {
                     .foregroundStyle(palette.warning)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("流量保护已暂停 \(viewModel.heldByNetworkCount) 个任务")
-                        .font(.subheadline.weight(.medium))
+                        .font(.subheadline.weight(.medium).monospacedDigit())
                         .foregroundStyle(palette.text)
+                        .contentTransition(.numericText())
+                        .animation(
+                            Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                            value: viewModel.heldByNetworkCount
+                        )
                     Text("轻点可选择继续用移动数据下载，或等待 Wi-Fi")
                         .font(.caption)
                         .foregroundStyle(palette.textTertiary)
@@ -288,6 +293,7 @@ private struct SpeedSummaryBannerView: View {
     let onPauseAll: () -> Void
 
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 10) {
@@ -296,13 +302,23 @@ private struct SpeedSummaryBannerView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("进行中 \(viewModel.activeCount) 个任务")
-                    .font(.subheadline.weight(.semibold))
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
                     .foregroundStyle(palette.text)
+                    .contentTransition(.numericText())
+                    .animation(
+                        Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                        value: viewModel.activeCount
+                    )
 
                 if viewModel.totalSpeedBytesPerSecond > 0 {
                     Text("当前总速度 \(HomeFormatting.speed(viewModel.totalSpeedBytesPerSecond))")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(palette.textTertiary)
+                        .contentTransition(.numericText())
+                        .animation(
+                            Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                            value: viewModel.totalSpeedBytesPerSecond
+                        )
                 } else {
                     Text("正在准备或合并媒体流…")
                         .font(.caption)

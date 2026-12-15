@@ -11,6 +11,7 @@ struct GalleryPickerSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var chosenIndices: Set<Int>
     @State private var selectedSaveOptionIndex: Int
@@ -135,8 +136,13 @@ struct GalleryPickerSheet: View {
             Spacer(minLength: 4)
 
             Text(statusSummaryText)
-                .font(.caption.weight(.medium))
+                .font(.caption.weight(.medium).monospacedDigit())
                 .foregroundStyle(palette.textSecondary)
+                .contentTransition(.numericText())
+                .animation(
+                    Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                    value: statusSummaryText
+                )
         }
     }
 
@@ -254,6 +260,12 @@ struct GalleryPickerSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.down.circle.fill")
                     Text(chosenIndices.isEmpty ? "先勾选图片" : "下载选中的 \(chosenIndices.count) 张")
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .animation(
+                            Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                            value: chosenIndices.count
+                        )
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(chosenIndices.isEmpty ? palette.textTertiary : palette.onAccent)

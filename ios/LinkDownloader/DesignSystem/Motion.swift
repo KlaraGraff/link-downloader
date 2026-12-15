@@ -35,6 +35,12 @@ enum Motion {
     static let toastDuration: Double = 0.24
     static let toastSpring: Animation = .spring(response: 0.30, dampingFraction: 0.88)
 
+    /// Crisp numeric text updates (percentages, speeds, counters).
+    static let numericTransition: Animation = .snappy(duration: 0.22)
+
+    /// Smooth linear progress bar interpolation between 4 Hz samples.
+    static let progressBar: Animation = .spring(duration: 0.28, bounce: 0)
+
     /// Fallback fade when Accessibility -> Reduce Motion is enabled.
     static let reducedMotionDuration: Double = 0.18
     static let reducedMotionFallback: Animation = .easeInOut(duration: reducedMotionDuration)

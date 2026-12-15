@@ -146,8 +146,13 @@ struct EpisodePickerSheet: View {
                 Spacer(minLength: 4)
 
                 Text("已选 \(pickedByURL.count)")
-                    .font(.caption.weight(.semibold))
+                    .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(palette.accent)
+                    .contentTransition(.numericText())
+                    .animation(
+                        Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                        value: pickedByURL.count
+                    )
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
                     .background(palette.tintAccent, in: Capsule())
@@ -300,6 +305,12 @@ struct EpisodePickerSheet: View {
                 HStack(spacing: 6) {
                     Image(systemName: autoDownload ? "arrow.down.circle.fill" : "plus.circle.fill")
                     Text(pickedByURL.isEmpty ? "请先勾选要解析的视频" : "加入解析（\(pickedByURL.count)）")
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .animation(
+                            Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                            value: pickedByURL.count
+                        )
                 }
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(pickedByURL.isEmpty ? palette.textTertiary : palette.onAccent)

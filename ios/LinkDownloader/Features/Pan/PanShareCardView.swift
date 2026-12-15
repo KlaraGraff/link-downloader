@@ -230,6 +230,11 @@ struct PanShareCardView: View {
                 Text(selectionSummaryLabel(summary))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(palette.textTertiary)
+                    .contentTransition(.numericText())
+                    .animation(
+                        Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                        value: "\(summary.count)-\(summary.knownBytes)"
+                    )
             }
 
             Divider().overlay(palette.border)
@@ -289,7 +294,12 @@ struct PanShareCardView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.down.circle.fill")
                             Text(summary.count > 0 ? "下载已选 \(summary.count) 项" : "请先勾选文件")
-                                .font(.subheadline.weight(.semibold))
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .contentTransition(.numericText())
+                                .animation(
+                                    Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                                    value: summary.count
+                                )
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 10)

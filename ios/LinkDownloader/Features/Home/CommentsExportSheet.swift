@@ -9,6 +9,7 @@ struct CommentsExportSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let maxMainPresets: [(Int, String)] = [
         (100, "100 条"),
@@ -116,9 +117,15 @@ struct CommentsExportSheet: View {
                     }
 
                     if let progress = viewModel.commentProgress {
-                        Text(progressMetrics(progress))
+                        let metrics = progressMetrics(progress)
+                        Text(metrics)
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(palette.textTertiary)
+                            .contentTransition(.numericText())
+                            .animation(
+                                Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                                value: metrics
+                            )
                     }
 
                     Button(role: .destructive) {
