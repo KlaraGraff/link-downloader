@@ -33,7 +33,7 @@ atexit.register(shutil.rmtree, _TMP, True)      # 跑完自己删掉（每次十
 os.environ['APPDATA'] = _TMP          # 数据目录放到临时文件夹：不动本机的设置和历史
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app import comments, core, fastdl, ffdl, fragfix, gdrive, help_guide, page_sniff, task_store  # noqa: E402
+from app import comments, config, core, fastdl, ffdl, fragfix, gdrive, help_guide, page_sniff, task_store  # noqa: E402
 
 
 # ---------------------------------------------------------------- 工具
@@ -1971,7 +1971,7 @@ class XGifTest(unittest.TestCase):
 
     def test_fix_ctts(self):
         from app import extractors
-        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg.exe')
+        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', config.exe_name('ffmpeg'))
         if not os.path.isfile(ff):
             self.skipTest('没有 ffmpeg')
         path = os.path.join(_TMP, 'x.mp4')
@@ -1999,7 +1999,7 @@ class XGifTest(unittest.TestCase):
 
     def test_make_gif(self):
         from app import gif, proc_job
-        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg.exe')
+        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', config.exe_name('ffmpeg'))
         if not os.path.isfile(ff):
             self.skipTest('没有 ffmpeg')
         src, dst = os.path.join(_TMP, 'g.mp4'), os.path.join(_TMP, 'g.gif')
@@ -2289,7 +2289,7 @@ class ClipTest(unittest.TestCase):
 
     def test_mp4_start(self):
         from app import clip
-        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', 'ffmpeg.exe')
+        ff = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg', config.exe_name('ffmpeg'))
         if not os.path.isfile(ff):
             self.skipTest('没有 ffmpeg')
         d = tempfile.mkdtemp(dir=_TMP)
@@ -3611,13 +3611,13 @@ class EmbedSubsTest(unittest.TestCase):
     FF = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'ffmpeg')
 
     def setUp(self):
-        if not os.path.isfile(os.path.join(self.FF, 'ffmpeg.exe')):
+        if not os.path.isfile(os.path.join(self.FF, config.exe_name('ffmpeg'))):
             self.skipTest('没有 ffmpeg')
         self.dir = tempfile.mkdtemp(dir=_TMP)
         self.logs = []
 
     def ff(self, *args):
-        subprocess.run([os.path.join(self.FF, 'ffmpeg.exe'), '-v', 'error', '-y', *args], check=True, cwd=self.dir)
+        subprocess.run([os.path.join(self.FF, config.exe_name('ffmpeg')), '-v', 'error', '-y', *args], check=True, cwd=self.dir)
 
     def make(self, name='片 [1080p].mp4', codec=('libx264', 'aac')):
         """和真下载的一样：先有视频，再把封面放进去（封面只有 MP4 有）"""
@@ -3639,7 +3639,7 @@ class EmbedSubsTest(unittest.TestCase):
         return path
 
     def streams(self, path):
-        out = subprocess.run([os.path.join(self.FF, 'ffprobe.exe'), '-v', 'error', '-show_streams', '-of', 'json', path],
+        out = subprocess.run([os.path.join(self.FF, config.exe_name('ffprobe')), '-v', 'error', '-show_streams', '-of', 'json', path],
                              capture_output=True, check=True).stdout
         return json.loads(out)['streams']
 
@@ -3647,7 +3647,7 @@ class EmbedSubsTest(unittest.TestCase):
         return [x for x in self.streams(path) if x['codec_type'] == 'subtitle']
 
     def md5(self, path):
-        return subprocess.run([os.path.join(self.FF, 'ffmpeg.exe'), '-v', 'error', '-i', path, '-map', '0:v:0', '-map', '0:a', '-c', 'copy',
+        return subprocess.run([os.path.join(self.FF, config.exe_name('ffmpeg')), '-v', 'error', '-i', path, '-map', '0:v:0', '-map', '0:a', '-c', 'copy',
                                '-f', 'streamhash', '-hash', 'md5', '-'], capture_output=True, check=True).stdout
 
     def embed(self, video, langs, autos=(), burned=''):
@@ -5348,7 +5348,7 @@ while not quit.is_set() and not (mode == 'done' and n == 10):
         self.assertLess(time.monotonic() - t0, 6)
 
 
-_FFMPEG = os.path.join(core.ffmpeg_dir() or '', 'ffmpeg.exe')
+_FFMPEG = os.path.join(core.ffmpeg_dir() or '', config.exe_name('ffmpeg'))
 
 
 @unittest.skipUnless(importlib.util.find_spec('yt_dlp') and os.path.isfile(_FFMPEG), '要用到自带的 ffmpeg')
@@ -5496,6 +5496,85 @@ class SectionTwiceTest(unittest.TestCase):
         self.pick['precise'] = True
         self.assertFalse(self.go().pop().overwrite)            # 只有快速剪的：精确的没下载过，不问
         self.assertEqual(len(self.asked), 2)
+
+
+class ExeSuffixTest(unittest.TestCase):
+    """可执行文件名后缀：Windows 带 .exe，非 Windows 不带（两分支离线覆盖）"""
+
+    def test_exe_name_and_ffmpeg_dir(self):
+        for os_name, suffix in (('nt', '.exe'), ('posix', '')):
+            with self.subTest(os_name=os_name):
+                d = tempfile.mkdtemp(dir=_TMP)
+                ff_dir = os.path.join(d, 'ffmpeg')
+                os.makedirs(ff_dir)
+                open(os.path.join(ff_dir, 'ffmpeg' + suffix), 'wb').close()
+                with mock.patch.object(os, 'name', os_name), mock.patch.object(config, 'ROOT', d):
+                    self.assertEqual(config.exe_name('ffmpeg'), 'ffmpeg' + suffix)
+                    self.assertEqual(config.exe_name('ffprobe'), 'ffprobe' + suffix)
+                    self.assertEqual(config.ffmpeg_dir(), ff_dir)
+
+    def test_bundled_js_runtime_suffix(self):
+        for os_name, suffix in (('nt', '.exe'), ('posix', '')):
+            with self.subTest(os_name=os_name):
+                d = tempfile.mkdtemp(dir=_TMP)
+                rt_dir = os.path.join(d, 'runtime')
+                os.makedirs(rt_dir)
+                deno = os.path.join(rt_dir, 'deno' + suffix)
+                open(deno, 'wb').close()
+                with mock.patch.object(os, 'name', os_name), mock.patch.object(core, 'ROOT', d), \
+                        mock.patch.object(core.runtime_update, 'supported', lambda: False), \
+                        mock.patch.object(core.shutil, 'which', lambda _: None):
+                    self.assertEqual(core._find_js_runtimes(verify=False), {'deno': {'path': deno}})
+
+    @needs('PySide6')
+    def test_pan_engine_path_suffix(self):
+        from app import pan
+        for os_name, suffix in (('nt', '.exe'), ('posix', '')):
+            with self.subTest(os_name=os_name), mock.patch.object(os, 'name', os_name), \
+                    mock.patch.object(sys, 'frozen', False, create=True):
+                self.assertTrue(pan.engine_path().endswith(os.path.join('pan', 'bin', 'pan-engine' + suffix)))
+
+    def test_runtime_install_suffix_and_chmod(self):
+        import zipfile
+        from app import runtime_update
+
+        for os_name, suffix in (('nt', '.exe'), ('posix', '')):
+            with self.subTest(os_name=os_name):
+                d = tempfile.mkdtemp(dir=_TMP)
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, 'w') as z:
+                    z.writestr('deno' + suffix, b'fake-deno-binary')
+                payload = buf.getvalue()
+                sha = hashlib.sha256(payload).hexdigest()
+                deno_dst = os.path.join(d, 'deno' + suffix)
+                meta_dst = os.path.join(d, 'runtime.json')
+
+                class _Resp(io.BytesIO):
+                    headers = {'Content-Length': str(len(payload))}
+                    def __enter__(self): return self
+                    def __exit__(self, *a): self.close()
+
+                opener = mock.Mock()
+                opener.open.side_effect = lambda req, timeout=60: _Resp(payload)
+                chmod_calls = []
+                real_chmod = os.chmod
+
+                def fake_chmod(path, mode):
+                    chmod_calls.append(mode)
+                    real_chmod(path, mode)
+
+                with mock.patch.object(os, 'name', os_name), \
+                        mock.patch.object(runtime_update, 'RUNTIME_DIR', d), \
+                        mock.patch.object(runtime_update, 'DENO', deno_dst), \
+                        mock.patch.object(runtime_update, 'META', meta_dst), \
+                        mock.patch.object(runtime_update, '_verified', None), \
+                        mock.patch.object(runtime_update, 'latest', lambda proxy='': ('2.0.0', 'https://example.invalid/deno.zip', sha, len(payload))), \
+                        mock.patch.object(runtime_update, '_opener', lambda proxy='': opener), \
+                        mock.patch.object(os, 'chmod', fake_chmod):
+                    ver = runtime_update.install()
+                self.assertEqual(ver, '2.0.0')
+                self.assertTrue(os.path.isfile(deno_dst))
+                self.assertEqual(chmod_calls, [] if os_name == 'nt' else [0o755])
 
 
 class AndroidSyncListTest(unittest.TestCase):
