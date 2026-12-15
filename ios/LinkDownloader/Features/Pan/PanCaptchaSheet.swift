@@ -5,9 +5,9 @@ import SwiftUI
 struct PanCaptchaSheet: View {
     let challenge: PanCaptchaChallenge
     let isRefreshing: Bool
-    let onSubmit: (String) async throws -> Void
-    let onRefresh: () async throws -> Void
-    let onCancel: () async throws -> Void
+    let onSubmit: @MainActor (String) async throws -> Void
+    let onRefresh: @MainActor () async throws -> Void
+    let onCancel: @MainActor () async throws -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
@@ -19,9 +19,9 @@ struct PanCaptchaSheet: View {
     init(
         challenge: PanCaptchaChallenge,
         isRefreshing: Bool,
-        onSubmit: @escaping (String) async throws -> Void,
-        onRefresh: @escaping () async throws -> Void,
-        onCancel: @escaping () async throws -> Void
+        onSubmit: @escaping @MainActor (String) async throws -> Void,
+        onRefresh: @escaping @MainActor () async throws -> Void,
+        onCancel: @escaping @MainActor () async throws -> Void
     ) {
         self.challenge = challenge
         self.isRefreshing = isRefreshing
@@ -30,6 +30,7 @@ struct PanCaptchaSheet: View {
         self.onCancel = onCancel
     }
 
+    @MainActor
     init(challenge: PanCaptchaChallenge, viewModel: PanViewModel) {
         self.init(
             challenge: challenge,

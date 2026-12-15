@@ -568,7 +568,13 @@ private actor GroupBEventDownloadQueue: DownloadQueue {
     }
 
     func tasks() async -> [DownloadTaskRecord] { items }
-    func enqueue(_ request: EnqueueDownloadRequest) async throws -> DownloadTaskRecord {
+    func enqueue(
+        media: ParsedMedia,
+        optionIndex: Int,
+        flags: DownloadFlags,
+        clipRange: TimeRangeSeconds?,
+        pickedImageIndices: [Int]?
+    ) async throws -> DownloadTaskRecord {
         fatalError("Unused in test")
     }
     func pause(taskID: String, reason: PauseReason) async {}
