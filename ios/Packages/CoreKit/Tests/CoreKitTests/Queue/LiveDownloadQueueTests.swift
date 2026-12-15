@@ -391,6 +391,180 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertTrue(didRemux)
     }
 
+    /// Regression test for #40:
+    /// After an app restart, Python's in-memory `_infos` cache is empty and `download(key, index)`
+    /// returns `key_error`. `LiveDownloadQueue` must silently re-parse `sourceURL`, re-match the
+    /// saved quality by `savedTag`/`optionResolution`, persist the refreshed key/index, and resume
+    /// the existing `.part`/`.part.vdstate` files in `work/<taskID>/`.
+    func testRestartResumeReparsesOnKeyErrorMatchesOptionAndResumesPartFile() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-P0-40-Resume-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let taskID = "restart-resume-task"
+        let workDir = paths.workDirectory(forTaskID: taskID)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        // Seed existing partial download artifacts that MUST be preserved & resumed across re-parse.
+        let partURL = workDir.appendingPathComponent("video.mp4.part", isDirectory: false)
+        let stateURL = workDir.appendingPathComponent("video.mp4.part.vdstate", isDirectory: false)
+        let partialPrefix = Data("existing-part-prefix-".utf8)
+        try partialPrefix.write(to: partURL)
+        try VDStateFile.write(
+            VDStateFile.Snapshot(
+                total: 100,
+                segments: [VDStateFile.Segment(start: 0, end: 100, done: Int64(partialPrefix.count))]
+            ),
+            to: stateURL
+        )
+
+        // Persist a task from a previous process session (optionIndex was 0, tag "1080P", resolution 1080).
+        let seeded = DownloadTaskRecord(
+            id: taskID,
+            title: "重启续传测试视频",
+            platform: "B站",
+            optionLabel: "1080P · MP4",
+            status: .running,
+            mediaKey: "BiliBili:BVStaleKey",
+            sourceURL: "https://www.bilibili.com/video/BV40Resume",
+            optionIndex: 0,
+            savedTag: "1080P",
+            workDirectory: workDir.path,
+            downloadedBytes: Int64(partialPrefix.count),
+            totalBytes: 100,
+            optionResolution: 1080
+        )
+        try await store.upsertTask(seeded)
+
+        // Verify `optionResolution` persisted via GRDB v2 migration.
+        let fetchedOpt = try await store.fetchTask(id: taskID)
+        let fetched = try XCTUnwrap(fetchedOpt)
+        XCTAssertEqual(fetched.optionResolution, 1080)
+        XCTAssertEqual(fetched.sourceURL, "https://www.bilibili.com/video/BV40Resume")
+        XCTAssertEqual(fetched.savedTag, "1080P")
+
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let mediaSaver = NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend())
+        let library = FakeLibrary()
+        let notifier = RecordingNotifier()
+        let runtime = ColdRestartMockRuntime(
+            expectedURL: "https://www.bilibili.com/video/BV40Resume",
+            refreshedKey: "BiliBili:BVRefreshedKey"
+        )
+
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: LiveProgressStore(),
+            pythonRuntime: runtime,
+            mediaSaver: mediaSaver,
+            library: library,
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: .passthrough,
+            notifier: notifier
+        )
+
+        // Simulate app relaunch: `.running` resets to `.paused`.
+        await queue.recoverAfterLaunch()
+        let recovered = await queue.tasks().first(where: { $0.id == taskID })
+        XCTAssertEqual(recovered?.status, .paused)
+
+        // User taps Resume -> hits KeyError -> silently re-parses -> matches index 1 (1080P) -> resumes `.part`.
+        await queue.resume(taskID: taskID, bypassMeteredGuard: false)
+
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == taskID })?.status == .done
+        }
+
+        let parseCalls = await runtime.parseURLs
+        XCTAssertEqual(parseCalls, ["https://www.bilibili.com/video/BV40Resume"])
+
+        let downloadAttempts = await runtime.downloadAttempts
+        XCTAssertEqual(downloadAttempts.count, 2, "First attempt should hit key_error, second should succeed after re-parse")
+        XCTAssertEqual(downloadAttempts[0].key, "BiliBili:BVStaleKey")
+        XCTAssertEqual(downloadAttempts[0].index, 0)
+        XCTAssertEqual(downloadAttempts[1].key, "BiliBili:BVRefreshedKey")
+        XCTAssertEqual(downloadAttempts[1].index, 1, "Must re-match 1080P at its new index (1) instead of stale index 0 (4K)")
+        XCTAssertTrue(downloadAttempts[1].sawExistingPartFile, "Existing .part/.vdstate in workDir must remain intact for resume")
+
+        let finalTasks = await queue.tasks()
+        let finalRecord = try XCTUnwrap(finalTasks.first(where: { $0.id == taskID }))
+        XCTAssertEqual(finalRecord.status, .done)
+        XCTAssertEqual(finalRecord.mediaKey, "BiliBili:BVRefreshedKey")
+        XCTAssertEqual(finalRecord.optionIndex, 1)
+        XCTAssertEqual(finalRecord.optionResolution, 1080)
+
+        let savedURL = try XCTUnwrap(finalRecord.savedURI.flatMap(URL.init(string:)))
+        let savedData = try Data(contentsOf: savedURL)
+        XCTAssertEqual(String(data: savedData, encoding: .utf8), "existing-part-prefix-resumed-tail")
+    }
+
+    func testRestartResumeOptionMatchingPriority() {
+        let options = [
+            MediaOption(id: 0, label: "4K · H.265 · MP4", container: "mp4", tag: "4K", resolution: 2160),
+            MediaOption(id: 1, label: "1080P · H.265 · MP4", container: "mp4", tag: "1080P", resolution: 1080),
+            MediaOption(id: 2, label: "1080P · H.264 · MP4", container: "mp4", tag: "1080P", resolution: 1080),
+            MediaOption(id: 3, label: "720P · H.264 · MP4", container: "mp4", tag: "720P", resolution: 720)
+        ]
+
+        // Exact tag + label tie-breaker picks index 2 even when fallbackIndex was 0.
+        XCTAssertEqual(
+            LiveDownloadQueue.matchOptionIndex(
+                in: options,
+                savedTag: "1080P",
+                optionLabel: "1080P · H.264 · MP4",
+                optionResolution: 1080,
+                fallbackIndex: 0
+            ),
+            2
+        )
+
+        // Exact resolution match when tag changed (e.g. localized label update).
+        XCTAssertEqual(
+            LiveDownloadQueue.matchOptionIndex(
+                in: options,
+                savedTag: "高清",
+                optionLabel: "旧标签",
+                optionResolution: 720,
+                fallbackIndex: 0
+            ),
+            3
+        )
+
+        // Nearest resolution fallback when exact resolution is no longer offered.
+        XCTAssertEqual(
+            LiveDownloadQueue.matchOptionIndex(
+                in: options,
+                savedTag: "1440P",
+                optionLabel: "1440P",
+                optionResolution: 1440,
+                fallbackIndex: 0
+            ),
+            1
+        )
+
+        // Clamped index fallback when no metadata matches.
+        XCTAssertEqual(
+            LiveDownloadQueue.matchOptionIndex(
+                in: options,
+                savedTag: nil,
+                optionLabel: "未知",
+                optionResolution: nil,
+                fallbackIndex: 99
+            ),
+            3
+        )
+    }
+
     private func waitUntil(timeout: TimeInterval, condition: @escaping () async -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -609,4 +783,98 @@ private actor SlowHistoryLibrary: Library {
     func updateSection(id: Int64, name: String, iconName: String) async throws { try await inner.updateSection(id: id, name: name, iconName: iconName) }
     func setSectionHidden(id: Int64, hidden: Bool) async throws { try await inner.setSectionHidden(id: id, hidden: hidden) }
     func deleteSection(id: Int64) async throws -> Bool { try await inner.deleteSection(id: id) }
+}
+
+private actor ColdRestartMockRuntime: PythonRuntime {
+    struct DownloadAttempt: Sendable {
+        let key: String
+        let index: Int
+        let sawExistingPartFile: Bool
+    }
+
+    let expectedURL: String
+    let refreshedKey: String
+    private var knownKeys: Set<String> = []
+    private(set) var parseURLs: [String] = []
+    private(set) var downloadAttempts: [DownloadAttempt] = []
+
+    init(expectedURL: String, refreshedKey: String) {
+        self.expectedURL = expectedURL
+        self.refreshedKey = refreshedKey
+    }
+
+    func start() async throws {}
+    func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
+    func diagnostics() async -> RuntimeDiagnostics {
+        RuntimeDiagnostics(pythonVersion: "3.13", ytdlpVersion: "test", extractorCount: 1, preloadDurationMs: 1, isReady: true)
+    }
+
+    func call(function: String, argsJSON: String) async throws -> String {
+        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
+        switch function {
+        case PythonBridgeFunction.parse:
+            let url = (args["url"] as? String) ?? ""
+            parseURLs.append(url)
+            guard url == expectedURL else {
+                return "{\"ok\":true,\"data\":{\"error\":\"链接无效\"}}"
+            }
+            knownKeys.insert(refreshedKey)
+            let payload: [String: Any] = [
+                "ok": true,
+                "data": [
+                    "key": refreshedKey,
+                    "url": url,
+                    "title": "重启续传测试视频",
+                    "platform": "B站",
+                    "options": [
+                        ["label": "4K · MP4", "tag": "4K", "kind": "video", "res": 2160, "size": 400, "streams": 1],
+                        ["label": "1080P · MP4", "tag": "1080P", "kind": "video", "res": 1080, "size": 100, "streams": 1],
+                        ["label": "720P · MP4", "tag": "720P", "kind": "video", "res": 720, "size": 50, "streams": 1]
+                    ]
+                ]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return String(data: data, encoding: .utf8)!
+
+        case PythonBridgeFunction.download:
+            let key = (args["key"] as? String) ?? ""
+            let index = (args["index"] as? Int) ?? 0
+            let outDir = (args["out_dir"] as? String) ?? NSTemporaryDirectory()
+            let workDir = URL(fileURLWithPath: outDir, isDirectory: true)
+            let partURL = workDir.appendingPathComponent("video.mp4.part", isDirectory: false)
+            let stateURL = workDir.appendingPathComponent("video.mp4.part.vdstate", isDirectory: false)
+            let hasPart = FileManager.default.fileExists(atPath: partURL.path)
+                && FileManager.default.fileExists(atPath: stateURL.path)
+            downloadAttempts.append(DownloadAttempt(key: key, index: index, sawExistingPartFile: hasPart))
+
+            guard knownKeys.contains(key) else {
+                // Exact wire envelope produced by ios_bridge.dispatch when android_bridge._infos[key] raises KeyError.
+                return "{\"ok\":false,\"code\":\"key_error\",\"error\":\"'\(key)'\"}"
+            }
+
+            let prefix = (try? Data(contentsOf: partURL)) ?? Data()
+            let completed = prefix + Data("resumed-tail".utf8)
+            let finalURL = workDir.appendingPathComponent("video.mp4", isDirectory: false)
+            try completed.write(to: finalURL)
+            try? FileManager.default.removeItem(at: partURL)
+            try? FileManager.default.removeItem(at: stateURL)
+
+            let payload: [String: Any] = [
+                "ok": true,
+                "data": [
+                    "files": [finalURL.path],
+                    "subs": [],
+                    "title": "重启续传测试视频",
+                    "tag": "1080P",
+                    "index": index,
+                    "ext": "mp4"
+                ]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return String(data: data, encoding: .utf8)!
+
+        default:
+            return "{\"ok\":true,\"data\":{}}"
+        }
+    }
 }

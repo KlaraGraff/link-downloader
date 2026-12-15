@@ -137,6 +137,9 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
                 CREATE INDEX idx_bg_chunks_task_state ON bg_chunks(task_id, state);
                 """)
         }
+        migrator.registerMigration("v2_downloads_option_resolution") { db in
+            try db.execute(sql: "ALTER TABLE downloads ADD COLUMN option_resolution INTEGER;")
+        }
         return migrator
     }
 
@@ -418,6 +421,7 @@ private struct DownloadTaskRow: Codable, FetchableRecord, PersistableRecord {
     var option_index: Int
     var option_label: String
     var saved_tag: String?
+    var option_resolution: Int?
     var flags_json: String
     var clip_start: Double?
     var clip_end: Double?
@@ -444,6 +448,7 @@ private struct DownloadTaskRow: Codable, FetchableRecord, PersistableRecord {
         self.option_index = record.optionIndex
         self.option_label = record.optionLabel
         self.saved_tag = record.savedTag
+        self.option_resolution = record.optionResolution
         self.flags_json = Self.encodeJSON(record.flags) ?? "{}"
         self.clip_start = record.clipRange?.start
         self.clip_end = record.clipRange?.end
@@ -494,7 +499,8 @@ private struct DownloadTaskRow: Codable, FetchableRecord, PersistableRecord {
             savedURI: saved_uri,
             savedWhere: saved_where,
             note: note,
-            updatedAt: Date(timeIntervalSince1970: updated_at)
+            updatedAt: Date(timeIntervalSince1970: updated_at),
+            optionResolution: option_resolution
         )
     }
 

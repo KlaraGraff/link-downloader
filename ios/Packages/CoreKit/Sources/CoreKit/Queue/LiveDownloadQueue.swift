@@ -271,7 +271,8 @@ public actor LiveDownloadQueue: DownloadQueue {
             savedURI: nil,
             savedWhere: nil,
             note: nil,
-            updatedAt: now
+            updatedAt: now,
+            optionResolution: opt?.resolution
         )
 
         try await store.upsertTask(record)
@@ -314,6 +315,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             broadcast(.taskUpdated(updated))
         }
         await pythonRuntime.cancelTask(taskID: taskID)
+        await pythonRuntime.cancelParse(cardID: Self.resumeParseCardID(for: taskID))
         runningHandles[taskID]?.cancel()
     }
 
@@ -402,7 +404,8 @@ public actor LiveDownloadQueue: DownloadQueue {
             savedURI: current.savedURI,
             savedWhere: current.savedWhere,
             note: nil,
-            updatedAt: Date()
+            updatedAt: Date(),
+            optionResolution: current.optionResolution
         )
         tasksByID[taskID] = cleared
         try? await store.upsertTask(cleared)
@@ -460,6 +463,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         cancellingIDs.remove(taskID)
 
         await pythonRuntime.cancelTask(taskID: taskID)
+        await pythonRuntime.cancelParse(cardID: Self.resumeParseCardID(for: taskID))
         let handle = runningHandles[taskID]
         handle?.cancel()
         if let handle {
@@ -645,6 +649,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     private func runTaskPipeline(taskID: String) async -> Bool {
         guard let initialRecord = tasksByID[taskID] else { return false }
+        var activeRecord = initialRecord
         let workDir = URL(fileURLWithPath: initialRecord.workDirectory, isDirectory: true)
 
         var failedDuringDownload = true
@@ -653,7 +658,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         do {
             try await prepareWorkDirectory(workDir)
-            await backgroundTransfer.beginContinuedProcessing(taskID: taskID, title: initialRecord.title)
+            await backgroundTransfer.beginContinuedProcessing(taskID: taskID, title: activeRecord.title)
 
             // Reconcile any background chunks before resuming Python download.
             _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
@@ -663,63 +668,87 @@ public actor LiveDownloadQueue: DownloadQueue {
             }
 
             // 1. Download (or Clip extraction if clipRange + postProcessor.exportClip is configured).
-            if let clipRange = initialRecord.clipRange,
-               let clipHandler = postProcessor.exportClip,
-               let clipResult = try await clipHandler(
-                   taskID,
-                   initialRecord.mediaKey,
-                   initialRecord.optionIndex,
-                   clipRange,
-                   workDir,
-                   { [progressStore, backgroundTransfer] fraction in
-                       Task.detached(priority: .utility) {
-                           await progressStore.update(TaskProgress(
-                               taskID: LiveProgressStore.videoKey(for: taskID),
-                               fractionCompleted: fraction,
-                               downloadedBytes: 0,
-                               totalBytes: nil,
-                               speedBytesPerSecond: 0,
-                               stageLabel: "裁剪片段"
-                           ))
-                           await backgroundTransfer.updateContinuedProgress(
-                               taskID: taskID,
-                               completedBytes: Int64(fraction * 1000),
-                               totalBytes: 1000
-                           )
-                       }
-                   }
-               ) {
-                failedDuringDownload = false
-                try await completeVideoPipeline(
-                    taskID: taskID,
-                    record: initialRecord,
-                    workDir: workDir,
-                    outputURL: clipResult.outputURL,
-                    title: clipResult.title,
-                    tag: clipResult.tag,
-                    usedIndex: clipResult.optionIndex,
-                    fileExtension: clipResult.fileExtension,
-                    subs: [],
-                    danmakuXML: nil,
-                    burnedDanmaku: false,
-                    notes: clipResult.note.isEmpty ? [] : [clipResult.note]
-                )
-                finalStatus = .done
-                return false
+            if let clipRange = activeRecord.clipRange,
+               let clipHandler = postProcessor.exportClip {
+                let clipProgress: @Sendable (Double) -> Void = { [progressStore, backgroundTransfer] fraction in
+                    Task.detached(priority: .utility) {
+                        await progressStore.update(TaskProgress(
+                            taskID: LiveProgressStore.videoKey(for: taskID),
+                            fractionCompleted: fraction,
+                            downloadedBytes: 0,
+                            totalBytes: nil,
+                            speedBytesPerSecond: 0,
+                            stageLabel: "裁剪片段"
+                        ))
+                        await backgroundTransfer.updateContinuedProgress(
+                            taskID: taskID,
+                            completedBytes: Int64(fraction * 1000),
+                            totalBytes: 1000
+                        )
+                    }
+                }
+                let clipResult: MediaPostProcessor.ClipPostProcessOutput?
+                do {
+                    clipResult = try await clipHandler(
+                        taskID,
+                        activeRecord.mediaKey,
+                        activeRecord.optionIndex,
+                        clipRange,
+                        workDir,
+                        clipProgress
+                    )
+                } catch {
+                    if Self.isMissingParsedInfoError(error) {
+                        activeRecord = try await reparseForResume(taskID: taskID, record: activeRecord)
+                        if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+                        clipResult = try await clipHandler(
+                            taskID,
+                            activeRecord.mediaKey,
+                            activeRecord.optionIndex,
+                            clipRange,
+                            workDir,
+                            clipProgress
+                        )
+                    } else {
+                        throw error
+                    }
+                }
+
+                if let clipResult {
+                    failedDuringDownload = false
+                    try await completeVideoPipeline(
+                        taskID: taskID,
+                        record: activeRecord,
+                        workDir: workDir,
+                        outputURL: clipResult.outputURL,
+                        title: clipResult.title,
+                        tag: clipResult.tag,
+                        usedIndex: clipResult.optionIndex,
+                        fileExtension: clipResult.fileExtension,
+                        subs: [],
+                        danmakuXML: nil,
+                        burnedDanmaku: false,
+                        notes: clipResult.note.isEmpty ? [] : [clipResult.note]
+                    )
+                    finalStatus = .done
+                    return false
+                }
             }
 
-            let pickString = (initialRecord.pickedImageIndices ?? []).map(String.init).joined(separator: ",")
-            let downloadArgs: [String: Any] = [
-                "task_id": taskID,
-                "key": initialRecord.mediaKey,
-                "index": initialRecord.optionIndex,
-                "out_dir": workDir.path,
-                "want_subs": initialRecord.flags.subtitles,
-                "pick": pickString
-            ]
-            let argsJSON = try BridgeJSONCodec.encodeObject(downloadArgs)
-            let rawResponse = try await pythonRuntime.call(function: PythonBridgeFunction.download, argsJSON: argsJSON)
-            let response = try BridgeJSONCodec.decodePayload(RawDownloadResult.self, from: rawResponse)
+            let response: RawDownloadResult
+            do {
+                response = try await invokeDownload(taskID: taskID, record: activeRecord, workDir: workDir)
+            } catch {
+                if Self.isMissingParsedInfoError(error) {
+                    // Process restarted (Python `_infos` empty): silently re-parse `sourceURL`,
+                    // re-match the saved quality option, and resume `.part`/`.vdstate` in `workDir`.
+                    activeRecord = try await reparseForResume(taskID: taskID, record: activeRecord)
+                    if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+                    response = try await invokeDownload(taskID: taskID, record: activeRecord, workDir: workDir)
+                } else {
+                    throw error
+                }
+            }
 
             if let errorText = response.error, !errorText.isEmpty {
                 if response.cancelled == true || isStopping(taskID: taskID) {
@@ -736,15 +765,15 @@ public actor LiveDownloadQueue: DownloadQueue {
             failedDuringDownload = false
 
             let files = (response.files ?? []).map { URL(fileURLWithPath: $0) }
-            let resolvedTitle = (response.title?.isEmpty == false) ? response.title! : initialRecord.title
-            let resolvedTag = (response.tag?.isEmpty == false) ? response.tag! : (initialRecord.savedTag ?? initialRecord.optionLabel)
-            let usedIndex = response.index ?? initialRecord.optionIndex
+            let resolvedTitle = (response.title?.isEmpty == false) ? response.title! : activeRecord.title
+            let resolvedTag = (response.tag?.isEmpty == false) ? response.tag! : (activeRecord.savedTag ?? activeRecord.optionLabel)
+            let usedIndex = response.index ?? activeRecord.optionIndex
 
             // 2. Gallery + Live Photos branch.
             if response.gallery == true {
                 try await completeGalleryPipeline(
                     taskID: taskID,
-                    record: initialRecord,
+                    record: activeRecord,
                     files: files,
                     livePairs: (response.live_pairs ?? []).map {
                         LivePhotoPairPath(photoURL: URL(fileURLWithPath: $0.photo), videoURL: URL(fileURLWithPath: $0.video))
@@ -837,12 +866,12 @@ public actor LiveDownloadQueue: DownloadQueue {
                 do {
                     let dmDir = workDir.appendingPathComponent("dm", isDirectory: true)
                     let dmArgs = try BridgeJSONCodec.encodeObject([
-                        "key": initialRecord.mediaKey,
+                        "key": activeRecord.mediaKey,
                         "index": usedIndex,
                         "out_dir": dmDir.path,
-                        "start": initialRecord.clipRange?.start ?? 0.0,
-                        "end": initialRecord.clipRange?.end ?? 0.0,
-                        "area": initialRecord.flags.danmakuAreaPercent
+                        "start": activeRecord.clipRange?.start ?? 0.0,
+                        "end": activeRecord.clipRange?.end ?? 0.0,
+                        "area": activeRecord.flags.danmakuAreaPercent
                     ])
                     let dmRaw = try await pythonRuntime.call(function: PythonBridgeFunction.danmakuPrepare, argsJSON: dmArgs)
                     let dmResult = try BridgeJSONCodec.decodePayload(RawDanmakuPrepare.self, from: dmRaw)
@@ -882,7 +911,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             // 7. Save -> Finishing (non-cancellable!) -> History -> Done.
             try await completeVideoPipeline(
                 taskID: taskID,
-                record: initialRecord,
+                record: activeRecord,
                 workDir: workDir,
                 outputURL: outputURL,
                 title: resolvedTitle,
@@ -1144,6 +1173,166 @@ public actor LiveDownloadQueue: DownloadQueue {
             let toast = "✓ 已保存 \(max(1, imageCount)) 张图片到\(saved.locationDescription)"
             broadcast(.taskCompleted(doneRecord, toastMessage: toast))
         }
+    }
+
+    // MARK: - Restart-Resume Silent Re-Parse Helpers (#40)
+
+    private static func resumeParseCardID(for taskID: String) -> String {
+        "resume-\(taskID)"
+    }
+
+    private static func isMissingParsedInfoError(_ error: Error) -> Bool {
+        guard case let PythonBridgeError.remoteError(code, _) = error else {
+            return false
+        }
+        let normalized = code.lowercased()
+        return normalized == "key_error" || normalized == "keyerror" || normalized == "indexerror"
+    }
+
+    private func invokeDownload(
+        taskID: String,
+        record: DownloadTaskRecord,
+        workDir: URL
+    ) async throws -> RawDownloadResult {
+        let pickString = (record.pickedImageIndices ?? []).map(String.init).joined(separator: ",")
+        let downloadArgs: [String: Any] = [
+            "task_id": taskID,
+            "key": record.mediaKey,
+            "index": record.optionIndex,
+            "out_dir": workDir.path,
+            "want_subs": record.flags.subtitles,
+            "pick": pickString
+        ]
+        let argsJSON = try BridgeJSONCodec.encodeObject(downloadArgs)
+        let rawResponse = try await pythonRuntime.call(function: PythonBridgeFunction.download, argsJSON: argsJSON)
+        return try BridgeJSONCodec.decodePayload(RawDownloadResult.self, from: rawResponse)
+    }
+
+    private func reparseForResume(
+        taskID: String,
+        record: DownloadTaskRecord
+    ) async throws -> DownloadTaskRecord {
+        let sourceURL = record.sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sourceURL.isEmpty else {
+            throw QueueControlError.downloadFailed("任务缺少原始链接，请重新解析后再下载")
+        }
+
+        updateStageProgress(taskID: taskID, fraction: 0, stage: "重新解析链接")
+        let parseArgs = try BridgeJSONCodec.encodeObject([
+            "url": sourceURL,
+            "probe": false,
+            "card_id": Self.resumeParseCardID(for: taskID),
+            "needs_queue": false
+        ])
+        let raw = try await pythonRuntime.call(function: PythonBridgeFunction.parse, argsJSON: parseArgs)
+        if isStopping(taskID: taskID) {
+            throw QueueControlError.interrupted
+        }
+
+        let dict = try PythonBridgeJSON.unwrapDictionary(raw, function: PythonBridgeFunction.parse)
+        if let errorTitle = dict["error"] as? String, !errorTitle.isEmpty {
+            throw PythonParseService.decodeParseError(dict, title: errorTitle)
+        }
+
+        let parsedMedia: ParsedMedia
+        if let videosRaw = dict["videos"] as? [[String: Any]] {
+            let candidates = videosRaw.map { PythonParseService.decodeMedia($0, fallbackURL: sourceURL) }
+            if let exactKey = candidates.first(where: { !$0.key.isEmpty && $0.key == record.mediaKey }) {
+                parsedMedia = exactKey
+            } else if let exactTitle = candidates.first(where: { !$0.title.isEmpty && $0.title == record.title }) {
+                parsedMedia = exactTitle
+            } else if let first = candidates.first {
+                parsedMedia = first
+            } else {
+                throw QueueControlError.downloadFailed("重新解析未返回可下载的视频")
+            }
+        } else if dict["playlist"] != nil {
+            throw QueueControlError.downloadFailed("合集链接无法自动续传，请重新选择分集下载")
+        } else {
+            parsedMedia = PythonParseService.decodeMedia(dict, fallbackURL: sourceURL)
+        }
+
+        let matchedIndex = Self.matchOptionIndex(
+            in: parsedMedia.options,
+            savedTag: record.savedTag,
+            optionLabel: record.optionLabel,
+            optionResolution: record.optionResolution,
+            fallbackIndex: record.optionIndex
+        )
+        let matchedOption = parsedMedia.options.indices.contains(matchedIndex) ? parsedMedia.options[matchedIndex] : nil
+        let nextKey = parsedMedia.key.isEmpty ? record.mediaKey : parsedMedia.key
+        let nextResolution = matchedOption?.resolution ?? record.optionResolution
+        let nextTag = matchedOption?.tag ?? record.savedTag
+
+        let latest = tasksByID[taskID] ?? record
+        let refreshed = latest.updating(
+            mediaKey: nextKey,
+            optionIndex: matchedIndex,
+            savedTag: nextTag,
+            optionResolution: nextResolution
+        )
+        tasksByID[taskID] = refreshed
+        try? await store.upsertTask(refreshed)
+        broadcast(.taskUpdated(refreshed))
+        return refreshed
+    }
+
+    /// Deterministically re-matches a previously selected quality option after re-parsing on restart.
+    internal static func matchOptionIndex(
+        in options: [MediaOption],
+        savedTag: String?,
+        optionLabel: String,
+        optionResolution: Int?,
+        fallbackIndex: Int
+    ) -> Int {
+        guard !options.isEmpty else { return 0 }
+
+        let targetTag = (savedTag ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetLabel = optionLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetRes = (optionResolution ?? 0) > 0 ? optionResolution : nil
+
+        // 1. Exact `tag` match (breaking ties by resolution, then label, then closest index).
+        if !targetTag.isEmpty {
+            let tagMatches = options.enumerated().filter { $0.element.tag == targetTag }
+            if tagMatches.count == 1 {
+                return tagMatches[0].offset
+            }
+            if tagMatches.count > 1 {
+                if !targetLabel.isEmpty, let byLabel = tagMatches.first(where: { $0.element.label == targetLabel }) {
+                    return byLabel.offset
+                }
+                if let targetRes, let byRes = tagMatches.first(where: { $0.element.resolution == targetRes }) {
+                    return byRes.offset
+                }
+                if let closest = tagMatches.min(by: { abs($0.offset - fallbackIndex) < abs($1.offset - fallbackIndex) }) {
+                    return closest.offset
+                }
+            }
+        }
+
+        // 2. Exact `label` match.
+        if !targetLabel.isEmpty,
+           let labelMatch = options.enumerated().first(where: { $0.element.label == targetLabel }) {
+            return labelMatch.offset
+        }
+
+        // 3. Exact `resolution` match, then nearest resolution.
+        if let targetRes {
+            if let exactRes = options.enumerated().first(where: { $0.element.resolution == targetRes }) {
+                return exactRes.offset
+            }
+            let withResolution = options.enumerated().filter { $0.element.resolution > 0 }
+            if let nearest = withResolution.min(by: {
+                let d0 = abs($0.element.resolution - targetRes)
+                let d1 = abs($1.element.resolution - targetRes)
+                return d0 != d1 ? d0 < d1 : $0.offset < $1.offset
+            }) {
+                return nearest.offset
+            }
+        }
+
+        // 4. Clamped previous index.
+        return min(max(fallbackIndex, 0), options.count - 1)
     }
 
     // MARK: - Helpers

@@ -744,6 +744,7 @@ public struct DownloadTaskRecord: Identifiable, Sendable, Equatable, Codable {
     public let optionIndex: Int
     public let optionLabel: String
     public let savedTag: String?
+    public let optionResolution: Int?
     public let status: DownloadStatus
     public let flags: DownloadFlags
     public let clipRange: TimeRangeSeconds?
@@ -783,7 +784,8 @@ public struct DownloadTaskRecord: Identifiable, Sendable, Equatable, Codable {
         savedURI: String? = nil,
         savedWhere: String? = nil,
         note: String? = nil,
-        updatedAt: Date? = nil
+        updatedAt: Date? = nil,
+        optionResolution: Int? = nil
     ) {
         self.id = id
         self.mediaKey = mediaKey
@@ -793,6 +795,7 @@ public struct DownloadTaskRecord: Identifiable, Sendable, Equatable, Codable {
         self.optionIndex = optionIndex
         self.optionLabel = optionLabel
         self.savedTag = savedTag
+        self.optionResolution = optionResolution
         self.status = status
         self.flags = flags
         self.clipRange = clipRange
@@ -812,7 +815,10 @@ public struct DownloadTaskRecord: Identifiable, Sendable, Equatable, Codable {
 
     public func updating(
         status: DownloadStatus? = nil,
+        mediaKey: String? = nil,
+        optionIndex: Int? = nil,
         savedTag: String? = nil,
+        optionResolution: Int? = nil,
         heldByNetwork: Bool? = nil,
         exemptFromNetworkGuard: Bool? = nil,
         downloadedBytes: Int64? = nil,
@@ -832,9 +838,9 @@ public struct DownloadTaskRecord: Identifiable, Sendable, Equatable, Codable {
             flags: flags,
             errorMessage: errorMessage ?? self.errorMessage,
             createdAt: createdAt,
-            mediaKey: mediaKey,
+            mediaKey: mediaKey ?? self.mediaKey,
             sourceURL: sourceURL,
-            optionIndex: optionIndex,
+            optionIndex: optionIndex ?? self.optionIndex,
             savedTag: savedTag ?? self.savedTag,
             clipRange: clipRange,
             pickedImageIndices: pickedImageIndices,
@@ -846,7 +852,8 @@ public struct DownloadTaskRecord: Identifiable, Sendable, Equatable, Codable {
             savedURI: savedURI ?? self.savedURI,
             savedWhere: savedWhere ?? self.savedWhere,
             note: note ?? self.note,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            optionResolution: optionResolution ?? self.optionResolution
         )
     }
 }
