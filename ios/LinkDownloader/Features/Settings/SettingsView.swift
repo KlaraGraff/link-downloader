@@ -75,6 +75,7 @@ struct SettingsView: View {
             accountSection
             runtimeAndUpdateSection(vm: vm)
             aboutAndLicensesSection
+            termsAndDisclaimerSection
         }
         .scrollContentBackground(.hidden)
         .onChange(of: selectedAvatarPhoto) { _, newItem in
@@ -390,6 +391,14 @@ struct SettingsView: View {
             Text("非官方 iOS 移植分支（KlaraGraff/link-downloader），原作者不提供 iOS 支持。")
                 .font(.footnote)
                 .foregroundStyle(palette.textTertiary)
+        }
+    }
+
+    // MARK: - Section 8: 使用条款与免责声明
+
+    private var termsAndDisclaimerSection: some View {
+        Section("使用条款与免责声明") {
+            TermsSummaryBlockView()
         }
     }
 

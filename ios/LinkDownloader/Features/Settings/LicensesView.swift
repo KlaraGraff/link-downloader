@@ -171,6 +171,10 @@ struct LicensesView: View {
                 }
             }
 
+            Section("使用条款与免责声明") {
+                TermsSummaryBlockView()
+            }
+
             Section {
                 ForEach(Self.dependencies) { entry in
                     DisclosureGroup {

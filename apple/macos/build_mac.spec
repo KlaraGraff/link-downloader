@@ -36,6 +36,7 @@ a = Analysis(
         (os.path.join(REPO, 'app', 'icon.ico'), 'app'),
         (os.path.join(REPO, 'app', 'fonts'), 'app/fonts'),
         (os.path.join(REPO, 'apple', 'version.json'), 'apple'),
+        (os.path.join(REPO, '使用文档', 'Apple版使用条款与免责声明.md'), '使用文档'),
         (os.path.join(REPO, 'LICENSE'), '.'),
         (os.path.join(build_dir, 'ytdlp_version.txt'), '.'),
         (os.path.join(build_dir, 'bundled_deps.json'), '.'),
