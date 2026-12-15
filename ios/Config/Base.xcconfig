@@ -1,7 +1,9 @@
 // Shared base build settings for LinkDownloader iOS.
 // Override locally by copying Local.xcconfig.example -> Local.xcconfig (gitignored).
 
-PRODUCT_BUNDLE_IDENTIFIER = io.github.klaragraff.linkdownloader
+APP_BUNDLE_IDENTIFIER = io.github.klaragraff.linkdownloader
+APP_GROUP_IDENTIFIER = group.io.github.klaragraff.linkdownloader
+PRODUCT_BUNDLE_IDENTIFIER = $(APP_BUNDLE_IDENTIFIER)
 DEVELOPMENT_TEAM =
 
 #include? "Local.xcconfig"

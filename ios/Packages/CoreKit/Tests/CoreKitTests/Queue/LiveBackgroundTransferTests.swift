@@ -196,6 +196,80 @@ final class LiveBackgroundTransferTests: XCTestCase {
         XCTAssertEqual(bgPausedCount, 1)
     }
 
+    func testContinuedProcessingRegistersConcreteIdentifierOnceBeforeSubmitAndSkipsWhenRejected() async throws {
+        let store = try GRDBDownloadStore.inMemory()
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let notifier = RecordingNotifier()
+
+        final class TraceBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var events: [String] = []
+            func append(_ item: String) {
+                lock.lock()
+                events.append(item)
+                lock.unlock()
+            }
+            func snapshot() -> [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return events
+            }
+        }
+
+        // Case 1: Registration succeeds -> concrete ID registered once BEFORE submit; retry does not double-register.
+        let okTrace = TraceBox()
+        let okTransfer = LiveBackgroundTransfer(
+            store: store,
+            pythonRuntime: FakePythonRuntime(),
+            progressStore: progressStore,
+            netGuard: netGuard,
+            notifier: notifier,
+            continuedTaskRegistrar: { identifier in
+                okTrace.append("register:\(identifier)")
+                return true
+            },
+            continuedTaskSubmitter: { identifier, title, _ in
+                okTrace.append("submit:\(identifier):\(title)")
+            }
+        )
+
+        okTransfer.registerContinuedProcessingHandler()
+        XCTAssertEqual(okTrace.snapshot(), [], "Must not register literal wildcard identifier at launch")
+
+        await okTransfer.beginContinuedProcessing(taskID: "task-42", title: "Video A")
+        await okTransfer.beginContinuedProcessing(taskID: "task-42", title: "Video A")
+
+        let expectedID = "\(LiveBackgroundTransfer.defaultContinuedIdentifierPrefix).task-42"
+        XCTAssertEqual(okTrace.snapshot(), [
+            "register:\(expectedID)",
+            "submit:\(expectedID):Video A",
+            "submit:\(expectedID):Video A"
+        ])
+
+        // Case 2: Registration returns false -> submit is skipped cleanly so Tier 2/3 fallback takes over without crashing.
+        let rejectedTrace = TraceBox()
+        let rejectedTransfer = LiveBackgroundTransfer(
+            store: store,
+            pythonRuntime: FakePythonRuntime(),
+            progressStore: progressStore,
+            netGuard: netGuard,
+            notifier: notifier,
+            continuedTaskRegistrar: { identifier in
+                rejectedTrace.append("register:\(identifier)")
+                return false
+            },
+            continuedTaskSubmitter: { identifier, _, _ in
+                rejectedTrace.append("submit:\(identifier)")
+            }
+        )
+
+        await rejectedTransfer.beginContinuedProcessing(taskID: "task-99", title: "Video B")
+        XCTAssertEqual(rejectedTrace.snapshot(), [
+            "register:\(LiveBackgroundTransfer.defaultContinuedIdentifierPrefix).task-99"
+        ])
+    }
+
     private static func sha256Hex(of data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }

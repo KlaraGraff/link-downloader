@@ -9,63 +9,429 @@ import os
 @Observable
 @MainActor
 final class AppEnvironment {
-    private static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Bootstrap")
+    private nonisolated static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Bootstrap")
 
     let core: CoreServices
     let panEngine: any PanEngine
     let media: MediaServices
+    let isPanEngineLive: Bool
 
     var themeMode: AppThemeMode = .system
     var oledDark: Bool = false
     var nickname: String = ""
+    var avatarImageData: Data?
 
-    var isEngineReady: Bool = true
+    var isEngineReady: Bool
+    var startupErrorMessage: String?
     var activeTaskCount: Int = 0
     var recentDownloads: [HistoryItem] = []
     var sections: [LibrarySection] = []
     var runtimeDiagnostics: RuntimeDiagnostics?
 
     private var didBootstrap = false
+    private var pausedPanForBackground = false
+    private var queueEventsTask: Task<Void, Never>?
+    private var panEventsTask: Task<Void, Never>?
+
+    /// Shared live instance used by both `AppDelegate` (BGTaskScheduler / background URLSession)
+    /// and `LinkDownloaderApp` so background wakes reach the active transfer manager.
+    static let sharedLive: AppEnvironment = AppEnvironment.live()
 
     init(
         core: CoreServices = .emptyPreview,
         panEngine: any PanEngine = FakePanEngine(),
-        media: MediaServices = .preview
+        media: MediaServices = .preview,
+        isPanEngineLive: Bool = false,
+        initiallyReady: Bool = true
     ) {
         self.core = core
         self.panEngine = panEngine
         self.media = media
+        self.isPanEngineLive = isPanEngineLive
+        self.isEngineReady = initiallyReady
     }
 
-    /// Runs off the main thread after the first frame is presented (PLAN.md §6).
+    /// Assembles all production services off-disk-blocking (heavy initialization runs in `bootstrapInBackgroundIfNeeded()`).
+    static func live(
+        paths: StoragePaths = .live(),
+        pythonHome: String? = nil
+    ) -> AppEnvironment {
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+        let keychainStore = KeychainStore()
+        let progressStore = LiveProgressStore()
+        let preferencesStore = UserDefaultsPreferencesStore()
+        let notifier = LocalNotifier()
+        let netGuard = LiveNetGuard(policy: .ask, startMonitor: true)
+
+        let mediaCaps = VideoToolboxMediaCaps()
+        let muxer = AVFoundationMuxer()
+        let gifMaker = ImageIOGifMaker()
+        let livePhotoWriter = PhotosLivePhotoWriter()
+        let clipReader = AVAssetClipReader()
+        let danmakuComposer = MetalDanmakuComposer()
+        let panAssembly = PanEngineSeam.make(
+            paths: paths,
+            keychainStore: keychainStore,
+            muxer: muxer,
+            appVersion: appVersion
+        )
+
+        let mediaServices = MediaServices(
+            muxer: muxer,
+            tsRemuxer: panAssembly.tsRemuxer,
+            mediaCaps: mediaCaps,
+            gifMaker: gifMaker,
+            livePhotoWriter: livePhotoWriter,
+            clipReader: clipReader,
+            danmakuComposer: danmakuComposer
+        )
+
+        let hostServices = HostServicesImpl(
+            keychainStore: keychainStore,
+            jsRunner: JSRunner(),
+            pageFetcher: PageFetcher(),
+            progressStore: progressStore,
+            containerProbe: { codec, width, height, fps, isHDR in
+                Self.containerString(
+                    mediaCaps: mediaCaps,
+                    codec: codec,
+                    width: width,
+                    height: height,
+                    fps: fps,
+                    isHDR: isHDR
+                )
+            }
+        )
+
+        let resolvedPythonHome = pythonHome ?? CPythonHostTransport.defaultPythonHome()
+        let pythonRuntime = EmbeddedPythonRuntime(
+            transport: CPythonHostTransport(),
+            paths: paths,
+            pythonHome: resolvedPythonHome,
+            hostServices: hostServices
+        )
+
+        let parseService = PythonParseService(runtime: pythonRuntime, hostServices: hostServices)
+        let authService = PythonAuthService(runtime: pythonRuntime)
+        let coreUpdateService = PythonCoreUpdateService(runtime: pythonRuntime, hostServices: hostServices)
+        let helpService = PythonHelpService(runtime: pythonRuntime)
+        let libraryService = PythonLibraryService(runtime: pythonRuntime)
+
+        let mediaSaver = NativeMediaSaver(
+            paths: paths,
+            livePhotoSaver: { pair in
+                let mediaPair = LivePhotoPair(
+                    photoURL: pair.photoURL,
+                    pairedVideoURL: pair.videoURL
+                )
+                return try await livePhotoWriter.saveLivePhoto(mediaPair)
+            }
+        )
+
+        let downloadStore: any DownloadStore
+        do {
+            downloadStore = try GRDBDownloadStore(paths: paths)
+        } catch {
+            logger.error("Failed to open GRDB database on disk (\(error.localizedDescription, privacy: .public)); falling back to in-memory store")
+            downloadStore = (try? GRDBDownloadStore.inMemory()) ?? FakeDownloadStore()
+        }
+
+        let backgroundTransfer = LiveBackgroundTransfer(
+            store: downloadStore,
+            pythonRuntime: pythonRuntime,
+            progressStore: progressStore,
+            netGuard: netGuard,
+            notifier: notifier,
+            paths: paths
+        )
+
+        let postProcessor = MediaPostProcessorFactory.make(
+            media: mediaServices,
+            pythonRuntime: pythonRuntime
+        )
+
+        let downloadQueue = LiveDownloadQueue(
+            store: downloadStore,
+            progressStore: progressStore,
+            pythonRuntime: pythonRuntime,
+            mediaSaver: mediaSaver,
+            library: libraryService,
+            backgroundTransfer: backgroundTransfer,
+            netGuard: netGuard,
+            preferencesStore: preferencesStore,
+            paths: paths,
+            postProcessor: postProcessor,
+            notifier: notifier
+        )
+
+        backgroundTransfer.setTier3PauseHandler { taskID in
+            await downloadQueue.pause(taskID: taskID, reason: .backgroundSuspended)
+        }
+
+        let coreServices = CoreServices(
+            paths: paths,
+            pythonRuntime: pythonRuntime,
+            parseService: parseService,
+            downloadStore: downloadStore,
+            downloadQueue: downloadQueue,
+            progressStore: progressStore,
+            backgroundTransfer: backgroundTransfer,
+            netGuard: netGuard,
+            mediaSaver: mediaSaver,
+            library: libraryService,
+            hostServices: hostServices,
+            authService: authService,
+            coreUpdateService: coreUpdateService,
+            helpService: helpService,
+            preferencesStore: preferencesStore
+        )
+
+        return AppEnvironment(
+            core: coreServices,
+            panEngine: panAssembly.engine,
+            media: mediaServices,
+            isPanEngineLive: panAssembly.isLive,
+            initiallyReady: false
+        )
+    }
+
+    /// Runs off the main thread after the first frame is presented (PLAN.md §6 / WO-08).
+    /// Serial order: preferences -> pythonRuntime.start() -> downloadQueue.recoverAfterLaunch()
+    /// -> panEngine.start() -> UI ready -> pythonRuntime.preload().
     func bootstrapInBackgroundIfNeeded() {
         guard !didBootstrap else { return }
         didBootstrap = true
 
         let coreServices = core
         let pan = panEngine
+        let keychain = KeychainStore()
+
         Task { [weak self] in
-            let result = await Task.detached(priority: .utility) {
+            // 1. Load preferences & avatar off main thread and sync appearance immediately.
+            let initialPrefsAndAvatar = await Task.detached(priority: .userInitiated) {
+                let prefs = await coreServices.preferencesStore.load()
+                await coreServices.netGuard.setPolicy(prefs.meteredPolicy)
+                let avatarData: Data? = {
+                    guard let filename = prefs.avatarFilename, !filename.isEmpty else { return nil }
+                    let avatarURL = coreServices.paths.applicationSupport
+                        .appendingPathComponent("avatar", isDirectory: true)
+                        .appendingPathComponent(filename)
+                    return try? Data(contentsOf: avatarURL)
+                }()
+                return (prefs, avatarData)
+            }.value
+
+            if let self {
+                self.applyPreferencesToUI(initialPrefsAndAvatar.0, avatarData: initialPrefsAndAvatar.1)
+            }
+
+            // 2. Serial core startup off the main thread:
+            //    pythonRuntime.start() -> downloadQueue.recoverAfterLaunch() -> panEngine.start()
+            let startupOutcome = await Task.detached(priority: .utility) {
+                PanEngineSeam.ensureKeychainSecretProvisioned(keychainStore: keychain)
+
+                var startError: String?
+                do {
+                    try await coreServices.pythonRuntime.start()
+                    await coreServices.pythonRuntime.applyPreferences(initialPrefsAndAvatar.0)
+                } catch {
+                    startError = error.localizedDescription
+                    Self.logger.error("pythonRuntime.start() failed: \(error.localizedDescription, privacy: .public)")
+                }
+
+                await coreServices.downloadQueue.recoverAfterLaunch()
+                _ = try? await coreServices.backgroundTransfer.reconcilePendingChunks()
+
+                do {
+                    try await pan.start()
+                } catch {
+                    Self.logger.warning("panEngine.start() failed: \(error.localizedDescription, privacy: .public)")
+                }
+
                 let diag = await coreServices.pythonRuntime.diagnostics()
                 let tasks = await coreServices.downloadQueue.tasks()
                 let panTasks = (try? await pan.listTasks()) ?? []
                 let recent = await coreServices.library.recentDownloads(limit: 12)
-                let secs = await coreServices.library.sections()
+                let secs = await coreServices.library.sections().filter { !$0.isHidden }
                 let active = tasks.filter(\.status.isActive).count + panTasks.filter(\.isActive).count
-                return (diag, active, recent, secs)
+                return (diag, active, recent, secs, startError)
             }.value
 
             guard let self else { return }
-            self.runtimeDiagnostics = result.0
-            self.activeTaskCount = result.1
-            self.recentDownloads = result.2
-            self.sections = result.3
+            self.runtimeDiagnostics = startupOutcome.0
+            self.activeTaskCount = startupOutcome.1
+            self.recentDownloads = startupOutcome.2
+            self.sections = startupOutcome.3
+            self.startupErrorMessage = startupOutcome.4
             self.isEngineReady = true
-            Self.logger.debug("Background bootstrap completed")
+            self.startBackgroundEventObservers()
+            Self.logger.notice("Background bootstrap ready (python=\(startupOutcome.0.pythonVersion, privacy: .public), activeTasks=\(startupOutcome.1, privacy: .public))")
+
+            // 3. Warm yt-dlp extractors after UI is ready without blocking interaction.
+            let preloaded = await Task.detached(priority: .utility) {
+                try? await coreServices.pythonRuntime.preload()
+            }.value
+
+            if let preloaded {
+                self.runtimeDiagnostics = preloaded
+                Self.logger.notice("Python preload completed in \(preloaded.preloadDurationMs, privacy: .public) ms (extractors=\(preloaded.extractorCount, privacy: .public))")
+            }
         }
     }
 
+    func refreshSidebarMetadata() {
+        let coreServices = core
+        let pan = panEngine
+        Task { [weak self] in
+            let snapshot = await Task.detached(priority: .utility) {
+                let tasks = await coreServices.downloadQueue.tasks()
+                let panTasks = (try? await pan.listTasks()) ?? []
+                let recent = await coreServices.library.recentDownloads(limit: 12)
+                let secs = await coreServices.library.sections().filter { !$0.isHidden }
+                let active = tasks.filter(\.status.isActive).count + panTasks.filter(\.isActive).count
+                return (active, recent, secs)
+            }.value
+            guard let self else { return }
+            self.activeTaskCount = snapshot.0
+            self.recentDownloads = snapshot.1
+            self.sections = snapshot.2
+        }
+    }
+
+    func handleDidEnterBackground() {
+        let coreServices = core
+        let pan = panEngine
+        Task { [weak self] in
+            let didPausePan = await Task.detached(priority: .utility) {
+                let videoTasks = await coreServices.downloadQueue.tasks()
+                let activeVideoIDs = videoTasks.filter(\.status.isActive).map(\.id)
+                if let liveTransfer = coreServices.backgroundTransfer as? LiveBackgroundTransfer,
+                   !activeVideoIDs.isEmpty {
+                    await liveTransfer.handleAppDidEnterBackground(activeTaskIDs: activeVideoIDs) { taskID in
+                        await coreServices.downloadQueue.pause(taskID: taskID, reason: .backgroundSuspended)
+                    }
+                }
+
+                let panTasks = (try? await pan.listTasks()) ?? []
+                let hasActivePan = panTasks.contains(where: \.isActive)
+                if hasActivePan {
+                    try? await pan.pauseAll()
+                }
+                return hasActivePan
+            }.value
+            if let self, didPausePan {
+                self.pausedPanForBackground = true
+            }
+        }
+    }
+
+    func handleDidBecomeActive() {
+        guard didBootstrap else { return }
+        let shouldResumePan = pausedPanForBackground
+        pausedPanForBackground = false
+        let coreServices = core
+        let pan = panEngine
+
+        Task { [weak self] in
+            await Task.detached(priority: .utility) {
+                _ = try? await coreServices.backgroundTransfer.reconcilePendingChunks()
+                if shouldResumePan {
+                    try? await pan.resumeAll()
+                }
+            }.value
+            self?.refreshSidebarMetadata()
+        }
+    }
+
+    private func applyPreferencesToUI(_ prefs: AppPreferences, avatarData: Data?) {
+        if let mode = AppThemeMode(rawValue: prefs.themeRawValue) {
+            themeMode = mode
+        }
+        oledDark = prefs.oledDark
+        nickname = prefs.nickname
+        avatarImageData = avatarData
+    }
+
+    private func startBackgroundEventObservers() {
+        if queueEventsTask == nil {
+            let queue = core.downloadQueue
+            queueEventsTask = Task.detached(priority: .utility) { [weak self] in
+                let stream = await queue.events()
+                for await event in stream {
+                    if Task.isCancelled { break }
+                    switch event {
+                    case .snapshot, .taskUpdated, .taskCompleted, .taskRemoved:
+                        await MainActor.run { [weak self] in
+                            self?.refreshSidebarMetadata()
+                        }
+                    case .meteredGuardTriggered:
+                        break
+                    }
+                }
+            }
+        }
+
+        if panEventsTask == nil {
+            panEventsTask = PanEngineSeam.startEventRelay(
+                panEngine: panEngine,
+                progressStore: core.progressStore
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshSidebarMetadata()
+                }
+            }
+        }
+    }
+
+    private nonisolated static func containerString(
+        mediaCaps: VideoToolboxMediaCaps,
+        codec: String,
+        width: Int,
+        height: Int,
+        fps: Double,
+        isHDR: Bool
+    ) -> String {
+        let normalized = codec.lowercased()
+        let videoCodec: VideoCodec?
+        switch normalized {
+        case "h264", "avc", "avc1":
+            videoCodec = .h264
+        case "h265", "hevc", "hev1", "hvc1":
+            videoCodec = .h265
+        case "av1", "av01":
+            videoCodec = .av1
+        case "vp9", "vp09":
+            videoCodec = .vp9
+        default:
+            videoCodec = nil
+        }
+        guard let videoCodec else { return "" }
+        return mediaCaps.container(
+            for: videoCodec,
+            width: width,
+            height: height,
+            fps: fps,
+            isHDR: isHDR
+        ) ?? ""
+    }
+
     static var preview: AppEnvironment {
-        AppEnvironment(core: .populatedPreview, panEngine: FakePanEngine(), media: .preview)
+        AppEnvironment(
+            core: .populatedPreview,
+            panEngine: FakePanEngine(),
+            media: .preview,
+            isPanEngineLive: false,
+            initiallyReady: true
+        )
+    }
+
+    static var emptyPreview: AppEnvironment {
+        AppEnvironment(
+            core: .emptyPreview,
+            panEngine: FakePanEngine(),
+            media: .preview,
+            isPanEngineLive: false,
+            initiallyReady: true
+        )
     }
 }

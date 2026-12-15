@@ -2,6 +2,11 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>io.github.klaragraff.linkdownloader.download.*</string>
+		<string>io.github.klaragraff.linkdownloader.processing</string>
+	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -35,6 +40,17 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>用于扫描视频或网盘分享链接的二维码</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>用于将下载的视频、图片和实况照片保存到系统「照片」相册</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>用于从相册选择二维码图片、设置头像以及播放已保存到相册的视频</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+		<string>processing</string>
+	</array>
 	<key>UIAppFonts</key>
 	<array>
 		<string>VDSans-Regular.ttf</string>

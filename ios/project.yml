@@ -14,6 +14,9 @@ packages:
     path: Packages/PanKit
   MediaKit:
     path: Packages/MediaKit
+  Nuke:
+    url: https://github.com/kean/Nuke.git
+    exactVersion: 14.0.0
 
 settings:
   base:
@@ -42,21 +45,36 @@ targets:
           - "Python/ios_bridge.py"
           - "Python/test_ios_bridge.py"
           - "Resources/Info.plist"
+          - "Resources/LinkDownloader.entitlements"
+          - "Resources/ShareExtension.entitlements"
     settings:
       base:
         INFOPLIST_FILE: LinkDownloader/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: LinkDownloader/Resources/LinkDownloader.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: LinkDownloader/Python/PyHost.h
         CODE_SIGN_STYLE: Automatic
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
     dependencies:
+      - target: ShareExtension
+        embed: true
+        codeSign: true
       - package: CoreKit
       - package: PanKit
       - package: MediaKit
+      - package: Nuke
+        product: Nuke
+      - package: Nuke
+        product: NukeUI
       - framework: Build/Python.xcframework
         embed: true
         codeSign: true
+      # WO-04 Pan.xcframework seam: uncomment after merging WO-04 and running ios/Scripts/build_pan.sh
+      # - framework: Build/Pan.xcframework
+      #   embed: true
+      #   codeSign: true
       - sdk: CFNetwork.framework
       - sdk: CoreFoundation.framework
+      - sdk: MetricKit.framework
     postBuildScripts:
       - name: "Sync Python Core & Pure-Python Packages"
         basedOnDependencyAnalysis: false
@@ -78,6 +96,27 @@ targets:
           export ARCHS="${ARCHS%% *}"
           source "$PROJECT_DIR/Build/Python.xcframework/build/utils.sh"
           install_python "Build/Python.xcframework"
+
+  ShareExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+    sources:
+      - path: ShareExtension
+        excludes:
+          - "Info.plist"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(APP_BUNDLE_IDENTIFIER).ShareExtension"
+        INFOPLIST_FILE: ShareExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: LinkDownloader/Resources/ShareExtension.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: YES
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
 
   LinkDownloaderTests:
     type: bundle.unit-test
@@ -102,6 +141,7 @@ schemes:
     build:
       targets:
         LinkDownloader: all
+        ShareExtension: all
         LinkDownloaderTests: [test]
     run:
       config: Debug

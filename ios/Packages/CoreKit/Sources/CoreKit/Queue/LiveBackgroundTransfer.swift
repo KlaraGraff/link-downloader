@@ -16,6 +16,12 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     public static let defaultContinuedIdentifierPrefix = "io.github.klaragraff.linkdownloader.download"
     public static let maxDefaultChunkBytes: Int64 = 8 * 1024 * 1024
 
+    public typealias ContinuedTaskRegistrar = @Sendable (_ identifier: String) -> Bool
+    public typealias ContinuedTaskSubmitter = @Sendable (_ identifier: String, _ title: String, _ subtitle: String) throws -> Void
+
+    private static let processRegistrationLock = NSLock()
+    private static var processRegisteredIdentifiers: Set<String> = []
+
     private let store: any DownloadStore
     private let pythonRuntime: any PythonRuntime
     private let progressStore: any ProgressStore
@@ -25,10 +31,13 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private let sessionIdentifier: String
     private let continuedIdentifierPrefix: String
     private let customSessionConfiguration: URLSessionConfiguration?
+    private let customContinuedTaskRegistrar: ContinuedTaskRegistrar?
+    private let customContinuedTaskSubmitter: ContinuedTaskSubmitter?
 
     private let stateLock = NSLock()
     private var backgroundCompletionHandlers: [String: @Sendable () -> Void] = [:]
     private var continuedTaskTitles: [String: String] = [:]
+    private var customRegisteredContinuedIdentifiers: Set<String> = []
     #if canImport(BackgroundTasks) && os(iOS)
     private var activeContinuedTasks: [String: AnyObject] = [:] // holds BGContinuedProcessingTask on iOS 26+
     #endif
@@ -48,7 +57,9 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         paths: StoragePaths = .live(),
         sessionIdentifier: String = LiveBackgroundTransfer.defaultSessionIdentifier,
         continuedIdentifierPrefix: String = LiveBackgroundTransfer.defaultContinuedIdentifierPrefix,
-        sessionConfiguration: URLSessionConfiguration? = nil
+        sessionConfiguration: URLSessionConfiguration? = nil,
+        continuedTaskRegistrar: ContinuedTaskRegistrar? = nil,
+        continuedTaskSubmitter: ContinuedTaskSubmitter? = nil
     ) {
         self.store = store
         self.pythonRuntime = pythonRuntime
@@ -59,6 +70,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         self.sessionIdentifier = sessionIdentifier
         self.continuedIdentifierPrefix = continuedIdentifierPrefix
         self.customSessionConfiguration = sessionConfiguration
+        self.customContinuedTaskRegistrar = continuedTaskRegistrar
+        self.customContinuedTaskSubmitter = continuedTaskSubmitter
 
         let queue = OperationQueue()
         queue.name = "io.github.klaragraff.linkdownloader.bgtransfer.delegate"
@@ -80,20 +93,12 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
     // MARK: - Tier 1: iOS 26+ BGContinuedProcessingTask
 
-    /// Call once from `AppDelegate.application(_:didFinishLaunchingWithOptions:)` to register the wildcard handler.
+    /// Retained for source compatibility. Do NOT register the literal wildcard `.*` at launch:
+    /// on iOS 26+, `BGTaskSchedulerPermittedIdentifiers` holds the wildcard `...download.*`,
+    /// while each concrete `...download.<taskID>` handler is exempt from pre-launch registration
+    /// and is registered on demand right before `submit(request)` in `beginContinuedProcessing`.
     public func registerContinuedProcessingHandler() {
-        #if canImport(BackgroundTasks) && os(iOS)
-        if #available(iOS 26.0, *) {
-            let wildcardIdentifier = "\(continuedIdentifierPrefix).*"
-            BGTaskScheduler.shared.register(forTaskWithIdentifier: wildcardIdentifier, using: nil) { [weak self] bgTask in
-                guard let self, let continuedTask = bgTask as? BGContinuedProcessingTask else {
-                    bgTask.setTaskCompleted(success: false)
-                    return
-                }
-                self.attachContinuedTask(continuedTask)
-            }
-        }
-        #endif
+        // Intentionally a no-op: concrete identifiers are registered lazily per task before submit.
     }
 
     public func beginContinuedProcessing(taskID: String, title: String) async {
@@ -101,13 +106,56 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             continuedTaskTitles[taskID] = title
         }
 
+        let identifier = continuedIdentifier(for: taskID)
+        let subtitle = "正在下载"
+
+        if let registrar = customContinuedTaskRegistrar {
+            let alreadyRegistered = stateLock.withLock {
+                customRegisteredContinuedIdentifiers.contains(identifier)
+            }
+            let registered: Bool
+            if alreadyRegistered {
+                registered = true
+            } else {
+                registered = registrar(identifier)
+                if registered {
+                    _ = stateLock.withLock {
+                        customRegisteredContinuedIdentifiers.insert(identifier)
+                    }
+                }
+            }
+            guard registered else {
+                // Registration rejected; fall back cleanly to Tier 2 (URLSession) / Tier 3 (beginBackgroundTask).
+                return
+            }
+            if let submitter = customContinuedTaskSubmitter {
+                do {
+                    try submitter(identifier, title, subtitle)
+                } catch {
+                    // Best-effort Tier 1; Tier 2/3 will take over.
+                }
+            }
+            return
+        }
+
         #if canImport(BackgroundTasks) && os(iOS)
         if #available(iOS 26.0, *) {
-            let identifier = continuedIdentifier(for: taskID)
+            guard registerSystemContinuedTaskIfNeeded(identifier: identifier) else {
+                // Wildcard not advertised or registration rejected; fall back cleanly to Tier 2/3 without crashing.
+                return
+            }
+            if let submitter = customContinuedTaskSubmitter {
+                do {
+                    try submitter(identifier, title, subtitle)
+                } catch {
+                    // Best-effort Tier 1; Tier 2/3 will take over.
+                }
+                return
+            }
             let request = BGContinuedProcessingTaskRequest(
                 identifier: identifier,
                 title: title,
-                subtitle: "正在下载"
+                subtitle: subtitle
             )
             request.strategy = .queue
             do {
@@ -118,6 +166,29 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         }
         #endif
     }
+
+    #if canImport(BackgroundTasks) && os(iOS)
+    @available(iOS 26.0, *)
+    private func registerSystemContinuedTaskIfNeeded(identifier: String) -> Bool {
+        Self.processRegistrationLock.lock()
+        defer { Self.processRegistrationLock.unlock() }
+
+        if Self.processRegisteredIdentifiers.contains(identifier) {
+            return true
+        }
+        let ok = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { [weak self] bgTask in
+            guard let self, let continuedTask = bgTask as? BGContinuedProcessingTask else {
+                bgTask.setTaskCompleted(success: false)
+                return
+            }
+            self.attachContinuedTask(continuedTask)
+        }
+        if ok {
+            Self.processRegisteredIdentifiers.insert(identifier)
+        }
+        return ok
+    }
+    #endif
 
     public func updateContinuedProgress(taskID: String, completedBytes: Int64, totalBytes: Int64) async {
         #if canImport(BackgroundTasks) && os(iOS)

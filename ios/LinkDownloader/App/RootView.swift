@@ -1,5 +1,7 @@
 import CoreKit
+import QuickLook
 import SwiftUI
+import UIKit
 import os
 
 /// Adaptive root navigation shell:
@@ -52,11 +54,11 @@ struct RootView: View {
         .sheet(item: $bindableRouter.activeSheet) { sheet in
             switch sheet {
             case .login:
-                LoginPlaceholderView()
+                LoginView()
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             case .qrScanner:
-                QRPlaceholderView()
+                QRScannerView()
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
@@ -89,9 +91,9 @@ struct RootView: View {
                 showsMenuButton: showsMenuButton
             )
         case .pan:
-            PanPlaceholderView(showsMenuButton: showsMenuButton)
+            PanView(showsMenuButton: showsMenuButton)
         case .telegram:
-            TelegramPlaceholderView(showsMenuButton: showsMenuButton)
+            TelegramView(showsMenuButton: showsMenuButton)
         case .settings:
             SettingsView(showsMenuButton: showsMenuButton)
         case .help:
@@ -108,6 +110,14 @@ private struct SidebarMenuView: View {
     @Environment(AppEnvironment.self) private var env
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var sectionEditorVM: LibraryViewModel?
+    @State private var isSectionEditorPresented: Bool = false
+    @State private var pendingDeleteSection: LibrarySection?
+    @State private var quickLookURL: URL?
+    @State private var playerTarget: MediaPlayerTarget?
+
+    private static let playableExtensions: Set<String> = ["mp4", "mov", "m4v", "m4a", "mp3", "aac", "wav"]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -134,11 +144,28 @@ private struct SidebarMenuView: View {
                     } else {
                         ForEach(env.recentDownloads) { item in
                             Button {
-                                router.navigate(to: .library())
+                                openRecentDownload(item)
                             } label: {
-                                Text(item.title)
-                                    .lineLimit(1)
-                                    .foregroundStyle(item.exists ? palette.text : palette.textTertiary)
+                                HStack(spacing: 8) {
+                                    Image(systemName: item.exists ? "play.circle" : "exclamationmark.circle")
+                                        .font(.caption)
+                                        .foregroundStyle(item.exists ? palette.accent : palette.textQuaternary)
+                                    Text(item.title)
+                                        .lineLimit(1)
+                                        .foregroundStyle(item.exists ? palette.text : palette.textTertiary)
+                                }
+                            }
+                            .contextMenu {
+                                Button {
+                                    openRecentDownload(item)
+                                } label: {
+                                    Label("打开播放", systemImage: "play.fill")
+                                }
+                                Button {
+                                    navigate(.library(sectionID: item.sectionID))
+                                } label: {
+                                    Label("在历史记录中查看", systemImage: "clock.arrow.circlepath")
+                                }
                             }
                         }
                     }
@@ -153,11 +180,43 @@ private struct SidebarMenuView: View {
             footer
         }
         .background(palette.sidebar)
+        .sheet(isPresented: $isSectionEditorPresented) {
+            if let vm = sectionEditorVM {
+                SectionEditorSheet(viewModel: vm) {
+                    env.refreshSidebarMetadata()
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
+        }
+        .sheet(item: $playerTarget) { target in
+            MediaPlayerSheet(target: target)
+        }
+        .quickLookPreview($quickLookURL)
+        .confirmationDialog(
+            "删除分区「\(pendingDeleteSection?.name ?? "")」？",
+            isPresented: Binding(
+                get: { pendingDeleteSection != nil },
+                set: { if !$0 { pendingDeleteSection = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = pendingDeleteSection {
+                Button("删除分区", role: .destructive) {
+                    deleteSection(target)
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingDeleteSection = nil
+            }
+        } message: {
+            Text("分区内的历史记录会保留在「全部」中，不会被删除。")
+        }
     }
 
     private var header: some View {
         HStack(spacing: 10) {
-            SparkMark(size: 24)
+            SparkMark(size: 24, busy: !env.isEngineReady)
             Text("链接解析下载器")
                 .font(AppTypography.brandTitle)
                 .foregroundStyle(palette.text)
@@ -185,21 +244,16 @@ private struct SidebarMenuView: View {
                 navigate(.settings)
             } label: {
                 HStack(spacing: 10) {
-                    Circle()
-                        .fill(palette.tintAccent)
-                        .frame(width: 36, height: 36)
-                        .overlay {
-                            Text(avatarInitial)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(palette.accent)
-                        }
+                    avatarView
                     VStack(alignment: .leading, spacing: 1) {
                         Text(env.nickname.isEmpty ? "本地用户" : env.nickname)
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(palette.text)
-                        Text("iOS M0 骨架")
+                            .lineLimit(1)
+                        Text(engineSubtitle)
                             .font(.caption2)
                             .foregroundStyle(palette.textTertiary)
+                            .lineLimit(1)
                     }
                 }
             }
@@ -225,6 +279,37 @@ private struct SidebarMenuView: View {
         .padding(.vertical, 12)
     }
 
+    @ViewBuilder
+    private var avatarView: some View {
+        if let data = env.avatarImageData, let uiImage = UIImage(data: data) {
+            Image(uiImage: uiImage)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 36, height: 36)
+                .clipShape(Circle())
+        } else {
+            Circle()
+                .fill(palette.tintAccent)
+                .frame(width: 36, height: 36)
+                .overlay {
+                    Text(avatarInitial)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                }
+        }
+    }
+
+    private var engineSubtitle: String {
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
+        if !env.isEngineReady {
+            return "正在启动内核…"
+        }
+        if let diag = env.runtimeDiagnostics, !diag.ytdlpVersion.isEmpty {
+            return "v\(version) · yt-dlp \(diag.ytdlpVersion)"
+        }
+        return "v\(version) · 内核就绪"
+    }
+
     private var avatarInitial: String {
         let trimmed = env.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.first.map(String.init) ?? "链"
@@ -232,7 +317,7 @@ private struct SidebarMenuView: View {
 
     @ViewBuilder
     private func sidebarRow(destination: AppDestination, badge: String? = nil) -> some View {
-        let isSelected = router.destination == destination
+        let isSelected = isDestinationSelected(destination)
         Button {
             navigate(destination)
         } label: {
@@ -261,22 +346,36 @@ private struct SidebarMenuView: View {
         )
     }
 
+    private func isDestinationSelected(_ candidate: AppDestination) -> Bool {
+        switch (router.destination, candidate) {
+        case (.library(let activeSection, _), .library(let candidateSection, _)):
+            return activeSection == candidateSection
+        default:
+            return router.destination == candidate
+        }
+    }
+
     @ViewBuilder
     private func sectionGroup(title: String, kind: SectionKind) -> some View {
-        let items = env.sections.filter { $0.kind == kind }
-        Section(title) {
+        let items = env.sections.filter { $0.kind == kind && !$0.isHidden }
+        Section {
             if items.isEmpty {
-                Text("暂无分区")
-                    .font(.footnote)
-                    .foregroundStyle(palette.textQuaternary)
+                Button {
+                    openSectionEditor()
+                } label: {
+                    Label("新建或管理分区", systemImage: "folder.badge.plus")
+                        .font(.footnote)
+                        .foregroundStyle(palette.textTertiary)
+                }
             } else {
                 ForEach(items) { section in
+                    let isSelected = isDestinationSelected(.library(sectionID: section.id))
                     Button {
                         navigate(.library(sectionID: section.id))
                     } label: {
                         HStack {
                             Image(systemName: section.iconName)
-                                .foregroundStyle(palette.textSecondary)
+                                .foregroundStyle(isSelected ? palette.accent : palette.textSecondary)
                             Text(section.name)
                                 .foregroundStyle(palette.text)
                             Spacer()
@@ -287,7 +386,121 @@ private struct SidebarMenuView: View {
                             }
                         }
                     }
+                    .listRowBackground(
+                        isSelected
+                            ? RoundedRectangle(cornerRadius: 10).fill(palette.selected)
+                            : RoundedRectangle(cornerRadius: 10).fill(.clear)
+                    )
+                    .contextMenu {
+                        Button {
+                            openSectionEditor()
+                        } label: {
+                            Label("管理分区", systemImage: "pencil")
+                        }
+                        Button {
+                            hideSection(section)
+                        } label: {
+                            Label("隐藏此分区", systemImage: "eye.slash")
+                        }
+                        if !section.isBuiltin {
+                            Button(role: .destructive) {
+                                pendingDeleteSection = section
+                            } label: {
+                                Label("删除分区", systemImage: "trash")
+                            }
+                        }
+                    }
                 }
+            }
+        } header: {
+            HStack {
+                Text(title)
+                Spacer()
+                Button {
+                    openSectionEditor()
+                } label: {
+                    Image(systemName: "plus.circle")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.textTertiary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("管理\(title)")
+            }
+        }
+    }
+
+    private func openSectionEditor() {
+        Task {
+            let vm = LibraryViewModel(
+                library: env.core.library,
+                mediaSaver: env.core.mediaSaver,
+                muxer: env.media.muxer
+            )
+            await vm.reload()
+            sectionEditorVM = vm
+            isSectionEditorPresented = true
+        }
+    }
+
+    private func hideSection(_ section: LibrarySection) {
+        Task {
+            do {
+                try await env.core.library.setSectionHidden(id: section.id, hidden: true)
+                env.refreshSidebarMetadata()
+                router.showToast("已隐藏分区「\(section.name)」")
+            } catch {
+                router.showToast("隐藏分区失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func deleteSection(_ section: LibrarySection) {
+        pendingDeleteSection = nil
+        Task {
+            do {
+                _ = try await env.core.library.deleteSection(id: section.id)
+                if case .library(let activeSectionID, _) = router.destination,
+                   activeSectionID == section.id {
+                    router.destination = .library()
+                }
+                env.refreshSidebarMetadata()
+                router.showToast("已删除分区「\(section.name)」")
+            } catch {
+                router.showToast("删除分区失败：\(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func openRecentDownload(_ item: HistoryItem) {
+        if isCompactDrawer {
+            withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
+                router.isSidebarOpen = false
+            }
+        }
+        guard !item.savedURI.isEmpty else {
+            router.navigate(to: .library(sectionID: item.sectionID))
+            return
+        }
+        Task {
+            let asset = await env.core.mediaSaver.resolveAsset(savedURI: item.savedURI)
+            switch asset {
+            case .photoLibrary(let localID):
+                playerTarget = MediaPlayerTarget(
+                    title: item.title,
+                    source: .photoLibrary(localIdentifier: localID)
+                )
+            case .localFile(let url):
+                if Self.playableExtensions.contains(url.pathExtension.lowercased()) {
+                    playerTarget = MediaPlayerTarget(
+                        title: item.title,
+                        source: .localFile(url)
+                    )
+                } else {
+                    quickLookURL = url
+                }
+            case .missing:
+                router.navigate(to: .library(sectionID: item.sectionID))
+                router.showToast("原文件不存在或已被移动，已定位到历史记录")
             }
         }
     }
@@ -303,8 +516,14 @@ private struct SidebarMenuView: View {
     }
 }
 
-#Preview {
+#Preview("Populated") {
     RootView()
         .environment(AppRouter())
         .environment(AppEnvironment.preview)
+}
+
+#Preview("Empty") {
+    RootView()
+        .environment(AppRouter())
+        .environment(AppEnvironment.emptyPreview)
 }
