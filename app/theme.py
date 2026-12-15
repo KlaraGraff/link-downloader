@@ -102,9 +102,9 @@ STATUS_ROLE = {'running': 'brand', 'merging': 'info', 'done': 'ok', 'exists': 'o
 # Claude 的「周一快乐，Moyer」就是中文黑体 + 英文衬线。
 SERIF = 'VDSerif'
 LATIN = 'VDSans'
-MAC = sys.platform == 'darwin'
-DEFAULT_SANS = SANS = 'PingFang SC' if MAC else 'Microsoft YaHei UI'         # macOS：苹方
-MONO = 'Menlo' if MAC else 'Consolas'
+DEFAULT_LATIN = 'Segoe UI'
+DEFAULT_SANS = SANS = 'Microsoft YaHei UI'
+MONO = 'Consolas'
 
 # 字体设置（设置 → 字体）：整体字号、侧边栏字号（在整体的基础上再调）、自选字体。启动时由 set_font_prefs 设好，改了要重启。
 FONT = {'scale': 1.0, 'side': 1.0, 'latin': '', 'cjk': '', 'serif': ''}
@@ -198,7 +198,7 @@ def load_fonts():
     if 'VDSerif' not in fams:
         SERIF = 'Georgia'
     if 'VDSans' not in fams:
-        LATIN = 'Helvetica Neue' if MAC else 'Segoe UI'
+        LATIN = DEFAULT_LATIN
     # 设置里选了电脑上装的字体（比如自己装的 Anthropic Sans）：装了才用，卸掉了就退回默认
     global SANS
     installed = set(QFontDatabase.families())

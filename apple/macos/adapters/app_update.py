@@ -49,3 +49,4 @@ def install(gui: bool = False) -> None:
         from apple.macos.version import DISPLAY_VERSION
 
         update_ui.APP_VERSION = DISPLAY_VERSION
+        update_ui.clean_downloads = lambda: None

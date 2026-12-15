@@ -38,13 +38,10 @@ from .pan_ui import PanMixin
 from .search_panel import SearchPanel
 from .history import PAN, VIDEO, History, video_key
 from .hotkey import GlobalHotkey
-from apple.macos import wording as osutil
-from apple.macos.version import DISPLAY_VERSION
-from apple.macos.wording import MAC, wording
 from .section_dialog import SectionDialog
 from .settings_dialog import SettingsPanel
 from .theme import c
-from .titlebar import CAPTION_W, SIDE_MIN_W, SIDE_TOP, TITLE_H, Frameless
+from .titlebar import CAPTION_W, MAC, SIDE_MIN_W, SIDE_TOP, TITLE_H, Frameless
 from .sniff_ui import SniffMixin
 from .tg_ui import TgMixin, is_tg_url
 from .ui import (
@@ -107,9 +104,9 @@ greeting = greetings.greeting       # 首页问候语：按时间、星期、节
 
 def reveal_in_explorer(path):
     if path and os.path.exists(path):
-        osutil.select_file(path)
+        subprocess.Popen(['explorer', '/select,', os.path.normpath(path)])
     elif path and os.path.isdir(os.path.dirname(path)):
-        osutil.open_path(os.path.dirname(path))
+        os.startfile(os.path.dirname(path))
 
 
 def app_icon_path():
@@ -537,8 +534,8 @@ class TaskHint(QWidget):
              '以后下 B站 视频不带弹幕（输入框下面的「弹幕」关掉了）。刚才这个视频：再点一次「下载」，就是没有弹幕的'),
             ('以后两个都留', 'keep_original', True, '以后原视频和弹幕版都会留下（设置 → 字幕与弹幕 里可以改）'),
             ('就要弹幕版', '', None, '')]),
-        'subs': (wording('字幕存成了和视频同名的 .srt 文件，放在一起：用 PotPlayer、VLC、MPC-HC 打开视频会自动显示。'
-                         'Windows 自带的播放器要在字幕菜单里手动选这个文件。'), [
+        'subs': ('字幕存成了和视频同名的 .srt 文件，放在一起：用 PotPlayer、VLC、MPC-HC 打开视频会自动显示。'
+                 'Windows 自带的播放器要在字幕菜单里手动选这个文件。', [
                      ('以后把字幕放进视频文件里', 'embed_subs', True,
                       '以后下载的字幕会放进视频文件里，在播放器的字幕菜单里开关（设置 → 字幕与弹幕 里可以改）'),
                      ('知道了，不再提示', '', None, '')]),
@@ -618,7 +615,7 @@ class HistoryRow(QWidget):
         oh.setContentsMargins(0, 0, 0, 0)
         oh.setSpacing(2)
         for icon, tip, slot, ok in (
-                ('play_circle', '打开', lambda: osutil.open_path(h['filepath']), exists),
+                ('play_circle', '打开', lambda: os.startfile(h['filepath']), exists),
                 ('folder', '打开所在文件夹', lambda: reveal_in_explorer(h['filepath']), exists),
                 ('refresh', '重新解析', lambda: win._reparse_url(h['url']), True),
                 ('trash', '删除这条记录（不删文件）', lambda: win._delete_history(h['id']), True),
@@ -646,7 +643,7 @@ class HistoryRow(QWidget):
 
     def mouseDoubleClickEvent(self, e):
         if self.exists:
-            osutil.open_path(self.h['filepath'])
+            os.startfile(self.h['filepath'])
 
     def paintEvent(self, e):
         if self.underMouse():
@@ -884,8 +881,6 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._render_queue = []          # 等着画内容的解析卡片（一次加入很多链接时分批画）
         self._greet_checked = 0.0
         self._awake_at = 0.0            # 上次告诉系统「还在下载，先别睡眠」的时间
-        self._awake_on = False
-        self._awake_busy_at = 0.0
         self.page = 'parse'
         self.fresh = False               # 点了「解析新链接」：显示首页，之前的结果暂时收起
         self.settings_panel = None
@@ -1067,7 +1062,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self.nav_new.clicked.connect(self._new_parse)
         self.nav_search = NavItem('搜索', 'search')       # 和 Claude 一样放在「新建」下面
         self.nav_search.setCheckable(False)
-        self.nav_search.setToolTip(wording('搜索下载记录和分区（Ctrl+K）'))
+        self.nav_search.setToolTip('搜索下载记录和分区（Ctrl+K）')
         self.nav_search.clicked.connect(self._open_search)
         self.nav_tasks = NavItem('下载', 'download')
         self.nav_tasks.clicked.connect(lambda: self._go('tasks'))
@@ -1403,7 +1398,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
 
     def _open_recent(self, h):
         if h['filepath'] and os.path.exists(h['filepath']):
-            osutil.open_path(h['filepath'])
+            os.startfile(h['filepath'])
         else:
             self.notify('文件已被移动或删除，可以右键「重新解析」再下载一次', 'error')
 
@@ -1412,7 +1407,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         m = ui.popup_menu(self)
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
         exists = bool(h['filepath']) and os.path.exists(h['filepath'])
-        a = m.addAction(ic('play_circle'), '打开', lambda: osutil.open_path(h['filepath']))
+        a = m.addAction(ic('play_circle'), '打开', lambda: os.startfile(h['filepath']))
         a.setEnabled(exists)
         a = m.addAction(ic('folder'), '打开所在文件夹', lambda: reveal_in_explorer(h['filepath']))
         a.setEnabled(exists)
@@ -3043,7 +3038,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                         f'{when} 下载的：{os.path.basename(recs[0]["filepath"])}',
                         (('取消', None, ''), ('重新下载', 'again', ''), ('打开已有文件', 'open', 'primary')), width=520)
         if choice == 'open':
-            osutil.open_path(recs[0]['filepath'])
+            os.startfile(recs[0]['filepath'])
         return True if choice == 'again' else None
 
     def _download_section(self, token):
@@ -3242,7 +3237,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         # 有弹幕版时优先打开弹幕版（弹幕流畅，任何播放器都能看）
         path = task.burned_path if task.burned_path and os.path.exists(task.burned_path) else task.filepath
         if path and os.path.exists(path):
-            osutil.open_path(path)
+            os.startfile(path)
         else:
             self.notify('文件不存在（可能已被移动或删除）', 'error')
 
@@ -3626,7 +3621,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         """退出前提醒：正在录的直播怎么办"""
         if not any(t.live and t.status == core.RUNNING for t in active):
             return ''
-        return wording('\n正在录的直播会停在这里，录到的留着（.ts 文件，PotPlayer、VLC 能放）；想存成 MP4 就先点「结束录制」。')
+        return '\n正在录的直播会停在这里，录到的留着（.ts 文件，PotPlayer、VLC 能放）；想存成 MP4 就先点「结束录制」。'
 
     def _quit(self):
         self._really_quit = True
@@ -3650,7 +3645,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             self.hotkey.unregister()
             return
         if not self.hotkey.register(seq):
-            msg = f'全局快捷键 {wording(seq)} 注册失败（可能被其它程序占用），可在设置里换一个'
+            msg = f'全局快捷键 {seq} 注册失败（可能被其它程序占用），可在设置里换一个'
             self._append_log('warning', msg)
             if not silent:
                 self.notify(msg, 'error')
@@ -3826,15 +3821,15 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         self._app_checked = time.time()
 
         def work():
-            if clean and not MAC:
+            if clean:
                 update_ui.clean_downloads()
             try:
-                rel = app_update.check('macos' if MAC else 'windows', proxy=proxy)
+                rel = app_update.check('windows', proxy=proxy)
             except Exception as e:  # noqa: BLE001
                 self.bridge.log.emit('info', f'检查软件新版本失败：{e}')
                 return
             if rel and rel['version'] != self.settings.skip_app_version:
-                self.bridge.log.emit('info', f'软件有新版本 {rel["version"]}（当前 {DISPLAY_VERSION}）')
+                self.bridge.log.emit('info', f'软件有新版本 {rel["version"]}（当前 {APP_VERSION}）')
                 self.bridge.app_update.emit(rel)
         threading.Thread(target=work, daemon=True).start()
 
@@ -3944,7 +3939,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         if task.status in (core.DONE, core.EXISTS):
             m.addAction(ic('play_circle'), '打开文件', lambda: self._open_file(task))
             if task.burned_path and os.path.exists(task.burned_path) and task.filepath and task.filepath != task.burned_path:
-                m.addAction(ic('film'), '打开原视频（不带弹幕）', lambda: osutil.open_path(task.filepath))
+                m.addAction(ic('film'), '打开原视频（不带弹幕）', lambda: os.startfile(task.filepath))
         m.addAction(ic('folder'), '打开所在文件夹',
                     lambda: reveal_in_explorer(task.filepath or task._expected_name or task.out_dir))
         if task.status in (core.FAILED, core.CANCELED, core.PAUSED):
@@ -3982,7 +3977,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
     def _open_dir(self):
         d = self.settings.download_dir
         os.makedirs(d, exist_ok=True)
-        osutil.open_path(d)
+        os.startfile(d)
 
     def _open_settings(self, page=None):
         if self.settings_panel is None:
@@ -4268,17 +4263,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
         paused += pc['paused']
         speed += self.pan.total_speed or 0
         now = time.monotonic()
-        busy = bool(speed or any(t.status == core.MERGING for t in running))
-        if busy:
-            self._awake_busy_at = now
-            if not self._awake_on or now - self._awake_at > 20:
-                self._awake_at = now
-                self._awake_on = True
-                proc_job.stay_awake(True)
-        elif self._awake_on and (not n_run or now - self._awake_busy_at > 30):
-            self._awake_on = False
-            self._awake_at = 0.0
-            proc_job.stay_awake(False)
+        if now - self._awake_at > 20 and (speed or any(t.status == core.MERGING for t in running)):
+            self._awake_at = now
+            proc_job.stay_awake()
         if self.tray:
             tip = APP_NAME + (f'\n下载中 {n_run} 个' + (f' · {fmt_speed(speed)}' if speed else '') +
                               (f' · 等待 {queued} 个' if queued else '') if n_run + queued else '')
@@ -4314,9 +4301,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
             if not self.settings.tray_hint_shown:
                 self.settings.tray_hint_shown = True
                 self._save_settings()
-                self._tray_message(APP_NAME, wording('软件已缩小到托盘，下载会继续进行。\n'
-                                                     f'按 {self.settings.hotkey or "托盘菜单"} 可以解析剪贴板里的链接；'
-                                                     '右键托盘图标选「退出」才会真正退出。'))
+                self._tray_message(APP_NAME, '软件已缩小到托盘，下载会继续进行。\n'
+                                             f'按 {self.settings.hotkey or "托盘菜单"} 可以解析剪贴板里的链接；'
+                                             '右键托盘图标选「退出」才会真正退出。')
             return
         self._really_quit = False
         active = [t for t in self.manager.tasks if t.status in (core.RUNNING, core.MERGING, core.QUEUED)]
@@ -4344,9 +4331,6 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, QMainWindow):
                     sys.modules[name].shutdown()
                 except Exception as e:  # noqa: BLE001
                     log.warning('关闭内置浏览器失败: %s', e)
-        if self._awake_on:
-            self._awake_on = False
-            proc_job.stay_awake(False)
         self.hotkey.unregister()
         if self.tray:
             self.tray.hide()

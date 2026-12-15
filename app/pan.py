@@ -79,14 +79,10 @@ def magnet_links(text):
 
 
 def engine_path():
-    """打包版在 _internal 里；源码运行时在 pan/bin（用 编译网盘引擎.bat 生成）或 build/。"""
+    """打包版在 _internal 里；源码运行时在 pan/bin（用 编译网盘引擎.bat 生成）。"""
     if getattr(sys, 'frozen', False):
         return os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(sys.executable)), 'pan-engine' + _EXE)
-    p = os.path.join(ROOT, 'pan', 'bin', 'pan-engine' + _EXE)
-    if os.path.isfile(p):
-        return p
-    alt = os.path.join(ROOT, 'build', 'pan-engine' + _EXE)
-    return alt if os.path.isfile(alt) else p
+    return os.path.join(ROOT, 'pan', 'bin', 'pan-engine' + _EXE)
 
 
 def migrate_pandl_accounts():
@@ -156,9 +152,6 @@ class Engine(QObject):
         os.makedirs(DATA_DIR, exist_ok=True)
         try:
             env = _extra_env() if _extra_env else None
-            if env is None and sys.platform == 'darwin':
-                from apple.macos import mac_native
-                env = {**os.environ, 'PAN_ENGINE_KEY': mac_native.engine_key()}
             self.proc = subprocess.Popen(
                 [exe, '-data', DATA_DIR, '-download', download_dir, '-app-version', APP_VERSION],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,

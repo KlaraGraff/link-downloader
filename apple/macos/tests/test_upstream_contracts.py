@@ -118,6 +118,32 @@ class UpstreamContractTests(unittest.TestCase):
         self.assertTrue(hasattr(os, "startfile"))
         self.assertTrue(callable(os.startfile))
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_browser_backend_and_runtime_hooks_installed(self):
+        from app import browser, runtime_update
+
+        self.assertIsNotNone(browser._platform)
+        self.assertTrue(callable(browser.set_platform_backend))
+        self.assertIsInstance(browser.installed(), list)
+        self.assertIsInstance(browser.profile_processes(), list)
+        self.assertIn("apple-darwin", runtime_update._asset_name())
+        self.assertTrue(runtime_update.supported())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_gui_adapters_apply_theme_pan_and_version(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from app import gui, pan, settings_dialog, theme, update_ui
+        from apple.macos.version import DISPLAY_VERSION
+
+        bootstrap.install_gui_adapters()
+        self.assertEqual(theme.DEFAULT_SANS, "PingFang SC")
+        self.assertEqual(theme.MONO, "Menlo")
+        self.assertEqual(theme.DEFAULT_LATIN, "Helvetica Neue")
+        self.assertTrue(callable(pan._extra_env))
+        self.assertEqual(gui.APP_VERSION, DISPLAY_VERSION)
+        self.assertEqual(settings_dialog.APP_VERSION, DISPLAY_VERSION)
+        self.assertEqual(update_ui.APP_VERSION, DISPLAY_VERSION)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

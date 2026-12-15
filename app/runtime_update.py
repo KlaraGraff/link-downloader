@@ -11,7 +11,6 @@ import json
 import os
 import platform
 import re
-import sys
 import threading
 import time
 import urllib.request
@@ -20,8 +19,8 @@ import zipfile
 from .config import DATA
 
 _EXE = '.exe' if os.name == 'nt' else ''
-_MAC = sys.platform == 'darwin'
-_DESKTOP = os.name == 'nt' or _MAC
+_asset_resolver = None
+_supported_check = None
 
 RUNTIME_DIR = os.path.join(DATA, 'runtime')
 DENO = os.path.join(RUNTIME_DIR, 'deno' + _EXE)
@@ -45,13 +44,17 @@ def _log(level, msg):
 
 
 def _asset_name():
+    if _asset_resolver is not None:
+        return _asset_resolver()
     arch = 'aarch64' if platform.machine().upper() in ('ARM64', 'AARCH64') else 'x86_64'
-    return f'deno-{arch}-apple-darwin.zip' if _MAC else f'deno-{arch}-pc-windows-msvc.zip'
+    return f'deno-{arch}-pc-windows-msvc.zip'
 
 
 def supported():
     """只有电脑版需要（安卓版用系统 WebView 的 V8）。"""
-    return _DESKTOP and platform.machine().upper() in ('AMD64', 'X86_64', 'ARM64', 'AARCH64')
+    if _supported_check is not None:
+        return bool(_supported_check())
+    return os.name == 'nt' and platform.machine().upper() in ('AMD64', 'X86_64', 'ARM64', 'AARCH64')
 
 
 def _opener(proxy=''):

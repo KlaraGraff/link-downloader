@@ -180,7 +180,42 @@ PY
 
 SIM_UDID="$(pick_simulator_udid)"
 SIM_DEST="platform=iOS Simulator,id=$SIM_UDID"
-echo "==> Using Simulator destination: $SIM_DEST"
+# Machine-wide budget = 2.0 units (8 quarter-units): Tart VM = 1.0 (4), Simulator = 0.25 (1).
+MAX_BUDGET_QUARTERS="${MAX_BUDGET_QUARTERS:-8}"
+SIM_WAS_BOOTED=0
+if xcrun simctl list devices booted 2>/dev/null | grep -q "$SIM_UDID"; then
+  SIM_WAS_BOOTED=1
+fi
+wait_for_simulator_slot() {
+  if [[ "$SIM_WAS_BOOTED" == "1" ]]; then
+    return 0
+  fi
+  local waited=0
+  while true; do
+    local booted vms used_q
+    booted="$(xcrun simctl list devices booted 2>/dev/null | grep -c "(Booted)" || true)"
+    vms=0
+    if command -v tart >/dev/null 2>&1; then
+      vms="$(tart list 2>/dev/null | awk '$NF == "running" { c++ } END { print c+0 }')"
+    fi
+    used_q=$(( vms * 4 + booted ))
+    if [[ $(( used_q + 1 )) -le "$MAX_BUDGET_QUARTERS" ]]; then
+      return 0
+    fi
+    if [[ $((waited % 30)) -eq 0 ]]; then
+      echo "==> Waiting for machine simulator/VM budget (used=$((used_q / 4)).$(( (used_q % 4) * 25 ))/2.0: vms=$vms, sims=$booted)..." >&2
+    fi
+    sleep 5
+    waited=$((waited + 5))
+  done
+}
+cleanup_simulator() {
+  if [[ "$SIM_WAS_BOOTED" == "0" && -n "${SIM_UDID:-}" ]]; then
+    xcrun simctl shutdown "$SIM_UDID" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_simulator EXIT
+echo "==> Using Simulator destination: $SIM_DEST (was_booted=$SIM_WAS_BOOTED)"
 
 mkdir -p "$BUILD_DIR" "$DERIVED_DATA"
 touch "$BUILD_DIR/.metadata_never_index" "$DERIVED_DATA/.metadata_never_index"
@@ -201,6 +236,7 @@ xcodebuild build \
   -quiet
 
 if [[ "$SKIP_TESTS" != "1" ]]; then
+  wait_for_simulator_slot
   echo "==> [5/6] Running XCTest suite (App [$DISTRIBUTION] + Integration + CoreKit + PanKit + MediaKit)"
   xcodebuild test \
     -project "$PROJECT_PATH" \

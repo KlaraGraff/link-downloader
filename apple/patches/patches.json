@@ -1,6 +1,6 @@
 {
   "base_ref": "upstream/main",
-  "enforce_budgets": false,
+  "enforce_budgets": true,
   "apple_owned_prefixes": [
     "apple/",
     "ios/"
@@ -27,7 +27,7 @@
         "app/library_ui.py",
         "tools/test_core_offline.py"
       ],
-      "max_changed_lines": 55,
+      "max_changed_lines": 50,
       "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites.",
       "upstream_pr": {
         "status": "prepared_local",
@@ -91,7 +91,7 @@
         "app/runtime_update.py",
         "app/theme.py"
       ],
-      "max_changed_lines": 50,
+      "max_changed_lines": 52,
       "reason": "Desktop capability flag, pan-engine path/env hook, deno executable suffix/chmod/asset hook, and theme font constants.",
       "upstream_pr": {
         "status": "prepared_local",
@@ -111,7 +111,7 @@
       "files": [
         "app/browser.py"
       ],
-      "max_changed_lines": 35,
+      "max_changed_lines": 38,
       "reason": "Browser.close and close_plain hardcode taskkill/WMI; needs a thin platform backend hook so macOS code stays in apple/macos/.",
       "upstream_pr": {
         "status": "prepared_local",
@@ -151,7 +151,7 @@
       "files": [
         "app/gui.py"
       ],
-      "max_changed_lines": 75,
+      "max_changed_lines": 65,
       "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS.",
       "upstream_pr": {
         "status": "none",
@@ -171,7 +171,7 @@
       "files": [
         "app/titlebar.py"
       ],
-      "max_changed_lines": 45,
+      "max_changed_lines": 42,
       "reason": "ExpandedClientAreaHint, traffic-light offsets, Cocoa hidden title, and titlebar drag/double-click zoom.",
       "upstream_pr": {
         "status": "none",
@@ -191,7 +191,7 @@
       "files": [
         "app/settings_dialog.py"
       ],
-      "max_changed_lines": 35,
+      "max_changed_lines": 22,
       "reason": "Fork notice in About page, DISPLAY_VERSION formatting, and default CJK font filter.",
       "upstream_pr": {
         "status": "none",

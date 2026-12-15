@@ -7,6 +7,7 @@ Must call `prepare_environment()` before importing any `app.*` module so that
 from __future__ import annotations
 
 import os
+import platform
 import sys
 
 _env_prepared = False
@@ -34,6 +35,11 @@ def prepare_environment() -> None:
     _env_prepared = True
 
 
+def _darwin_deno_asset() -> str:
+    arch = "aarch64" if platform.machine().upper() in ("ARM64", "AARCH64") else "x86_64"
+    return f"deno-{arch}-apple-darwin.zip"
+
+
 def install_core_adapters() -> None:
     """Register headless/core macOS adapters onto unmodified upstream modules."""
     global _core_installed
@@ -45,6 +51,7 @@ def install_core_adapters() -> None:
     from apple.macos import mac_native
     from apple.macos.adapters import (
         app_update as app_update_adapter,
+        browser as browser_adapter,
         help_guide as help_guide_adapter,
         logsafe as logsafe_adapter,
         proc_job as proc_job_adapter,
@@ -55,6 +62,13 @@ def install_core_adapters() -> None:
     gdrive.to_recycle_bin = mac_native.trash
     danmaku.DANMAKU_FONT = "PingFang SC"
 
+    runtime_update._asset_resolver = _darwin_deno_asset
+    runtime_update._supported_check = lambda: (
+        core_policy.allows_runtime_update()
+        and platform.machine().upper() in ("AMD64", "X86_64", "ARM64", "AARCH64")
+    )
+
+    browser_adapter.install()
     proc_job_adapter.install()
     help_guide_adapter.install()
     logsafe_adapter.install()
@@ -62,31 +76,85 @@ def install_core_adapters() -> None:
 
     if not core_policy.allows_core_update():
         core_policy.enforce_core_update_disabled(core_update)
-    if not core_policy.allows_runtime_update():
-        runtime_update.supported = lambda: False
 
     _core_installed = True
 
 
 def install_gui_adapters() -> None:
-    """Register PySide6 GUI adapters (hotkey, pan_ui, update_ui, pan env, Qt wording filter)."""
+    """Register PySide6 GUI adapters (theme, hotkey, pan, pan_ui, update_ui, wording filter)."""
     global _gui_installed
     if _gui_installed or sys.platform != "darwin":
         return
     install_core_adapters()
 
-    from app import gui, pan
+    from app import gui, pan, settings_dialog, theme
     from apple.macos import mac_native, wording
     from apple.macos.adapters import (
         app_update as app_update_adapter,
         hotkey as hotkey_adapter,
         pan_ui as pan_ui_adapter,
     )
+    from apple.macos.version import DISPLAY_VERSION
+
+    # Theme defaults for macOS (keeps app/theme.py platform-neutral).
+    theme.DEFAULT_LATIN = "Helvetica Neue"
+    theme.DEFAULT_SANS = theme.SANS = "PingFang SC"
+    theme.MONO = "Menlo"
 
     hotkey_adapter.install()
     pan_ui_adapter.install()
     app_update_adapter.install(gui=True)
+
+    # Pan engine key injection & non-frozen build/pan-engine lookup.
     pan._extra_env = lambda: {**os.environ, "PAN_ENGINE_KEY": mac_native.engine_key()}
+    orig_engine_path = pan.engine_path
+
+    def mac_engine_path():
+        p = orig_engine_path()
+        if not getattr(sys, "frozen", False) and not os.path.isfile(p):
+            alt = os.path.join(pan.ROOT, "build", "pan-engine")
+            if os.path.isfile(alt):
+                return alt
+        return p
+
+    pan.engine_path = mac_engine_path
+
+    # GUI / Settings version display & Finder reveal + dynamic wording adapters.
+    gui.APP_VERSION = DISPLAY_VERSION
+    gui.reveal_in_explorer = pan_ui_adapter.mac_reveal
+    settings_dialog.APP_VERSION = DISPLAY_VERSION
+
+    orig_tray_message = gui.MainWindow._tray_message
+
+    def mac_tray_message(self, title, body):
+        return orig_tray_message(self, title, wording.wording(body))
+
+    gui.MainWindow._tray_message = mac_tray_message
+
+    orig_live_note = gui.MainWindow._live_note
+
+    @staticmethod
+    def mac_live_note(active):
+        return wording.wording(orig_live_note(active))
+
+    gui.MainWindow._live_note = mac_live_note
+
+    orig_desc_init = settings_dialog._Desc.__init__
+    orig_desc_set_tip = settings_dialog._Desc.set_tip
+    orig_desc_set_status = settings_dialog._Desc.set_status
+
+    def mac_desc_init(self, tip="", status=""):
+        return orig_desc_init(self, wording.wording(tip or ""), wording.wording(status or ""))
+
+    def mac_desc_set_tip(self, text):
+        return orig_desc_set_tip(self, wording.wording(text or ""))
+
+    def mac_desc_set_status(self, text, error=False, solo=False):
+        return orig_desc_set_status(self, wording.wording(text or ""), error=error, solo=solo)
+
+    settings_dialog._Desc.__init__ = mac_desc_init
+    settings_dialog._Desc.set_tip = mac_desc_set_tip
+    settings_dialog._Desc.set_status = mac_desc_set_status
 
     orig_setup_app = gui.setup_app
 
