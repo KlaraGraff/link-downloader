@@ -115,7 +115,7 @@ ios/
     MediaKit/                 Muxer、MediaCaps、GifMaker、LivePhotoWriter、ClipReader、DanmakuComposer
   Tests/                      XCTest：桥接、队列状态机、合并、后台交接
   spikes/                     可行性验证（第 12 节）
-.github/workflows/ios-build.yml   M0 新增：模拟器构建 + 测试 + 未签名 IPA
+.github/workflows/ios-release.yml  M13 新增（仅 tag 触发）：构建未签名 IPA 发布到 fork Releases（日常构建与测试均在本机跑）
 ```
 
 界面层只依赖 `CoreKit` / `PanKit` / `MediaKit` 的协议，方便预览（SwiftUI Preview 用假数据）。
@@ -325,7 +325,7 @@ Caches/tmp                                Python 的 TMPDIR；Nuke 的缩略图�
 | --- | --- | --- | --- | --- |
 | CPython 3.13（官方支持 iOS，PEP 730） | https://github.com/python/cpython | PSF-2.0 | 3.13.x | 和电脑版、安卓版同一个 Python 版本，共用代码不用改 |
 | Python-Apple-support（BeeWare） | https://github.com/beeware/Python-Apple-support | MIT（内含 CPython、OpenSSL、libffi、xz、bzip2、mpdecimal 各自的许可证） | 3.13-b19（2026-12-09） | 编译好的 `Python.xcframework`（真机 + 模拟器）和 Xcode 集成说明，Briefcase 也用它；省掉自己交叉编译 Python 和 OpenSSL |
-| CPython iOS testbed | https://github.com/python/cpython/tree/3.13/iOS/testbed | PSF-2.0 | 跟 3.13 分支 | CI 里在模拟器上跑 Python 测试（第 12 节用的就是它） |
+| CPython iOS testbed | https://github.com/python/cpython/tree/3.13/iOS/testbed | PSF-2.0 | 跟 3.13 分支 | 本机模拟器里跑 Python 测试（第 12 节用的就是它） |
 | yt-dlp | https://github.com/yt-dlp/yt-dlp | Unlicense | 2026.12.12（2026-12-13） | 解析核心，版本和安卓版一致 |
 | yt-dlp-ejs | https://github.com/yt-dlp/ejs | Unlicense | 0.9.0（2026-12-05） | YouTube JS 验证脚本，必须和 yt-dlp 配套 |
 | requests、urllib3、idna、charset-normalizer、certifi、segno | PyPI | Apache-2.0 / MIT / BSD-3 / MIT / MPL-2.0 / BSD-3 | 和安卓同版本 | 和安卓 Chaquopy 装的同一组纯 Python 包 |
@@ -356,20 +356,31 @@ Caches/tmp                                Python 的 TMPDIR；Nuke 的缩略图�
 | 验证 | 结果 | 在哪里跑的 |
 | --- | --- | --- |
 | AVFoundation 能打开哪些文件、能不能直通合并 | **iOS 模拟器（iOS 27.2）**：H.264、H.265、AV1 的 MP4，AAC 的 M4A，fMP4（DASH）都能打开；**MPEG-TS、WebM 打不开**（`-11828 Cannot Open`）。直通合并成功：H.264 + AAC、H.265 + AAC、AV1 + AAC、fMP4 视频 + fMP4 音频、VP9(MP4) + Opus(MP4)。AV1 在模拟器里 `isPlayable = false`（没有解码器），真机看硬件。macOS 27.3 上 TS 能打开，所以**不能拿 Mac 的结果代替 iOS** | 本机，`ios/spikes/avfoundation/` |
-| gomobile bind 网盘引擎，在模拟器里调用 | **待本机验证**（GitHub 的 macOS 机器排队 55 分钟没轮到，已取消）。命令和判定见 12.1 | 本机 |
-| iOS 版 CPython 3.13 里导入 yt-dlp 和共用模块、解析链接 | **待本机验证**（同上）。命令和判定见 12.2 | 本机，iOS 模拟器 |
+| gomobile bind 网盘引擎，在模拟器里调用 | **等网络（已完成工具链准备，未跑完 bind 与模拟器验证）**：本机 Go 1.27.5 已生成 `pan/mobile` 并编出 `gomobile`（12.8 MB）与 `gobind`（8.8 MB）至 `build/gopath/bin/`；`go get golang.org/x/mobile/bind` 与 `go vet` 卡在剩余模块拉取超时（`golang.org/x/text@v0.45.0`、`github.com/gotd/td@v0.166.1`、`github.com/RoaringBitmap/roaring/v2@v2.16.0`），大下载已暂停。接续命令和判定见 12.1 | 本机 |
+| iOS 版 CPython 3.13 里导入 yt-dlp 和共用模块、解析链接 | **等网络：需下载 `Python-3.13-iOS-support.b19.tar.gz`（34.5 MB），已下 21 MB**（断点保留在 `build/pyios/support.tgz.part`）；CPython 3.13 `iOS/testbed`（`build/pyios/cpy`）与纯 Python 依赖包（`build/pyios/app_packages_stage`，29 MB）已准备就绪。接续命令和判定见 12.2 | 本机，iOS 模拟器 |
 | YouTube JS 验证在无 JIT 的 JavaScriptCore 上的耗时 | **能用**。播放器 6a2b8527（3083 KB），脚本和安卓给 V8 的完全一样，n 参数解出正确结果。GitHub 的 M1 虚拟机上：**无 JIT 首次 3.02 秒、缓存了预处理播放器后 0.13 秒**；有 JIT 0.93 秒 / 0.16 秒。iPhone（A15 起）单核和 M1 相近，预计首次 3–6 秒；WKWebView 后备可以先不做，M6 真机实测超过 10 秒再加 | GitHub Actions `jsc`，macOS 上用 `JSC_useJIT=false` 模拟 App 里的解释器 |
 | TS → MP4（mediacommon） | 没有跑（本机网络太慢，装不了 Go 依赖）；库本身有完整测试，M5 的验收用 `ios/spikes/remux/samples/h264_aac.ts` | — |
 
-### 12.1 待本机验证：gomobile bind 网盘引擎
+### 12.1 等网络接续：gomobile bind 网盘引擎
 
-要 Go 1.27（`pan/go.mod`）、Xcode、iOS 模拟器。在仓库根目录：
+**2026-12-15 本机进展**：
+
+- 已复用本机 `/Users/OA/Creation/link/.toolchain/go`（Go 1.27.5）与模块缓存 `/Users/OA/Creation/link/.toolchain/gopath/pkg/mod`。
+- 已完成：`python3 ios/spikes/gomobile/prepare.py .` 正常生成 `pan/mobile`（`lock_other.go`、`main.go`、`mobile.go`、`protect.go`、`util.go`，提交前已清理还原）；`golang.org/x/mobile@v0.0.0-20261210021432-8278c22f72ca`、`golang.org/x/tools@v0.54.0`、`golang.org/x/mod@v0.44.0` 已入缓存；`gomobile`（12.8 MB）和 `gobind`（8.8 MB）已编译至 `build/gopath/bin/`（位于 `.gitignore`，已保留）。
+- 未完成（等网络）：`go get golang.org/x/mobile/bind` 与 `go vet` 需下载 `golang.org/x/text@v0.45.0`、`github.com/gotd/td@v0.166.1`、`github.com/RoaringBitmap/roaring/v2@v2.16.0`，因 `goproxy.cn` 反复超时且大下载暂停，尚未跑到 `gomobile bind` 和模拟器冒烟。
+- 注意：`GOPROXY` 用逗号 `,` 只在 404/410 时回退，超时不会切换镜像；下面接续命令改用竖线 `|`。
+
+**网络恢复后的接续命令**（在仓库根目录执行，直接复用已编好的 `build/gopath/bin`）：
 
 ```sh
+export PATH="/Users/OA/Creation/link/.toolchain/go/bin:$PWD/build/gopath/bin:$PATH"
+export GOPATH="$PWD/build/gopath"
+export GOMODCACHE="/Users/OA/Creation/link/.toolchain/gopath/pkg/mod"
+export GOPROXY="https://proxy.golang.org|https://goproxy.cn|direct"
+
 python3 ios/spikes/gomobile/prepare.py .        # 生成 pan/mobile（会改工作区，最后要还原）
 cd pan
-go install golang.org/x/mobile/cmd/gomobile@latest golang.org/x/mobile/cmd/gobind@latest
-go get golang.org/x/mobile/bind
+go get golang.org/x/mobile/bind@v0.0.0-20261210021432-8278c22f72ca
 go vet -tags nowebtorrent,purego_utp ./mobile
 gomobile bind -target ios,iossimulator -iosversion 16.0 -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" \
   -o ../build/Pan.xcframework ./mobile
@@ -378,35 +389,43 @@ ls build/Pan.xcframework; du -sh build/Pan.xcframework
 SIM=$(ls -d build/Pan.xcframework/*simulator*)
 xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios16.0-simulator -F "$SIM" -framework Pan \
   ios/spikes/gomobile/smoke.swift -o build/pan_smoke
-xcrun simctl list devices available | grep iPhone      # 挑一台 Shutdown 的；别用别人正在用的（Booted）
+xcrun simctl list devices available | grep iPhone      # 挑一台 Shutdown 的（如 iPhone 17e）；别用 Booted 的
 DEV=<上一步挑的 UDID>
 xcrun simctl boot "$DEV"; xcrun simctl bootstatus "$DEV" -b
 xcrun simctl spawn "$DEV" "$PWD/build/pan_smoke"
 xcrun simctl shutdown "$DEV"
-git checkout pan/go.mod pan/go.sum && rm -rf pan/mobile build    # 还原
+git checkout pan/go.mod pan/go.sum && rm -rf pan/mobile    # 还原工作区（确认无误后再清理 build/）
 ```
 
 - **通过**：`gomobile bind` 成功；`Pan.xcframework` 里有 `ios-arm64` 和 `ios-arm64_x86_64-simulator` 两个目录；`pan_smoke` 打印 `SMOKE PASS: engine answered ping and listTasks`。记下 bind 用时和 xcframework 大小，写回上面的表。
 - **不通过**：bind 编译出错 → 记下是哪个包（重点看 `modernc.org/*`、`anacrolix/*`、`pion/*` 在 `GOOS=ios` 下的问题），能用 build tag 去掉的写进 5.2，去不掉的写进第 14 节；`SMOKE FAIL` 或崩溃 → 记下输出，看是不是 `engineMain` 一启动就 `fatal`（数据目录、加密密钥）。
 
-### 12.2 待本机验证：iOS 版 CPython 3.13 + yt-dlp + 共用模块
+### 12.2 等网络接续：iOS 版 CPython 3.13 + yt-dlp + 共用模块
 
-要 Python 3.13（如 `uv python install 3.13`，下面写成 `python3.13`）、Xcode、iOS 模拟器。在仓库根目录：
+**2026-12-15 本机进展**：
+
+- 状态：**等网络：需下载 `Python-3.13-iOS-support.b19.tar.gz`（34.5 MB），已下 21 MB**（断点保留在 `build/pyios/support.tgz.part`，约 21.2 MB）。
+- 已完成：
+  1. CPython 3.13 `iOS/testbed` 已稀疏克隆到 `build/pyios/cpy/`；
+  2. 纯 Python 依赖已用 `/Users/OA/.local/bin/python3.13` 装到 `build/pyios/app_packages_stage/`（29 MB：`yt-dlp==2026.12.12`、`yt-dlp-ejs==0.9.0`、`requests==2.34.2`、`segno==1.6.6`、`certifi==2026.11.20`、`charset_normalizer==3.5.3`、`idna==3.22`、`urllib3==2.8.0`）。
+- 未完成：本机部分受限 worker 的 `curl` 命中 deny 规则，由协调者代下至 21 MB 后暂停大下载；待断点续传完 `support.tgz` 后即可直接克隆 testbed 并在模拟器里跑验证。
+
+**网络恢复后的接续命令**（在仓库根目录执行，复用已有断点与依赖）：
 
 ```sh
-mkdir -p build/pyios && cd build/pyios
-curl -L -o support.tgz https://github.com/beeware/Python-Apple-support/releases/download/3.13-b19/Python-3.13-iOS-support.b19.tar.gz
-mkdir support && tar -xzf support.tgz -C support
+cd build/pyios
+curl -fL -C - -o support.tgz.part \
+  https://github.com/beeware/Python-Apple-support/releases/download/3.13-b19/Python-3.13-iOS-support.b19.tar.gz \
+  && mv support.tgz.part support.tgz
+mkdir -p support && tar -xzf support.tgz -C support
 ls support support/Python.xcframework
-# testbed：support 里有 testbed/ 就用 support/testbed；没有就从 CPython 3.13 分支取
-git clone --depth 1 --branch 3.13 --filter=blob:none --sparse https://github.com/python/cpython cpy
-(cd cpy && git sparse-checkout set iOS/testbed)
-python3.13 cpy/iOS/testbed clone --framework support/Python.xcframework \
+# 若 support/testbed 存在可用 support/testbed，否则直接用已克隆的 cpy/iOS/testbed
+/Users/OA/.local/bin/python3.13 cpy/iOS/testbed clone --framework support/Python.xcframework \
   --app ../../ios/spikes/python/spike --app ../../app tb
-python3.13 -m pip install --target tb/iOSTestbed/app_packages --only-binary=:all: --platform any \
-  --python-version 3.13 --implementation py "yt-dlp==2026.12.12" "yt-dlp-ejs==0.9.0" requests segno certifi
-python3.13 tb run --simulator 'iPhone 17e' -- spike 2>&1 | tee run.log | grep SPIKE
-cd ../.. && rm -rf build                # 还原
+mkdir -p tb/iOSTestbed/app_packages
+cp -R app_packages_stage/. tb/iOSTestbed/app_packages/
+/Users/OA/.local/bin/python3.13 tb run --simulator 'iPhone 17e' -- spike 2>&1 | tee run.log | grep SPIKE
+cd ../..    # 确认结果并写回 PLAN.md 后再清理 build/
 ```
 
 `--simulator` 填本机有的、没被别人占用的机型。`tb run` 会用 `xcodebuild test` 编译并启动 testbed，第一次要几分钟。
@@ -419,16 +438,16 @@ cd ../.. && rm -rf build                # 还原
 - AVFoundation：`bash ios/spikes/avfoundation/gen_samples.sh <目录>`（要 Homebrew 的 ffmpeg），再按 `ios/spikes/avfoundation/merge_spike.swift` 开头的注释编译成模拟器程序，`xcrun simctl spawn` 运行。
 - JavaScriptCore：装好 `yt-dlp==2026.12.12` 和 `yt-dlp-ejs==0.9.0` 后 `python3 ios/spikes/jsc/jsc_timing.py`（要能连 YouTube）。
 
-`.github/workflows/ios-spike.yml` 也能跑这些验证（推到 `ios` 且改了 `ios/spikes/` 时触发），但免费账号的 macOS 机器经常排队很久，以本机结果为准。
+所有可行性验证和日常构建测试一律在本机跑（已删除 `.github/workflows/ios-spike.yml`；GitHub Actions 仅用于打 tag 正式发布）。
 
 ## 13. 里程碑（按顺序做）
 
-每个里程碑结束时：CI 绿、在 iPhone 真机上过一遍验收、更新本文件的「进度」。界面类里程碑都要和 Claude App 并排录屏对比动效，并跑一次 Instruments（Hangs、Animation Hitches）。
+每个里程碑结束时：本机编译与测试全绿、在 iPhone 真机上过一遍验收、更新本文件的「进度」。界面类里程碑都要和 Claude App 并排录屏对比动效，并跑一次 Instruments（Hangs、Animation Hitches）。
 
 | # | 内容 | 验收 |
 | --- | --- | --- |
-| M0 | 工程骨架：`project.yml`、`Scripts/bootstrap.sh`、空的 SwiftUI App（侧边栏 + 首页空状态）、`ios-build.yml`（模拟器构建 + XCTest + 未签名 IPA） | CI 绿；IPA 能用 AltStore 装到真机并打开；冷启动到第一屏 < 1 秒 |
-| M1 | Python 内核：`Python.xcframework` 两个 Build Phase、`PyHost.c`、`ios_bridge.py`、`sync_python.sh`；设置里加「内核自检」（Python 版本、yt-dlp 版本、提取器数量、`preload` 耗时） | 真机上解析 `https://www.bilibili.com/video/BV1GJ411x7h7` 拿到清晰度列表；XCTest 覆盖 `extract_urls`、`parse` 出错返回 `{error}`；Python 初始化不在主线程（Instruments 里主线程无 > 100 ms 的卡顿） |
+| M0 | 工程骨架：`project.yml`、`Scripts/bootstrap.sh`、空的 SwiftUI App（侧边栏 + 首页空状态）、本机编译与 XCTest 脚本（日常构建测试全部本机跑，不设 push CI） | 本机模拟器构建 + XCTest 全绿；本机打出的未签名 IPA 能用 AltStore 装到真机并打开；冷启动到第一屏 < 1 秒 |
+| M1 | Python 内核（前置：网络恢复后先补完 12.2）：`Python.xcframework` 两个 Build Phase、`PyHost.c`、`ios_bridge.py`、`sync_python.sh`；设置里加「内核自检」（Python 版本、yt-dlp 版本、提取器数量、`preload` 耗时） | 真机上解析 `https://www.bilibili.com/video/BV1GJ411x7h7` 拿到清晰度列表；XCTest 覆盖 `extract_urls`、`parse` 出错返回 `{error}`；Python 初始化不在主线程（Instruments 里主线程无 > 100 ms 的卡顿） |
 | M2 | 首页和解析：输入框（`PasteButton`）、卡片、清晰度 sheet、选集、错误卡片（`explain.py` 的按钮）、问候语、侧边栏和动效 | 10 个不同网站的链接（B站、YouTube、抖音、快手、X、小红书……）能解析；连续解析 20 个时滚动和输入不卡（Animation Hitches < 5 ms/s） |
 | M3 | 前台下载：`DownloadQueue`、`ProgressStore`、下载页、暂停 / 继续 / 取消 / 重试、GRDB 持久化、App 被杀后恢复 | 两个任务同时下（各 8 条连接）时列表 60 帧；下到一半杀掉 App 再打开，点继续从断点接着下；进度刷新不超过每秒 4 次（日志计数） |
 | M4 | 合并和保存：`Muxer`、`MediaCaps`、存相册 / 文件、`history_add`、历史页、分区、搜索、详细信息、打开和分享 | B站 1080P（H.264 和 H.265 各一个）、YouTube 1080p（H.264 + AAC）下载后在「照片」里能播；合并 1 GB 文件时界面不卡；杜比视界样片的 `dvcC` 还在 |
@@ -436,11 +455,11 @@ cd ../.. && rm -rf build                # 还原
 | M6 | YouTube JS 验证：JavaScriptCore 提供者 + WKWebView 后备 | 导入 YouTube 登录信息后能拿到完整清晰度；日志记录 JS 耗时；第二次解析同一播放器版本 < 2 秒 |
 | M7 | 后台下载：第 8 节三层 + 流量保护 + 本地通知 | 真机：开始下一个 1 GB 的 B站 视频后锁屏 10 分钟，回来时进度有明显前进（第 1 或第 2 层）；飞行模式开关后自动接着下；换到移动数据时弹窗；后台交接后的文件和前台下的一致（sha256 对比，测试里构造） |
 | M8 | 登录：B站 扫码 / 短信、网站登录（WKWebView）、导入 cookies.txt、登录管理、登录检查；钥匙串 + AES-GCM | 登录后重启 App 仍有效；`cookies/*.bin` 以 `VDS1` 开头；登出后文件删除 |
-| M9 | 网盘：`build_pan.sh`、`PanEngine`、分享浏览、扫码登录、验证码、网盘任务并入下载页 | 打开百度 / 夸克分享，下载一个文件到「文件」App 的「网盘」文件夹，校验通过；重启后任务列表恢复 |
+| M9 | 网盘（前置：网络恢复后先补完 12.1）：`build_pan.sh`、`PanEngine`、分享浏览、扫码登录、验证码、网盘任务并入下载页 | 打开百度 / 夸克分享，下载一个文件到「文件」App 的「网盘」文件夹，校验通过；重启后任务列表恢复 |
 | M10 | Telegram 和磁力 | Telegram 扫码登录、扫描一个公开频道并下载一个文件；一个合法的磁力（如公开的 Linux 镜像种子）在前台下完 |
 | M11 | 其余：只下一段、GIF、实况照片、封面、评论导出、扫码、内核在线更新、新版本提示、设置 / 帮助 / 引导 / 头像、分享扩展（可选） | 每项各有一条手工用例写进 `ios/TESTING.md`；分享扩展在 Safari 分享菜单里出现并把链接送进 App |
 | M12 | 弹幕版（可选，最后） | B站 视频生成弹幕版，前台 1080P60 生成速度 ≥ 1 倍速 |
-| M13 | 发布：fork 的 Releases 放未签名 IPA，AltStore / SideStore 源（`ios/altstore-source.json`），`使用文档/iOS版说明.md`，设置里的「开源许可」页 | 新手照说明能装上；源的自动更新能提示新版本 |
+| M13 | 发布：`.github/workflows/ios-release.yml`（仅打 tag 触发，构建未签名 IPA 挂到 fork Releases），AltStore / SideStore 源（`ios/altstore-source.json`），`使用文档/iOS版说明.md`，设置里的「开源许可」页 | 打 tag 后工作流产出未签名 IPA；新手照说明能装上；源的自动更新能提示新版本 |
 
 ## 14. 风险和未定事项
 
@@ -459,12 +478,12 @@ cd ../.. && rm -rf build                # 还原
 
 **技术风险**
 
-- **gomobile bind 和 iOS 版 Python 还没实测**（12.1、12.2，交给本机执行）。M1 / M9 开工前必须先跑。退路：bind 失败时，用 `GOOS=ios go build -buildmode=c-archive` 自己编两个平台的静态库，再用 `xcodebuild -create-xcframework` 合成（gomobile 只是替我们做了这一步）；个别依赖在 iOS 上编不过时，用 build tag 去掉对应功能（比如 BT）。共用模块导入失败时，在 `ios_bridge.py` 里打补丁，不改上游。
+- **gomobile bind（12.1）和 iOS 版 Python（12.2）因网络暂停大下载尚未跑完模拟器验证**（工具链、testbed、纯 Python 包和 21 MB `support.tgz.part` 断点均已就绪，接续命令见 12.1 / 12.2）。M1 / M9 开工前必须先补完。退路：bind 失败时，用 `GOOS=ios go build -buildmode=c-archive` 自己编两个平台的静态库，再用 `xcodebuild -create-xcframework` 合成（gomobile 只是替我们做了这一步）；个别依赖在 iOS 上编不过时，用 build tag 去掉对应功能（比如 BT）。共用模块导入失败时，在 `ios_bridge.py` 里打补丁，不改上游。
 - `BGContinuedProcessingTask` 是 iOS 26 的新接口，论坛反馈有锁屏暂停、过期不可预测的问题；所以第 2 层（URLSession）必须做。
 - JavaScriptCore 没有 JIT，第一次解 YouTube 验证可能要十几秒以上（看第 12 节的实测）；内存峰值也要在真机上看。
 - 后台交接只覆盖直链；HLS 为主的网站在后台会停。
 - 上游更新时：`android_bridge.py` 的函数签名变了要同步改 `ios_bridge.py` 的白名单；`cmd/pan-engine/main.go` 改了，`build_pan.sh` 的替换会报错，要跟着改。
-- iOS 上 `sys.platform == 'ios'`：`app/osutil.py` 的 `MAC`、`DESKTOP` 都是 False，走的是和安卓一样的分支（已在模拟器验证导入，见第 12 节）。
+- iOS 上 `sys.platform == 'ios'`：`app/osutil.py` 的 `MAC`、`DESKTOP` 都是 False，走的是和安卓一样的分支（待 12.2 网络恢复后在模拟器实测导入，见第 12 节）。
 
 **需要 maple 决定**
 
