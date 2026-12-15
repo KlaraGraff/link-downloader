@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PanKit
 
 /// Top-level destinations mirroring the Android app's pages (PLAN.md §4 / §10).
 enum AppDestination: Hashable, Identifiable, Sendable {
@@ -98,16 +99,24 @@ final class AppRouter {
     var destination: AppDestination = .home {
         didSet {
             persistDestinationIfConfigured()
+            promoteQueuedInputForDestination()
         }
     }
     var isSidebarOpen: Bool = false
     var activeSheet: AppSheet?
     var pendingInputText: String = ""
+    var pendingPanLinks: [PanLink] = []
+    var pendingTelegramLinks: [TelegramLink] = []
     var toastMessage: String?
+
+    var hasQueuedPanLinks: Bool { !queuedPanPayload.isEmpty }
+    var hasQueuedTelegramLinks: Bool { !queuedTelegramPayload.isEmpty }
 
     private let persistenceDefaults: UserDefaults?
     private let persistenceKey: String
     private var toastTask: Task<Void, Never>?
+    private var queuedPanPayload: String = ""
+    private var queuedTelegramPayload: String = ""
 
     init(
         userDefaults: UserDefaults? = nil,
@@ -132,6 +141,49 @@ final class AppRouter {
     func startNewLinkSession() {
         destination = .home
         isSidebarOpen = false
+    }
+
+    /// Stages detected Pan / BT links (preserving full `PanLink` including `pwd`) for `PanView`.
+    /// When `navigateNow` is `false` (mixed input staying on Home), the payload is promoted to
+    /// `pendingInputText` automatically as soon as the user navigates to `.pan`.
+    func stagePanLinks(_ links: [PanLink], payload: String, navigateNow: Bool) {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingPanLinks = links
+        queuedPanPayload = trimmed
+        if navigateNow {
+            navigate(to: .pan)
+            promoteQueuedInputForDestination()
+        }
+    }
+
+    /// Stages detected Telegram links for `TelegramView`.
+    /// When `navigateNow` is `false` (mixed input), the payload is promoted to `pendingInputText`
+    /// automatically as soon as the user navigates to `.telegram`.
+    func stageTelegramLinks(_ links: [TelegramLink], payload: String, navigateNow: Bool) {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingTelegramLinks = links
+        queuedTelegramPayload = trimmed
+        if navigateNow {
+            navigate(to: .telegram)
+            promoteQueuedInputForDestination()
+        }
+    }
+
+    private func promoteQueuedInputForDestination() {
+        switch destination {
+        case .pan where !queuedPanPayload.isEmpty:
+            let payload = queuedPanPayload
+            queuedPanPayload = ""
+            pendingInputText = payload
+        case .telegram where !queuedTelegramPayload.isEmpty:
+            let payload = queuedTelegramPayload
+            queuedTelegramPayload = ""
+            pendingInputText = payload
+        default:
+            break
+        }
     }
 
     func showToast(_ message: String, durationSeconds: Double = 2.4) {

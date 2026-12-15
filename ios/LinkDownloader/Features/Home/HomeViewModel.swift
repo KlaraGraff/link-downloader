@@ -61,11 +61,12 @@ final class HomeResultCard: Identifiable {
     }
 }
 
-/// Classification of incoming text routed to video, pan, or Telegram flows.
+/// Classification of incoming text routed to video, pan, Telegram, or mixed flows.
 enum IntakeRouteResult: Equatable, Sendable {
     case videoURLs([String])
     case panLinks([PanLink])
     case telegramLinks([TelegramLink])
+    case mixed(videoURLs: [String], panLinks: [PanLink], telegramLinks: [TelegramLink])
     case none(reason: String?)
 }
 
@@ -300,6 +301,10 @@ final class HomeViewModel {
     private var activeCommentJobID: String?
 
     private var batchCounter: Int = 0
+    private var activeParseBatches: Int = 0
+
+    /// Maximum number of concurrent video parse tasks per batch (PLAN.md §6).
+    nonisolated static let maxConcurrentVideoParses = 3
 
     init(
         parseService: any ParseService = FakeParseService(),
@@ -386,19 +391,114 @@ final class HomeViewModel {
 
     // MARK: - Link Classification & Parsing
 
+    private nonisolated static let panOrTorrentURLPattern =
+        #"^(?:https?://(?:(?:pan|yun)\.baidu\.com/(?:s/|p/s/|share/|wap/)|pan\.quark\.cn/s/|(?:www\.)?(?:123pan\.com|123pan\.cn|123684\.com|123865\.com|123912\.com|123592\.com)/s/|\d+\.share\.123pan\.cn/|mega\.(?:nz|co\.nz|io)/|(?:www\.)?mypikpak\.(?:com|net)/s/)|magnet:\?|https?://[^?#\s]+\.torrent(?:[?#]|$))"#
+
+    private nonisolated static let telegramURLPattern =
+        #"^(?:https?://)?(?:www\.)?(?:t|telegram)\.(?:me|dog)/(?!(?:addstickers|addemoji|addtheme|addlist|share|proxy|socks|login|iv|setlanguage|bg|confirmphone|invoice|m|boost|giftcode|contact|nft|auth|web|k|a|z|dl|apps|blog|faq|privacy|tos|api|addstickerset|stickers|emoji)(?:[/?#]|$))[A-Za-z0-9_+]"#
+
+    nonisolated static func isPanOrTorrentURL(_ url: String) -> Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return trimmed.range(of: panOrTorrentURLPattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    nonisolated static func isTelegramURL(_ url: String) -> Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower == "tg://saved" || lower.hasPrefix("tg://") {
+            return true
+        }
+        return trimmed.range(of: telegramURLPattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// Serializes detected `PanLink`s into a newline-delimited payload preserving extraction codes (`pwd`)
+    /// and Mega decryption keys so `PanView` / `PanEngine.detectAll` restores every field intact.
+    nonisolated static func formatPanLinksPayload(_ links: [PanLink]) -> String {
+        links.map { formatPanLinkLine($0) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    nonisolated static func formatTelegramLinksPayload(_ links: [TelegramLink]) -> String {
+        links.map(\.url)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+    }
+
+    private nonisolated static func formatPanLinkLine(_ link: PanLink) -> String {
+        let baseURL = link.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !baseURL.isEmpty else { return "" }
+
+        var formatted = baseURL
+        let pwd = link.pwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pwd.isEmpty {
+            let lower = baseURL.lowercased()
+            if (lower.hasPrefix("http://") || lower.hasPrefix("https://")),
+               var components = URLComponents(string: baseURL) {
+                var queryItems = components.queryItems ?? []
+                let hasPwd = queryItems.contains { item in
+                    let name = item.name.lowercased()
+                    return (name == "pwd" || name == "password" || name == "passcode")
+                        && !(item.value ?? "").isEmpty
+                }
+                if !hasPwd {
+                    queryItems.append(URLQueryItem(name: "pwd", value: pwd))
+                    components.queryItems = queryItems
+                    if let updated = components.url?.absoluteString {
+                        formatted = updated
+                    } else {
+                        formatted = "\(baseURL) 提取码: \(pwd)"
+                    }
+                }
+            } else {
+                formatted = "\(baseURL) 提取码: \(pwd)"
+            }
+        }
+
+        if link.provider == .mega,
+           let key = link.extra?["key"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !key.isEmpty,
+           !formatted.contains("#") {
+            formatted += " 密钥: \(key)"
+        }
+
+        return formatted
+    }
+
     func classifyInput(_ rawText: String) async -> IntakeRouteResult {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .none(reason: nil) }
 
         let unwrapped = await parseService.unwrapLinks(in: trimmed)
-        let tgLinks = await panEngine.tgDetect(text: unwrapped)
+
+        async let tgTask = panEngine.tgDetect(text: unwrapped)
+        async let panTask = panEngine.detectAll(text: unwrapped)
+        async let urlTask = parseService.extractURLs(from: unwrapped)
+
+        let tgLinks = await tgTask
+        let panLinks = await panTask.filter { $0.provider != .telegram }
+        let extractedURLs = await urlTask
+
+        let claimedPanURLs = Set(panLinks.map { $0.url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let claimedTGURLs = Set(tgLinks.map { $0.url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        let videoURLs = extractedURLs.filter { url in
+            let normalized = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if claimedPanURLs.contains(normalized) || claimedTGURLs.contains(normalized) {
+                return false
+            }
+            return !Self.isPanOrTorrentURL(url) && !Self.isTelegramURL(url)
+        }
+
+        let categoryCount = (!videoURLs.isEmpty ? 1 : 0) + (!panLinks.isEmpty ? 1 : 0) + (!tgLinks.isEmpty ? 1 : 0)
+        if categoryCount > 1 {
+            return .mixed(videoURLs: videoURLs, panLinks: panLinks, telegramLinks: tgLinks)
+        }
         if !tgLinks.isEmpty { return .telegramLinks(tgLinks) }
-
-        let panLinks = await panEngine.detectAll(text: unwrapped)
         if !panLinks.isEmpty { return .panLinks(panLinks) }
-
-        let urls = await parseService.extractURLs(from: unwrapped)
-        if !urls.isEmpty { return .videoURLs(urls) }
+        if !videoURLs.isEmpty { return .videoURLs(videoURLs) }
 
         let reason = await parseService.noLinkReason(for: trimmed)
         return .none(reason: reason)
@@ -411,8 +511,12 @@ final class HomeViewModel {
         guard !cleaned.isEmpty else { return }
 
         showFreshEmptyState = false
+        activeParseBatches += 1
         isProcessingInput = true
-        defer { isProcessingInput = false }
+        defer {
+            activeParseBatches = max(0, activeParseBatches - 1)
+            isProcessingInput = activeParseBatches > 0
+        }
 
         batchCounter += 1
         let batch = batchCounter
@@ -434,10 +538,7 @@ final class HomeViewModel {
         cards.insert(contentsOf: newCards, at: 0)
         revealedCardID = newCards.first?.id
 
-        for card in newCards {
-            guard activeCardRegistry.contains(card.id) else { continue }
-            await parseCard(card, probeCollection: probeCollection)
-        }
+        await parseCardsConcurrently(newCards, probeCollection: probeCollection)
     }
 
     func retryCard(id: String) async {
@@ -449,15 +550,47 @@ final class HomeViewModel {
     }
 
     func retryAllFailed() async {
-        let retryIDs = cards.compactMap { card -> String? in
+        let retryCards = cards.filter { card in
             if case .error(let info) = card.state, !info.isDead {
-                return card.id
+                return true
             }
-            return nil
+            return false
         }
-        for id in retryIDs {
-            await retryCard(id: id)
+        guard !retryCards.isEmpty else { return }
+        for card in retryCards {
+            activeCardRegistry.insert(card.id)
+            let needsQueue = await parseService.needsQueue(url: card.sourceURL)
+            card.state = .parsing(waitingInQueue: needsQueue, note: needsQueue ? "排队中…" : "")
         }
+        await parseCardsConcurrently(retryCards, probeCollection: true)
+    }
+
+    private func parseCardsConcurrently(_ targetCards: [HomeResultCard], probeCollection: Bool) async {
+        let limit = max(1, Self.maxConcurrentVideoParses)
+        await withTaskGroup(of: Void.self) { group in
+            var nextIndex = 0
+            let initialCount = min(limit, targetCards.count)
+            while nextIndex < initialCount {
+                let card = targetCards[nextIndex]
+                nextIndex += 1
+                group.addTask { [weak self] in
+                    await self?.parseCardIfActive(card, probeCollection: probeCollection)
+                }
+            }
+            while await group.next() != nil {
+                guard nextIndex < targetCards.count else { continue }
+                let card = targetCards[nextIndex]
+                nextIndex += 1
+                group.addTask { [weak self] in
+                    await self?.parseCardIfActive(card, probeCollection: probeCollection)
+                }
+            }
+        }
+    }
+
+    private func parseCardIfActive(_ card: HomeResultCard, probeCollection: Bool) async {
+        guard activeCardRegistry.contains(card.id) else { return }
+        await parseCard(card, probeCollection: probeCollection)
     }
 
     func removeCard(id: String) async {

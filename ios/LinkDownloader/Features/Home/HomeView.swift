@@ -33,6 +33,12 @@ struct HomeView: View {
                     resultCardList
                 }
 
+                if router.hasQueuedPanLinks || router.hasQueuedTelegramLinks {
+                    queuedLinksBanner
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 6)
+                }
+
                 composerBar
                     .padding(.horizontal, 12)
                     .padding(.bottom, 10)
@@ -637,22 +643,78 @@ struct HomeView: View {
 
             case .panLinks(let links):
                 viewModel.inputText = ""
-                let payload = links.map(\.url).joined(separator: "\n")
-                router.pendingInputText = payload.isEmpty ? candidate : payload
-                router.navigate(to: .pan)
+                let payload = HomeViewModel.formatPanLinksPayload(links)
+                router.stagePanLinks(links, payload: payload.isEmpty ? candidate : payload, navigateNow: true)
                 let provider = links.first?.providerName ?? "网盘"
                 router.showToast("已识别为\(provider)链接，已转至网盘页")
 
             case .telegramLinks(let links):
                 viewModel.inputText = ""
-                let payload = links.map(\.url).joined(separator: "\n")
-                router.pendingInputText = payload.isEmpty ? candidate : payload
-                router.navigate(to: .telegram)
+                let payload = HomeViewModel.formatTelegramLinksPayload(links)
+                router.stageTelegramLinks(links, payload: payload.isEmpty ? candidate : payload, navigateNow: true)
                 router.showToast("已识别为 Telegram 链接，已转至 Telegram 页")
+
+            case .mixed(let videoURLs, let panLinks, let telegramLinks):
+                withAnimation(Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion)) {
+                    viewModel.inputText = ""
+                }
+                if !videoURLs.isEmpty {
+                    if !panLinks.isEmpty {
+                        let panPayload = HomeViewModel.formatPanLinksPayload(panLinks)
+                        router.stagePanLinks(panLinks, payload: panPayload, navigateNow: false)
+                    }
+                    if !telegramLinks.isEmpty {
+                        let tgPayload = HomeViewModel.formatTelegramLinksPayload(telegramLinks)
+                        router.stageTelegramLinks(telegramLinks, payload: tgPayload, navigateNow: false)
+                    }
+                    var extras: [String] = []
+                    if !panLinks.isEmpty { extras.append("\(panLinks.count) 个网盘/BT 链接") }
+                    if !telegramLinks.isEmpty { extras.append("\(telegramLinks.count) 个 Telegram 链接") }
+                    router.showToast("开始解析 \(videoURLs.count) 个视频，另有 \(extras.joined(separator: "、"))已就绪")
+                    await viewModel.submitVideoURLs(videoURLs)
+                } else {
+                    if !telegramLinks.isEmpty {
+                        let tgPayload = HomeViewModel.formatTelegramLinksPayload(telegramLinks)
+                        router.stageTelegramLinks(telegramLinks, payload: tgPayload, navigateNow: false)
+                    }
+                    if !panLinks.isEmpty {
+                        let panPayload = HomeViewModel.formatPanLinksPayload(panLinks)
+                        router.stagePanLinks(panLinks, payload: panPayload, navigateNow: true)
+                        router.showToast("已转至网盘页（\(panLinks.count) 个），另有 \(telegramLinks.count) 个 Telegram 链接已就绪")
+                    }
+                }
 
             case .none(let reason):
                 router.showToast(reason ?? "未识别到可解析的视频、网盘或 Telegram 链接")
             }
+        }
+    }
+
+    private var queuedLinksBanner: some View {
+        HStack(spacing: 8) {
+            if router.hasQueuedPanLinks {
+                Button {
+                    router.navigate(to: .pan)
+                } label: {
+                    Label("打开网盘/BT (\(router.pendingPanLinks.count))", systemImage: "externaldrive")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+            }
+            if router.hasQueuedTelegramLinks {
+                Button {
+                    router.navigate(to: .telegram)
+                } label: {
+                    Label("打开 Telegram (\(router.pendingTelegramLinks.count))", systemImage: "paperplane")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+            }
+            Spacer(minLength: 0)
         }
     }
 
