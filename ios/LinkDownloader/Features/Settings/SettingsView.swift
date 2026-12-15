@@ -15,6 +15,7 @@ struct SettingsView: View {
     @State private var viewModel: SettingsViewModel?
     @State private var selectedAvatarPhoto: PhotosPickerItem?
     @State private var nicknameSaveTask: Task<Void, Never>?
+    @State private var proxyDraft: String = ""
     @State private var feedbackTrigger = 0
 
     var body: some View {
@@ -52,11 +53,14 @@ struct SettingsView: View {
                         pythonRuntime: env.core.pythonRuntime,
                         coreUpdateService: env.core.coreUpdateService,
                         netGuard: env.core.netGuard,
-                        preferencesStore: env.core.preferencesStore
+                        preferencesStore: env.core.preferencesStore,
+                        panEngine: env.panEngine
                     )
                     viewModel = vm
                     await vm.load()
+                    proxyDraft = vm.preferences.proxyURL
                     syncEnvironmentFromPreferences(vm.preferences)
+                    Self.syncAvatarData(vm.avatarImageData, to: env)
                     if let diag = vm.diagnostics {
                         env.runtimeDiagnostics = diag
                     }
@@ -72,6 +76,7 @@ struct SettingsView: View {
             downloadAndStorageSection(vm: vm)
             defaultExtrasSection(vm: vm)
             networkGuardSection(vm: vm)
+            networkProxySection(vm: vm)
             accountSection
             runtimeAndUpdateSection(vm: vm)
             aboutAndLicensesSection
@@ -85,6 +90,7 @@ struct SettingsView: View {
                 do {
                     if let data = try await newItem.loadTransferable(type: Data.self) {
                         await vm.saveAvatar(from: data)
+                        Self.syncAvatarData(vm.avatarImageData, to: env)
                         if let message = vm.statusMessage {
                             router.showToast(message)
                         }
@@ -162,6 +168,7 @@ struct SettingsView: View {
                         feedbackTrigger += 1
                         Task {
                             await vm.removeAvatar()
+                            Self.syncAvatarData(vm.avatarImageData, to: env)
                             router.showToast("已移除自定义头像")
                         }
                     } label: {
@@ -288,6 +295,48 @@ struct SettingsView: View {
             Text("后台与流量保护")
         } footer: {
             Text("切换至蜂窝流量或低数据模式时，将按上述策略自动暂停并询问或仅在 Wi-Fi 下继续下载。")
+        }
+    }
+
+    @ViewBuilder
+    private func networkProxySection(vm: SettingsViewModel) -> some View {
+        Section {
+            HStack(spacing: 8) {
+                TextField("留空跟随系统（如 http://127.0.0.1:7890）", text: $proxyDraft)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.done)
+                    .onSubmit {
+                        saveProxy(vm)
+                    }
+
+                Button("保存") {
+                    feedbackTrigger += 1
+                    saveProxy(vm)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if !proxyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !vm.preferences.proxyURL.isEmpty {
+                Button("清空并跟随系统代理") {
+                    feedbackTrigger += 1
+                    proxyDraft = ""
+                    saveProxy(vm)
+                }
+                .font(.footnote)
+            }
+
+            if let error = vm.proxyErrorMessage, !error.isEmpty {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(palette.error)
+            }
+        } header: {
+            Text("网络代理（HTTP / SOCKS5）")
+        } footer: {
+            Text("可选填写 HTTP 或 SOCKS5 代理（例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）。留空时会在启动与切回前台时自动读取系统代理，并同步至视频解析与 Telegram / Mega / PikPak。")
         }
     }
 
@@ -441,8 +490,25 @@ struct SettingsView: View {
         env.nickname = prefs.nickname
     }
 
+    static func syncAvatarData(_ data: Data?, to environment: AppEnvironment) {
+        environment.avatarImageData = data
+    }
+
     private func persistPreferences(_ vm: SettingsViewModel) {
         Task { await vm.savePreferences() }
+    }
+
+    private func saveProxy(_ vm: SettingsViewModel) {
+        let draft = proxyDraft
+        Task {
+            let ok = await vm.saveProxy(draft)
+            if ok {
+                proxyDraft = vm.preferences.proxyURL
+                if let message = vm.statusMessage {
+                    router.showToast(message)
+                }
+            }
+        }
     }
 
     private func scheduleNicknameSave(_ vm: SettingsViewModel) {

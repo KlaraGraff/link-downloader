@@ -46,6 +46,7 @@ public actor FakePythonRuntime: PythonRuntime {
     private var preloaded = false
     private var cancelledTasks: Set<String> = []
     private var cancelledParses: Set<String> = []
+    public private(set) var appliedProxies: [String] = []
 
     public init() {}
 
@@ -72,6 +73,10 @@ public actor FakePythonRuntime: PythonRuntime {
     }
 
     public func applyPreferences(_ prefs: AppPreferences) async {}
+
+    public func setProxy(_ proxy: String) async {
+        appliedProxies.append(proxy)
+    }
 
     public func diagnostics() async -> RuntimeDiagnostics {
         RuntimeDiagnostics(

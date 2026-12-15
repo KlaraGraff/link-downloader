@@ -17,6 +17,7 @@ public protocol PythonRuntime: Sendable {
     func cancelTask(taskID: String) async
     func cancelParse(cardID: String) async
     func applyPreferences(_ prefs: AppPreferences) async
+    func setProxy(_ proxy: String) async
     func diagnostics() async -> RuntimeDiagnostics
 }
 
@@ -24,6 +25,7 @@ public extension PythonRuntime {
     func cancelTask(taskID: String) async {}
     func cancelParse(cardID: String) async {}
     func applyPreferences(_ prefs: AppPreferences) async {}
+    func setProxy(_ proxy: String) async {}
 }
 
 // MARK: - Swift Host Callbacks Exposed to Embedded Python (PLAN.md §5.1 / §5.3 / §15.1)

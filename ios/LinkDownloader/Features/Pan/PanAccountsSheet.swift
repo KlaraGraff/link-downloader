@@ -15,6 +15,8 @@ struct PanAccountsSheet: View {
     @State private var isTokenEntryExpanded: Bool = false
     @State private var pendingLogoutProvider: PanProvider?
     @State private var isStartingLogin: Bool = false
+    @State private var isSavingQRToPhotos: Bool = false
+    @State private var savedPhotoFeedback: Int = 0
 
     var body: some View {
         NavigationStack {
@@ -79,6 +81,7 @@ struct PanAccountsSheet: View {
             .onDisappear {
                 stopPolling()
             }
+            .sensoryFeedback(.success, trigger: savedPhotoFeedback)
             .confirmationDialog(
                 "退出 \(pendingLogoutProvider?.displayName ?? "") 登录？",
                 isPresented: Binding(
@@ -216,7 +219,26 @@ struct PanAccountsSheet: View {
                         .multilineTextAlignment(.center)
                 }
 
+                if !isBrowserAuth {
+                    Text("单台手机可先保存到相册，再在 \(provider.displayName) App「扫一扫 → 相册」中选图登录。")
+                        .font(.caption2)
+                        .foregroundStyle(palette.textTertiary)
+                        .multilineTextAlignment(.center)
+                }
+
                 HStack(spacing: 12) {
+                    if !isBrowserAuth {
+                        Button {
+                            saveQRToPhotos(qr.imageDataURI, provider: provider)
+                        } label: {
+                            Label("保存到相册", systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.accent)
+                        .controlSize(.small)
+                        .disabled(isSavingQRToPhotos || DataURIImageDecoder.decode(qr.imageDataURI) == nil)
+                    }
+
                     if viewModel.isActiveQRExpired {
                         Button("刷新二维码") {
                             beginLogin(for: provider)
@@ -356,6 +378,20 @@ struct PanAccountsSheet: View {
                 } catch {
                     break
                 }
+            }
+        }
+    }
+
+    private func saveQRToPhotos(_ dataURI: String, provider: PanProvider) {
+        isSavingQRToPhotos = true
+        Task {
+            defer { isSavingQRToPhotos = false }
+            switch await QRPhotoSaver.saveDataURI(dataURI) {
+            case .success:
+                savedPhotoFeedback += 1
+                router.showToast("二维码已保存到相册，可打开 \(provider.displayName) App「扫一扫 → 相册」登录")
+            case .failure(let error):
+                router.showToast(error.localizedDescription)
             }
         }
     }

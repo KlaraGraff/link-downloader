@@ -1,5 +1,6 @@
 import PanKit
 import SwiftUI
+import UIKit
 
 /// Native sheet guiding Telegram API credentials (`api_id`/`api_hash`), QR code login + polling,
 /// and phone number + verification code + 2FA password login.
@@ -27,11 +28,21 @@ struct TelegramLoginSheet: View {
     @State private var codeInput: String = ""
     @State private var passwordInput: String = ""
     @State private var isBusy: Bool = false
+    @State private var isSavingQRToPhotos: Bool = false
+    @State private var savedPhotoFeedback: Int = 0
     @State private var localError: String?
     @State private var qrPollTask: Task<Void, Never>?
     @State private var submitFeedbackCount: Int = 0
     @State private var warningFeedbackCount: Int = 0
     @FocusState private var isNumericKeyboardFocused: Bool
+
+    static func defaultLoginTab(
+        hasAPI: Bool,
+        idiom: UIUserInterfaceIdiom = UIDevice.current.userInterfaceIdiom
+    ) -> LoginTab {
+        guard hasAPI else { return .api }
+        return idiom == .phone ? .phone : .qr
+    }
 
     init(
         viewModel: TelegramViewModel,
@@ -39,7 +50,7 @@ struct TelegramLoginSheet: View {
         onLoggedIn: @escaping () -> Void
     ) {
         self.viewModel = viewModel
-        let resolvedTab = initialTab ?? (viewModel.status.hasAPI ? .qr : .api)
+        let resolvedTab = initialTab ?? Self.defaultLoginTab(hasAPI: viewModel.status.hasAPI)
         self.initialTab = resolvedTab
         self.onLoggedIn = onLoggedIn
         _selectedTab = State(initialValue: resolvedTab)
@@ -116,6 +127,7 @@ struct TelegramLoginSheet: View {
             .onDisappear {
                 stopQRPolling()
             }
+            .sensoryFeedback(.success, trigger: savedPhotoFeedback)
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
@@ -198,16 +210,31 @@ struct TelegramLoginSheet: View {
                         .background(palette.subtle, in: RoundedRectangle(cornerRadius: 12))
                     }
 
-                    Text("在另一台设备打开 Telegram → 设置 → 设备 → 关联桌面设备，扫描此二维码。")
+                    Text("在另一台设备打开 Telegram → 设置 → 设备 → 关联桌面设备扫描此二维码，或先保存到相册。")
                         .font(.caption)
                         .foregroundStyle(palette.textSecondary)
                         .multilineTextAlignment(.center)
 
-                    Button("刷新二维码") {
-                        startQRFlow()
+                    HStack(spacing: 12) {
+                        Button("刷新二维码") {
+                            startQRFlow()
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isBusy)
+
+                        Button {
+                            saveQRToPhotos()
+                        } label: {
+                            Label("保存到相册", systemImage: "square.and.arrow.down")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(palette.accent)
+                        .disabled(
+                            isBusy
+                            || isSavingQRToPhotos
+                            || DataURIImageDecoder.decode(viewModel.loginState?.qrImageDataURI ?? "") == nil
+                        )
                     }
-                    .buttonStyle(.bordered)
-                    .disabled(isBusy)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
@@ -225,6 +252,13 @@ struct TelegramLoginSheet: View {
             twoFactorPasswordSection
         } else {
             Section("1. 输入手机号（含国际区号）") {
+                Label(
+                    "验证码会发到已登录的 Telegram App 内（不是短信），请切到 Telegram 官方消息查看。",
+                    systemImage: "info.circle"
+                )
+                .font(.caption)
+                .foregroundStyle(palette.textSecondary)
+
                 TextField("例如 +86 13800138000", text: $phoneInput)
                     .keyboardType(.phonePad)
                     .focused($isNumericKeyboardFocused)
@@ -350,7 +384,7 @@ struct TelegramLoginSheet: View {
                 try await viewModel.saveAPICredentials(apiID: numericID, apiHash: hash)
                 router.showToast("已保存 Telegram API 凭据")
                 if viewModel.status.hasAPI {
-                    selectedTab = .qr
+                    selectedTab = Self.defaultLoginTab(hasAPI: true)
                 }
             } catch {
                 localError = error.localizedDescription
@@ -397,6 +431,21 @@ struct TelegramLoginSheet: View {
                 } catch {
                     break
                 }
+            }
+        }
+    }
+
+    private func saveQRToPhotos() {
+        guard let uri = viewModel.loginState?.qrImageDataURI, !uri.isEmpty else { return }
+        isSavingQRToPhotos = true
+        Task {
+            defer { isSavingQRToPhotos = false }
+            switch await QRPhotoSaver.saveDataURI(uri) {
+            case .success:
+                savedPhotoFeedback += 1
+                router.showToast("二维码已保存到相册")
+            case .failure(let error):
+                router.showToast(error.localizedDescription)
             }
         }
     }

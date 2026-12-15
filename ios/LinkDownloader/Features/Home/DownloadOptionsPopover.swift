@@ -6,12 +6,17 @@ struct DownloadOptionsPopover: View {
     @Binding var flags: DownloadFlags
     let onOpenSettings: () -> Void
     let onOpenLogin: () -> Void
+    var preferencesStore: (any PreferencesStore)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(AppEnvironment.self) private var env: AppEnvironment?
 
-    private static let areaOptions: [(Int, String)] = [
+    @State private var persistTask: Task<Void, Never>?
+
+    static let areaOptions: [(Int, String)] = [
+        (10, "最上面一小条（10%）"),
         (25, "1/4 屏"),
         (50, "半屏"),
         (75, "3/4 屏"),
@@ -45,19 +50,6 @@ struct DownloadOptionsPopover: View {
                             }
                         } icon: {
                             Image(systemName: "photo")
-                        }
-                    }
-
-                    Toggle(isOn: $flags.uploadToCloud) {
-                        Label {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("完成后上传云盘")
-                                Text("已授权谷歌云盘时自动备份")
-                                    .font(.caption)
-                                    .foregroundStyle(palette.textTertiary)
-                            }
-                        } icon: {
-                            Image(systemName: "icloud.and.arrow.up")
                         }
                     }
                 }
@@ -121,6 +113,34 @@ struct DownloadOptionsPopover: View {
                     }
                 }
             }
+            .onChange(of: flags) { _, newFlags in
+                schedulePersist(newFlags)
+            }
+            .onAppear {
+                if flags.uploadToCloud {
+                    flags.uploadToCloud = false
+                }
+            }
         }
+    }
+
+    private func schedulePersist(_ newFlags: DownloadFlags) {
+        guard let store = preferencesStore ?? env?.core.preferencesStore else { return }
+        persistTask?.cancel()
+        persistTask = Task {
+            await Self.persistDownloadFlags(newFlags, to: store)
+        }
+    }
+
+    static func persistDownloadFlags(
+        _ flags: DownloadFlags,
+        to store: any PreferencesStore
+    ) async {
+        var sanitized = flags
+        sanitized.uploadToCloud = false
+        var prefs = await store.load()
+        guard prefs.defaultDownloadFlags != sanitized else { return }
+        prefs.defaultDownloadFlags = sanitized
+        await store.save(prefs)
     }
 }

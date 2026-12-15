@@ -1,7 +1,9 @@
 import CoreKit
 import MediaKit
 import PanKit
+import Photos
 import XCTest
+import os
 @testable import LinkDownloader
 
 /// Rich mock `PanEngine` for deterministic WO-06 unit testing (passwords, tree search, stage notes, captcha, Telegram 2FA).
@@ -599,5 +601,44 @@ final class LibraryPanTelegramTests: XCTestCase {
         // Minimal valid 1x1 transparent PNG
         let pngDataURI = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
         XCTAssertNotNil(DataURIImageDecoder.decode(pngDataURI))
+    }
+
+    func testQRPhotoSaverValidatesImagePermissionAndSaves() async {
+        let validPNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+
+        let invalidResult = await QRPhotoSaver.saveDataURI(
+            "",
+            requestAuthorization: { .authorized },
+            performSave: { _ in XCTFail("Should not attempt save on invalid image") }
+        )
+        XCTAssertEqual(invalidResult, .failure(.invalidImage))
+
+        let deniedResult = await QRPhotoSaver.saveDataURI(
+            validPNG,
+            requestAuthorization: { .denied },
+            performSave: { _ in XCTFail("Should not attempt save when permission denied") }
+        )
+        XCTAssertEqual(deniedResult, .failure(.permissionDenied))
+
+        let savedCounter = OSAllocatedUnfairLock(initialState: 0)
+        let okResult = await QRPhotoSaver.saveDataURI(
+            validPNG,
+            requestAuthorization: { .authorized },
+            performSave: { image in
+                XCTAssertGreaterThan(image.size.width, 0)
+                savedCounter.withLock { $0 += 1 }
+            }
+        )
+        if case .failure(let err) = okResult {
+            XCTFail("Expected success, got \(err)")
+        }
+        XCTAssertEqual(savedCounter.withLock { $0 }, 1)
+    }
+
+    func testTelegramLoginDefaultsToPhoneOnIPhoneAndQROnIPad() {
+        XCTAssertEqual(TelegramLoginSheet.defaultLoginTab(hasAPI: false, idiom: .phone), .api)
+        XCTAssertEqual(TelegramLoginSheet.defaultLoginTab(hasAPI: false, idiom: .pad), .api)
+        XCTAssertEqual(TelegramLoginSheet.defaultLoginTab(hasAPI: true, idiom: .phone), .phone)
+        XCTAssertEqual(TelegramLoginSheet.defaultLoginTab(hasAPI: true, idiom: .pad), .qr)
     }
 }

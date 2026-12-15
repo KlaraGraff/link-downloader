@@ -109,7 +109,7 @@ struct HelpView: View {
 
                 if !vm.isSearching {
                     Section("非官方 iOS 移植提示") {
-                        Text("帮助正文与电脑版 / 安卓版共用 app/help_guide.py；本分支为非官方 GPL-3.0 侧载版本，遇到 iOS 专属问题请仅在当前 fork 仓库反馈。")
+                        Text("本分支为非官方 iOS 移植版本（GPL-3.0），遇到 iOS 专属问题请仅在当前 fork 仓库反馈。")
                             .font(.footnote)
                             .foregroundStyle(palette.textTertiary)
                     }

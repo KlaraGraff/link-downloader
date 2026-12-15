@@ -289,6 +289,88 @@ class IosBridgeUnitTests(unittest.TestCase):
             if prev is not None:
                 os.environ["LD_DISABLE_CORE_UPDATE"] = prev
 
+    def test_set_proxy_updates_env_and_android_bridge_settings(self) -> None:
+        keys = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
+        saved = {k: os.environ.get(k) for k in keys}
+        prev_proxy = ios_bridge._current_proxy
+        try:
+            raw = ios_bridge.dispatch("set_proxy", json.dumps({"proxy": "socks5://127.0.0.1:1080"}))
+            env = json.loads(raw)
+            self.assertTrue(env["ok"])
+            self.assertEqual(env["data"]["proxy"], "socks5://127.0.0.1:1080")
+            for k in keys:
+                self.assertEqual(os.environ.get(k), "socks5://127.0.0.1:1080")
+            self.assertEqual(ios_bridge._ensure_bridge()._settings().proxy, "socks5://127.0.0.1:1080")
+
+            raw_clear = ios_bridge.dispatch("set_proxy", json.dumps({"proxy": ""}))
+            env_clear = json.loads(raw_clear)
+            self.assertTrue(env_clear["ok"])
+            self.assertEqual(env_clear["data"]["proxy"], "")
+            for k in keys:
+                self.assertNotIn(k, os.environ)
+            self.assertEqual(ios_bridge._ensure_bridge()._settings().proxy, "")
+        finally:
+            ios_bridge._current_proxy = prev_proxy
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_help_json_returns_ios_specific_content_without_android_wording(self) -> None:
+        raw = ios_bridge.dispatch("help_json", "{}")
+        env = json.loads(raw)
+        self.assertTrue(env["ok"])
+        data = env["data"]
+        self.assertTrue(data["tour"])
+        self.assertEqual([g[0] for g in data["groups"]], ["最常遇到的问题", "用法", "其它问题"])
+
+        all_entries = list(data["tour"])
+        for _group_name, entries in data["groups"]:
+            all_entries.extend(entries)
+        self.assertGreaterEqual(len(all_entries), 20)
+
+        full_text = "\n".join(f"{t}\n{b}" for t, b in all_entries)
+        for ios_term in ("照片", "文件", "Share Sheet", "保存到相册", "后台", "代理", "实况照片"):
+            self.assertIn(ios_term, full_text, f"Missing expected iOS term: {ios_term}")
+
+        forbidden_android_terms = (
+            "安卓",
+            "Android",
+            "电池优化",
+            "自启动",
+            "后台高耗电",
+            "动态照片",
+            "下载/链接解析下载器",
+            "Download",
+            "文件管理",
+            "MX Player",
+            "狐猴浏览器",
+            "Lemur",
+            "纯血鸿蒙",
+            "HarmonyOS",
+            ".apk",
+            "谷歌云盘",
+            "Google Drive",
+            "未知来源",
+            "未知应用",
+            "通知栏",
+            "vivo",
+            "OPPO",
+            "小米",
+            "华为",
+            "荣耀",
+        )
+        for bad in forbidden_android_terms:
+            self.assertNotIn(bad, full_text, f"Found Android-specific wording in iOS help: {bad}")
+
+        # Explain deep-link titles must remain intact.
+        from app import help_guide
+
+        titles = {t for t, _ in all_entries}
+        for key in ("FAIL", "LOGIN", "PROXY", "X_VIDEO", "CANT", "YT_BOT", "CHANNELS", "BILI"):
+            self.assertIn(getattr(help_guide, key), titles)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,6 @@
 import CoreImage
 import CoreKit
+import PanKit
 import SwiftUI
 import UIKit
 import XCTest
@@ -102,6 +103,7 @@ private actor MockAuthService: AuthService {
 
 private actor MockPythonRuntime: PythonRuntime {
     var appliedPreferences: [AppPreferences] = []
+    var appliedProxies: [String] = []
     var startCount = 0
     var preloadCount = 0
 
@@ -127,6 +129,10 @@ private actor MockPythonRuntime: PythonRuntime {
 
     func applyPreferences(_ prefs: AppPreferences) async {
         appliedPreferences.append(prefs)
+    }
+
+    func setProxy(_ proxy: String) async {
+        appliedProxies.append(proxy)
     }
 
     func diagnostics() async -> RuntimeDiagnostics {
@@ -377,15 +383,20 @@ final class LoginSettingsQRHelpTests: XCTestCase {
             ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
         }
         await vm.saveAvatar(from: rawPNG, targetSize: 128)
+        let env = AppEnvironment.emptyPreview
+        SettingsView.syncAvatarData(vm.avatarImageData, to: env)
         XCTAssertEqual(vm.preferences.avatarFilename, "avatar.png")
         XCTAssertNotNil(vm.avatarImageData)
+        XCTAssertEqual(env.avatarImageData, vm.avatarImageData)
         let croppedImage = vm.avatarImageData.flatMap { UIImage(data: $0) }
         XCTAssertEqual(Int(croppedImage?.size.width ?? 0), 128)
         XCTAssertEqual(Int(croppedImage?.size.height ?? 0), 128)
 
         await vm.removeAvatar()
+        SettingsView.syncAvatarData(vm.avatarImageData, to: env)
         XCTAssertNil(vm.preferences.avatarFilename)
         XCTAssertNil(vm.avatarImageData)
+        XCTAssertNil(env.avatarImageData)
     }
 
     func testSettingsRuntimeSelfCheckCoreUpdateAndAppReleaseCheck() async {
@@ -503,6 +514,92 @@ final class LoginSettingsQRHelpTests: XCTestCase {
             try aboutPNG.write(to: dirURL.appendingPathComponent("ios-about-licenses.png"))
             try fullTermsPNG.write(to: dirURL.appendingPathComponent("ios-terms-full.png"))
         }
+    }
+
+    func testProxySyncServiceParsingValidationAndDualEnginePush() async throws {
+        // Normalization & validation
+        XCTAssertEqual(ProxySyncService.normalizeManualProxy("  127.0.0.1:7890 "), "http://127.0.0.1:7890")
+        XCTAssertEqual(ProxySyncService.normalizeManualProxy("socks://127.0.0.1:1080"), "socks5://127.0.0.1:1080")
+        XCTAssertEqual(ProxySyncService.normalizeManualProxy("   "), "")
+        XCTAssertNil(ProxySyncService.validateManualProxy(""))
+        XCTAssertNil(ProxySyncService.validateManualProxy("http://127.0.0.1:7890"))
+        XCTAssertNil(ProxySyncService.validateManualProxy("socks5://127.0.0.1:1080"))
+        XCTAssertNil(ProxySyncService.validateManualProxy("127.0.0.1:7890"))
+        XCTAssertNotNil(ProxySyncService.validateManualProxy("ftp://127.0.0.1:21"))
+        XCTAssertNotNil(ProxySyncService.validateManualProxy("http://127.0.0.1"))
+        XCTAssertNotNil(ProxySyncService.validateManualProxy("http://127.0.0.1:7890 extra"))
+
+        // System proxy dictionary parsing (HTTPS > HTTP > SOCKS5, plus IPv6 bracketing)
+        XCTAssertEqual(
+            ProxySyncService.parseSystemProxy(from: [
+                "HTTPSEnable": 1,
+                "HTTPSProxy": "127.0.0.1",
+                "HTTPSPort": 7890
+            ]),
+            "http://127.0.0.1:7890"
+        )
+        XCTAssertEqual(
+            ProxySyncService.parseSystemProxy(from: [
+                "HTTPEnable": true,
+                "HTTPProxy": "192.168.1.2",
+                "HTTPPort": 8080
+            ]),
+            "http://192.168.1.2:8080"
+        )
+        XCTAssertEqual(
+            ProxySyncService.parseSystemProxy(from: [
+                "SOCKSEnable": 1,
+                "SOCKSProxy": "::1",
+                "SOCKSPort": 1080
+            ]),
+            "socks5://[::1]:1080"
+        )
+        XCTAssertEqual(
+            ProxySyncService.parseSystemProxy(from: [
+                "HTTPEnable": 0,
+                "HTTPProxy": "127.0.0.1",
+                "HTTPPort": 7890
+            ]),
+            ""
+        )
+
+        // End-to-end sync pushes to both pythonRuntime.setProxy and panEngine.tgConfig(proxy:)
+        let runtime = MockPythonRuntime()
+        let panEngine = FakePanEngine()
+        let prefsStore = FakePreferencesStore()
+        let vm = SettingsViewModel(
+            pythonRuntime: runtime,
+            coreUpdateService: MockCoreUpdateService(),
+            netGuard: FakeNetGuard(),
+            preferencesStore: prefsStore,
+            panEngine: panEngine
+        )
+
+        // Invalid input rejected without modifying stored value
+        let badSaved = await vm.saveProxy("ftp://127.0.0.1:21") { "http://10.0.0.1:8888" }
+        XCTAssertFalse(badSaved)
+        XCTAssertNotNil(vm.proxyErrorMessage)
+
+        // Valid manual SOCKS5 overrides system proxy
+        let manualSaved = await vm.saveProxy("socks5://127.0.0.1:1080") { "http://10.0.0.1:8888" }
+        XCTAssertTrue(manualSaved)
+        XCTAssertNil(vm.proxyErrorMessage)
+        XCTAssertEqual(vm.preferences.proxyURL, "socks5://127.0.0.1:1080")
+        let storedAfterManual = await prefsStore.load()
+        XCTAssertEqual(storedAfterManual.proxyURL, "socks5://127.0.0.1:1080")
+        let pyProxies1 = await runtime.appliedProxies
+        XCTAssertEqual(pyProxies1.last, "socks5://127.0.0.1:1080")
+        let panSettings1 = try await panEngine.getSettings()
+        XCTAssertEqual(panSettings1.proxyURL, "socks5://127.0.0.1:1080")
+
+        // Clearing manual proxy falls back to system proxy and pushes it to both engines
+        let clearedSaved = await vm.saveProxy("") { "http://10.0.0.1:8888" }
+        XCTAssertTrue(clearedSaved)
+        XCTAssertEqual(vm.preferences.proxyURL, "")
+        let pyProxies2 = await runtime.appliedProxies
+        XCTAssertEqual(pyProxies2.last, "http://10.0.0.1:8888")
+        let panSettings2 = try await panEngine.getSettings()
+        XCTAssertEqual(panSettings2.proxyURL, "http://10.0.0.1:8888")
     }
 
     // MARK: - QR Scanner Tests

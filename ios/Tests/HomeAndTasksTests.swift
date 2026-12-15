@@ -745,4 +745,37 @@ final class HomeAndTasksTests: XCTestCase {
         XCTAssertFalse(vm.isMeteredPromptPresented)
         XCTAssertEqual(vm.activeCount, 2)
     }
+
+    func testDownloadOptionsPopoverAreaIncludes10PercentAndPersistsFlagsAsynchronously() async {
+        let percentages = DownloadOptionsPopover.areaOptions.map(\.0)
+        XCTAssertEqual(percentages, [10, 25, 50, 75, 100])
+
+        let store = FakePreferencesStore(initial: AppPreferences(
+            nickname: "Maple",
+            themeRawValue: "dark",
+            connectionsPerFile: 12,
+            defaultDownloadFlags: DownloadFlags(subtitles: true, cover: false, danmaku: false)
+        ))
+
+        let updatedFlags = DownloadFlags(
+            subtitles: false,
+            cover: true,
+            danmaku: true,
+            uploadToCloud: true,
+            danmakuFPS: 120,
+            danmakuAreaPercent: 10
+        )
+        await DownloadOptionsPopover.persistDownloadFlags(updatedFlags, to: store)
+
+        let saved = await store.load()
+        XCTAssertEqual(saved.nickname, "Maple")
+        XCTAssertEqual(saved.themeRawValue, "dark")
+        XCTAssertEqual(saved.connectionsPerFile, 12)
+        XCTAssertFalse(saved.defaultDownloadFlags.subtitles)
+        XCTAssertTrue(saved.defaultDownloadFlags.cover)
+        XCTAssertTrue(saved.defaultDownloadFlags.danmaku)
+        XCTAssertFalse(saved.defaultDownloadFlags.uploadToCloud)
+        XCTAssertEqual(saved.defaultDownloadFlags.danmakuFPS, 120)
+        XCTAssertEqual(saved.defaultDownloadFlags.danmakuAreaPercent, 10)
+    }
 }

@@ -90,11 +90,20 @@ final class LiveNetGuardAndPreferencesTests: XCTestCase {
             saveDestination: .both,
             meteredPolicy: .wifiOnly,
             defaultDownloadFlags: DownloadFlags(subtitles: true, cover: true, danmaku: true),
-            avatarFilename: "avatar.jpg"
+            avatarFilename: "avatar.jpg",
+            proxyURL: "socks5://127.0.0.1:1080"
         )
         await store.save(updated)
 
         let reloaded = await store.load()
         XCTAssertEqual(reloaded, updated)
+
+        // Legacy JSON stored before proxyURL was introduced must still decode cleanly.
+        let legacyJSON = """
+        {"nickname":"legacy","themeRawValue":"light","oledDark":false,"codecPreference":"compat","showHDR":true,"connectionsPerFile":8,"maxConcurrentDownloads":2,"saveDestination":"photos","meteredPolicy":"ask","defaultDownloadFlags":{"subtitles":true,"cover":false,"danmaku":false,"uploadToCloud":false,"danmakuFPS":60,"danmakuAreaPercent":75}}
+        """
+        let decodedLegacy = try! JSONDecoder().decode(AppPreferences.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.nickname, "legacy")
+        XCTAssertEqual(decodedLegacy.proxyURL, "")
     }
 }

@@ -164,9 +164,10 @@ if [[ ! -f "$BUNDLED_FILE" ]] || [[ "$(cat "$BUNDLED_FILE")" != "$BUNDLED_CONTEN
   printf '%s' "$BUNDLED_CONTENT" > "$BUNDLED_FILE"
 fi
 
-# 3. Sync android_bridge.py and ios_bridge.py
+# 3. Sync android_bridge.py, ios_bridge.py, and ios_help.py
 ANDROID_BRIDGE="$REPO_ROOT/android/app/src/main/python/android_bridge.py"
 IOS_BRIDGE="$IOS_DIR/LinkDownloader/Python/ios_bridge.py"
+IOS_HELP="$IOS_DIR/LinkDownloader/Python/ios_help.py"
 if [[ ! -f "$ANDROID_BRIDGE" ]]; then
   echo "Error: missing $ANDROID_BRIDGE" >&2
   exit 1
@@ -175,8 +176,13 @@ if [[ ! -f "$IOS_BRIDGE" ]]; then
   echo "Error: missing $IOS_BRIDGE" >&2
   exit 1
 fi
+if [[ ! -f "$IOS_HELP" ]]; then
+  echo "Error: missing $IOS_HELP" >&2
+  exit 1
+fi
 rsync -au "$ANDROID_BRIDGE" "$SRC_DIR/android_bridge.py"
 rsync -au "$IOS_BRIDGE" "$SRC_DIR/ios_bridge.py"
+rsync -au "$IOS_HELP" "$SRC_DIR/ios_help.py"
 
 # 4. Install pure-Python wheels into app_packages (cached with stamp; reuses local coordinator cache if available)
 has_required_packages() {

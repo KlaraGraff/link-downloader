@@ -36,6 +36,8 @@ _preload_duration_ms: int = 0
 _extractor_count: int = 0
 _jsc_registered: bool = False
 _motion_patched: bool = False
+_proxy_settings_patched: bool = False
+_current_proxy: str = ""
 _tls = threading.local()
 
 # Optional test hook replacing `_ldhost.call(kind, payload_json)` on host Python 3.
@@ -708,6 +710,7 @@ def _fn_init(args: dict[str, Any]) -> Any:
 
     ab.init(files_dir, cache_dir, _Crypto())
     _install_motion_patch()
+    _install_proxy_settings_patch()
     ab.set_media_caps(_Caps())
     ab.set_page_fetcher(_Pages())
     ab._js_engine = _Js()
@@ -778,14 +781,40 @@ def _fn_set_connections(args: dict[str, Any]) -> Any:
     return {"ok": True}
 
 
+_PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
+
+
+def _install_proxy_settings_patch() -> None:
+    global _proxy_settings_patched
+    if _proxy_settings_patched:
+        return
+    ab = _ensure_bridge()
+    orig_settings = ab._settings
+
+    def _ios_settings():
+        s = orig_settings()
+        if _current_proxy:
+            s.proxy = _current_proxy
+        return s
+
+    ab._settings = _ios_settings
+    _proxy_settings_patched = True
+
+
 def _fn_set_proxy(args: dict[str, Any]) -> Any:
+    global _current_proxy
     proxy = str(args.get("proxy") or "").strip()
+    _current_proxy = proxy
     if proxy:
-        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        for key in _PROXY_ENV_KEYS:
             os.environ[key] = proxy
     else:
-        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        for key in _PROXY_ENV_KEYS:
             os.environ.pop(key, None)
+    try:
+        _install_proxy_settings_patch()
+    except Exception:  # noqa: BLE001
+        pass
     return {"ok": True, "proxy": proxy}
 
 
@@ -1252,7 +1281,9 @@ def _fn_app_check(args: dict[str, Any]) -> Any:
 
 
 def _fn_help_json(_args: dict[str, Any]) -> Any:
-    return _parse_json_str(_ensure_bridge().help_json())
+    import ios_help  # type: ignore[import-not-found]
+
+    return ios_help.help_data()
 
 
 DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
