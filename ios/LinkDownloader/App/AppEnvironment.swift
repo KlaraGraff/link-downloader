@@ -43,6 +43,8 @@ final class AppEnvironment {
     private var pausedPanForBackground = false
     private var queueEventsTask: Task<Void, Never>?
     private var panEventsTask: Task<Void, Never>?
+    private var sidebarRefreshTask: Task<Void, Never>?
+    private var pendingLibraryMetadataRefresh = false
 
     /// Shared live instance used by both `AppDelegate` (BGTaskScheduler / background URLSession)
     /// and `LinkDownloaderApp` so background wakes reach the active transfer manager.
@@ -299,21 +301,56 @@ final class AppEnvironment {
     }
 
     func refreshSidebarMetadata() {
+        scheduleSidebarMetadataRefresh(includeLibrary: true, debounceNanoseconds: 0)
+    }
+
+    /// Coalesces rapid queue/pan task events (default 300 ms debounce), cancelling any superseded refresh,
+    /// and skips Python SQLite `library` queries unless `includeLibrary` is needed (e.g. task completion or section change).
+    func scheduleSidebarMetadataRefresh(
+        includeLibrary: Bool,
+        debounceNanoseconds: UInt64 = 300_000_000
+    ) {
+        if includeLibrary {
+            pendingLibraryMetadataRefresh = true
+        }
+        sidebarRefreshTask?.cancel()
+
         let coreServices = core
         let pan = panEngine
-        Task { [weak self] in
+        sidebarRefreshTask = Task { [weak self] in
+            if debounceNanoseconds > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: debounceNanoseconds)
+                } catch {
+                    return
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            let shouldRefreshLibrary = self.pendingLibraryMetadataRefresh
+            self.pendingLibraryMetadataRefresh = false
+
             let snapshot = await Task.detached(priority: .utility) {
                 let tasks = await coreServices.downloadQueue.tasks()
                 let panTasks = (try? await pan.listTasks()) ?? []
-                let recent = await coreServices.library.recentDownloads(limit: 12)
-                let secs = await coreServices.library.sections().filter { !$0.isHidden }
                 let active = tasks.filter(\.status.isActive).count + panTasks.filter(\.isActive).count
-                return (active, recent, secs)
+                if shouldRefreshLibrary {
+                    let recent = await coreServices.library.recentDownloads(limit: 12)
+                    let secs = await coreServices.library.sections().filter { !$0.isHidden }
+                    return (active, Optional(recent), Optional(secs))
+                }
+                return (active, Optional<[HistoryItem]>.none, Optional<[LibrarySection]>.none)
             }.value
-            guard let self else { return }
-            self.activeTaskCount = snapshot.0
-            self.recentDownloads = snapshot.1
-            self.sections = snapshot.2
+
+            guard !Task.isCancelled else { return }
+            if self.activeTaskCount != snapshot.0 {
+                self.activeTaskCount = snapshot.0
+            }
+            if let recent = snapshot.1 {
+                self.recentDownloads = recent
+            }
+            if let secs = snapshot.2 {
+                self.sections = secs
+            }
         }
     }
 
@@ -400,9 +437,13 @@ final class AppEnvironment {
                 for await event in stream {
                     if Task.isCancelled { break }
                     switch event {
-                    case .snapshot, .taskUpdated, .taskCompleted, .taskRemoved:
+                    case .taskCompleted:
                         await MainActor.run { [weak self] in
-                            self?.refreshSidebarMetadata()
+                            self?.scheduleSidebarMetadataRefresh(includeLibrary: true)
+                        }
+                    case .snapshot, .taskUpdated, .taskRemoved:
+                        await MainActor.run { [weak self] in
+                            self?.scheduleSidebarMetadataRefresh(includeLibrary: false)
                         }
                     case .meteredGuardTriggered:
                         break
@@ -415,9 +456,10 @@ final class AppEnvironment {
             panEventsTask = PanEngineSeam.startEventRelay(
                 panEngine: panEngine,
                 progressStore: core.progressStore
-            ) { [weak self] _ in
+            ) { [weak self] tasks in
+                let includesCompletion = tasks.contains { $0.status == .done }
                 Task { @MainActor [weak self] in
-                    self?.refreshSidebarMetadata()
+                    self?.scheduleSidebarMetadataRefresh(includeLibrary: includesCompletion)
                 }
             }
         }

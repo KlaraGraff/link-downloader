@@ -87,12 +87,19 @@ final class TelegramViewModel {
 
     func startEventListener() {
         guard eventTask == nil else { return }
-        eventTask = Task { [weak self] in
-            guard let self else { return }
-            let stream = await self.panEngine.events()
+        let engine = panEngine
+        eventTask = Task.detached(priority: .utility) { [weak self] in
+            let stream = await engine.events()
             for await event in stream {
                 guard !Task.isCancelled else { break }
-                self.handleEngineEvent(event)
+                switch event {
+                case .tgScanProgress, .fatal:
+                    await MainActor.run { [weak self] in
+                        self?.handleEngineEvent(event)
+                    }
+                default:
+                    continue
+                }
             }
         }
     }

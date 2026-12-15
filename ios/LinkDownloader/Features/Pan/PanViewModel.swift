@@ -142,12 +142,17 @@ final class PanViewModel {
 
     func startEventListener() {
         guard eventTask == nil else { return }
-        eventTask = Task { [weak self] in
-            guard let self else { return }
-            let stream = await self.panEngine.events()
+        let engine = panEngine
+        eventTask = Task.detached(priority: .utility) { [weak self] in
+            let stream = await engine.events()
             for await event in stream {
                 guard !Task.isCancelled else { break }
-                await self.handleEngineEvent(event)
+                switch event {
+                case .captchaAsked, .listProgress, .addProgress, .fatal, .ready:
+                    await self?.handleEngineEvent(event)
+                case .progress, .tasksUpdated, .tgScanProgress:
+                    continue
+                }
             }
         }
     }

@@ -387,33 +387,40 @@ final class TasksViewModel {
     }
 
     /// Subscribes to DownloadQueue, PanEngine, and NetGuard async event streams.
+    /// Stream consumption and irrelevant-event filtering run off the main actor so 4 Hz `.progress`
+    /// and scan events (already relayed to `ProgressStore` by `PanEngineSeam`) never wake `@MainActor`.
     func startObserving() {
         guard queueEventsTask == nil && panEventsTask == nil && netGuardTask == nil else { return }
 
-        queueEventsTask = Task { [weak self] in
-            guard let self else { return }
-            let stream = await self.downloadQueue.events()
+        let queue = downloadQueue
+        queueEventsTask = Task.detached(priority: .utility) { [weak self] in
+            let stream = await queue.events()
             for await event in stream {
                 guard !Task.isCancelled else { break }
-                await self.handleQueueEvent(event)
+                await MainActor.run { [weak self] in
+                    self?.handleQueueEvent(event)
+                }
             }
         }
 
-        panEventsTask = Task { [weak self] in
-            guard let self else { return }
-            let stream = await self.panEngine.events()
+        let pan = panEngine
+        panEventsTask = Task.detached(priority: .utility) { [weak self] in
+            let stream = await pan.events()
             for await event in stream {
                 guard !Task.isCancelled else { break }
-                await self.handlePanEvent(event)
+                guard case .tasksUpdated = event else { continue }
+                await MainActor.run { [weak self] in
+                    self?.handlePanEvent(event)
+                }
             }
         }
 
-        netGuardTask = Task { [weak self] in
-            guard let self else { return }
-            let stream = await self.netGuard.stateStream()
+        let guardService = netGuard
+        netGuardTask = Task.detached(priority: .utility) { [weak self] in
+            let stream = await guardService.stateStream()
             for await state in stream {
                 guard !Task.isCancelled else { break }
-                await self.handleNetworkStateChange(state)
+                await self?.handleNetworkStateChange(state)
             }
         }
     }
@@ -445,10 +452,11 @@ final class TasksViewModel {
         switch row.source {
         case .video:
             await downloadQueue.pause(taskID: row.rawTaskID, reason: .user)
+            await reloadVideoOnly()
         case .pan:
             try? await panEngine.pause(taskID: row.rawTaskID)
+            await reloadPanOnly()
         }
-        await reload()
     }
 
     func resume(row: TaskRowModel, bypassMeteredGuard: Bool = false) async {
@@ -464,10 +472,11 @@ final class TasksViewModel {
         switch row.source {
         case .video:
             await downloadQueue.resume(taskID: row.rawTaskID, bypassMeteredGuard: bypassMeteredGuard)
+            await reloadVideoOnly()
         case .pan:
             try? await panEngine.resume(taskID: row.rawTaskID)
+            await reloadPanOnly()
         }
-        await reload()
     }
 
     func cancel(row: TaskRowModel) async {
@@ -476,21 +485,25 @@ final class TasksViewModel {
         switch row.source {
         case .video:
             await downloadQueue.cancel(taskID: row.rawTaskID)
+            await progressStore.remove(taskID: row.id)
+            await reloadVideoOnly()
         case .pan:
             try? await panEngine.removeMany(taskIDs: [row.rawTaskID], deleteFile: false)
+            await progressStore.remove(taskID: row.id)
+            rows.removeAll { $0.id == row.id }
+            recomputeTotalSpeed()
         }
-        await progressStore.remove(taskID: row.id)
-        await reload()
     }
 
     func retry(row: TaskRowModel) async {
         switch row.source {
         case .video:
             await downloadQueue.retry(taskID: row.rawTaskID)
+            await reloadVideoOnly()
         case .pan:
             try? await panEngine.resume(taskID: row.rawTaskID)
+            await reloadPanOnly()
         }
-        await reload()
     }
 
     func remove(row: TaskRowModel) async {
@@ -502,7 +515,8 @@ final class TasksViewModel {
             try? await panEngine.removeMany(taskIDs: [row.rawTaskID], deleteFile: false)
         }
         await progressStore.remove(taskID: row.id)
-        await reload()
+        rows.removeAll { $0.id == row.id }
+        recomputeTotalSpeed()
     }
 
     // MARK: - Batch & Metered Guard Actions
@@ -601,7 +615,7 @@ final class TasksViewModel {
         }
     }
 
-    private func handleQueueEvent(_ event: DownloadQueueEvent) async {
+    private func handleQueueEvent(_ event: DownloadQueueEvent) {
         switch event {
         case .snapshot(let records):
             mergeVideoRows(records)
@@ -624,7 +638,7 @@ final class TasksViewModel {
         }
     }
 
-    private func handlePanEvent(_ event: PanEngineEvent) async {
+    private func handlePanEvent(_ event: PanEngineEvent) {
         switch event {
         case .tasksUpdated(let updated, let removedIDs):
             if !removedIDs.isEmpty {
@@ -635,27 +649,42 @@ final class TasksViewModel {
                 upsertPanRow(panTask)
             }
             recomputeTotalSpeed()
-        case .progress(_, let items):
-            // Route PanEngine progress through ProgressStore so UI updates stay capped at 4 Hz.
-            let mapped = items.map { item in
-                let fraction: Double
-                if item.totalBytes > 0 {
-                    fraction = min(max(Double(item.downloadedBytes) / Double(item.totalBytes), 0), 1)
-                } else {
-                    fraction = 0
-                }
-                return TaskProgress(
-                    taskID: "pan:\(item.taskID)",
-                    fractionCompleted: fraction,
-                    downloadedBytes: item.downloadedBytes,
-                    totalBytes: item.totalBytes > 0 ? item.totalBytes : nil,
-                    speedBytesPerSecond: item.speedBytesPerSecond,
-                    stageLabel: item.phase
-                )
-            }
-            await progressStore.updateBatch(mapped)
         default:
             break
+        }
+    }
+
+    private func reloadVideoOnly() async {
+        let videoTasks = await downloadQueue.tasks()
+        mergeVideoRows(videoTasks)
+        recomputeTotalSpeed()
+    }
+
+    private func reloadPanOnly() async {
+        let panTasks = (try? await panEngine.listTasks()) ?? []
+        mergePanRows(panTasks)
+        recomputeTotalSpeed()
+    }
+
+    private func mergePanRows(_ panTasks: [PanTask]) {
+        let existingByID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        let videoRows = rows.filter { $0.source == .video }
+        var nextPanRows: [TaskRowModel] = []
+        nextPanRows.reserveCapacity(panTasks.count)
+
+        for panTask in panTasks {
+            let key = "pan:\(panTask.id)"
+            if let existing = existingByID[key] {
+                existing.update(from: panTask)
+                nextPanRows.append(existing)
+            } else {
+                nextPanRows.append(TaskRowModel(panTask: panTask))
+            }
+        }
+
+        let combined = videoRows + nextPanRows
+        if rows.map(\.id) != combined.map(\.id) {
+            rows = combined
         }
     }
 
