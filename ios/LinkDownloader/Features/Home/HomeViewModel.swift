@@ -419,16 +419,15 @@ final class HomeViewModel {
         batchCounter += 1
         let batch = batchCounter
 
-        // Insert the whole batch at the top while preserving intra-batch submission order.
+        // Insert placeholder cards immediately at the top while preserving intra-batch submission order.
         var newCards: [HomeResultCard] = []
         newCards.reserveCapacity(cleaned.count)
         for (offset, url) in cleaned.enumerated() {
-            let needsQueue = await parseService.needsQueue(url: url)
             let card = HomeResultCard(
                 sourceURL: url,
                 batchNumber: batch,
                 orderInBatch: offset,
-                state: .parsing(waitingInQueue: needsQueue, note: needsQueue ? "排队中（需逐个解析）" : "")
+                state: .parsing(waitingInQueue: false, note: "")
             )
             activeCardRegistry.insert(card.id)
             newCards.append(card)
@@ -436,9 +435,19 @@ final class HomeViewModel {
         cards.insert(contentsOf: newCards, at: 0)
         revealedCardID = newCards.first?.id
 
-        for card in newCards {
-            guard activeCardRegistry.contains(card.id) else { continue }
-            await parseCard(card, probeCollection: probeCollection)
+        // Dispatch parsing concurrently so the backend's 3-slot parse pool and 1-slot queue pool work in parallel.
+        await withTaskGroup(of: Void.self) { group in
+            for card in newCards {
+                group.addTask { @MainActor [weak self] in
+                    guard let self, self.activeCardRegistry.contains(card.id) else { return }
+                    let needsQueue = await self.parseService.needsQueue(url: card.sourceURL)
+                    guard self.activeCardRegistry.contains(card.id) else { return }
+                    if needsQueue, case .parsing = card.state {
+                        card.state = .parsing(waitingInQueue: true, note: "排队中（需逐个解析）")
+                    }
+                    await self.parseCard(card, probeCollection: probeCollection)
+                }
+            }
         }
     }
 
@@ -457,8 +466,13 @@ final class HomeViewModel {
             }
             return nil
         }
-        for id in retryIDs {
-            await retryCard(id: id)
+        guard !retryIDs.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for id in retryIDs {
+                group.addTask { @MainActor [weak self] in
+                    await self?.retryCard(id: id)
+                }
+            }
         }
     }
 
