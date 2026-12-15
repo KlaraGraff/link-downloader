@@ -1,0 +1,42 @@
+name: LinkDownloaderMacUITests
+options:
+  bundleIdPrefix: io.github.linkdownloader
+  deploymentTarget:
+    macOS: "15.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    AD_HOC_CODE_SIGNING_ALLOWED: YES
+    ENABLE_HARDENED_RUNTIME: NO
+    ENABLE_APP_SANDBOX: NO
+
+targets:
+  LinkDownloaderMacUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.linkdownloader.mac.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        USES_XCTRUNNER: YES
+        ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES: YES
+
+schemes:
+  LinkDownloaderMacUITests:
+    build:
+      targets:
+        LinkDownloaderMacUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - LinkDownloaderMacUITests

@@ -1,0 +1,8 @@
+# Generated Xcode project and local build outputs
+*.xcodeproj/
+*.xcworkspace/
+*.noindex/
+*.noindex.zip
+DerivedData/
+xcuserdata/
+*.xcuserstate
