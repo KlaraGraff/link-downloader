@@ -291,10 +291,10 @@ struct HomeView: View {
                             },
                             onRemove: {
                                 Task {
-                                    withAnimation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)) {
-                                        // Removal updates the cards array smoothly
-                                    }
-                                    await viewModel.removeCard(id: card.id)
+                                    await viewModel.removeCard(
+                                        id: card.id,
+                                        animation: Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)
+                                    )
                                 }
                             },
                             onOpenLogin: {

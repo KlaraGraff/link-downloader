@@ -85,10 +85,10 @@ struct PanShareCardView: View {
 
             Button {
                 Task {
-                    withAnimation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)) {
-                        // Trigger card removal animation cleanly
-                    }
-                    await viewModel.closeShare(shareID: share.id)
+                    await viewModel.closeShare(
+                        shareID: share.id,
+                        animation: Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)
+                    )
                 }
             } label: {
                 Image(systemName: "xmark.circle.fill")
@@ -327,17 +327,19 @@ struct PanShareCardView: View {
                 Button {
                     feedbackTrigger += 1
                     Task {
-                        withAnimation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)) {
-                            // Animated expansion
-                        }
-                        await viewModel.toggleExpand(shareID: share.id, nodeID: node.id)
+                        await viewModel.toggleExpand(
+                            shareID: share.id,
+                            nodeID: node.id,
+                            animation: Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)
+                        )
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: node.isExpanded ? "chevron.down" : "chevron.right")
+                        Image(systemName: "chevron.right")
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(palette.textTertiary)
                             .frame(width: 12)
+                            .rotationEffect(.degrees(node.isExpanded ? 90 : 0))
 
                         Image(systemName: node.isExpanded ? "folder.fill" : "folder")
                             .font(.subheadline)

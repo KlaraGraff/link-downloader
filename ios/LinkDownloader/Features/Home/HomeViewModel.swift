@@ -3,6 +3,7 @@ import CoreKit
 import Foundation
 import Observation
 import PanKit
+import SwiftUI
 
 /// Card presentation state on the Home screen (PLAN.md §7 / §15.7).
 enum HomeCardState: Equatable, Sendable {
@@ -461,14 +462,21 @@ final class HomeViewModel {
         }
     }
 
-    func removeCard(id: String) async {
+    func removeCard(id: String, animation: Animation? = nil) async {
         activeCardRegistry.remove(id)
+        let applyRemoval = {
+            self.cards.removeAll { $0.id == id }
+            if self.activeQualityCardID == id { self.activeQualityCardID = nil }
+            if self.activeGalleryCardID == id { self.activeGalleryCardID = nil }
+            if self.activeClipCardID == id { self.activeClipCardID = nil }
+            if self.activeCommentsCardID == id { self.activeCommentsCardID = nil }
+        }
+        if let animation {
+            withAnimation(animation, applyRemoval)
+        } else {
+            applyRemoval()
+        }
         await parseService.cancel(cardID: id)
-        cards.removeAll { $0.id == id }
-        if activeQualityCardID == id { activeQualityCardID = nil }
-        if activeGalleryCardID == id { activeGalleryCardID = nil }
-        if activeClipCardID == id { activeClipCardID = nil }
-        if activeCommentsCardID == id { activeCommentsCardID = nil }
     }
 
     func clearAllCards() async {

@@ -154,10 +154,12 @@ struct TelegramChannelView: View {
                             : (channel.counts[kind.rawValue] ?? viewModel.itemsByKind[kind]?.count ?? 0)
                         Button {
                             feedbackTrigger += 1
-                            withAnimation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)) {
-                                // Smooth category switch
+                            Task {
+                                await viewModel.switchKind(
+                                    kind,
+                                    animation: Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)
+                                )
                             }
-                            Task { await viewModel.switchKind(kind) }
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: iconForKind(kind))

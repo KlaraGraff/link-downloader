@@ -2,6 +2,7 @@ import CoreKit
 import Foundation
 import Observation
 import PanKit
+import SwiftUI
 import UIKit
 
 /// Tri-state selection for directory tree nodes (mirrors Android `ToggleableState`).
@@ -226,10 +227,16 @@ final class PanViewModel {
         await loadShare(model: model, password: password)
     }
 
-    func closeShare(shareID: String) async {
+    func closeShare(shareID: String, animation: Animation? = nil) async {
         guard let idx = shares.firstIndex(where: { $0.id == shareID }) else { return }
         let sid = shares[idx].sessionID
-        shares.remove(at: idx)
+        if let animation {
+            withAnimation(animation) {
+                _ = shares.remove(at: idx)
+            }
+        } else {
+            shares.remove(at: idx)
+        }
         if !sid.isEmpty {
             await panEngine.closeShare(sessionID: sid)
         }
@@ -237,12 +244,18 @@ final class PanViewModel {
 
     // MARK: - Directory Tree Expansion & Tri-State Selection
 
-    func toggleExpand(shareID: String, nodeID: String) async {
+    func toggleExpand(shareID: String, nodeID: String, animation: Animation? = nil) async {
         guard let share = shares.first(where: { $0.id == shareID }),
               let node = findNode(in: share.rootNodes, id: nodeID),
               node.isDirectory else { return }
 
-        node.isExpanded.toggle()
+        if let animation {
+            withAnimation(animation) {
+                node.isExpanded.toggle()
+            }
+        } else {
+            node.isExpanded.toggle()
+        }
         guard node.isExpanded, !node.isLoaded, !node.isLoading, !share.sessionID.isEmpty else { return }
 
         node.isLoading = true
@@ -255,19 +268,34 @@ final class PanViewModel {
         do {
             let childrenEntries = try await panEngine.listDir(sessionID: share.sessionID, dirID: node.id)
             let existingByID = Dictionary(uniqueKeysWithValues: node.children.map { ($0.id, $0) })
-            node.children = childrenEntries.map { entry in
+            let nextChildren = childrenEntries.map { entry in
                 if let existing = existingByID[entry.id] {
                     return existing
                 }
                 return PanTreeNode(entry: entry, depth: node.depth + 1, parent: node, initialState: node.restCheckState)
             }
-            node.isLoaded = true
+            let applyChildren = {
+                node.children = nextChildren
+                node.isLoaded = true
+            }
+            if let animation {
+                withAnimation(animation, applyChildren)
+            } else {
+                applyChildren()
+            }
             updateAncestors(from: node)
             syncSelectedEntryIDs(for: share)
             await refreshStageNoteIfNeeded(for: share)
         } catch {
-            node.isExpanded = false
-            node.children = []
+            let rollback = {
+                node.isExpanded = false
+                node.children = []
+            }
+            if let animation {
+                withAnimation(animation, rollback)
+            } else {
+                rollback()
+            }
             if node.checkState == .mixed {
                 node.checkState = node.restCheckState
             }
