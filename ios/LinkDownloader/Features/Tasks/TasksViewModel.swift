@@ -29,6 +29,8 @@ final class TaskRowModel: Identifiable {
     var platform: String
     var detailLabel: String
     var statusLabel: String
+    var downloadStatus: DownloadStatus?
+    var panStatus: PanTaskStatus?
     var isActive: Bool
     var isPaused: Bool
     var isFailed: Bool
@@ -51,8 +53,10 @@ final class TaskRowModel: Identifiable {
         self.source = .video
         self.title = record.title
         self.platform = record.platform
-        self.detailLabel = record.savedTag ?? record.optionLabel
-        self.statusLabel = record.status.localizedLabel
+        self.detailLabel = Self.buildVideoDetailLabel(record)
+        self.statusLabel = Self.videoStatusLabel(for: record)
+        self.downloadStatus = record.status
+        self.panStatus = nil
         self.isActive = record.status.isActive
         self.isPaused = record.status == .paused
         self.isFailed = record.status == .failed
@@ -81,7 +85,9 @@ final class TaskRowModel: Identifiable {
         self.title = panTask.name
         self.platform = panTask.provider.displayName
         self.detailLabel = panTask.fileCount > 0 ? "\(panTask.fileCount) 个文件" : panTask.provider.displayName
-        self.statusLabel = panTask.phase.isEmpty ? panTask.status.rawValue : panTask.phase
+        self.statusLabel = Self.panStatusLabel(for: panTask)
+        self.downloadStatus = nil
+        self.panStatus = panTask.status
         self.isActive = panTask.isActive
         self.isPaused = panTask.status == .paused
         self.isFailed = panTask.status == .failed
@@ -92,22 +98,163 @@ final class TaskRowModel: Identifiable {
         self.downloadedBytes = panTask.downloadedBytes
         self.totalBytes = panTask.totalBytes > 0 ? panTask.totalBytes : nil
         self.speedBytesPerSecond = panTask.speedBytesPerSecond
-        self.stageLabel = panTask.phase
+        self.stageLabel = panTask.phase.isEmpty ? Self.panStatusLabel(for: panTask) : panTask.phase
         self.savedURI = panTask.filePath.isEmpty ? nil : URL(fileURLWithPath: panTask.filePath).absoluteString
         self.savedWhere = panTask.saveDirectory.isEmpty ? nil : panTask.saveDirectory
         self.note = panTask.verified.isEmpty ? nil : "已校验 \(panTask.verified)"
         self.errorMessage = panTask.errorMessage.isEmpty ? nil : panTask.errorMessage
     }
 
+    var isCancelled: Bool {
+        downloadStatus == .cancelled
+    }
+
+    var isFinishing: Bool {
+        downloadStatus == .finishing
+    }
+
+    var isIndeterminate: Bool {
+        guard let downloadStatus else { return false }
+        switch downloadStatus {
+        case .merging, .converting, .saving, .finishing:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var isPausable: Bool {
+        switch source {
+        case .video:
+            return downloadStatus == .queued || downloadStatus == .running
+        case .pan:
+            return isActive
+        }
+    }
+
+    var shareFileURL: URL? {
+        guard isCompleted, let savedURI, let url = URL(string: savedURI), url.isFileURL else {
+            return nil
+        }
+        return url
+    }
+
+    /// Updates row state in place without mutating unchanged properties (prevents redundant SwiftUI invalidations).
+    func update(from record: DownloadTaskRecord) {
+        let nextDetail = Self.buildVideoDetailLabel(record)
+        let nextStatusLabel = Self.videoStatusLabel(for: record)
+        let nextFraction: Double
+        if let total = record.totalBytes, total > 0 {
+            nextFraction = min(max(Double(record.downloadedBytes) / Double(total), 0), 1)
+        } else if record.status == .done {
+            nextFraction = 1
+        } else {
+            nextFraction = fractionCompleted
+        }
+
+        if title != record.title { title = record.title }
+        if platform != record.platform { platform = record.platform }
+        if detailLabel != nextDetail { detailLabel = nextDetail }
+        if statusLabel != nextStatusLabel { statusLabel = nextStatusLabel }
+        if downloadStatus != record.status { downloadStatus = record.status }
+        if isActive != record.status.isActive { isActive = record.status.isActive }
+        if isPaused != (record.status == .paused) { isPaused = (record.status == .paused) }
+        if isFailed != (record.status == .failed) { isFailed = (record.status == .failed) }
+        if isCompleted != (record.status == .done) { isCompleted = (record.status == .done) }
+        if isCancellable != record.status.isCancellable { isCancellable = record.status.isCancellable }
+        if heldByNetwork != record.heldByNetwork { heldByNetwork = record.heldByNetwork }
+        if downloadedBytes != record.downloadedBytes && record.downloadedBytes > 0 { downloadedBytes = record.downloadedBytes }
+        if totalBytes != record.totalBytes, record.totalBytes != nil { totalBytes = record.totalBytes }
+        if abs(fractionCompleted - nextFraction) > 0.0001 { fractionCompleted = nextFraction }
+        if !record.status.isActive && speedBytesPerSecond != 0 { speedBytesPerSecond = 0 }
+        if stageLabel != record.status.localizedLabel && !record.status.isActive {
+            stageLabel = record.status.localizedLabel
+        }
+        if savedURI != record.savedURI { savedURI = record.savedURI }
+        if savedWhere != record.savedWhere { savedWhere = record.savedWhere }
+        if note != record.note { note = record.note }
+        if errorMessage != record.errorMessage { errorMessage = record.errorMessage }
+    }
+
+    func update(from panTask: PanTask) {
+        let nextDetail = panTask.fileCount > 0 ? "\(panTask.fileCount) 个文件" : panTask.provider.displayName
+        let nextStatusLabel = Self.panStatusLabel(for: panTask)
+        let nextSavedURI = panTask.filePath.isEmpty ? nil : URL(fileURLWithPath: panTask.filePath).absoluteString
+        let nextSavedWhere = panTask.saveDirectory.isEmpty ? nil : panTask.saveDirectory
+        let nextNote = panTask.verified.isEmpty ? nil : "已校验 \(panTask.verified)"
+        let nextError = panTask.errorMessage.isEmpty ? nil : panTask.errorMessage
+        let nextTotal = panTask.totalBytes > 0 ? panTask.totalBytes : nil
+
+        if title != panTask.name { title = panTask.name }
+        if platform != panTask.provider.displayName { platform = panTask.provider.displayName }
+        if detailLabel != nextDetail { detailLabel = nextDetail }
+        if statusLabel != nextStatusLabel { statusLabel = nextStatusLabel }
+        if panStatus != panTask.status { panStatus = panTask.status }
+        if isActive != panTask.isActive { isActive = panTask.isActive }
+        if isPaused != (panTask.status == .paused) { isPaused = (panTask.status == .paused) }
+        if isFailed != (panTask.status == .failed) { isFailed = (panTask.status == .failed) }
+        if isCompleted != (panTask.status == .completed) { isCompleted = (panTask.status == .completed) }
+        if isCancellable != panTask.isActive { isCancellable = panTask.isActive }
+        if abs(fractionCompleted - panTask.fractionCompleted) > 0.0001 { fractionCompleted = panTask.fractionCompleted }
+        if downloadedBytes != panTask.downloadedBytes { downloadedBytes = panTask.downloadedBytes }
+        if totalBytes != nextTotal { totalBytes = nextTotal }
+        if speedBytesPerSecond != panTask.speedBytesPerSecond { speedBytesPerSecond = panTask.speedBytesPerSecond }
+        let nextStage = panTask.phase.isEmpty ? nextStatusLabel : panTask.phase
+        if stageLabel != nextStage { stageLabel = nextStage }
+        if savedURI != nextSavedURI { savedURI = nextSavedURI }
+        if savedWhere != nextSavedWhere { savedWhere = nextSavedWhere }
+        if note != nextNote { note = nextNote }
+        if errorMessage != nextError { errorMessage = nextError }
+    }
+
     func apply(progress: TaskProgress) {
-        fractionCompleted = progress.fractionCompleted
-        downloadedBytes = progress.downloadedBytes
-        if let total = progress.totalBytes, total > 0 {
+        let clamped = min(max(progress.fractionCompleted, 0), 1)
+        if abs(fractionCompleted - clamped) > 0.0001 {
+            fractionCompleted = clamped
+        }
+        if downloadedBytes != progress.downloadedBytes {
+            downloadedBytes = progress.downloadedBytes
+        }
+        if let total = progress.totalBytes, total > 0, totalBytes != total {
             totalBytes = total
         }
-        speedBytesPerSecond = progress.speedBytesPerSecond
-        if !progress.stageLabel.isEmpty {
+        if speedBytesPerSecond != progress.speedBytesPerSecond {
+            speedBytesPerSecond = progress.speedBytesPerSecond
+        }
+        if !progress.stageLabel.isEmpty && stageLabel != progress.stageLabel {
             stageLabel = progress.stageLabel
+        }
+    }
+
+    private static func buildVideoDetailLabel(_ record: DownloadTaskRecord) -> String {
+        var parts = [record.savedTag ?? record.optionLabel]
+        if let range = record.clipRange {
+            parts.append("片段 \(HomeFormatting.clock(range.start))–\(HomeFormatting.clock(range.end))")
+        }
+        if let picked = record.pickedImageIndices, !picked.isEmpty {
+            parts.append("\(picked.count) 张")
+        }
+        if record.flags.danmaku { parts.append("弹幕版") }
+        if record.flags.subtitles { parts.append("+字幕") }
+        if record.flags.cover { parts.append("+封面") }
+        return parts.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private static func videoStatusLabel(for record: DownloadTaskRecord) -> String {
+        if record.status == .paused && record.heldByNetwork {
+            return "已暂停 · 等连上 Wi-Fi"
+        }
+        return record.status.localizedLabel
+    }
+
+    private static func panStatusLabel(for task: PanTask) -> String {
+        if !task.phase.isEmpty { return task.phase }
+        switch task.status {
+        case .queued: return "排队中"
+        case .running: return "下载中"
+        case .paused: return "已暂停"
+        case .completed: return "已完成"
+        case .failed: return "下载失败"
         }
     }
 }
@@ -116,29 +263,59 @@ final class TaskRowModel: Identifiable {
 @Observable
 @MainActor
 final class TasksViewModel {
-    private let downloadQueue: any DownloadQueue
-    private let progressStore: any ProgressStore
-    private let panEngine: any PanEngine
-    private let netGuard: any NetGuard
+    nonisolated static let defaultTickIntervalNanoseconds: UInt64 = 250_000_000 // 4 Hz (PLAN.md §6)
+
+    private var downloadQueue: any DownloadQueue
+    private var progressStore: any ProgressStore
+    private var panEngine: any PanEngine
+    private var netGuard: any NetGuard
+    private var mediaSaver: (any MediaSaver)?
+
+    private var didBindEnvironment = false
+    private let tickIntervalNanoseconds: UInt64
 
     var filter: TasksFilter = .all
     var rows: [TaskRowModel] = []
     var totalSpeedBytesPerSecond: Int64 = 0
     var isMeteredPromptPresented: Bool = false
+    var meteredPausedCount: Int = 0
+    var networkState: NetworkPathState = .wifi
+    var lastToastMessage: String?
+
+    private(set) var progressTickCount: Int = 0
 
     private var tickerTask: Task<Void, Never>?
+    private var queueEventsTask: Task<Void, Never>?
+    private var panEventsTask: Task<Void, Never>?
+    private var netGuardTask: Task<Void, Never>?
 
     init(
         downloadQueue: any DownloadQueue = FakeDownloadQueue(),
         progressStore: any ProgressStore = FakeProgressStore(),
         panEngine: any PanEngine = FakePanEngine(),
-        netGuard: any NetGuard = FakeNetGuard()
+        netGuard: any NetGuard = FakeNetGuard(),
+        mediaSaver: (any MediaSaver)? = nil,
+        tickIntervalNanoseconds: UInt64 = TasksViewModel.defaultTickIntervalNanoseconds
     ) {
         self.downloadQueue = downloadQueue
         self.progressStore = progressStore
         self.panEngine = panEngine
         self.netGuard = netGuard
+        self.mediaSaver = mediaSaver
+        self.tickIntervalNanoseconds = max(50_000_000, tickIntervalNanoseconds)
     }
+
+    func bindIfNeeded(core: CoreServices, panEngine: any PanEngine) {
+        guard !didBindEnvironment else { return }
+        didBindEnvironment = true
+        self.downloadQueue = core.downloadQueue
+        self.progressStore = core.progressStore
+        self.panEngine = panEngine
+        self.netGuard = core.netGuard
+        self.mediaSaver = core.mediaSaver
+    }
+
+    // MARK: - Derived Properties
 
     var filteredRows: [TaskRowModel] {
         switch filter {
@@ -155,21 +332,49 @@ final class TasksViewModel {
         rows.filter(\.isActive).count
     }
 
+    var heldByNetworkCount: Int {
+        rows.filter(\.heldByNetwork).count
+    }
+
+    var remainingBytesForHeldTasks: Int64 {
+        rows.filter { $0.heldByNetwork || $0.isPaused }.reduce(0) { sum, row in
+            guard let total = row.totalBytes, total > row.downloadedBytes else { return sum }
+            return sum + (total - row.downloadedBytes)
+        }
+    }
+
+    var canPauseAll: Bool {
+        rows.contains(where: \.isPausable)
+    }
+
+    var canResumeAll: Bool {
+        rows.contains(where: \.isPaused)
+    }
+
+    var hasFinishedRows: Bool {
+        rows.contains { $0.isCompleted || $0.isCancelled }
+    }
+
+    // MARK: - Loading & Incremental Row Merging (Zero Redraw of Unchanged Rows)
+
     func reload() async {
         let videoTasks = await downloadQueue.tasks()
         let panTasks = (try? await panEngine.listTasks()) ?? []
-        rows = videoTasks.map(TaskRowModel.init(record:)) + panTasks.map(TaskRowModel.init(panTask:))
+        mergeRows(videoTasks: videoTasks, panTasks: panTasks)
+        networkState = await netGuard.currentState()
         recomputeTotalSpeed()
     }
 
     /// Starts the <= 4 Hz UI progress polling loop (PLAN.md §6).
     func startProgressTicker() {
         guard tickerTask == nil else { return }
+        let interval = tickIntervalNanoseconds
         tickerTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 250_000_000)
+                try? await Task.sleep(nanoseconds: interval)
                 guard !Task.isCancelled, let self else { break }
                 if self.activeCount > 0 {
+                    self.progressTickCount += 1
                     await self.applyDirtyProgress()
                 }
             }
@@ -179,6 +384,47 @@ final class TasksViewModel {
     func stopProgressTicker() {
         tickerTask?.cancel()
         tickerTask = nil
+    }
+
+    /// Subscribes to DownloadQueue, PanEngine, and NetGuard async event streams.
+    func startObserving() {
+        guard queueEventsTask == nil && panEventsTask == nil && netGuardTask == nil else { return }
+
+        queueEventsTask = Task { [weak self] in
+            guard let self else { return }
+            let stream = await self.downloadQueue.events()
+            for await event in stream {
+                guard !Task.isCancelled else { break }
+                await self.handleQueueEvent(event)
+            }
+        }
+
+        panEventsTask = Task { [weak self] in
+            guard let self else { return }
+            let stream = await self.panEngine.events()
+            for await event in stream {
+                guard !Task.isCancelled else { break }
+                await self.handlePanEvent(event)
+            }
+        }
+
+        netGuardTask = Task { [weak self] in
+            guard let self else { return }
+            let stream = await self.netGuard.stateStream()
+            for await state in stream {
+                guard !Task.isCancelled else { break }
+                await self.handleNetworkStateChange(state)
+            }
+        }
+    }
+
+    func stopObserving() {
+        queueEventsTask?.cancel()
+        queueEventsTask = nil
+        panEventsTask?.cancel()
+        panEventsTask = nil
+        netGuardTask?.cancel()
+        netGuardTask = nil
     }
 
     func applyDirtyProgress() async {
@@ -192,7 +438,10 @@ final class TasksViewModel {
         recomputeTotalSpeed()
     }
 
+    // MARK: - Single-Row Actions
+
     func pause(row: TaskRowModel) async {
+        guard row.isPausable else { return }
         switch row.source {
         case .video:
             await downloadQueue.pause(taskID: row.rawTaskID, reason: .user)
@@ -203,6 +452,15 @@ final class TasksViewModel {
     }
 
     func resume(row: TaskRowModel, bypassMeteredGuard: Bool = false) async {
+        if !bypassMeteredGuard && row.heldByNetwork {
+            let blocked = await netGuard.isBlocked
+            let policy = await netGuard.policy
+            if blocked && policy == .ask {
+                meteredPausedCount = max(1, heldByNetworkCount)
+                isMeteredPromptPresented = true
+                return
+            }
+        }
         switch row.source {
         case .video:
             await downloadQueue.resume(taskID: row.rawTaskID, bypassMeteredGuard: bypassMeteredGuard)
@@ -213,12 +471,15 @@ final class TasksViewModel {
     }
 
     func cancel(row: TaskRowModel) async {
+        // PLAN.md §15.2: `finishing` status disallows cancellation.
+        guard row.isCancellable || row.isPaused || row.isFailed else { return }
         switch row.source {
         case .video:
             await downloadQueue.cancel(taskID: row.rawTaskID)
         case .pan:
             try? await panEngine.removeMany(taskIDs: [row.rawTaskID], deleteFile: false)
         }
+        await progressStore.remove(taskID: row.id)
         await reload()
     }
 
@@ -233,12 +494,39 @@ final class TasksViewModel {
     }
 
     func remove(row: TaskRowModel) async {
+        guard !row.isActive else { return }
         switch row.source {
         case .video:
             await downloadQueue.remove(taskID: row.rawTaskID)
         case .pan:
             try? await panEngine.removeMany(taskIDs: [row.rawTaskID], deleteFile: false)
         }
+        await progressStore.remove(taskID: row.id)
+        await reload()
+    }
+
+    // MARK: - Batch & Metered Guard Actions
+
+    func pauseAll() async {
+        await downloadQueue.pauseAll(reason: .user)
+        try? await panEngine.pauseAll()
+        await reload()
+    }
+
+    func resumeAll() async {
+        let blocked = await netGuard.isBlocked
+        let policy = await netGuard.policy
+        if blocked && policy == .ask {
+            meteredPausedCount = max(1, rows.filter(\.isPaused).count)
+            isMeteredPromptPresented = true
+            return
+        }
+
+        await downloadQueue.resumeHeldByNetwork()
+        for row in rows where row.source == .video && row.isPaused && !row.heldByNetwork {
+            await downloadQueue.resume(taskID: row.rawTaskID, bypassMeteredGuard: false)
+        }
+        try? await panEngine.resumeAll()
         await reload()
     }
 
@@ -251,9 +539,194 @@ final class TasksViewModel {
     func allowCellularAndResumeAll() async {
         await netGuard.setPolicy(.allow)
         await downloadQueue.resumeHeldByNetwork()
+        for row in rows where row.source == .video && row.isPaused {
+            await downloadQueue.resume(taskID: row.rawTaskID, bypassMeteredGuard: true)
+        }
         try? await panEngine.resumeAll()
         isMeteredPromptPresented = false
+        meteredPausedCount = 0
         await reload()
+    }
+
+    func waitForWiFi() async {
+        isMeteredPromptPresented = false
+        if activeCount > 0 {
+            await downloadQueue.pauseAll(reason: .meteredNetwork)
+            try? await panEngine.pauseAll()
+            await reload()
+        }
+    }
+
+    func resolveOpenAsset(for row: TaskRowModel) async -> ResolvedMediaAsset {
+        guard let savedURI = row.savedURI, !savedURI.isEmpty else { return .missing }
+        if let mediaSaver {
+            return await mediaSaver.resolveAsset(savedURI: savedURI)
+        }
+        if savedURI.hasPrefix("photos://") {
+            return .photoLibrary(localIdentifier: String(savedURI.dropFirst("photos://".count)))
+        }
+        if let url = URL(string: savedURI), url.isFileURL {
+            return .localFile(url)
+        }
+        return .missing
+    }
+
+    // MARK: - Internal Stream Handlers
+
+    func handleNetworkStateChange(_ state: NetworkPathState) async {
+        networkState = state
+        let policy = await netGuard.policy
+        switch state {
+        case .cellular, .constrained:
+            guard policy != .allow else { return }
+            let pausableCount = rows.filter(\.isPausable).count
+            if pausableCount > 0 {
+                await downloadQueue.pauseAll(reason: .meteredNetwork)
+                try? await panEngine.pauseAll()
+                await reload()
+            }
+            if policy == .ask && (pausableCount > 0 || heldByNetworkCount > 0) {
+                meteredPausedCount = max(pausableCount, heldByNetworkCount)
+                isMeteredPromptPresented = true
+            }
+        case .wifi:
+            isMeteredPromptPresented = false
+            if heldByNetworkCount > 0 {
+                await downloadQueue.resumeHeldByNetwork()
+                try? await panEngine.resumeAll()
+                await reload()
+            }
+        case .offline:
+            break
+        }
+    }
+
+    private func handleQueueEvent(_ event: DownloadQueueEvent) async {
+        switch event {
+        case .snapshot(let records):
+            mergeVideoRows(records)
+            recomputeTotalSpeed()
+        case .taskUpdated(let record):
+            upsertVideoRow(record)
+            recomputeTotalSpeed()
+        case .taskRemoved(let id):
+            rows.removeAll { $0.id == "video:\(id)" }
+            recomputeTotalSpeed()
+        case .taskCompleted(let record, let toastMessage):
+            upsertVideoRow(record)
+            recomputeTotalSpeed()
+            if !toastMessage.isEmpty {
+                lastToastMessage = toastMessage
+            }
+        case .meteredGuardTriggered(let pausedCount):
+            meteredPausedCount = max(pausedCount, heldByNetworkCount)
+            isMeteredPromptPresented = true
+        }
+    }
+
+    private func handlePanEvent(_ event: PanEngineEvent) async {
+        switch event {
+        case .tasksUpdated(let updated, let removedIDs):
+            if !removedIDs.isEmpty {
+                let removedSet = Set(removedIDs.map { "pan:\($0)" })
+                rows.removeAll { removedSet.contains($0.id) }
+            }
+            for panTask in updated {
+                upsertPanRow(panTask)
+            }
+            recomputeTotalSpeed()
+        case .progress(_, let items):
+            // Route PanEngine progress through ProgressStore so UI updates stay capped at 4 Hz.
+            let mapped = items.map { item in
+                let fraction: Double
+                if item.totalBytes > 0 {
+                    fraction = min(max(Double(item.downloadedBytes) / Double(item.totalBytes), 0), 1)
+                } else {
+                    fraction = 0
+                }
+                return TaskProgress(
+                    taskID: "pan:\(item.taskID)",
+                    fractionCompleted: fraction,
+                    downloadedBytes: item.downloadedBytes,
+                    totalBytes: item.totalBytes > 0 ? item.totalBytes : nil,
+                    speedBytesPerSecond: item.speedBytesPerSecond,
+                    stageLabel: item.phase
+                )
+            }
+            await progressStore.updateBatch(mapped)
+        default:
+            break
+        }
+    }
+
+    private func mergeRows(videoTasks: [DownloadTaskRecord], panTasks: [PanTask]) {
+        let existingByID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        var nextRows: [TaskRowModel] = []
+        nextRows.reserveCapacity(videoTasks.count + panTasks.count)
+
+        for record in videoTasks {
+            let key = "video:\(record.id)"
+            if let existing = existingByID[key] {
+                existing.update(from: record)
+                nextRows.append(existing)
+            } else {
+                nextRows.append(TaskRowModel(record: record))
+            }
+        }
+
+        for panTask in panTasks {
+            let key = "pan:\(panTask.id)"
+            if let existing = existingByID[key] {
+                existing.update(from: panTask)
+                nextRows.append(existing)
+            } else {
+                nextRows.append(TaskRowModel(panTask: panTask))
+            }
+        }
+
+        if rows.map(\.id) != nextRows.map(\.id) {
+            rows = nextRows
+        }
+    }
+
+    private func mergeVideoRows(_ records: [DownloadTaskRecord]) {
+        let existingByID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        let panRows = rows.filter { $0.source == .pan }
+        var nextVideoRows: [TaskRowModel] = []
+        nextVideoRows.reserveCapacity(records.count)
+
+        for record in records {
+            let key = "video:\(record.id)"
+            if let existing = existingByID[key] {
+                existing.update(from: record)
+                nextVideoRows.append(existing)
+            } else {
+                nextVideoRows.append(TaskRowModel(record: record))
+            }
+        }
+
+        let combined = nextVideoRows + panRows
+        if rows.map(\.id) != combined.map(\.id) {
+            rows = combined
+        }
+    }
+
+    private func upsertVideoRow(_ record: DownloadTaskRecord) {
+        let key = "video:\(record.id)"
+        if let existing = rows.first(where: { $0.id == key }) {
+            existing.update(from: record)
+        } else {
+            rows.insert(TaskRowModel(record: record), at: 0)
+        }
+    }
+
+    private func upsertPanRow(_ panTask: PanTask) {
+        let key = "pan:\(panTask.id)"
+        if let existing = rows.first(where: { $0.id == key }) {
+            existing.update(from: panTask)
+        } else {
+            rows.append(TaskRowModel(panTask: panTask))
+        }
     }
 
     private func recomputeTotalSpeed() {

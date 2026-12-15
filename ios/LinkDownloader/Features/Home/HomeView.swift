@@ -1,6 +1,8 @@
+import CoreKit
+import PanKit
 import SwiftUI
 
-/// Home screen: Claude-style greeting empty state + bottom link composer with native `PasteButton` (no parsing in M0).
+/// Home screen: Claude-style greeting empty state + parsed result cards + bottom composer with smart link routing (WO-05).
 struct HomeView: View {
     let showsMenuButton: Bool
 
@@ -9,22 +11,27 @@ struct HomeView: View {
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var inputText: String = ""
+    @State private var viewModel = HomeViewModel()
     @State private var greeting: String = Greetings.pick(nickname: "")
     @State private var greetingSlot: String = Greetings.slot()
     @State private var pasteTriggerCount: Int = 0
     @State private var submitTriggerCount: Int = 0
+    @State private var isDownloadOptionsPresented: Bool = false
     @FocusState private var isInputFocused: Bool
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                emptyHero
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        isInputFocused = false
-                    }
+                if viewModel.cards.isEmpty || viewModel.showFreshEmptyState {
+                    emptyHero
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            isInputFocused = false
+                        }
+                } else {
+                    resultCardList
+                }
 
                 composerBar
                     .padding(.horizontal, 12)
@@ -71,8 +78,13 @@ struct HomeView: View {
                 }
             }
             .onAppear {
+                viewModel.bindIfNeeded(core: env.core, panEngine: env.panEngine)
                 refreshGreetingIfNeeded()
                 syncPendingInput()
+            }
+            .task {
+                viewModel.bindIfNeeded(core: env.core, panEngine: env.panEngine)
+                await viewModel.loadDefaultPreferences()
             }
             .onChange(of: router.pendingInputText) { _, _ in
                 syncPendingInput()
@@ -80,12 +92,121 @@ struct HomeView: View {
             .onChange(of: env.nickname) { _, newName in
                 greeting = Greetings.pick(nickname: newName, avoiding: greeting)
             }
+            // MARK: - Sub-Sheets (Native .sheet + .presentationDetents)
+            .sheet(isPresented: qualitySheetBinding) {
+                if let card = viewModel.activeQualityCard, let media = card.parsedMedia {
+                    QualityPickerSheet(
+                        media: media,
+                        selectedIndex: card.selectedOptionIndex,
+                        pickedImages: card.pickedImages,
+                        onSelect: { idx in
+                            viewModel.selectOption(cardID: card.id, optionIndex: idx)
+                        },
+                        onOpenLogin: {
+                            router.activeSheet = .login
+                        }
+                    )
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                }
+            }
+            .sheet(isPresented: episodeSheetBinding) {
+                if let sheet = viewModel.activeEpisodeSheet {
+                    EpisodePickerSheet(
+                        sheet: sheet,
+                        existingURLs: Set(viewModel.cards.map(\.sourceURL)),
+                        isSwitchingSource: viewModel.isSwitchingEpisodeSource,
+                        onSwitchSource: { sourceKey in
+                            Task {
+                                do {
+                                    try await viewModel.switchEpisodeSource(key: sheet.key, source: sourceKey)
+                                } catch {
+                                    router.showToast("切换来源失败：\(error.localizedDescription)")
+                                }
+                            }
+                        },
+                        onSubmit: { episodes, autoDownload, maxRes in
+                            Task {
+                                let enqueued = await viewModel.submitEpisodes(
+                                    episodes,
+                                    autoDownload: autoDownload,
+                                    targetMaxResolution: maxRes
+                                )
+                                if autoDownload && enqueued > 0 {
+                                    await refreshActiveTaskBadge()
+                                    router.showToast("已将 \(enqueued) 个视频加入下载队列")
+                                }
+                            }
+                        }
+                    )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                }
+            }
+            .sheet(isPresented: gallerySheetBinding) {
+                if let card = viewModel.activeGalleryCard, let media = card.parsedMedia {
+                    GalleryPickerSheet(
+                        media: media,
+                        initialPicked: card.pickedImages,
+                        initialSelectedOptionIndex: card.selectedOptionIndex,
+                        onApplyAndDownload: { picked, optionIndex in
+                            viewModel.updatePickedImages(cardID: card.id, picked: picked)
+                            viewModel.selectOption(cardID: card.id, optionIndex: optionIndex)
+                            Task { await enqueueCardAndNotify(cardID: card.id) }
+                        },
+                        onSaveSelectionOnly: { picked, optionIndex in
+                            viewModel.updatePickedImages(cardID: card.id, picked: picked)
+                            viewModel.selectOption(cardID: card.id, optionIndex: optionIndex)
+                        }
+                    )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+                }
+            }
+            .sheet(isPresented: clipSheetBinding) {
+                if let card = viewModel.activeClipCard, let media = card.parsedMedia {
+                    ClipRangeSheet(
+                        media: media,
+                        selectedOptionTag: card.selectedOption?.tag ?? "",
+                        initialRange: card.lastClipRange,
+                        onConfirm: { range in
+                            Task {
+                                await enqueueCardAndNotify(cardID: card.id, clipRange: range)
+                            }
+                        }
+                    )
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                }
+            }
+            .sheet(isPresented: commentsSheetBinding) {
+                if let card = viewModel.activeCommentsCard, let media = card.parsedMedia {
+                    CommentsExportSheet(
+                        media: media,
+                        viewModel: viewModel,
+                        cardID: card.id
+                    )
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                }
+            }
+            .sheet(isPresented: $isDownloadOptionsPresented) {
+                DownloadOptionsPopover(
+                    flags: $viewModel.downloadDefaults,
+                    onOpenSettings: { router.navigate(to: .settings) },
+                    onOpenLogin: { router.activeSheet = .login }
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
         }
     }
 
+    // MARK: - Empty Hero (M0 Greeting Preserved)
+
     private var emptyHero: some View {
         VStack(spacing: 16) {
-            SparkMark(size: 50, busy: !env.isEngineReady)
+            SparkMark(size: 50, busy: !env.isEngineReady || viewModel.isProcessingInput)
 
             Text(greeting)
                 .font(AppTypography.greeting)
@@ -98,15 +219,209 @@ struct HomeView: View {
                 .foregroundStyle(palette.textTertiary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 36)
+
+            if viewModel.showFreshEmptyState && !viewModel.cards.isEmpty {
+                Button {
+                    withAnimation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)) {
+                        viewModel.showFreshEmptyState = false
+                    }
+                } label: {
+                    Label("回到刚才的 \(viewModel.cards.count) 个解析结果", systemImage: "list.bullet")
+                        .font(.subheadline.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .padding(.top, 6)
+            }
         }
         .padding(.bottom, 36)
     }
+
+    // MARK: - Result Cards List
+
+    private var resultCardList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    resultHeaderBar
+                        .id("results-header")
+
+                    ForEach(viewModel.cards) { card in
+                        ResultCardView(
+                            card: card,
+                            downloadDefaults: $viewModel.downloadDefaults,
+                            onOpenQualityPicker: {
+                                viewModel.activeQualityCardID = card.id
+                            },
+                            onOpenGalleryPicker: {
+                                viewModel.activeGalleryCardID = card.id
+                            },
+                            onOpenClipSheet: {
+                                viewModel.activeClipCardID = card.id
+                            },
+                            onOpenCommentsSheet: {
+                                viewModel.openComments(cardID: card.id)
+                            },
+                            onOpenCollection: { key in
+                                Task {
+                                    do {
+                                        try await viewModel.openEpisodeSheet(forKey: key)
+                                    } catch {
+                                        router.showToast("读取合集列表失败：\(error.localizedDescription)")
+                                    }
+                                }
+                            },
+                            onOpenPlaylist: { sheet in
+                                viewModel.openPlaylistSheet(sheet)
+                            },
+                            onSaveCover: {
+                                Task {
+                                    do {
+                                        let savedURL = try await viewModel.saveCover(cardID: card.id)
+                                        router.showToast("封面已保存：\(savedURL.lastPathComponent)")
+                                    } catch {
+                                        router.showToast("保存封面失败：\(error.localizedDescription)")
+                                    }
+                                }
+                            },
+                            onDownload: {
+                                Task { await enqueueCardAndNotify(cardID: card.id) }
+                            },
+                            onRetry: {
+                                Task { await viewModel.retryCard(id: card.id) }
+                            },
+                            onRemove: {
+                                Task {
+                                    withAnimation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)) {
+                                        // Removal updates the cards array smoothly
+                                    }
+                                    await viewModel.removeCard(id: card.id)
+                                }
+                            },
+                            onOpenLogin: {
+                                router.activeSheet = .login
+                            },
+                            onOpenSettings: {
+                                router.navigate(to: .settings)
+                            },
+                            onOpenHelp: {
+                                router.navigate(to: .help)
+                            }
+                        )
+                        .id(card.id)
+                        .transition(
+                            reduceMotion
+                                ? .opacity
+                                : .asymmetric(
+                                    insertion: .move(edge: .top).combined(with: .opacity),
+                                    removal: .opacity
+                                )
+                        )
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .padding(.bottom, 16)
+                .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: viewModel.cards.map(\.id))
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: viewModel.revealedCardID) { _, newID in
+                guard let targetID = newID else { return }
+                withAnimation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)) {
+                    proxy.scrollTo(targetID, anchor: .top)
+                }
+                viewModel.revealedCardID = nil
+            }
+        }
+    }
+
+    private var resultHeaderBar: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("解析结果")
+                    .font(.headline)
+                    .foregroundStyle(palette.text)
+
+                Text(resultSummaryLine)
+                    .font(.caption)
+                    .foregroundStyle(palette.textTertiary)
+            }
+
+            Spacer()
+
+            if viewModel.failedRetryableCount > 1 {
+                Button {
+                    Task { await viewModel.retryAllFailed() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(palette.textSecondary)
+                        .frame(width: 34, height: 34)
+                        .background(palette.subtle, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("重试全部失败项")
+            }
+
+            Button {
+                Task { await viewModel.clearAllCards() }
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(palette.textSecondary)
+                    .frame(width: 34, height: 34)
+                    .background(palette.subtle, in: Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("清空结果列表")
+
+            Button {
+                Task {
+                    let count = await viewModel.enqueueAllReady()
+                    if count > 0 {
+                        await refreshActiveTaskBadge()
+                        router.showToast("已将 \(count) 个视频加入下载队列")
+                    }
+                }
+            } label: {
+                Label("全部下载", systemImage: "arrow.down.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(viewModel.readyVideoCount > 0 ? palette.onPrimary : palette.textTertiary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(viewModel.readyVideoCount > 0 ? palette.primary : palette.subtle, in: Capsule())
+            }
+            .buttonStyle(ClaudePressButtonStyle())
+            .disabled(viewModel.readyVideoCount == 0)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+    }
+
+    private var resultSummaryLine: String {
+        var parts: [String] = []
+        let totalVideos = viewModel.cards.count - viewModel.playlistCount
+        if totalVideos > 0 {
+            parts.append("\(viewModel.readyVideoCount) / \(totalVideos) 个视频")
+        }
+        if viewModel.playlistCount > 0 {
+            parts.append("\(viewModel.playlistCount) 个合集")
+        }
+        if viewModel.parsingCount > 0 {
+            parts.append("正在解析 \(viewModel.parsingCount) 个")
+        }
+        if viewModel.failedRetryableCount > 0 {
+            parts.append("\(viewModel.failedRetryableCount) 个失败")
+        }
+        return parts.isEmpty ? "共 \(viewModel.cards.count) 项" : parts.joined(separator: " · ")
+    }
+
+    // MARK: - Claude-Style Composer Bar
 
     private var composerBar: some View {
         VStack(alignment: .leading, spacing: 12) {
             TextField(
                 "粘贴视频、网盘、磁力或 Telegram 链接…",
-                text: $inputText,
+                text: $viewModel.inputText,
                 axis: .vertical
             )
             .font(AppTypography.composerInput)
@@ -115,15 +430,21 @@ struct HomeView: View {
             .focused($isInputFocused)
             .submitLabel(.go)
             .onSubmit {
-                submitCurrentInput()
+                submitText(viewModel.inputText)
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Menu {
                     Button {
                         router.activeSheet = .qrScanner
                     } label: {
                         Label("扫二维码 / 识别图片", systemImage: "qrcode.viewfinder")
+                    }
+
+                    Button {
+                        isDownloadOptionsPresented = true
+                    } label: {
+                        Label("下载附加选项", systemImage: "checklist")
                     }
 
                     Button {
@@ -144,6 +465,18 @@ struct HomeView: View {
                         Label("我的 Telegram 对话", systemImage: "paperplane")
                     }
 
+                    Button {
+                        Task {
+                            do {
+                                try await viewModel.openBiliFavorites()
+                            } catch {
+                                router.showToast("读取 B站收藏夹失败：\(error.localizedDescription)")
+                            }
+                        }
+                    } label: {
+                        Label("我的 B站 收藏夹", systemImage: "star")
+                    }
+
                     Divider()
 
                     Button {
@@ -161,18 +494,18 @@ struct HomeView: View {
                 }
                 .accessibilityLabel("更多操作")
 
-                // Native iOS PasteButton reads clipboard without triggering the system permission alert (PLAN.md §2).
+                // Native PasteButton reads clipboard without system permission prompt (PLAN.md §2).
                 PasteButton(payloadType: String.self) { items in
                     guard let pasted = items.first?.trimmingCharacters(in: .whitespacesAndNewlines),
                           !pasted.isEmpty else {
                         router.showToast("剪贴板里没有可用的文字链接")
                         return
                     }
-                    withAnimation(Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion)) {
-                        inputText = pasted
-                    }
                     pasteTriggerCount += 1
-                    router.showToast("已粘贴链接（解析功能将于 M1/M2 接入）")
+                    withAnimation(Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion)) {
+                        viewModel.inputText = pasted
+                    }
+                    submitText(pasted)
                 }
                 .labelStyle(.titleAndIcon)
                 .buttonBorderShape(.capsule)
@@ -180,12 +513,31 @@ struct HomeView: View {
                 .tint(palette.accent)
                 .sensoryFeedback(Motion.Feedback.pasteSuccess, trigger: pasteTriggerCount)
 
+                // Download flags pill button
+                Button {
+                    isDownloadOptionsPresented = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(HomeFormatting.flagsSummary(viewModel.downloadDefaults))
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(palette.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(palette.subtle, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("下载选项")
+
                 Spacer(minLength: 4)
 
                 if !trimmedInput.isEmpty {
                     Button {
                         withAnimation(Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion)) {
-                            inputText = ""
+                            viewModel.inputText = ""
                         }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
@@ -197,7 +549,7 @@ struct HomeView: View {
                 }
 
                 Button {
-                    submitCurrentInput()
+                    submitText(viewModel.inputText)
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 16, weight: .semibold))
@@ -225,16 +577,104 @@ struct HomeView: View {
         .animation(Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion), value: trimmedInput.isEmpty)
     }
 
-    private var trimmedInput: String {
-        inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+    // MARK: - Sheet Bindings
+
+    private var qualitySheetBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.activeQualityCardID != nil },
+            set: { if !$0 { viewModel.activeQualityCardID = nil } }
+        )
     }
 
-    private func submitCurrentInput() {
-        guard !trimmedInput.isEmpty else { return }
+    private var episodeSheetBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.activeEpisodeSheet != nil },
+            set: { if !$0 { viewModel.activeEpisodeSheet = nil } }
+        )
+    }
+
+    private var gallerySheetBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.activeGalleryCardID != nil },
+            set: { if !$0 { viewModel.activeGalleryCardID = nil } }
+        )
+    }
+
+    private var clipSheetBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.activeClipCardID != nil },
+            set: { if !$0 { viewModel.activeClipCardID = nil } }
+        )
+    }
+
+    private var commentsSheetBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.activeCommentsCardID != nil },
+            set: { if !$0 { viewModel.activeCommentsCardID = nil } }
+        )
+    }
+
+    // MARK: - Actions & Smart Intake Routing
+
+    private var trimmedInput: String {
+        viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func submitText(_ raw: String) {
+        let candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty else { return }
         isInputFocused = false
         submitTriggerCount += 1
-        // M0 intentionally performs no parsing yet; M1/M2 wires CoreKit.ParseService.
-        router.showToast("已收到链接，解析内核将于 M1/M2 接入")
+
+        Task {
+            let route = await viewModel.classifyInput(candidate)
+            switch route {
+            case .videoURLs(let urls):
+                withAnimation(Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion)) {
+                    viewModel.inputText = ""
+                }
+                await viewModel.submitVideoURLs(urls)
+
+            case .panLinks(let links):
+                viewModel.inputText = ""
+                let payload = links.map(\.url).joined(separator: "\n")
+                router.pendingInputText = payload.isEmpty ? candidate : payload
+                router.navigate(to: .pan)
+                let provider = links.first?.providerName ?? "网盘"
+                router.showToast("已识别为\(provider)链接，已转至网盘页")
+
+            case .telegramLinks(let links):
+                viewModel.inputText = ""
+                let payload = links.map(\.url).joined(separator: "\n")
+                router.pendingInputText = payload.isEmpty ? candidate : payload
+                router.navigate(to: .telegram)
+                router.showToast("已识别为 Telegram 链接，已转至 Telegram 页")
+
+            case .none(let reason):
+                router.showToast(reason ?? "未识别到可解析的视频、网盘或 Telegram 链接")
+            }
+        }
+    }
+
+    private func enqueueCardAndNotify(cardID: String, clipRange: TimeRangeSeconds? = nil) async {
+        do {
+            if let record = try await viewModel.enqueueCard(cardID: cardID, clipRange: clipRange) {
+                await refreshActiveTaskBadge()
+                if clipRange != nil {
+                    router.showToast("片段任务已加入下载队列：\(record.title)")
+                } else {
+                    router.showToast("已加入下载队列：\(record.title)")
+                }
+            }
+        } catch {
+            router.showToast("加入下载失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func refreshActiveTaskBadge() async {
+        let videoTasks = await env.core.downloadQueue.tasks()
+        let panTasks = (try? await env.panEngine.listTasks()) ?? []
+        env.activeTaskCount = videoTasks.filter(\.status.isActive).count + panTasks.filter(\.isActive).count
     }
 
     private func refreshGreetingIfNeeded() {
@@ -246,9 +686,10 @@ struct HomeView: View {
     }
 
     private func syncPendingInput() {
-        guard !router.pendingInputText.isEmpty else { return }
-        inputText = router.pendingInputText
+        guard router.destination == .home, !router.pendingInputText.isEmpty else { return }
+        let incoming = router.pendingInputText
         router.pendingInputText = ""
+        viewModel.inputText = incoming
     }
 }
 
