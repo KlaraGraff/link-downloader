@@ -240,8 +240,8 @@ struct PanAccountsSheet: View {
 
     @ViewBuilder
     private func qrCodeView(provider: PanProvider, qr: PanQRLogin) -> some View {
-        if let image = DataURIImageDecoder.decode(qr.imageDataURI) {
-            Image(uiImage: image)
+        DataURIImageView(dataURI: qr.imageDataURI) { image in
+            image
                 .interpolation(.none)
                 .resizable()
                 .scaledToFit()
@@ -252,7 +252,7 @@ struct PanAccountsSheet: View {
                     RoundedRectangle(cornerRadius: 12)
                         .stroke(palette.border, lineWidth: 1)
                 )
-        } else {
+        } placeholder: {
             VStack(spacing: 8) {
                 Image(systemName: "qrcode")
                     .font(.system(size: 56))

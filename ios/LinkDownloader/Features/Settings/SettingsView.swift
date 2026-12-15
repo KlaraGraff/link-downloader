@@ -128,7 +128,7 @@ struct SettingsView: View {
 
         Section("个人与外观") {
             HStack(spacing: 14) {
-                avatarPreview(data: vm.avatarImageData, nickname: vm.preferences.nickname)
+                avatarPreview(image: vm.avatarImage, nickname: vm.preferences.nickname)
 
                 VStack(alignment: .leading, spacing: 4) {
                     PhotosPicker(selection: $selectedAvatarPhoto, matching: .images) {
@@ -396,8 +396,8 @@ struct SettingsView: View {
     // MARK: - Helpers
 
     @ViewBuilder
-    private func avatarPreview(data: Data?, nickname: String) -> some View {
-        if let data, let uiImage = UIImage(data: data) {
+    private func avatarPreview(image: UIImage?, nickname: String) -> some View {
+        if let uiImage = image {
             Image(uiImage: uiImage)
                 .resizable()
                 .scaledToFill()

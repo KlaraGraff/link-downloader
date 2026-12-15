@@ -359,13 +359,13 @@ struct TelegramView: View {
         let isSaved = dialog.url == TelegramViewModel.savedMessagesURL || dialog.kind == "saved"
 
         return HStack(spacing: 12) {
-            if let image = DataURIImageDecoder.decode(dialog.avatarDataURI) {
-                Image(uiImage: image)
+            DataURIImageView(dataURI: dialog.avatarDataURI) { image in
+                image
                     .resizable()
                     .scaledToFill()
                     .frame(width: 40, height: 40)
                     .clipShape(Circle())
-            } else {
+            } placeholder: {
                 Circle()
                     .fill(isSaved ? palette.accent : palette.tintAccent)
                     .frame(width: 40, height: 40)

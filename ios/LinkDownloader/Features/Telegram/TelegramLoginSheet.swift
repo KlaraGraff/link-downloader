@@ -158,9 +158,8 @@ struct TelegramLoginSheet: View {
         } else {
             Section {
                 VStack(spacing: 14) {
-                    if let uri = viewModel.loginState?.qrImageDataURI,
-                       let uiImage = DataURIImageDecoder.decode(uri) {
-                        Image(uiImage: uiImage)
+                    DataURIImageView(dataURI: viewModel.loginState?.qrImageDataURI) { image in
+                        image
                             .interpolation(.none)
                             .resizable()
                             .scaledToFit()
@@ -168,7 +167,7 @@ struct TelegramLoginSheet: View {
                             .padding(10)
                             .background(Color.white, in: RoundedRectangle(cornerRadius: 12))
                             .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border, lineWidth: 1))
-                    } else {
+                    } placeholder: {
                         VStack(spacing: 10) {
                             if isBusy {
                                 ProgressView()

@@ -126,13 +126,13 @@ struct TelegramChannelView: View {
 
     @ViewBuilder
     private var channelAvatar: some View {
-        if let image = DataURIImageDecoder.decode(channel.avatarDataURI) {
-            Image(uiImage: image)
+        DataURIImageView(dataURI: channel.avatarDataURI) { image in
+            image
                 .resizable()
                 .scaledToFill()
                 .frame(width: 48, height: 48)
                 .clipShape(Circle())
-        } else {
+        } placeholder: {
             Circle()
                 .fill(palette.tintAccent)
                 .frame(width: 48, height: 48)
@@ -327,13 +327,13 @@ struct TelegramChannelView: View {
 
     @ViewBuilder
     private func itemThumbnail(_ item: TelegramMediaItem) -> some View {
-        if let image = DataURIImageDecoder.decode(item.thumbnailDataURI) {
-            Image(uiImage: image)
+        DataURIImageView(dataURI: item.thumbnailDataURI) { image in
+            image
                 .resizable()
                 .scaledToFill()
                 .frame(width: 48, height: 48)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
-        } else {
+        } placeholder: {
             RoundedRectangle(cornerRadius: 8)
                 .fill(palette.subtle)
                 .frame(width: 48, height: 48)

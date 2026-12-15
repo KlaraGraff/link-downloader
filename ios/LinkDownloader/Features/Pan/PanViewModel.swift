@@ -3,7 +3,6 @@ import Foundation
 import Observation
 import PanKit
 import SwiftUI
-import UIKit
 
 /// Tri-state selection for directory tree nodes (mirrors Android `ToggleableState`).
 enum PanTriCheckState: String, Sendable, Equatable {
@@ -88,23 +87,6 @@ final class PanShareSessionModel: Identifiable {
 
     var trimmedLowerQuery: String {
         searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    }
-}
-
-/// Decodes `data:image/...;base64,...` URIs returned by Pan / Telegram Go engine into `UIImage`.
-enum DataURIImageDecoder {
-    static func decode(_ dataURI: String) -> UIImage? {
-        guard !dataURI.isEmpty else { return nil }
-        let base64Part: Substring
-        if let commaIndex = dataURI.firstIndex(of: ",") {
-            base64Part = dataURI[dataURI.index(after: commaIndex)...]
-        } else {
-            base64Part = dataURI[...]
-        }
-        guard let data = Data(base64Encoded: String(base64Part), options: .ignoreUnknownCharacters) else {
-            return nil
-        }
-        return UIImage(data: data)
     }
 }
 

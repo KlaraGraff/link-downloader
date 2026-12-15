@@ -86,8 +86,8 @@ struct PanCaptchaSheet: View {
 
     @ViewBuilder
     private var captchaImageView: some View {
-        if let image = DataURIImageDecoder.decode(challenge.imageDataURI) {
-            Image(uiImage: image)
+        DataURIImageView(dataURI: challenge.imageDataURI) { image in
+            image
                 .interpolation(.none)
                 .resizable()
                 .scaledToFit()
@@ -98,7 +98,7 @@ struct PanCaptchaSheet: View {
                     RoundedRectangle(cornerRadius: 12)
                         .stroke(palette.border, lineWidth: 1)
                 )
-        } else {
+        } placeholder: {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.shield")
                     .font(.title2)
