@@ -34,6 +34,7 @@ final class SettingsViewModel {
     var isCheckingAppUpdate: Bool = false
     var isProcessingAvatar: Bool = false
     var avatarImageData: Data?
+    var avatarImage: UIImage?
 
     init(
         pythonRuntime: any PythonRuntime = FakePythonRuntime(),
@@ -158,13 +159,17 @@ final class SettingsViewModel {
     func loadAvatarIfPresent() async {
         guard let filename = preferences.avatarFilename, !filename.isEmpty else {
             avatarImageData = nil
+            avatarImage = nil
             return
         }
         let fileURL = avatarDirectoryURL.appendingPathComponent(filename)
-        let data = await Task.detached(priority: .utility) {
-            try? Data(contentsOf: fileURL)
+        let loaded: (Data?, UIImage?) = await Task.detached(priority: .utility) {
+            guard let data = try? Data(contentsOf: fileURL) else { return (nil, nil) }
+            let decoded = UIImage(data: data)
+            return (data, decoded?.preparingForDisplay() ?? decoded)
         }.value
-        avatarImageData = data
+        avatarImageData = loaded.0
+        avatarImage = loaded.1
     }
 
     func saveAvatar(from rawImageData: Data, targetSize: Int = 512) async {
@@ -172,7 +177,7 @@ final class SettingsViewModel {
         defer { isProcessingAvatar = false }
 
         let dirURL = avatarDirectoryURL
-        let result: Result<(String, Data), Error> = await Task.detached(priority: .userInitiated) {
+        let result: Result<(String, Data, UIImage?), Error> = await Task.detached(priority: .userInitiated) {
             guard let pngData = Self.cropSquareAvatarPNGData(from: rawImageData, targetSize: targetSize) else {
                 return .failure(NSError(
                     domain: "LinkDownloader.Avatar",
@@ -185,15 +190,18 @@ final class SettingsViewModel {
                 let filename = "avatar.png"
                 let destination = dirURL.appendingPathComponent(filename)
                 try pngData.write(to: destination, options: [.atomic])
-                return .success((filename, pngData))
+                let decoded = UIImage(data: pngData)
+                let prepared = decoded?.preparingForDisplay() ?? decoded
+                return .success((filename, pngData, prepared))
             } catch {
                 return .failure(error)
             }
         }.value
 
         switch result {
-        case .success(let (filename, pngData)):
+        case .success(let (filename, pngData, preparedImage)):
             avatarImageData = pngData
+            avatarImage = preparedImage
             preferences.avatarFilename = filename
             await savePreferences()
             statusMessage = "头像已更新"
@@ -213,6 +221,7 @@ final class SettingsViewModel {
             }
         }.value
         avatarImageData = nil
+        avatarImage = nil
         preferences.avatarFilename = nil
         await savePreferences()
         statusMessage = "已恢复默认头像"
