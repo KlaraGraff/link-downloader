@@ -20,6 +20,8 @@ struct HomeView: View {
     @State private var selectionTriggerCount: Int = 0
     @State private var warningTriggerCount: Int = 0
     @State private var isDownloadOptionsPresented: Bool = false
+    @State private var isTorrentImporterPresented: Bool = false
+    @State private var deferredAutoSubmitText: String?
     @FocusState private var isInputFocused: Bool
 
     private var showsEmptyState: Bool {
@@ -44,10 +46,18 @@ struct HomeView: View {
             }
             .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: showsEmptyState)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                composerBar
-                    .padding(.horizontal, 12)
-                    .padding(.top, 6)
-                    .padding(.bottom, 10)
+                VStack(spacing: 0) {
+                    if router.hasQueuedPanLinks || router.hasQueuedTelegramLinks {
+                        queuedLinksBanner
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, 6)
+                    }
+
+                    composerBar
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                        .padding(.bottom, 10)
+                }
             }
             .background(palette.background.ignoresSafeArea())
             .sensoryFeedback(Motion.Feedback.selection, trigger: selectionTriggerCount)
@@ -107,6 +117,17 @@ struct HomeView: View {
             }
             .onChange(of: router.pendingInputText) { _, _ in
                 syncPendingInput()
+            }
+            .onChange(of: router.pendingInputNonce) { _, _ in
+                syncPendingInput()
+            }
+            .onChange(of: router.destination) { _, _ in
+                syncPendingInput()
+            }
+            .onChange(of: env.isEngineReady) { _, ready in
+                guard ready, let pending = deferredAutoSubmitText else { return }
+                deferredAutoSubmitText = nil
+                submitText(pending)
             }
             .onChange(of: env.nickname) { _, newName in
                 greeting = Greetings.pick(nickname: newName, avoiding: greeting)
@@ -222,6 +243,13 @@ struct HomeView: View {
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(24)
+            }
+            .fileImporter(
+                isPresented: $isTorrentImporterPresented,
+                allowedContentTypes: TorrentImporter.allowedContentTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                handleTorrentImportResult(result)
             }
         }
     }
@@ -495,6 +523,12 @@ struct HomeView: View {
                     }
 
                     Button {
+                        isTorrentImporterPresented = true
+                    } label: {
+                        Label("打开本地种子 (.torrent)", systemImage: "doc.badge.plus")
+                    }
+
+                    Button {
                         router.navigate(to: .telegram)
                     } label: {
                         Label("我的 Telegram 对话", systemImage: "paperplane")
@@ -686,22 +720,78 @@ struct HomeView: View {
 
             case .panLinks(let links):
                 viewModel.inputText = ""
-                let payload = links.map(\.url).joined(separator: "\n")
-                router.pendingInputText = payload.isEmpty ? candidate : payload
-                router.navigate(to: .pan)
+                let payload = HomeViewModel.formatPanLinksPayload(links)
+                router.stagePanLinks(links, payload: payload.isEmpty ? candidate : payload, navigateNow: true)
                 let provider = links.first?.providerName ?? "网盘"
                 router.showToast("已识别为\(provider)链接，已转至网盘页")
 
             case .telegramLinks(let links):
                 viewModel.inputText = ""
-                let payload = links.map(\.url).joined(separator: "\n")
-                router.pendingInputText = payload.isEmpty ? candidate : payload
-                router.navigate(to: .telegram)
+                let payload = HomeViewModel.formatTelegramLinksPayload(links)
+                router.stageTelegramLinks(links, payload: payload.isEmpty ? candidate : payload, navigateNow: true)
                 router.showToast("已识别为 Telegram 链接，已转至 Telegram 页")
+
+            case .mixed(let videoURLs, let panLinks, let telegramLinks):
+                withAnimation(Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion)) {
+                    viewModel.inputText = ""
+                }
+                if !videoURLs.isEmpty {
+                    if !panLinks.isEmpty {
+                        let panPayload = HomeViewModel.formatPanLinksPayload(panLinks)
+                        router.stagePanLinks(panLinks, payload: panPayload, navigateNow: false)
+                    }
+                    if !telegramLinks.isEmpty {
+                        let tgPayload = HomeViewModel.formatTelegramLinksPayload(telegramLinks)
+                        router.stageTelegramLinks(telegramLinks, payload: tgPayload, navigateNow: false)
+                    }
+                    var extras: [String] = []
+                    if !panLinks.isEmpty { extras.append("\(panLinks.count) 个网盘/BT 链接") }
+                    if !telegramLinks.isEmpty { extras.append("\(telegramLinks.count) 个 Telegram 链接") }
+                    router.showToast("开始解析 \(videoURLs.count) 个视频，另有 \(extras.joined(separator: "、"))已就绪")
+                    await viewModel.submitVideoURLs(videoURLs)
+                } else {
+                    if !telegramLinks.isEmpty {
+                        let tgPayload = HomeViewModel.formatTelegramLinksPayload(telegramLinks)
+                        router.stageTelegramLinks(telegramLinks, payload: tgPayload, navigateNow: false)
+                    }
+                    if !panLinks.isEmpty {
+                        let panPayload = HomeViewModel.formatPanLinksPayload(panLinks)
+                        router.stagePanLinks(panLinks, payload: panPayload, navigateNow: true)
+                        router.showToast("已转至网盘页（\(panLinks.count) 个），另有 \(telegramLinks.count) 个 Telegram 链接已就绪")
+                    }
+                }
 
             case .none(let reason):
                 router.showToast(reason ?? "未识别到可解析的视频、网盘或 Telegram 链接")
             }
+        }
+    }
+
+    private var queuedLinksBanner: some View {
+        HStack(spacing: 8) {
+            if router.hasQueuedPanLinks {
+                Button {
+                    router.navigate(to: .pan)
+                } label: {
+                    Label("打开网盘/BT (\(router.pendingPanLinks.count))", systemImage: "externaldrive")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+            }
+            if router.hasQueuedTelegramLinks {
+                Button {
+                    router.navigate(to: .telegram)
+                } label: {
+                    Label("打开 Telegram (\(router.pendingTelegramLinks.count))", systemImage: "paperplane")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+            }
+            Spacer(minLength: 0)
         }
     }
 
@@ -734,15 +824,57 @@ struct HomeView: View {
         }
     }
 
+    private func handleTorrentImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            router.showToast("选择种子文件失败：\(error.localizedDescription)")
+        case .success(let urls):
+            guard let pickedURL = urls.first else { return }
+            isInputFocused = false
+            Task {
+                viewModel.bindIfNeeded(core: env.core, panEngine: env.panEngine)
+                do {
+                    if !env.isEngineReady {
+                        let cachedURL = try await TorrentImporter.importTorrent(
+                            from: pickedURL,
+                            cachesDirectory: env.core.paths.caches
+                        )
+                        deferredAutoSubmitText = cachedURL.path
+                        router.showToast("已导入种子文件，等待引擎就绪后解析")
+                        return
+                    }
+                    let imported = try await viewModel.importTorrent(from: pickedURL)
+                    guard !imported.panLinks.isEmpty else {
+                        router.showToast("未能识别该种子文件，请确认文件完整后重试")
+                        return
+                    }
+                    let payload = HomeViewModel.formatPanLinksPayload(imported.panLinks)
+                    router.stagePanLinks(
+                        imported.panLinks,
+                        payload: payload.isEmpty ? imported.cachedURL.path : payload,
+                        navigateNow: true
+                    )
+                    router.showToast("已打开本地种子，已转至网盘页")
+                } catch {
+                    router.showToast("打开种子文件失败：\(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
     private func syncPendingInput() {
         guard router.destination == .home, !router.pendingInputText.isEmpty else { return }
         let incoming = router.pendingInputText
-        let shouldAutoSubmit = router.pendingAutoSubmit
+        let shouldAutoSubmit = router.shouldAutoSubmitPendingInput
         router.pendingInputText = ""
-        router.pendingAutoSubmit = false
+        router.shouldAutoSubmitPendingInput = false
         viewModel.inputText = incoming
-        if shouldAutoSubmit {
+        guard shouldAutoSubmit else { return }
+        if env.isEngineReady {
+            deferredAutoSubmitText = nil
             submitText(incoming)
+        } else {
+            deferredAutoSubmitText = incoming
         }
     }
 }

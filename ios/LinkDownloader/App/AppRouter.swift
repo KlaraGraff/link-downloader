@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PanKit
 
 /// Top-level destinations mirroring the Android app's pages (PLAN.md §4 / §10).
 enum AppDestination: Hashable, Identifiable, Sendable {
@@ -98,25 +99,44 @@ final class AppRouter {
     var destination: AppDestination = .home {
         didSet {
             persistDestinationIfConfigured()
+            promoteQueuedInputForDestination()
         }
     }
     var isSidebarOpen: Bool = false
     var activeSheet: AppSheet?
     var pendingInputText: String = ""
-    var pendingAutoSubmit: Bool = false
+    var shouldAutoSubmitPendingInput: Bool = false
+    /// Compatibility alias used by LibraryView re-parse flow (#46).
+    var pendingAutoSubmit: Bool {
+        get { shouldAutoSubmitPendingInput }
+        set { shouldAutoSubmitPendingInput = newValue }
+    }
+    var pendingInputNonce: UInt64 = 0
+    var pendingPanLinks: [PanLink] = []
+    var pendingTelegramLinks: [TelegramLink] = []
     var toastMessage: String?
+
+    var hasQueuedPanLinks: Bool { !queuedPanPayload.isEmpty }
+    var hasQueuedTelegramLinks: Bool { !queuedTelegramPayload.isEmpty }
 
     private let persistenceDefaults: UserDefaults?
     private let persistenceKey: String
+    private let torrentCachesDirectory: URL
     private var toastTask: Task<Void, Never>?
+    private var queuedPanPayload: String = ""
+    private var queuedTelegramPayload: String = ""
 
     init(
         userDefaults: UserDefaults? = nil,
         persistenceKey: String = AppRouter.persistedDestinationKey,
-        restorePersistedDestination: Bool = false
+        restorePersistedDestination: Bool = false,
+        torrentCachesDirectory: URL? = nil
     ) {
         self.persistenceDefaults = userDefaults
         self.persistenceKey = persistenceKey
+        self.torrentCachesDirectory = torrentCachesDirectory
+            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
         if restorePersistedDestination,
            let defaults = userDefaults,
            let data = defaults.data(forKey: persistenceKey),
@@ -135,6 +155,66 @@ final class AppRouter {
         isSidebarOpen = false
     }
 
+    /// Stages detected Pan / BT links (preserving full `PanLink` including `pwd`) for `PanView`.
+    /// When `navigateNow` is `false` (mixed input staying on Home), the payload is promoted to
+    /// `pendingInputText` automatically as soon as the user navigates to `.pan`.
+    func stagePanLinks(_ links: [PanLink], payload: String, navigateNow: Bool) {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingPanLinks = links
+        queuedPanPayload = trimmed
+        if navigateNow {
+            navigate(to: .pan)
+            promoteQueuedInputForDestination()
+        }
+    }
+
+    /// Stages detected Telegram links for `TelegramView`.
+    /// When `navigateNow` is `false` (mixed input), the payload is promoted to `pendingInputText`
+    /// automatically as soon as the user navigates to `.telegram`.
+    func stageTelegramLinks(_ links: [TelegramLink], payload: String, navigateNow: Bool) {
+        let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingTelegramLinks = links
+        queuedTelegramPayload = trimmed
+        if navigateNow {
+            navigate(to: .telegram)
+            promoteQueuedInputForDestination()
+        }
+    }
+
+    func deliverPendingInput(_ rawTarget: String, autoSubmit: Bool, toast: String? = nil) {
+        let trimmed = rawTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingInputText = trimmed
+        shouldAutoSubmitPendingInput = autoSubmit
+        pendingInputNonce &+= 1
+        destination = .home
+        isSidebarOpen = false
+        if let toast, !toast.isEmpty {
+            showToast(toast)
+        }
+    }
+
+    private func promoteQueuedInputForDestination() {
+        switch destination {
+        case .pan where !queuedPanPayload.isEmpty:
+            let payload = queuedPanPayload
+            queuedPanPayload = ""
+            shouldAutoSubmitPendingInput = false
+            pendingInputText = payload
+            pendingInputNonce &+= 1
+        case .telegram where !queuedTelegramPayload.isEmpty:
+            let payload = queuedTelegramPayload
+            queuedTelegramPayload = ""
+            shouldAutoSubmitPendingInput = false
+            pendingInputText = payload
+            pendingInputNonce &+= 1
+        default:
+            break
+        }
+    }
+
     func showToast(_ message: String, durationSeconds: Double = 2.4) {
         toastTask?.cancel()
         toastMessage = message
@@ -145,9 +225,30 @@ final class AppRouter {
         }
     }
 
-    /// Handles `linkdl://parse?url=...` and `linkdl://open?tab=...` deep links (PLAN.md §7).
+    /// Handles `linkdl://parse?url=...`, `linkdl://open?tab=...`, `magnet:?...`, `thunder://...`,
+    /// and system-opened local `.torrent` file URLs (Files / WeChat "Open in...").
     func handleIncomingURL(_ url: URL) {
-        guard url.scheme?.lowercased() == "linkdl" else { return }
+        if url.isFileURL, TorrentImporter.isTorrentFileURL(url) {
+            Task { [weak self] in
+                await self?.handleIncomingTorrentURL(url)
+            }
+            return
+        }
+
+        let scheme = (url.scheme ?? "").lowercased()
+        switch scheme {
+        case "magnet":
+            deliverPendingInput(url.absoluteString, autoSubmit: true, toast: "已接收磁力链接，开始解析")
+            return
+        case "thunder":
+            deliverPendingInput(url.absoluteString, autoSubmit: true, toast: "已接收迅雷链接，开始解析")
+            return
+        case "linkdl":
+            break
+        default:
+            return
+        }
+
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
 
         let host = (components.host ?? "").lowercased()
@@ -160,10 +261,19 @@ final class AppRouter {
 
         if let rawTarget = components.queryItems?.first(where: { $0.name == "url" })?.value,
            !rawTarget.isEmpty {
-            pendingInputText = rawTarget
-            destination = .home
-            isSidebarOpen = false
-            showToast("已接收链接，准备解析")
+            deliverPendingInput(rawTarget, autoSubmit: true, toast: "已接收链接，开始解析")
+        }
+    }
+
+    func handleIncomingTorrentURL(_ url: URL) async {
+        do {
+            let cachedURL = try await TorrentImporter.importTorrent(
+                from: url,
+                cachesDirectory: torrentCachesDirectory
+            )
+            deliverPendingInput(cachedURL.path, autoSubmit: true, toast: "已导入种子文件，开始解析")
+        } catch {
+            showToast("打开种子文件失败：\(error.localizedDescription)")
         }
     }
 
