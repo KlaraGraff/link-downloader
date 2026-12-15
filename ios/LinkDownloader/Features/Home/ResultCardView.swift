@@ -328,24 +328,13 @@ struct ResultCardView: View {
     }
 
     private func coverThumbnail(media: ParsedMedia) -> some View {
-        Group {
-            if let coverURL = media.coverURL {
-                AsyncImage(url: coverURL) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    default:
-                        coverPlaceholder(platform: media.platform)
-                    }
-                }
-            } else {
-                coverPlaceholder(platform: media.platform)
-            }
-        }
-        .frame(width: 112, height: 64)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        CoverImageView(
+            url: media.coverURL,
+            size: CGSize(width: 112, height: 64),
+            cornerRadius: 10,
+            contentMode: .fill,
+            placeholderText: media.platform.isEmpty ? "视频" : media.platform
+        )
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(palette.border, lineWidth: 1)
@@ -354,15 +343,6 @@ struct ResultCardView: View {
             if media.coverURL != nil && !media.isGallery {
                 onSaveCover()
             }
-        }
-    }
-
-    private func coverPlaceholder(platform: String) -> some View {
-        ZStack {
-            palette.subtle
-            Text(platform.isEmpty ? "视频" : platform)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(palette.textTertiary)
         }
     }
 
@@ -375,18 +355,16 @@ struct ResultCardView: View {
             HStack(spacing: 6) {
                 ForEach(previewItems) { item in
                     let isPicked = pickedImages?.contains(item.index) ?? true
+                    let thumbURL = URL(string: item.thumbnailURL.isEmpty ? item.originalURL : item.thumbnailURL)
                     ZStack {
-                        if let url = URL(string: item.thumbnailURL.isEmpty ? item.originalURL : item.thumbnailURL) {
-                            AsyncImage(url: url) { phase in
-                                if case .success(let img) = phase {
-                                    img.resizable().scaledToFill()
-                                } else {
-                                    palette.subtle
-                                }
-                            }
-                        } else {
-                            palette.subtle
-                        }
+                        CoverImageView(
+                            url: thumbURL,
+                            size: CGSize(width: 36, height: 36),
+                            cornerRadius: 7,
+                            contentMode: .fill,
+                            placeholderSymbol: "photo",
+                            showsBorder: false
+                        )
                         if !isPicked {
                             palette.background.opacity(0.6)
                         }

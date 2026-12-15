@@ -17,9 +17,17 @@ struct GalleryPickerSheet: View {
     @State private var previewImage: GalleryImageItem?
     @State private var tapFeedbackCount: Int = 0
 
+    private static let cellTargetSize = CGSize(width: 140, height: 140)
+
     private let gridColumns = [
         GridItem(.adaptive(minimum: 100), spacing: 8)
     ]
+
+    private var galleryThumbnailURLs: [URL] {
+        media.galleryImages.compactMap { item in
+            URL(string: item.thumbnailURL.isEmpty ? item.originalURL : item.thumbnailURL)
+        }
+    }
 
     init(
         media: ParsedMedia,
@@ -99,6 +107,12 @@ struct GalleryPickerSheet: View {
                     chosenIndices: $chosenIndices
                 )
             }
+            .onAppear {
+                CoverImagePipeline.startPrefetching(urls: galleryThumbnailURLs, targetSize: Self.cellTargetSize)
+            }
+            .onDisappear {
+                CoverImagePipeline.stopPrefetching(urls: galleryThumbnailURLs, targetSize: Self.cellTargetSize)
+            }
         }
     }
 
@@ -134,27 +148,22 @@ struct GalleryPickerSheet: View {
     private func galleryCell(_ item: GalleryImageItem) -> some View {
         let isSelected = chosenIndices.contains(item.index)
 
+        let thumbURL = URL(string: item.thumbnailURL.isEmpty ? item.originalURL : item.thumbnailURL)
+
         return ZStack {
             Rectangle()
                 .fill(palette.subtle)
                 .aspectRatio(1, contentMode: .fit)
                 .overlay {
-                    if let url = URL(string: item.thumbnailURL.isEmpty ? item.originalURL : item.thumbnailURL) {
-                        AsyncImage(url: url) { phase in
-                            switch phase {
-                            case .success(let image):
-                                image
-                                    .resizable()
-                                    .scaledToFill()
-                            default:
-                                Image(systemName: "photo")
-                                    .foregroundStyle(palette.textQuaternary)
-                            }
-                        }
-                    } else {
-                        Image(systemName: "photo")
-                            .foregroundStyle(palette.textQuaternary)
-                    }
+                    CoverImageView(
+                        url: thumbURL,
+                        size: Self.cellTargetSize,
+                        cornerRadius: 0,
+                        contentMode: .fill,
+                        placeholderSymbol: "photo",
+                        fillContainer: true,
+                        showsBorder: false
+                    )
                 }
                 .clipped()
 
@@ -313,23 +322,23 @@ private struct GalleryImagePreviewSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                Spacer()
-                if let url = URL(string: currentItem.originalURL.isEmpty ? currentItem.thumbnailURL : currentItem.originalURL) {
-                    AsyncImage(url: url) { phase in
-                        switch phase {
-                        case .success(let image):
-                            image
-                                .resizable()
-                                .scaledToFit()
-                        case .failure:
-                            ContentUnavailableView("图片加载失败", systemImage: "photo.badge.exclamationmark")
-                        default:
-                            ProgressView()
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                GeometryReader { proxy in
+                    let previewURL = URL(string: currentItem.originalURL.isEmpty ? currentItem.thumbnailURL : currentItem.originalURL)
+                    let targetSize = CGSize(
+                        width: max(200, proxy.size.width),
+                        height: max(200, proxy.size.height)
+                    )
+                    CoverImageView(
+                        url: previewURL,
+                        size: targetSize,
+                        cornerRadius: 0,
+                        contentMode: .fit,
+                        placeholderSymbol: "photo",
+                        fillContainer: true,
+                        showsBorder: false
+                    )
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 HStack(spacing: 12) {
                     Button("上一张") {
