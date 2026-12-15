@@ -331,8 +331,13 @@ private struct SidebarMenuView: View {
                 Spacer()
                 if let badge {
                     Text(badge)
-                        .font(.caption2.weight(.semibold))
+                        .font(.caption2.weight(.semibold).monospacedDigit())
                         .foregroundStyle(palette.onAccent)
+                        .contentTransition(.numericText())
+                        .animation(
+                            Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
+                            value: badge
+                        )
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(palette.brand, in: Capsule())
@@ -381,8 +386,13 @@ private struct SidebarMenuView: View {
                             Spacer()
                             if section.itemCount > 0 {
                                 Text("\(section.itemCount)")
-                                    .font(.footnote)
+                                    .font(.footnote.monospacedDigit())
                                     .foregroundStyle(palette.textQuaternary)
+                                    .contentTransition(.numericText())
+                                    .animation(
+                                        Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
+                                        value: section.itemCount
+                                    )
                             }
                         }
                     }
