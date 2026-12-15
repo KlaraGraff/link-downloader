@@ -16,6 +16,8 @@ struct RootView: View {
 
     @State private var splitVisibility: NavigationSplitViewVisibility = .automatic
     @State private var loggedFirstFrame = false
+    @State private var hasVisitedHome = false
+    @State private var hasVisitedPan = false
 
     private static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Startup")
 
@@ -37,7 +39,7 @@ struct RootView: View {
             } else {
                 SidebarContainer(
                     isOpen: $bindableRouter.isSidebarOpen,
-                    edgeDragEnabled: router.destination == .home
+                    edgeDragEnabled: true
                 ) {
                     SidebarMenuView(isCompactDrawer: true)
                 } content: {
@@ -73,15 +75,82 @@ struct RootView: View {
                 let appInitMs = max(0, Int((CFAbsoluteTimeGetCurrent() - AppDelegate.didFinishLaunchingTime) * 1000))
                 Self.logger.notice("Cold start to first frame: process=\(processMs, privacy: .public) ms, postDidFinishLaunching=\(appInitMs, privacy: .public) ms")
             }
+            recordVisitedDestination(router.destination)
             env.bootstrapInBackgroundIfNeeded()
+        }
+        .onChange(of: router.destination) { _, newDestination in
+            recordVisitedDestination(newDestination)
+            UIApplication.shared.sendAction(
+                #selector(UIResponder.resignFirstResponder),
+                to: nil,
+                from: nil,
+                for: nil
+            )
+        }
+    }
+
+    private func recordVisitedDestination(_ destination: AppDestination) {
+        switch destination {
+        case .home:
+            if !hasVisitedHome { hasVisitedHome = true }
+        case .pan:
+            if !hasVisitedPan { hasVisitedPan = true }
+        default:
+            break
+        }
+    }
+
+    private func destinationTransitionKey(for destination: AppDestination) -> String {
+        switch destination {
+        case .home: return "home"
+        case .tasks: return "tasks"
+        case .library: return "library"
+        case .pan: return "pan"
+        case .telegram: return "telegram"
+        case .settings: return "settings"
+        case .help: return "help"
         }
     }
 
     @ViewBuilder
     private func destinationView(for destination: AppDestination, showsMenuButton: Bool) -> some View {
+        let isHome = destination == .home
+        let isPan = destination == .pan
+        let transitionKey = destinationTransitionKey(for: destination)
+
+        ZStack {
+            if isHome || hasVisitedHome {
+                HomeView(showsMenuButton: showsMenuButton)
+                    .opacity(isHome ? 1 : 0)
+                    .allowsHitTesting(isHome)
+                    .accessibilityHidden(!isHome)
+                    .zIndex(isHome ? 1 : 0)
+            }
+
+            if isPan || hasVisitedPan {
+                PanView(showsMenuButton: showsMenuButton)
+                    .opacity(isPan ? 1 : 0)
+                    .allowsHitTesting(isPan)
+                    .accessibilityHidden(!isPan)
+                    .zIndex(isPan ? 1 : 0)
+            }
+
+            if !isHome && !isPan {
+                secondaryDestinationView(for: destination, showsMenuButton: showsMenuButton)
+                    .id(transitionKey)
+                    .transition(.opacity)
+                    .zIndex(1)
+            }
+        }
+        .animation(
+            Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion),
+            value: transitionKey
+        )
+    }
+
+    @ViewBuilder
+    private func secondaryDestinationView(for destination: AppDestination, showsMenuButton: Bool) -> some View {
         switch destination {
-        case .home:
-            HomeView(showsMenuButton: showsMenuButton)
         case .tasks:
             TasksView(showsMenuButton: showsMenuButton)
         case .library(let sectionID, let focusSearch):
@@ -90,14 +159,14 @@ struct RootView: View {
                 initiallyFocusSearch: focusSearch,
                 showsMenuButton: showsMenuButton
             )
-        case .pan:
-            PanView(showsMenuButton: showsMenuButton)
         case .telegram:
             TelegramView(showsMenuButton: showsMenuButton)
         case .settings:
             SettingsView(showsMenuButton: showsMenuButton)
         case .help:
             HelpView(showsMenuButton: showsMenuButton)
+        case .home, .pan:
+            EmptyView()
         }
     }
 }
@@ -125,7 +194,7 @@ private struct SidebarMenuView: View {
             List {
                 Section {
                     sidebarRow(destination: .home)
-                    sidebarRow(destination: .tasks, badge: env.activeTaskCount > 0 ? "\(env.activeTaskCount)" : nil)
+                    sidebarRow(destination: .tasks, badgeCount: env.activeTaskCount)
                     sidebarRow(destination: .library())
                     sidebarRow(destination: .pan)
                     sidebarRow(destination: .telegram)
@@ -316,7 +385,7 @@ private struct SidebarMenuView: View {
     }
 
     @ViewBuilder
-    private func sidebarRow(destination: AppDestination, badge: String? = nil) -> some View {
+    private func sidebarRow(destination: AppDestination, badgeCount: Int = 0) -> some View {
         let isSelected = isDestinationSelected(destination)
         Button {
             navigate(destination)
@@ -328,22 +397,15 @@ private struct SidebarMenuView: View {
                     .frame(width: 22)
                 Text(destination.title)
                     .foregroundStyle(palette.text)
-                Spacer()
-                if let badge {
-                    Text(badge)
-                        .font(.caption2.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.onAccent)
-                        .contentTransition(.numericText())
-                        .animation(
-                            Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
-                            value: badge
-                        )
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(palette.brand, in: Capsule())
-                }
             }
         }
+        .badge(badgeCount > 0 ? Text("\(badgeCount)").monospacedDigit() : nil)
+        .badgeProminence(.increased)
+        .contentTransition(.numericText())
+        .animation(
+            Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
+            value: badgeCount
+        )
         .listRowBackground(
             isSelected
                 ? RoundedRectangle(cornerRadius: 10).fill(palette.selected)
@@ -383,19 +445,14 @@ private struct SidebarMenuView: View {
                                 .foregroundStyle(isSelected ? palette.accent : palette.textSecondary)
                             Text(section.name)
                                 .foregroundStyle(palette.text)
-                            Spacer()
-                            if section.itemCount > 0 {
-                                Text("\(section.itemCount)")
-                                    .font(.footnote.monospacedDigit())
-                                    .foregroundStyle(palette.textQuaternary)
-                                    .contentTransition(.numericText())
-                                    .animation(
-                                        Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
-                                        value: section.itemCount
-                                    )
-                            }
                         }
                     }
+                    .badge(section.itemCount > 0 ? Text("\(section.itemCount)").monospacedDigit() : nil)
+                    .contentTransition(.numericText())
+                    .animation(
+                        Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
+                        value: section.itemCount
+                    )
                     .listRowBackground(
                         isSelected
                             ? RoundedRectangle(cornerRadius: 10).fill(palette.selected)

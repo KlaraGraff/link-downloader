@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 
 /// Thin Claude-aligned interactive sidebar drawer for compact iOS width (PLAN.md §2 / §10).
 /// On regular width (iPad), the app uses native `NavigationSplitView` directly.
@@ -62,20 +65,56 @@ struct SidebarContainer<Sidebar: View, Content: View>: View {
                     }
                     .onEnded { value in
                         guard shouldTrackDrag(startX: value.startLocation.x, translation: value.translation) else { return }
+                        let velocityX = value.velocity.width
                         let predicted = value.predictedEndTranslation.width
                         let shouldOpen: Bool
                         if isOpen {
-                            shouldOpen = predicted > -drawerWidth * 0.32
+                            shouldOpen = velocityX > -320 && predicted > -drawerWidth * 0.32
                         } else {
-                            shouldOpen = predicted > drawerWidth * 0.30
+                            shouldOpen = velocityX > 320 || predicted > drawerWidth * 0.30
                         }
-                        withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
+                        if shouldOpen {
+                            dismissKeyboard()
+                        }
+                        let currentProgress = computedProgress(drawerWidth: drawerWidth)
+                        let targetProgress: CGFloat = shouldOpen ? 1 : 0
+                        let remainingDistance = max(abs(targetProgress - currentProgress) * drawerWidth, 24)
+                        let normalizedVelocity = min(max(abs(velocityX) / remainingDistance, 0), 8)
+                        let finishAnimation: Animation = normalizedVelocity > 0.5
+                            ? .interpolatingSpring(
+                                duration: Motion.drawerResponse,
+                                bounce: 0,
+                                initialVelocity: normalizedVelocity
+                            )
+                            : Motion.drawerSpring
+                        withAnimation(Motion.resolve(finishAnimation, reduceMotion: reduceMotion)) {
                             isOpen = shouldOpen
                         }
                     }
             )
+            .onChange(of: isOpen) { _, opened in
+                if opened {
+                    dismissKeyboard()
+                }
+            }
+            .onChange(of: dragTranslation > 2) { _, isDraggingOpen in
+                if isDraggingOpen && !isOpen {
+                    dismissKeyboard()
+                }
+            }
             .sensoryFeedback(Motion.Feedback.drawerToggle, trigger: isOpen)
         }
+    }
+
+    private func dismissKeyboard() {
+        #if canImport(UIKit)
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder),
+            to: nil,
+            from: nil,
+            for: nil
+        )
+        #endif
     }
 
     private func shouldTrackDrag(startX: CGFloat, translation: CGSize) -> Bool {
