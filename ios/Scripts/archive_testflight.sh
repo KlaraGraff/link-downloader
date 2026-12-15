@@ -6,6 +6,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$IOS_DIR/.." && pwd)"
 BUILD_DIR="$IOS_DIR/Build"
 DERIVED_DATA="$BUILD_DIR/DerivedData-TestFlight"
 ARCHIVE_PATH="$BUILD_DIR/LinkDownloader-TestFlight.xcarchive"
@@ -16,6 +17,24 @@ BASE_XCCONFIG="$IOS_DIR/Config/Base.xcconfig"
 LOCAL_XCCONFIG="$IOS_DIR/Config/Local.xcconfig"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+APPLE_META_OUT="$(python3 - "$REPO_ROOT/app/__init__.py" "$REPO_ROOT/apple/version.json" <<'PY'
+import json, pathlib, re, sys
+
+init_text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r"^APP_VERSION\s*=\s*['\"]([^'\"]+)['\"]", init_text, re.M)
+if not m:
+    sys.exit("Error: failed to read APP_VERSION from app/__init__.py")
+meta = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+rel = meta.get("apple_release", meta.get("ios_build", meta.get("mac_release")))
+if rel is None or int(rel) <= 0:
+    sys.exit("Error: invalid apple_release in apple/version.json")
+print(m.group(1))
+print(int(rel))
+PY
+)"
+APP_VER="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '1p')"
+APPLE_REL="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '2p')"
 
 read_xcconfig_value() {
   local key="$1"
@@ -94,6 +113,7 @@ fi
 
 echo "==> TestFlight Archive Configuration"
 echo "    Distribution: testflight (App Review 2.5.2 online core update disabled)"
+echo "    Version:      ${APP_VER} (CFBundleVersion=${APPLE_REL})"
 echo "    Team ID:      $TEAM_ID"
 echo "    Bundle ID:    $BUNDLE_ID"
 echo "    App Group:    $RESOLVED_APP_GROUP"
@@ -163,6 +183,8 @@ xcodebuild archive \
   -packageFingerprintPolicy warn \
   -allowProvisioningUpdates \
   LD_DISTRIBUTION=testflight \
+  MARKETING_VERSION="$APP_VER" \
+  CURRENT_PROJECT_VERSION="$APPLE_REL" \
   CODE_SIGN_STYLE=Automatic \
   DEVELOPMENT_TEAM="$TEAM_ID" \
   APP_BUNDLE_IDENTIFIER="$BUNDLE_ID" \

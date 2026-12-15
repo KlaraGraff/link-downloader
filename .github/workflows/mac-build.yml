@@ -1,12 +1,12 @@
-# 打包非官方 macOS 版（Apple 芯片，未签名 DMG）：手动触发，或推送 v*-mac.* 标签时自动发布 Release
+# 打包非官方 macOS 版（Apple 芯片，未签名 DMG）：手动触发，或推送 v*-apple.* 标签时作为兜底创建草稿 Release
 name: 打包 macOS 版
 
 on:
   workflow_dispatch:
   push:
-    # 构建和测试都在本机做；这里只在推送发布标签时打包并发布 Release
+    # 构建和测试都在本机做；推送合并发布标签时兜底打包（正式版由维护者本机签名公证并同 iOS IPA 一起建好 Release）
     tags:
-      - 'v*-mac.*'
+      - 'v*-apple.*'
 
 permissions:
   contents: write
@@ -73,14 +73,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # 正式版由维护者在本机签名公证后先建好 Release；已存在就不再上传未签名的 DMG
+          # 正式版由维护者在本机签名公证后与 iOS IPA 一同建好合并 Release；已存在就不再上传未签名的 DMG
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $GITHUB_REF_NAME already exists (signed locally); skipping unsigned upload."
+            echo "Release $GITHUB_REF_NAME already exists (combined/signed locally); skipping unsigned upload."
             exit 0
           fi
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
-          printf '%s\n' '非官方 macOS 版（Apple 芯片，macOS 15+），基于 MoyerZhang-Claude/link-downloader 和 look00002a-web 的 Mac 移植，GPL-3.0，源代码即本仓库；未签名时首次打开需到 系统设置 → 隐私与安全性 → 仍要打开。' > "$NOTES_FILE"
+          printf '%s\n' '非官方 Apple 版（macOS ARM64 未签名兜底草稿，需人工核对并补充 iOS IPA 后再发布），基于 MoyerZhang-Claude/link-downloader 和 look00002a-web 的 Mac 移植，GPL-3.0，源代码即本仓库；未签名时首次打开需到 系统设置 → 隐私与安全性 → 仍要打开。' > "$NOTES_FILE"
           gh release create "$GITHUB_REF_NAME" dist/*.dmg \
             --repo "$GITHUB_REPOSITORY" \
+            --draft \
             --title "$GITHUB_REF_NAME" \
             --notes-file "$NOTES_FILE"

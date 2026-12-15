@@ -121,8 +121,8 @@ ios/Scripts/package_sideload.sh
 ```
 
 脚本会以 `LD_DISTRIBUTION=sideload` 归档未签名 Release 包，产出：
-- 未签名侧载包：`ios/Build/LinkDownloader-unsigned.ipa`
-- 自动按实际构建的 `Info.plist` 版本号与 IPA 字节数更新本地 `ios/altstore-source.json`（仅修改本地文件，不推送、不发 Release）。
+- 未签名侧载包：`ios/Build/LinkDownloader-<版本>-apple.<N>-ios-unsigned.ipa`
+- 自动按实际构建的 `Info.plist` 版本号与 IPA 字节数，将新合并发布条目置顶写入本地 `ios/altstore-source.json`（保留历史 `ios-v2.8.1` 条目，仅修改本地文件，不推送、不发 Release）。
 
 ### 2. 安装到真机（本地离线即可）
 
@@ -135,4 +135,4 @@ ios/Scripts/package_sideload.sh
 若确认面向他人公开侧载源：
 1. 核对 `ios/altstore-source.json` 中的 `version`、`size` 与 `downloadURL`。
 2. 遵循 GPL-3.0：确保对应版本的完整源码已在 `KlaraGraff/link-downloader` 公开，并保留原作者署名与非官方声明。
-3. 在你明确确认版本号后，再推送代码、打 `ios-v<版本>` 标签并上传 `LinkDownloader-unsigned.ipa` 到 fork Releases。
+3. 在你明确确认版本号后，按 `apple/RELEASING.md` 执行合并发布：推送代码并使用 `apple/release/make_release.sh` 创建 `v<版本>-apple.<N>` 草稿 Release（同时附带签名公证的 macOS DMG 与未签名 iOS IPA），在 GitHub 网页人工核对后再点发布。

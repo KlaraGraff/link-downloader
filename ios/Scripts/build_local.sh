@@ -3,13 +3,30 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$IOS_DIR/.." && pwd)"
 BUILD_DIR="$IOS_DIR/Build"
 DERIVED_DATA="$BUILD_DIR/DerivedData"
 ARCHIVE_PATH="$BUILD_DIR/LinkDownloader.xcarchive"
-IPA_PATH="$BUILD_DIR/LinkDownloader-unsigned.ipa"
 PROJECT_PATH="$IOS_DIR/LinkDownloader.xcodeproj"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+APPLE_META_OUT="$(python3 - "$REPO_ROOT/app/__init__.py" "$REPO_ROOT/apple/version.json" <<'PY'
+import json, pathlib, re, sys
+
+init_text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r"^APP_VERSION\s*=\s*['\"]([^'\"]+)['\"]", init_text, re.M)
+if not m:
+    sys.exit("Error: failed to read APP_VERSION from app/__init__.py")
+meta = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+rel = meta.get("apple_release", meta.get("mac_release", 1))
+print(m.group(1))
+print(int(rel))
+PY
+)"
+APP_VER="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '1p')"
+APPLE_REL="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '2p')"
+IPA_PATH="$BUILD_DIR/LinkDownloader-${APP_VER}-apple.${APPLE_REL}-ios-unsigned.ipa"
 
 SKIP_TESTS="${SKIP_TESTS:-0}"
 SKIP_ARCHIVE="${SKIP_ARCHIVE:-0}"
@@ -274,6 +291,8 @@ if [[ "$SKIP_ARCHIVE" != "1" ]]; then
     -derivedDataPath "$DERIVED_DATA" \
     -packageFingerprintPolicy warn \
     LD_DISTRIBUTION="$DISTRIBUTION" \
+    MARKETING_VERSION="$APP_VER" \
+    CURRENT_PROJECT_VERSION="$APPLE_REL" \
     CODE_SIGNING_ALLOWED=NO \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" \

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
+import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -13,7 +16,43 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from app import app_update  # noqa: E402
+from apple.release import update_altstore_source  # noqa: E402
 from apple.shared import app_update_apple, core_policy  # noqa: E402
+
+
+def combined_release(ver="2.8.1", rel=3, **extra):
+    tag = f"v{ver}-apple.{rel}"
+    dmg_name = f"LinkDownloader-{ver}-apple.{rel}-macos-arm64.dmg"
+    ipa_name = f"LinkDownloader-{ver}-apple.{rel}-ios-unsigned.ipa"
+    base = {
+        "tag_name": tag,
+        "html_url": f"https://github.com/KlaraGraff/link-downloader/releases/tag/{tag}",
+        "published_at": "2026-12-16T00:00:00Z",
+        "body": (
+            "## 更新内容\n"
+            "### 新功能\n"
+            "- [Apple 版] macOS 与 iOS 合并发布\n"
+            "- [Mac 版] 公证安装包\n"
+            "- [iOS 版] 侧载未签名 IPA\n"
+            "- [Windows] 仅 Windows\n"
+        ),
+        "assets": [
+            {
+                "name": dmg_name,
+                "browser_download_url": f"https://github.com/KlaraGraff/link-downloader/releases/download/{tag}/{dmg_name}",
+                "size": 120_000_000,
+                "digest": "sha256:" + "ab" * 32,
+            },
+            {
+                "name": ipa_name,
+                "browser_download_url": f"https://github.com/KlaraGraff/link-downloader/releases/download/{tag}/{ipa_name}",
+                "size": 46_000_000,
+                "digest": "sha256:" + "cd" * 32,
+            },
+        ],
+    }
+    base.update(extra)
+    return base
 
 
 def mac_release(tag="v2.8.1-mac.2", asset_ver="2.8.1-mac.2", **extra):
@@ -123,17 +162,87 @@ class MacUpdateTests(unittest.TestCase):
         self.assertIsNone(app_update_apple.parse_release(mac_release("v2.8.1-mac.2", "2.8.1"), "macos", "2.9.0-mac.1"))
         self.assertGreater(app_update_apple.norm_version("2.8.1-mac.1"), app_update_apple.norm_version("2.8-mac.2"))
 
-    def test_macos_default_current_version_uses_mac_release(self):
+    def test_default_current_version_uses_apple_release(self):
         with mock.patch.object(app_update_apple, "APP_VERSION", "2.8.1"), \
-                mock.patch.object(app_update_apple, "MAC_RELEASE", 1):
-            self.assertEqual(app_update_apple.current_version("macos"), "2.8.1-mac.1")
-            self.assertIsNone(app_update_apple.parse_release(mac_release("v2.8.1-mac.1", "2.8.1-mac.1"), "macos"))
-            self.assertIsNone(app_update_apple.parse_release(mac_release("v2.8.1-mac.1", "2.8.1"), "macos"))
-            rel = app_update_apple.parse_release(mac_release("v2.8.1-mac.2", "2.8.1-mac.2"), "macos")
-            self.assertIsNotNone(rel)
-            self.assertEqual(rel["version"], "2.8.1-mac.2")
-            self.assertEqual(rel["name"], "LinkDownloader-2.8.1-mac.2-macos-arm64.dmg")
-            self.assertEqual(rel["mirror"], "")
+                mock.patch.object(app_update_apple, "APPLE_RELEASE", 3):
+            self.assertEqual(app_update_apple.current_version("macos"), "2.8.1-apple.3")
+            self.assertEqual(app_update_apple.current_version("ios"), "2.8.1-apple.3")
+            self.assertEqual(app_update_apple.current_version("windows"), "2.8.1")
+            self.assertIsNone(app_update_apple.parse_release(combined_release("2.8.1", 3), "macos"))
+            self.assertIsNone(app_update_apple.parse_release(combined_release("2.8.1", 3), "ios"))
+            self.assertIsNone(app_update_apple.parse_release(mac_release("v2.8.1-mac.2", "2.8.1-mac.2"), "macos"))
+            rel_mac = app_update_apple.parse_release(combined_release("2.8.1", 4), "macos")
+            self.assertIsNotNone(rel_mac)
+            self.assertEqual(rel_mac["version"], "2.8.1-apple.4")
+            self.assertEqual(rel_mac["name"], "LinkDownloader-2.8.1-apple.4-macos-arm64.dmg")
+            self.assertEqual(rel_mac["mirror"], "")
+            rel_ios = app_update_apple.parse_release(combined_release("2.8.1", 4), "ios")
+            self.assertIsNotNone(rel_ios)
+            self.assertEqual(rel_ios["version"], "2.8.1-apple.4")
+            self.assertEqual(rel_ios["name"], "LinkDownloader-2.8.1-apple.4-ios-unsigned.ipa")
+
+    def test_combined_release_upgrades_legacy_macos_and_ios_clients(self):
+        rel = combined_release("2.8.1", 3)
+
+        # Installed 2.8.1-mac.2 (and v2.8.1-mac.2) sees combined v2.8.1-apple.3 DMG
+        for old_mac in ("2.8.1-mac.2", "v2.8.1-mac.2", "2.8.1-mac.1", "2.8.1"):
+            got = app_update_apple.parse_release(rel, "macos", current=old_mac)
+            self.assertIsNotNone(got, old_mac)
+            self.assertEqual(got["version"], "2.8.1-apple.3")
+            self.assertEqual(got["name"], "LinkDownloader-2.8.1-apple.3-macos-arm64.dmg")
+            self.assertEqual(got["digest"], "ab" * 32)
+
+        # Installed ios 2.8.1 / ios-v2.8.1 / 2.8.1-ios.1 sees combined v2.8.1-apple.3 IPA
+        for old_ios in ("2.8.1", "ios-v2.8.1", "2.8.1-ios.1", "2.8.1-ios.2"):
+            got = app_update_apple.parse_release(rel, "ios", current=old_ios)
+            self.assertIsNotNone(got, old_ios)
+            self.assertEqual(got["version"], "2.8.1-apple.3")
+            self.assertEqual(got["name"], "LinkDownloader-2.8.1-apple.3-ios-unsigned.ipa")
+            self.assertEqual(got["digest"], "cd" * 32)
+
+        # Already on 2.8.1-apple.3 -> no update for either platform
+        self.assertIsNone(app_update_apple.parse_release(rel, "macos", current="2.8.1-apple.3"))
+        self.assertIsNone(app_update_apple.parse_release(rel, "ios", current="2.8.1-apple.3"))
+        self.assertIsNone(app_update_apple.parse_release(rel, "macos", current="v2.8.1-apple.3"))
+        self.assertIsNone(app_update_apple.parse_release(rel, "ios", current="v2.8.1-apple.3"))
+
+        # Version ordering across old & new schemes
+        self.assertGreater(app_update_apple.norm_version("2.8.1-apple.3"), app_update_apple.norm_version("2.8.1-mac.2"))
+        self.assertGreater(app_update_apple.norm_version("2.8.1-apple.3"), app_update_apple.norm_version("ios-v2.8.1"))
+        self.assertGreater(app_update_apple.norm_version("2.8.1-apple.10"), app_update_apple.norm_version("2.8.1-apple.3"))
+        self.assertGreater(app_update_apple.norm_version("2.8.2-apple.4"), app_update_apple.norm_version("2.8.1-apple.10"))
+        self.assertGreater(app_update_apple.norm_version("2.8.2-apple.1"), app_update_apple.norm_version("2.8.1-apple.3"))
+
+    def test_legacy_ios_ver_ios_unsigned_ipa_matches_directly(self):
+        rel = app_update_apple.parse_release(
+            ios_release(tag="ios-v2.8.2", asset_name="LinkDownloader-2.8.2-ios-unsigned.ipa"),
+            "ios",
+            current="2.8.1",
+        )
+        self.assertIsNotNone(rel)
+        self.assertEqual(rel["version"], "2.8.2")
+        self.assertEqual(rel["name"], "LinkDownloader-2.8.2-ios-unsigned.ipa")
+
+        # Also check macOS fallback DMG when asset filename uses non-standard suffix
+        mac_fb = app_update_apple.parse_release(
+            {
+                "tag_name": "v2.8.2-apple.4",
+                "html_url": "https://github.com/KlaraGraff/link-downloader/releases/tag/v2.8.2-apple.4",
+                "published_at": "2026-12-20T00:00:00Z",
+                "body": "",
+                "assets": [
+                    {
+                        "name": "LinkDownloader-custom-macos-arm64.dmg",
+                        "browser_download_url": "https://example.invalid/custom.dmg",
+                        "size": 100,
+                    }
+                ],
+            },
+            "macos",
+            current="2.8.1-apple.3",
+        )
+        self.assertIsNotNone(mac_fb)
+        self.assertEqual(mac_fb["version"], "2.8.2-apple.4")
 
     def test_repo_routing_for_macos_ios_and_upstream(self):
         self.assertEqual(app_update_apple.repo_for("macos"), "KlaraGraff/link-downloader")
@@ -184,6 +293,7 @@ class MacUpdateTests(unittest.TestCase):
             "## 更新内容\n"
             "### 新功能\n"
             "- 通用功能\n"
+            "- [Apple 版] 双端合并发布\n"
             "- [Mac 版] 苹果芯片支持\n"
             "- [macOS] 钥匙串加密\n"
             "- [Mac] 原生标题栏\n"
@@ -193,12 +303,94 @@ class MacUpdateTests(unittest.TestCase):
         )
         self.assertEqual(
             app_update_apple.parse_notes(body, "macos"),
-            [{"title": "新功能", "items": ["通用功能", "苹果芯片支持", "钥匙串加密", "原生标题栏"]}],
+            [{"title": "新功能", "items": ["通用功能", "双端合并发布", "苹果芯片支持", "钥匙串加密", "原生标题栏"]}],
         )
         self.assertEqual(
             app_update_apple.parse_notes(body, "ios"),
-            [{"title": "新功能", "items": ["通用功能", "后台下载"]}],
+            [{"title": "新功能", "items": ["通用功能", "双端合并发布", "后台下载"]}],
         )
+
+    def test_altstore_source_preserves_legacy_281_and_adds_combined_entry(self):
+        source_path = pathlib.Path(ROOT) / "ios" / "altstore-source.json"
+        original = json.loads(source_path.read_text(encoding="utf-8"))
+        # Current committed file must keep the live ios-v2.8.1 entry valid
+        live_versions = original["apps"][0]["versions"]
+        self.assertGreaterEqual(len(live_versions), 1)
+        self.assertEqual(live_versions[-1]["version"], "2.8.1")
+        self.assertEqual(
+            live_versions[-1]["downloadURL"],
+            "https://github.com/KlaraGraff/link-downloader/releases/download/ios-v2.8.1/LinkDownloader-2.8.1-ios-unsigned.ipa",
+        )
+
+        # Updating for v2.8.1-apple.3 prepends the combined URL and keeps ios-v2.8.1 valid
+        updated = update_altstore_source.update_source_dict(
+            original,
+            version="2.8.1",
+            apple_release=3,
+            size=46_123_456,
+            repo="KlaraGraff/link-downloader",
+            date_str="2026-12-16",
+        )
+        versions = updated["apps"][0]["versions"]
+        self.assertEqual(len(versions), len(live_versions) + 1)
+        self.assertEqual(versions[0]["version"], "2.8.1")
+        self.assertEqual(versions[0]["buildVersion"], "3")
+        self.assertEqual(versions[0]["size"], 46_123_456)
+        self.assertEqual(
+            versions[0]["downloadURL"],
+            "https://github.com/KlaraGraff/link-downloader/releases/download/v2.8.1-apple.3/LinkDownloader-2.8.1-apple.3-ios-unsigned.ipa",
+        )
+        self.assertEqual(versions[1]["downloadURL"], live_versions[0]["downloadURL"])
+
+        # Re-running for the same (2.8.1, 3) updates in place without duplicating
+        updated_again = update_altstore_source.update_source_dict(
+            updated,
+            version="2.8.1",
+            apple_release=3,
+            size=47_000_000,
+            repo="KlaraGraff/link-downloader",
+            date_str="2026-12-17",
+        )
+        self.assertEqual(len(updated_again["apps"][0]["versions"]), len(versions))
+        self.assertEqual(updated_again["apps"][0]["versions"][0]["size"], 47_000_000)
+
+    def test_make_release_dry_run_and_filename_validation(self):
+        script = pathlib.Path(ROOT) / "apple" / "release" / "make_release.sh"
+        ver, rel, _repo = update_altstore_source.read_apple_meta()
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            dmg = td_path / f"LinkDownloader-{ver}-apple.{rel}-macos-arm64.dmg"
+            ipa = td_path / f"LinkDownloader-{ver}-apple.{rel}-ios-unsigned.ipa"
+            dmg.write_bytes(b"fake-dmg-payload")
+            ipa.write_bytes(b"fake-ipa-payload")
+
+            env = dict(os.environ, ARCH="arm64")
+            proc = subprocess.run(
+                ["bash", str(script), "--dmg", str(dmg), "--ipa", str(ipa), "--dry-run"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(f"v{ver}-apple.{rel}", proc.stdout)
+            self.assertIn("--draft", proc.stdout)
+            self.assertIn(dmg.name, proc.stdout)
+            self.assertIn(ipa.name, proc.stdout)
+
+            # Wrong filename must be rejected
+            bad_ipa = td_path / "LinkDownloader-unsigned.ipa"
+            bad_ipa.write_bytes(b"bad-name")
+            bad_proc = subprocess.run(
+                ["bash", str(script), "--dmg", str(dmg), "--ipa", str(bad_ipa), "--dry-run"],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
 
     def test_core_policy_blocks_updates_in_testflight_and_mas(self):
         self.assertTrue(core_policy.allows_core_update("direct"))

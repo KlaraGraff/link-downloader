@@ -1,7 +1,8 @@
-"""Fork release checker for Apple platforms (macOS DMG + iOS IPA / AltStore).
+"""Fork release checker for Apple platforms (combined macOS DMG + iOS IPA / AltStore).
 
 Keeps upstream `app/app_update.py` completely untouched while checking
-`KlaraGraff/link-downloader` releases for macOS (`v*-mac.*`) and iOS (`v*-ios.*` / `ios-v*`).
+`KlaraGraff/link-downloader` combined Apple releases (`v*-apple.*`) as well as
+legacy macOS (`v*-mac.*`) and iOS (`v*-ios.*` / `ios-v*`) releases.
 """
 
 from __future__ import annotations
@@ -32,25 +33,33 @@ def _load_meta() -> dict[str, Any]:
 _META = _load_meta()
 UPSTREAM_REPO = str(_META.get("upstream_repo") or "MoyerZhang-Claude/link-downloader")
 FORK_REPO = str(_META.get("fork_repo") or "KlaraGraff/link-downloader")
-MAC_RELEASE = int(_META.get("mac_release", 2))
-IOS_BUILD = int(_META.get("ios_build", 1))
+APPLE_RELEASE = int(_META.get("apple_release", _META.get("mac_release", 1)))
+MAC_RELEASE = APPLE_RELEASE  # legacy alias
+IOS_BUILD = int(_META.get("ios_build", APPLE_RELEASE))  # legacy alias
 
 APPLE_PLATFORMS = ("macos", "ios")
 
 _ASSET = {
-    "macos": re.compile(r"^LinkDownloader-(\d+(?:\.\d+)*(?:-mac\.\d+)?)-macos-arm64\.dmg$"),
-    "ios": re.compile(r"^LinkDownloader-(\d+(?:\.\d+)*(?:-ios\.\d+)?)(?:-unsigned)?\.ipa$"),
+    "macos": re.compile(
+        r"^LinkDownloader-(\d+(?:\.\d+)*(?:-(?:apple|mac)\.\d+)?)-macos-arm64\.dmg$",
+        re.I,
+    ),
+    "ios": re.compile(
+        r"^LinkDownloader-(\d+(?:\.\d+)*(?:-(?:apple|ios)\.\d+)?)(?:-ios)?(?:-unsigned)?\.ipa$",
+        re.I,
+    ),
 }
+_MAC_FALLBACK_DMG = re.compile(r"^LinkDownloader(?:-[A-Za-z0-9._-]+)?-macos-arm64\.dmg$", re.I)
 _IOS_FALLBACK_IPA = re.compile(r"^LinkDownloader(?:-[A-Za-z0-9._-]+)?\.ipa$", re.I)
 
 _PLATFORM_TAGS = {
     "windows": ("电脑版", "Windows", "PC", "桌面版"),
     "android": ("安卓版", "Android", "手机版"),
-    "macos": ("Mac 版", "macOS", "Mac"),
-    "ios": ("iOS 版", "iOS", "iPhone"),
+    "macos": ("Mac 版", "macOS", "Mac", "Apple 版", "Apple"),
+    "ios": ("iOS 版", "iOS", "iPhone", "Apple 版", "Apple"),
 }
-_APPLE_SUFFIX = re.compile(r"-(?:mac|ios)\.(\d+)\b", re.I)
-_TAG_PREFIX = re.compile(r"^(?:ios-)?v", re.I)
+_APPLE_SUFFIX = re.compile(r"-(?:apple|mac|ios)\.(\d+)\b", re.I)
+_TAG_PREFIX = re.compile(r"^(?:ios-|mac-|apple-)?v", re.I)
 
 
 def repo_for(platform: str | None = None) -> str:
@@ -70,13 +79,13 @@ def api_url_for(platform: str | None = None) -> str:
 
 
 def current_version(platform: str | None = None) -> str:
-    if platform == "macos" or (platform is None and sys.platform == "darwin"):
-        return f"{APP_VERSION}-mac.{MAC_RELEASE}"
+    if platform in APPLE_PLATFORMS or (platform is None and sys.platform == "darwin"):
+        return f"{APP_VERSION}-apple.{APPLE_RELEASE}"
     return APP_VERSION
 
 
 def norm_version(v: str | None) -> tuple[tuple[int, ...], int]:
-    """Compare semantic base version plus optional -mac.N / -ios.N suffix."""
+    """Compare semantic base version plus optional -apple.N / -mac.N / -ios.N suffix."""
     s = v or ""
     m = _APPLE_SUFFIX.search(s)
     base = s[: m.start()] if m else s
@@ -167,6 +176,8 @@ def parse_release(data: dict[str, Any], platform: str, current: str | None = Non
             v = m.group(1)
             if tag and norm_version(tag)[0] == norm_version(v)[0] and norm_version(tag) > norm_version(v):
                 v = tag
+        elif platform == "macos" and _MAC_FALLBACK_DMG.match(name) and tag and norm_version(tag)[0]:
+            v = tag
         elif platform == "ios" and _IOS_FALLBACK_IPA.match(name) and tag and norm_version(tag)[0]:
             v = tag
         if not v:

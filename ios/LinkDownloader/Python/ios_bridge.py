@@ -1270,10 +1270,12 @@ def _fn_core_reset(_args: dict[str, Any]) -> Any:
 def _fn_app_check(args: dict[str, Any]) -> Any:
     if _is_app_update_check_disabled():
         return {"ok": False, "error": "当前分发版本已禁用应用内更新检查"}
-    current = str(args.get("current") or "")
+    current = str(args.get("current") or "").strip()
     try:
         from apple.shared import app_update_apple  # type: ignore[import-not-found]
 
+        if not current or current == app_update_apple.APP_VERSION:
+            current = app_update_apple.current_version("ios")
         rel = app_update_apple.check("ios", current=current)
         return {"ok": True, **(rel or {"version": ""})}
     except Exception as exc:  # noqa: BLE001

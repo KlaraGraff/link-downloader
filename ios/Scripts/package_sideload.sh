@@ -1,22 +1,50 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builds the unsigned sideload IPA (LD_DISTRIBUTION=sideload) locally and updates
-# ios/altstore-source.json version/buildVersion/size/minOSVersion fields from the build.
+# Builds the unsigned sideload IPA (LD_DISTRIBUTION=sideload) locally with the
+# combined Apple release filename (LinkDownloader-<ver>-apple.<N>-ios-unsigned.ipa)
+# and updates ios/altstore-source.json via apple/release/update_altstore_source.py
+# while preserving older release entries.
 # Local only: never publishes a GitHub Release or uploads anything.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$IOS_DIR/.." && pwd)"
 BUILD_DIR="$IOS_DIR/Build"
 DERIVED_DATA="$BUILD_DIR/DerivedData"
 ARCHIVE_PATH="$BUILD_DIR/LinkDownloader.xcarchive"
-IPA_PATH="$BUILD_DIR/LinkDownloader-unsigned.ipa"
 PROJECT_PATH="$IOS_DIR/LinkDownloader.xcodeproj"
 BASE_XCCONFIG="$IOS_DIR/Config/Base.xcconfig"
 LOCAL_XCCONFIG="$IOS_DIR/Config/Local.xcconfig"
 ALTSTORE_JSON="$IOS_DIR/altstore-source.json"
+ALTSTORE_UPDATER="$REPO_ROOT/apple/release/update_altstore_source.py"
+VERSION_JSON="$REPO_ROOT/apple/version.json"
+APP_INIT="$REPO_ROOT/app/__init__.py"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+APPLE_META_OUT="$(python3 - "$APP_INIT" "$VERSION_JSON" <<'PY'
+import json, pathlib, re, sys
+
+init_text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m = re.search(r"^APP_VERSION\s*=\s*['\"]([^'\"]+)['\"]", init_text, re.M)
+if not m:
+    sys.exit("Error: failed to read APP_VERSION from app/__init__.py")
+meta = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+rel = meta.get("apple_release", meta.get("mac_release"))
+if rel is None or int(rel) <= 0:
+    sys.exit("Error: invalid apple_release in apple/version.json")
+repo = str(meta.get("fork_repo") or "KlaraGraff/link-downloader")
+print(m.group(1))
+print(int(rel))
+print(repo)
+PY
+)"
+APP_VER="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '1p')"
+APPLE_REL="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '2p')"
+FORK_REPO="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '3p')"
+IPA_NAME="LinkDownloader-${APP_VER}-apple.${APPLE_REL}-ios-unsigned.ipa"
+IPA_PATH="$BUILD_DIR/$IPA_NAME"
 
 UPDATE_SOURCE=1
 while [[ $# -gt 0 ]]; do
@@ -73,6 +101,8 @@ fi
 
 echo "==> Sideload Unsigned Package Configuration"
 echo "    Distribution: sideload"
+echo "    Release:      v${APP_VER}-apple.${APPLE_REL} (CFBundleVersion=${APPLE_REL})"
+echo "    IPA Name:     $IPA_NAME"
 echo "    Bundle ID:    $BUNDLE_ID"
 echo "    App Group:    $RESOLVED_APP_GROUP"
 echo "    Display Name: $DISPLAY_NAME"
@@ -128,7 +158,7 @@ xcodegen generate --spec "$IOS_DIR/project.yml" --project "$IOS_DIR"
 
 mkdir -p "$BUILD_DIR" "$DERIVED_DATA"
 touch "$BUILD_DIR/.metadata_never_index" "$DERIVED_DATA/.metadata_never_index"
-rm -rf "$ARCHIVE_PATH" "$IPA_PATH"
+rm -rf "$ARCHIVE_PATH" "$IPA_PATH" "$BUILD_DIR/LinkDownloader-unsigned.ipa"
 
 echo "==> [3/4] Archiving unsigned sideload Release build"
 xcodebuild archive \
@@ -140,6 +170,8 @@ xcodebuild archive \
   -derivedDataPath "$DERIVED_DATA" \
   -packageFingerprintPolicy warn \
   LD_DISTRIBUTION=sideload \
+  MARKETING_VERSION="$APP_VER" \
+  CURRENT_PROJECT_VERSION="$APPLE_REL" \
   APP_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
   APP_GROUP_IDENTIFIER="$RESOLVED_APP_GROUP" \
   APP_DISPLAY_NAME="$DISPLAY_NAME" \
@@ -172,57 +204,15 @@ IPA_BYTES="$(stat -f%z "$IPA_PATH")"
 IPA_HUMAN="$(du -sh "$IPA_PATH" | awk '{print $1}')"
 
 if [[ "$UPDATE_SOURCE" == "1" && -f "$ALTSTORE_JSON" ]]; then
-  echo "==> Updating $ALTSTORE_JSON from built Info.plist & IPA size ($IPA_BYTES bytes)"
-  python3 - "$ALTSTORE_JSON" "$APP_BUNDLE/Info.plist" "$IPA_BYTES" <<'PY'
-import datetime, json, plistlib, re, sys
-
-source_path, plist_path, ipa_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3])
-
-with open(plist_path, "rb") as fh:
-    info = plistlib.load(fh)
-
-version = str(info.get("CFBundleShortVersionString") or "0.1.0")
-build_version = str(info.get("CFBundleVersion") or "1")
-min_os = str(info.get("MinimumOSVersion") or "17.0")
-display_name = str(info.get("CFBundleDisplayName") or "链接解析下载器")
-bundle_id = str(info.get("CFBundleIdentifier") or "io.github.klaragraff.linkdownloader")
-dist = str(info.get("LDDistribution") or "")
-if dist and dist != "sideload":
-    sys.exit(f"Error: expected sideload Info.plist LDDistribution, got {dist!r}")
-
-with open(source_path, encoding="utf-8") as fh:
-    data = json.load(fh)
-
-if data.get("apps"):
-    app = data["apps"][0]
-    app["name"] = display_name
-    app["bundleIdentifier"] = bundle_id
-    if data.get("featuredApps"):
-        data["featuredApps"][0] = bundle_id
-    versions = app.get("versions") or []
-    if versions:
-        latest = versions[0]
-        latest["version"] = version
-        latest["buildVersion"] = build_version
-        latest["size"] = ipa_bytes
-        latest["minOSVersion"] = min_os
-        latest["date"] = datetime.date.today().isoformat()
-        if isinstance(latest.get("downloadURL"), str):
-            latest["downloadURL"] = re.sub(
-                r"/releases/download/ios-v[^/]+/",
-                f"/releases/download/ios-v{version}/",
-                latest["downloadURL"],
-            )
-
-with open(source_path, "w", encoding="utf-8") as fh:
-    json.dump(data, fh, ensure_ascii=False, indent=2)
-    fh.write("\n")
-
-print(
-    f"Updated altstore-source.json: name={display_name} bundleId={bundle_id} "
-    f"version={version} ({build_version}) minOS={min_os} size={ipa_bytes}"
-)
-PY
+  echo "==> Updating $ALTSTORE_JSON for v${APP_VER}-apple.${APPLE_REL} ($IPA_BYTES bytes)"
+  python3 "$ALTSTORE_UPDATER" \
+    --source "$ALTSTORE_JSON" \
+    --version-json "$VERSION_JSON" \
+    --plist "$APP_BUNDLE/Info.plist" \
+    --version "$APP_VER" \
+    --apple-release "$APPLE_REL" \
+    --repo "$FORK_REPO" \
+    --size "$IPA_BYTES"
 fi
 
 echo "==> Sideload archive:      $ARCHIVE_PATH ($(du -sh "$ARCHIVE_PATH" | awk '{print $1}'))"

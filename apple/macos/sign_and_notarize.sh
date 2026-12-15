@@ -53,8 +53,8 @@ if [ ! -f "$ENTITLEMENTS" ]; then
 fi
 
 VER=$(sed -n "s/^APP_VERSION = '\(.*\)'/\1/p" app/__init__.py)
-MAC_REL=$(python3 -c "import json; print(json.load(open('apple/version.json', encoding='utf-8'))['mac_release'])")
-if [ -z "$VER" ] || [ -z "$MAC_REL" ]; then
+APPLE_REL=$(python3 -c "import json; m=json.load(open('apple/version.json', encoding='utf-8')); print(m.get('apple_release', m.get('mac_release', '')))")
+if [ -z "$VER" ] || [ -z "$APPLE_REL" ]; then
     echo "无法从 app/__init__.py / apple/version.json 读取版本号"
     exit 1
 fi
@@ -123,7 +123,7 @@ mkdir -p dist "$TMP_DIR/dmg"
 touch dist/.metadata_never_index "$TMP_DIR/dmg/.metadata_never_index"
 ditto "$APP_PATH" "$TMP_DIR/dmg/$APP_NAME"
 ln -s /Applications "$TMP_DIR/dmg/Applications"
-DMG="dist/LinkDownloader-$VER-mac.$MAC_REL-macos-$ARCH.dmg"
+DMG="dist/LinkDownloader-$VER-apple.$APPLE_REL-macos-$ARCH.dmg"
 hdiutil create -quiet -volname "$VOL_NAME" -srcfolder "$TMP_DIR/dmg" -fs HFS+ -format UDZO -ov "$DMG"
 
 echo "签名 DMG …"

@@ -264,27 +264,33 @@ class IosBridgeUnitTests(unittest.TestCase):
 
         prev = os.environ.pop("LD_DISABLE_CORE_UPDATE", None)
         fake_rel = {
-            "version": "2.8.2-ios.1",
-            "page": "https://github.com/KlaraGraff/link-downloader/releases/tag/v2.8.2-ios.1",
-            "download": "https://github.com/KlaraGraff/link-downloader/releases/download/v2.8.2-ios.1/LinkDownloader-2.8.2-ios.1.ipa",
+            "version": "2.8.1-apple.4",
+            "page": "https://github.com/KlaraGraff/link-downloader/releases/tag/v2.8.1-apple.4",
+            "download": "https://github.com/KlaraGraff/link-downloader/releases/download/v2.8.1-apple.4/LinkDownloader-2.8.1-apple.4-ios-unsigned.ipa",
             "notes": "### 新功能\n- iOS 测试",
             "sections": [{"title": "新功能", "items": ["iOS 测试"]}],
             "published": "2026-12-16T00:00:00Z",
             "size": 12345,
             "digest": "",
-            "name": "LinkDownloader-2.8.2-ios.1.ipa",
+            "name": "LinkDownloader-2.8.1-apple.4-ios-unsigned.ipa",
             "mirror": "",
             "mirror_zip": "",
         }
         try:
+            # Bare APP_VERSION from Info.plist resolves to combined apple_release suffix
             with mock.patch.object(app_update_apple, "check", return_value=fake_rel) as m_check:
-                raw = ios_bridge.dispatch("app_check", json.dumps({"current": "2.8.1"}))
-            m_check.assert_called_once_with("ios", current="2.8.1")
+                raw = ios_bridge.dispatch("app_check", json.dumps({"current": app_update_apple.APP_VERSION}))
+            m_check.assert_called_once_with("ios", current=app_update_apple.current_version("ios"))
             env = json.loads(raw)
             self.assertTrue(env["ok"])
             self.assertTrue(env["data"]["ok"])
-            self.assertEqual(env["data"]["version"], "2.8.2-ios.1")
+            self.assertEqual(env["data"]["version"], "2.8.1-apple.4")
             self.assertIn("KlaraGraff/link-downloader", env["data"]["page"])
+
+            # Explicit older or suffixed version is forwarded untouched
+            with mock.patch.object(app_update_apple, "check", return_value=fake_rel) as m_check2:
+                ios_bridge.dispatch("app_check", json.dumps({"current": "2.8.0"}))
+            m_check2.assert_called_once_with("ios", current="2.8.0")
         finally:
             if prev is not None:
                 os.environ["LD_DISABLE_CORE_UPDATE"] = prev

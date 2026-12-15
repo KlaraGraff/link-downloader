@@ -27,7 +27,7 @@
 1. 在电脑或 iPhone 上先安装好 [SideStore](https://sidestore.io/)（推荐，安装后可脱离电脑通过本机 VPN 自动续签）或 [AltStore](https://altstore.io/)。
 2. 在 SideStore / AltStore 中进入 **Sources（软件源）→ 添加源（`+`）**，粘贴本 fork 的源地址：
    ```text
-   https://raw.githubusercontent.com/KlaraGraff/link-downloader/ios/ios/altstore-source.json
+   https://raw.githubusercontent.com/KlaraGraff/link-downloader/apple/ios/altstore-source.json
    ```
 3. 在源列表中找到 **「链接解析下载器」**，点击安装并输入你的 Apple ID 完成签名。
 4. 首次打开前，前往 iPhone **设置 → 通用 → VPN 与设备管理**，信任你的开发者证书。
@@ -35,7 +35,7 @@
 
 ### 方式二：手动侧载未签名 IPA
 
-1. 前往本 fork 的 [Releases 页面](https://github.com/KlaraGraff/link-downloader/releases) 下载 `LinkDownloader-unsigned.ipa`（或按文末步骤在本机编译生成）。
+1. 前往本 fork 的 [Releases 页面](https://github.com/KlaraGraff/link-downloader/releases) 下载对应 Apple 合并发布（`v<版本>-apple.<N>`）中的 `LinkDownloader-<版本>-apple.<N>-ios-unsigned.ipa`（或按文末步骤在本机编译生成）。
 2. 使用 **SideStore**、**AltStore** 或 **Sideloadly** 导入该 `.ipa` 并使用自己的 Apple ID 签名安装到 iPhone。
 3. 在 **设置 → 通用 → VPN 与设备管理** 中信任证书后即可打开使用。
 
@@ -73,6 +73,6 @@ ios/Scripts/build_local.sh
 
 构建完成后产出：
 - 归档包：`ios/Build/LinkDownloader.xcarchive`
-- 未签名侧载安装包：`ios/Build/LinkDownloader-unsigned.ipa`
+- 未签名侧载安装包：`ios/Build/LinkDownloader-<版本>-apple.<N>-ios-unsigned.ipa`
 
 逐项自动化与真机验收用例表见 [ios/TESTING.md](../ios/TESTING.md)；整体架构与模块设计见 [ios/PLAN.md](../ios/PLAN.md)。
