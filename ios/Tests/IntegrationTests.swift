@@ -197,15 +197,26 @@ final class IntegrationTests: XCTestCase {
             appVersion: "0.1.0"
         )
 
-        try await assembly.engine.start()
-        let pong = try await assembly.engine.ping()
+        #if canImport(Pan)
+        XCTAssertTrue(assembly.isLive, "PanEngineSeam should wire LivePanEngine when Pan.xcframework is linked")
+        // Go panmobile is a process-wide singleton already hosted by AppEnvironment.sharedLive (like CPython).
+        let (panEngine, isSharedLive) = await MainActor.run {
+            (AppEnvironment.sharedLive.panEngine, AppEnvironment.sharedLive.isPanEngineLive)
+        }
+        XCTAssertTrue(isSharedLive, "AppEnvironment.sharedLive should use LivePanEngine when Pan.xcframework is linked")
+        #else
+        let panEngine = assembly.engine
+        #endif
+
+        try await panEngine.start()
+        let pong = try await panEngine.ping()
         XCTAssertFalse(pong.isEmpty)
-        _ = try await assembly.engine.listTasks()
+        _ = try await panEngine.listTasks()
 
         // Verify PanEvent -> LiveProgressStore relay plumbing.
         let progressStore = LiveProgressStore()
         let relay = PanEngineSeam.startEventRelay(
-            panEngine: assembly.engine,
+            panEngine: panEngine,
             progressStore: progressStore,
             onTasksChanged: { _ in }
         )

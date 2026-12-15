@@ -16,6 +16,17 @@
 
 ---
 
+## 本机最新验证状态（2026-12-15，含真实网盘引擎）
+
+- **网盘引擎 `Pan.xcframework`**：已通过 `ios/Scripts/build_pan.sh` 编出（109 MB：`ios-arm64` 37 MB + `ios-arm64_x86_64-simulator` 72 MB），在 `ios/project.yml` 中以静态链接（`embed: false`，避免 `gomobile` 生成的 `MinimumOSVersion = 100.0` 触发 App Store Connect / TestFlight 校验失败）正式接入主 App。若在干净工作区首次归档前尚未生成该框架，先执行 `ios/Scripts/build_pan.sh`。
+- **Go 侧检查**：`pan/` 下 `go vet`（默认及 `-tags nowebtorrent,purego_utp`）与 `go test -tags nowebtorrent,purego_utp ./...` 14 个测试包全绿；`mobile/remux` 3/3 通过。
+- **iOS 模拟器全量测试（`ios/Scripts/build_local.sh`）**：
+  - `sideload`：**147/147 XCTest 通过**（`LinkDownloaderTests` 50 + `CoreKitTests` 42 + `PanKitTests` 21 + `MediaKitTests` 34，含真实 `LivePanEngine` `ping`/`listTasks` 冒烟与 `RemuxTS + AVFoundation` 转封校验）。
+  - `testflight`：**147/147 XCTest 通过**，未签名归档 `LinkDownloader-TestFlight-unsigned.ipa`（46 MB，47,814,629 bytes）。
+- **侧载未签名 IPA（`ios/Scripts/package_sideload.sh`）**：已刷新至 `ios/Build/LinkDownloader-unsigned.ipa`（**46 MB，47,814,569 bytes**），并已同步更新本地 `ios/altstore-source.json`。
+
+---
+
 ## 一、TestFlight 构建与上传步骤（早上按顺序做）
 
 ### 1. 准备 Apple Developer Team ID 与本地配置

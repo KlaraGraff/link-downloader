@@ -107,7 +107,7 @@ enum PanEngineSeam {
 
         let config = LivePanEngineConfiguration(
             dataDir: paths.panDataDir.path,
-            downloadDir: paths.documentsPanDir.path,
+            downloadDir: paths.documentsCategoryDir(.pan).path,
             appVersion: appVersion,
             keyHexProvider: {
                 (try? keychainStore.loadOrCreateHexSecret(

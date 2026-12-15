@@ -118,15 +118,61 @@ go vet -tags nowebtorrent,purego_utp ./mobile ./mobile/remux
 # ---------------------------------------------------------------------------
 # 4. Bind Pan.xcframework (iOS arm64 + iOS Simulator arm64/x86_64)
 # ---------------------------------------------------------------------------
+# Work around golang.org/x/mobile bind.go ("go list -m -json all" + "go mod tidy"):
+# gomobile writes all transitive MVS modules as direct requires in a fresh gobind/go.mod
+# without go.sum, forcing `go mod tidy` to crawl thousands of unpruned pre-Go-1.17 and
+# *.test dependencies over the network. Restrict `go list -m -json ... all` to modules
+# already in our pruned go.mod, seed go.sum, and resolve only gobind's real imports.
+SHIM_DIR="$PAN_BUILD_DIR/.gomobile-go-shim"
+mkdir -p "$SHIM_DIR"
+cat > "$SHIM_DIR/go" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+REAL_GO="${REAL_GO_BIN:?}"
+PAN_COPY="${PAN_COPY_DIR:?}"
+
+if [[ "${1:-}" == "list" && " $* " == *" -m "* && " $* " == *" -json "* && "${!#}" == "all" && "$PWD" == "$PAN_COPY" ]]; then
+  "$REAL_GO" "$@" | python3 -c '
+import json, re, sys
+mod_text = open(sys.argv[1], encoding="utf-8").read()
+allowed = set(re.findall(r"^\s*([a-zA-Z0-9._/-]+)\s+v\S+", mod_text, re.M))
+raw = sys.stdin.read()
+dec = json.JSONDecoder()
+i, n = 0, len(raw)
+while i < n:
+    while i < n and raw[i].isspace():
+        i += 1
+    if i >= n:
+        break
+    obj, i = dec.raw_decode(raw, i)
+    if obj.get("Main") or obj.get("Path") in allowed:
+        json.dump(obj, sys.stdout)
+        sys.stdout.write("\n")
+' "$PAN_COPY/go.mod"
+  exit 0
+fi
+
+if [[ "${1:-}" == "mod" && "${2:-}" == "tidy" && -f "./go.mod" && ! -f "./go.sum" && -f "$PAN_COPY/go.sum" ]]; then
+  cp "$PAN_COPY/go.sum" "./go.sum"
+  "$REAL_GO" mod edit -require=pandl@v0.0.0-00010101000000-000000000000
+  "$REAL_GO" list -mod=mod -tags=nowebtorrent,purego_utp ./gobind >/dev/null
+  exit 0
+fi
+
+exec "$REAL_GO" "$@"
+EOF
+chmod +x "$SHIM_DIR/go"
+
 rm -rf "$XCFRAMEWORK_OUT"
-gomobile bind \
-  -target ios,iossimulator \
-  -iosversion 17.0 \
-  -tags nowebtorrent,purego_utp \
-  -trimpath \
-  -ldflags "-s -w" \
-  -o "$XCFRAMEWORK_OUT" \
-  ./mobile ./mobile/remux
+REAL_GO_BIN="$GO_BIN" PAN_COPY_DIR="$PAN_BUILD_DIR" PATH="$SHIM_DIR:$PATH" \
+  gomobile bind \
+    -target ios,iossimulator \
+    -iosversion 17.0 \
+    -tags nowebtorrent,purego_utp \
+    -trimpath \
+    -ldflags "-s -w" \
+    -o "$XCFRAMEWORK_OUT" \
+    ./mobile ./mobile/remux
 
 if [[ ! -f "$XCFRAMEWORK_OUT/Info.plist" ]]; then
   echo "Error: Pan.xcframework was not generated at $XCFRAMEWORK_OUT" >&2

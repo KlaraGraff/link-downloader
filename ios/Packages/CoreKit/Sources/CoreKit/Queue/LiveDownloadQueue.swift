@@ -909,6 +909,8 @@ public actor LiveDownloadQueue: DownloadQueue {
             qualitySuffix: qualitySuffix
         )
 
+        await cleanupWorkArtifacts(for: record)
+
         await persistTransition(
             taskID: taskID,
             to: .done,
@@ -981,6 +983,8 @@ public actor LiveDownloadQueue: DownloadQueue {
             sizeBytes: saved.fileSizeBytes,
             qualitySuffix: ""
         )
+
+        await cleanupWorkArtifacts(for: record)
 
         await persistTransition(
             taskID: taskID,

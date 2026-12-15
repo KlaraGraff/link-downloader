@@ -357,49 +357,35 @@ Caches/tmp                                Python 的 TMPDIR；Nuke 的缩略图�
 | 验证 | 结果 | 在哪里跑的 |
 | --- | --- | --- |
 | AVFoundation 能打开哪些文件、能不能直通合并 | **iOS 模拟器（iOS 27.2）**：H.264、H.265、AV1 的 MP4，AAC 的 M4A，fMP4（DASH）都能打开；**MPEG-TS、WebM 打不开**（`-11828 Cannot Open`）。直通合并成功：H.264 + AAC、H.265 + AAC、AV1 + AAC、fMP4 视频 + fMP4 音频、VP9(MP4) + Opus(MP4)。AV1 在模拟器里 `isPlayable = false`（没有解码器），真机看硬件。macOS 27.3 上 TS 能打开，所以**不能拿 Mac 的结果代替 iOS** | 本机，`ios/spikes/avfoundation/` |
-| gomobile bind 网盘引擎，在模拟器里调用 | **等网络（已完成工具链准备，未跑完 bind 与模拟器验证）**：本机 Go 1.27.5 已生成 `pan/mobile` 并编出 `gomobile`（12.8 MB）与 `gobind`（8.8 MB）至 `build/gopath/bin/`；`go get golang.org/x/mobile/bind` 与 `go vet` 卡在剩余模块拉取超时（`golang.org/x/text@v0.45.0`、`github.com/gotd/td@v0.166.1`、`github.com/RoaringBitmap/roaring/v2@v2.16.0`），大下载已暂停。接续命令和判定见 12.1 | 本机 |
-| iOS 版 CPython 3.13 里导入 yt-dlp 和共用模块、解析链接 | **等网络：需下载 `Python-3.13-iOS-support.b19.tar.gz`（34.5 MB），已下 21 MB**（断点保留在 `build/pyios/support.tgz.part`）；CPython 3.13 `iOS/testbed`（`build/pyios/cpy`）与纯 Python 依赖包（`build/pyios/app_packages_stage`，29 MB）已准备就绪。接续命令和判定见 12.2 | 本机，iOS 模拟器 |
+| gomobile bind 网盘引擎，在模拟器里调用 | **通过（2026-12-15）**：`ios/Scripts/build_pan.sh` 在 Go 1.27.5 下 1m06s 编出 `ios/Build/Pan.xcframework`（109 MB：`ios-arm64` 37 MB + `ios-arm64_x86_64-simulator` 72 MB），包含 `panmobile` 与 `remux` 两个 Go 包；在 `ios/project.yml` 以静态框架（`embed: false`）接入后，模拟器 `IntegrationTests.testPanEngineSeamAndEventRelayToProgressStore` 实测 `LivePanEngine` `ping` + `listTasks` 通过（9–13 ms），见 12.1 | 本机，iOS 模拟器 |
+| iOS 版 CPython 3.13 里导入 yt-dlp 和共用模块、解析链接 | **通过（2026-12-15）**：`Python-3.13-iOS-support.b19.tar.gz`（34.5 MB）已落地并安装到 `ios/Build/Python.xcframework`；模拟器 `IntegrationTests.testRealEmbeddedPythonRuntimeDiagnosticsExtractHelpAndStructuredParseError` 实测 CPython 3.13、`yt-dlp`（1755 提取器，预热 312 ms）、`extract_urls`、`help_json` 与结构化解析错误全部通过 | 本机，iOS 模拟器 |
 | YouTube JS 验证在无 JIT 的 JavaScriptCore 上的耗时 | **能用**。播放器 6a2b8527（3083 KB），脚本和安卓给 V8 的完全一样，n 参数解出正确结果。GitHub 的 M1 虚拟机上：**无 JIT 首次 3.02 秒、缓存了预处理播放器后 0.13 秒**；有 JIT 0.93 秒 / 0.16 秒。iPhone（A15 起）单核和 M1 相近，预计首次 3–6 秒；WKWebView 后备可以先不做，M6 真机实测超过 10 秒再加 | GitHub Actions `jsc`，macOS 上用 `JSC_useJIT=false` 模拟 App 里的解释器 |
-| TS → MP4（mediacommon） | 没有跑（本机网络太慢，装不了 Go 依赖）；库本身有完整测试，M5 的验收用 `ios/spikes/remux/samples/h264_aac.ts` | — |
+| TS → MP4（mediacommon） | **通过（2026-12-15）**：Go `pandl/mobile/remux` 3/3 单测通过（0.27s），模拟器 `IntegrationTests.testPanFrameworkRemuxTSAndAVFoundationOpen` 用真实 `Pan.xcframework`（`RemuxRemuxTS`）转封 `ios/spikes/remux/samples/h264_aac.ts` 并由 `AVFoundation` 打开校验音视频轨与时长通过（8 ms） | 本机，iOS 模拟器 |
 
-### 12.1 等网络接续：gomobile bind 网盘引擎
+### 12.1 已完成：gomobile bind 网盘引擎与 `Pan.xcframework` 接入
 
-**2026-12-15 本机进展**：
+**2026-12-15 本机实测结果（全部通过）**：
 
-- 已复用本机 `/Users/OA/Creation/link/.toolchain/go`（Go 1.27.5）与模块缓存 `/Users/OA/Creation/link/.toolchain/gopath/pkg/mod`。
-- 已完成：`python3 ios/spikes/gomobile/prepare.py .` 正常生成 `pan/mobile`（`lock_other.go`、`main.go`、`mobile.go`、`protect.go`、`util.go`，提交前已清理还原）；`golang.org/x/mobile@v0.0.0-20261210021432-8278c22f72ca`、`golang.org/x/tools@v0.54.0`、`golang.org/x/mod@v0.44.0` 已入缓存；`gomobile`（12.8 MB）和 `gobind`（8.8 MB）已编译至 `build/gopath/bin/`（位于 `.gitignore`，已保留）。
-- 未完成（等网络）：`go get golang.org/x/mobile/bind` 与 `go vet` 需下载 `golang.org/x/text@v0.45.0`、`github.com/gotd/td@v0.166.1`、`github.com/RoaringBitmap/roaring/v2@v2.16.0`，因 `goproxy.cn` 反复超时且大下载暂停，尚未跑到 `gomobile bind` 和模拟器冒烟。
-- 注意：`GOPROXY` 用逗号 `,` 只在 404/410 时回退，超时不会切换镜像；下面接续命令改用竖线 `|`。
+- **产物与用时**：复用 `/Users/OA/Creation/link/.toolchain/go`（Go 1.27.5）、`build/gopath/bin/{gomobile,gobind}` 与本地文件代理 `/Users/OA/Creation/.goproxy`，经 `ios/Scripts/build_pan.sh`（`-target ios,iossimulator -iosversion 17.0 -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w"`）耗时 **1m06s** 离线编出 `ios/Build/Pan.xcframework`（总计 **109 MB**：`ios-arm64` **37 MB**、`ios-arm64_x86_64-simulator` **72 MB**），导出 `Panmobile*` 与 `Remux*` Objective-C / Swift 符号。
+- **构建脚手架修正**：
+  1. `golang.org/x/mobile` 的 `gomobile bind` 会将 `go list -m all` 全部传递依赖写入临时 `gobind/go.mod` 并跑 `go mod tidy`（缺少 `go.sum` 且扫描全部依赖的 `*.test`）。`ios/Scripts/build_pan.sh` 已内置临时 `go` shim，仅保留裁剪后 `go.mod` 中的模块、复用 `go.sum` 并用 `go list -mod=mod` 解析实际导入，使 `gomobile bind` 可在 1 分钟内纯离线完成。
+  2. `gomobile` 生成的静态 `Pan.framework/Info.plist` 将 `MinimumOSVersion` 设为 `100.0`；`ios/project.yml` 中 `Build/Pan.xcframework` 已启用并设置为 `embed: false`（仅静态链接到主二进制，不嵌入 `.app/Frameworks/`），避免 TestFlight / 侧载校验失败。
+  3. 修正 `PanEngineSeam.swift` 中首次启用 `#if canImport(Pan)` 暴露的 `paths.documentsCategoryDir(.pan)` 路径引用，以及 `IntegrationTests` 复用进程级单例 `AppEnvironment.sharedLive.panEngine`。
+- **测试与打包验收**：
+  - `pan/`：`go vet ./...`、`go vet -tags nowebtorrent,purego_utp ./...`、`go test -tags nowebtorrent,purego_utp ./...` 全部通过（14 个测试包全绿，确认 `torrent.go` 与 `telegram.go` 两处 iOS 改动）；`ios/Build/pan` 内 `go test -tags nowebtorrent,purego_utp ./mobile/remux` 3/3 通过。
+  - `ios/Scripts/build_local.sh --distribution sideload`：全量 **147/147 XCTest 通过**（`LinkDownloaderTests` 50、`CoreKitTests` 42、`PanKitTests` 21、`MediaKitTests` 34，含 live `PanEngine` `ping`/`listTasks` 9 ms 与 `RemuxTS + AVFoundation` 8 ms），未签名归档 197 MB，未签名 IPA **46 MB**（经 `ios/Scripts/package_sideload.sh` 刷新为 **47,814,569 bytes** 并同步 `ios/altstore-source.json`）。
+  - `ios/Scripts/build_local.sh --distribution testflight`：全量 **147/147 XCTest 通过**（live `PanEngine` `ping`/`listTasks` 13 ms，`RemuxTS + AVFoundation` 8 ms），未签名归档 197 MB，未签名 IPA **46 MB**（**47,814,629 bytes**）。
+  - 上游 `pan/` 仅保留已批准的两行 iOS 改动，未污染 `pan/go.mod`、`pan/go.sum` 或 `pan/mobile`。
 
-**网络恢复后的接续命令**（在仓库根目录执行，直接复用已编好的 `build/gopath/bin`）：
+**后续重编命令**（如需重建 `Pan.xcframework`）：
 
 ```sh
-export PATH="/Users/OA/Creation/link/.toolchain/go/bin:$PWD/build/gopath/bin:$PATH"
-export GOPATH="$PWD/build/gopath"
-export GOMODCACHE="/Users/OA/Creation/link/.toolchain/gopath/pkg/mod"
-export GOPROXY="https://proxy.golang.org|https://goproxy.cn|direct"
-
-python3 ios/spikes/gomobile/prepare.py .        # 生成 pan/mobile（会改工作区，最后要还原）
-cd pan
-go get golang.org/x/mobile/bind@v0.0.0-20261210021432-8278c22f72ca
-go vet -tags nowebtorrent,purego_utp ./mobile
-gomobile bind -target ios,iossimulator -iosversion 16.0 -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w" \
-  -o ../build/Pan.xcframework ./mobile
-cd ..
-ls build/Pan.xcframework; du -sh build/Pan.xcframework
-SIM=$(ls -d build/Pan.xcframework/*simulator*)
-xcrun --sdk iphonesimulator swiftc -target arm64-apple-ios16.0-simulator -F "$SIM" -framework Pan \
-  ios/spikes/gomobile/smoke.swift -o build/pan_smoke
-xcrun simctl list devices available | grep iPhone      # 挑一台 Shutdown 的（如 iPhone 17e）；别用 Booted 的
-DEV=<上一步挑的 UDID>
-xcrun simctl boot "$DEV"; xcrun simctl bootstatus "$DEV" -b
-xcrun simctl spawn "$DEV" "$PWD/build/pan_smoke"
-xcrun simctl shutdown "$DEV"
-git checkout pan/go.mod pan/go.sum && rm -rf pan/mobile    # 还原工作区（确认无误后再清理 build/）
+export PATH="/Users/OA/Creation/link/.toolchain/go/bin:$PATH"
+export GOPATH="/Users/OA/Creation/link/.toolchain/gopath"
+export GOFLAGS="-modcacherw"
+export GOPROXY="file:///Users/OA/Creation/.goproxy,https://proxy.golang.org,https://goproxy.cn"
+ios/Scripts/build_pan.sh
 ```
-
-- **通过**：`gomobile bind` 成功；`Pan.xcframework` 里有 `ios-arm64` 和 `ios-arm64_x86_64-simulator` 两个目录；`pan_smoke` 打印 `SMOKE PASS: engine answered ping and listTasks`。记下 bind 用时和 xcframework 大小，写回上面的表。
-- **不通过**：bind 编译出错 → 记下是哪个包（重点看 `modernc.org/*`、`anacrolix/*`、`pion/*` 在 `GOOS=ios` 下的问题），能用 build tag 去掉的写进 5.2，去不掉的写进第 14 节；`SMOKE FAIL` 或崩溃 → 记下输出，看是不是 `engineMain` 一启动就 `fatal`（数据目录、加密密钥）。
 
 ### 12.2 等网络接续：iOS 版 CPython 3.13 + yt-dlp + 共用模块
 
@@ -480,7 +466,7 @@ cd ../..    # 确认结果并写回 PLAN.md 后再清理 build/
 
 **技术风险**
 
-- **gomobile bind（12.1）和 iOS 版 Python（12.2）因网络暂停大下载尚未跑完模拟器验证**（工具链、testbed、纯 Python 包和 21 MB `support.tgz.part` 断点均已就绪，接续命令见 12.1 / 12.2）。M1 / M9 开工前必须先补完。退路：bind 失败时，用 `GOOS=ios go build -buildmode=c-archive` 自己编两个平台的静态库，再用 `xcodebuild -create-xcframework` 合成（gomobile 只是替我们做了这一步）；个别依赖在 iOS 上编不过时，用 build tag 去掉对应功能（比如 BT）。共用模块导入失败时，在 `ios_bridge.py` 里打补丁，不改上游。
+- **gomobile bind（12.1）与 iOS 版 Python（12.2）均已于 2026-12-15 完成本机编译与 iOS 模拟器实测验证**（`Pan.xcframework` 109 MB 静态链接 `embed: false`，`Python.xcframework` 3.13-b19；`sideload` 与 `testflight` 两个变体均通过 147/147 XCTest 与无签名归档）。剩余风险集中在真机运行表现（内存峰值、后台续传、无 JIT YouTube JS 解密耗时）。
 - `BGContinuedProcessingTask` 是 iOS 26 的新接口，论坛反馈有锁屏暂停、过期不可预测的问题；所以第 2 层（URLSession）必须做。
 - JavaScriptCore 没有 JIT，第一次解 YouTube 验证可能要十几秒以上（看第 12 节的实测）；内存峰值也要在真机上看。
 - 后台交接只覆盖直链；HLS 为主的网站在后台会停。

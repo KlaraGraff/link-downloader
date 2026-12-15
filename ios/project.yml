@@ -76,10 +76,9 @@ targets:
       - framework: Build/Python.xcframework
         embed: true
         codeSign: true
-      # WO-04 Pan.xcframework seam: uncomment after merging WO-04 and running ios/Scripts/build_pan.sh
-      # - framework: Build/Pan.xcframework
-      #   embed: true
-      #   codeSign: true
+      # WO-04 Pan.xcframework (static Go netdisk engine + HLS TS remuxer; Do Not Embed)
+      - framework: Build/Pan.xcframework
+        embed: false
       - sdk: CFNetwork.framework
       - sdk: CoreFoundation.framework
       - sdk: MetricKit.framework
