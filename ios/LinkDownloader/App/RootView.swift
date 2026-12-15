@@ -1,4 +1,5 @@
 import CoreKit
+import PanKit
 import QuickLook
 import SwiftUI
 import UIKit
@@ -18,6 +19,7 @@ struct RootView: View {
     @State private var loggedFirstFrame = false
     @State private var hasVisitedHome = false
     @State private var hasVisitedPan = false
+    @State private var isOnboardingPresented = false
 
     private static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Startup")
 
@@ -65,6 +67,53 @@ struct RootView: View {
                     .presentationDragIndicator(.visible)
             }
         }
+        .sheet(item: Binding(
+            get: { env.activeCaptcha },
+            set: { newValue in
+                if newValue == nil, let dismissed = env.activeCaptcha {
+                    env.activeCaptcha = nil
+                    Task { _ = try? await env.cancelCaptcha(id: dismissed.id) }
+                }
+            }
+        )) { challenge in
+            PanCaptchaSheet(
+                challenge: env.activeCaptcha ?? challenge,
+                isRefreshing: env.isRefreshingCaptcha,
+                onSubmit: { code in try await env.submitCaptcha(code: code) },
+                onRefresh: { try await env.refreshCaptcha() },
+                onCancel: { try await env.cancelCaptcha() }
+            )
+        }
+        .meteredNetworkAlert(
+            isPresented: Binding(
+                get: { env.isMeteredPromptPresented },
+                set: { env.isMeteredPromptPresented = $0 }
+            ),
+            pausedCount: env.meteredPausedCount,
+            remainingBytes: env.meteredRemainingBytes,
+            onAllowCellular: {
+                Task {
+                    await env.allowCellularAndResumeAll()
+                    router.showToast("已允许使用移动数据继续下载")
+                }
+            },
+            onWaitForWiFi: {
+                Task {
+                    await env.waitForWiFi()
+                    router.showToast("将等待连接 Wi-Fi 后自动继续")
+                }
+            }
+        )
+        .sheet(isPresented: $isOnboardingPresented, onDismiss: {
+            env.markOnboardingShown()
+        }) {
+            OnboardingView {
+                env.markOnboardingShown()
+                isOnboardingPresented = false
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
         .environment(\.palette, activePalette)
         .preferredColorScheme(env.themeMode.colorScheme)
         .tint(activePalette.accent)
@@ -74,6 +123,9 @@ struct RootView: View {
                 let processMs = AppDelegate.elapsedSinceProcessStartMs()
                 let appInitMs = max(0, Int((CFAbsoluteTimeGetCurrent() - AppDelegate.didFinishLaunchingTime) * 1000))
                 Self.logger.notice("Cold start to first frame: process=\(processMs, privacy: .public) ms, postDidFinishLaunching=\(appInitMs, privacy: .public) ms")
+                if env.checkShouldPresentOnboarding() {
+                    isOnboardingPresented = true
+                }
             }
             recordVisitedDestination(router.destination)
             env.bootstrapInBackgroundIfNeeded()
@@ -441,8 +493,13 @@ private struct SidebarMenuView: View {
                         navigate(.library(sectionID: section.id))
                     } label: {
                         HStack {
-                            Image(systemName: section.iconName)
-                                .foregroundStyle(isSelected ? palette.accent : palette.textSecondary)
+                            SectionIconView(
+                                iconKey: section.iconName,
+                                size: 15,
+                                fallbackColor: isSelected ? palette.accent : palette.textSecondary,
+                                preferBrandColor: true
+                            )
+                            .frame(width: 22)
                             Text(section.name)
                                 .foregroundStyle(palette.text)
                         }

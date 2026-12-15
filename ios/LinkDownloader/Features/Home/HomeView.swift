@@ -737,8 +737,13 @@ struct HomeView: View {
     private func syncPendingInput() {
         guard router.destination == .home, !router.pendingInputText.isEmpty else { return }
         let incoming = router.pendingInputText
+        let shouldAutoSubmit = router.pendingAutoSubmit
         router.pendingInputText = ""
+        router.pendingAutoSubmit = false
         viewModel.inputText = incoming
+        if shouldAutoSubmit {
+            submitText(incoming)
+        }
     }
 }
 

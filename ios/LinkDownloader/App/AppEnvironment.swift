@@ -38,13 +38,22 @@ final class AppEnvironment {
     var recentDownloads: [HistoryItem] = []
     var sections: [LibrarySection] = []
     var runtimeDiagnostics: RuntimeDiagnostics?
+    var activeCaptcha: PanCaptchaChallenge?
+    var isRefreshingCaptcha: Bool = false
+    var isMeteredPromptPresented: Bool = false
+    var meteredPausedCount: Int = 0
+    var meteredRemainingBytes: Int64 = 0
 
+    private let onboardingDefaults: UserDefaults
+    private let suppressOnboarding: Bool
     private var didBootstrap = false
     private var pausedPanForBackground = false
+    private var pausedPanForMeteredNetwork = false
     private var queueEventsTask: Task<Void, Never>?
     private var panEventsTask: Task<Void, Never>?
     private var sidebarRefreshTask: Task<Void, Never>?
     private var pendingLibraryMetadataRefresh = false
+    private var netGuardEventsTask: Task<Void, Never>?
 
     /// Shared live instance used by both `AppDelegate` (BGTaskScheduler / background URLSession)
     /// and `LinkDownloaderApp` so background wakes reach the active transfer manager.
@@ -55,13 +64,26 @@ final class AppEnvironment {
         panEngine: any PanEngine = FakePanEngine(),
         media: MediaServices = .preview,
         isPanEngineLive: Bool = false,
-        initiallyReady: Bool = true
+        initiallyReady: Bool = true,
+        onboardingDefaults: UserDefaults = .standard,
+        suppressOnboarding: Bool = false
     ) {
         self.core = core
         self.panEngine = panEngine
         self.media = media
         self.isPanEngineLive = isPanEngineLive
         self.isEngineReady = initiallyReady
+        self.onboardingDefaults = onboardingDefaults
+        self.suppressOnboarding = suppressOnboarding
+    }
+
+    func checkShouldPresentOnboarding() -> Bool {
+        guard !suppressOnboarding else { return false }
+        return OnboardingState.shouldShow(userDefaults: onboardingDefaults)
+    }
+
+    func markOnboardingShown() {
+        OnboardingState.markShown(userDefaults: onboardingDefaults)
     }
 
     /// Assembles all production services off-disk-blocking (heavy initialization runs in `bootstrapInBackgroundIfNeeded()`).
@@ -286,6 +308,7 @@ final class AppEnvironment {
             self.startupErrorMessage = startupOutcome.4
             self.isEngineReady = true
             self.startBackgroundEventObservers()
+            await self.checkPendingCaptchas()
             Self.logger.notice("Background bootstrap ready (python=\(startupOutcome.0.pythonVersion, privacy: .public), activeTasks=\(startupOutcome.1, privacy: .public))")
 
             // 3. Warm yt-dlp extractors after UI is ready without blocking interaction.
@@ -396,6 +419,7 @@ final class AppEnvironment {
                 }
             }.value
             self?.refreshSidebarMetadata()
+            await self?.checkPendingCaptchas()
         }
     }
 
@@ -419,6 +443,156 @@ final class AppEnvironment {
         }
     }
 
+    // MARK: - Global Pan Captcha Handling (#27)
+
+    func checkPendingCaptchas() async {
+        if let list = try? await panEngine.pendingCaptchas() {
+            activeCaptcha = list.first
+        }
+    }
+
+    func submitCaptcha(code: String) async throws {
+        guard let captcha = activeCaptcha else { return }
+        try await panEngine.submitCaptcha(id: captcha.id, code: code.trimmingCharacters(in: .whitespacesAndNewlines))
+        activeCaptcha = nil
+        await checkPendingCaptchas()
+    }
+
+    func refreshCaptcha() async throws {
+        guard let captcha = activeCaptcha else { return }
+        isRefreshingCaptcha = true
+        defer { isRefreshingCaptcha = false }
+        try await panEngine.refreshCaptcha(id: captcha.id)
+        await checkPendingCaptchas()
+    }
+
+    func cancelCaptcha(id explicitID: String? = nil) async throws {
+        guard let captchaID = explicitID ?? activeCaptcha?.id else { return }
+        if activeCaptcha?.id == captchaID {
+            activeCaptcha = nil
+        }
+        try await panEngine.cancelCaptcha(id: captchaID)
+        await checkPendingCaptchas()
+    }
+
+    // MARK: - Global Metered Network Guard (#42)
+
+    func handleNetworkStateChange(_ state: NetworkPathState) async {
+        let policy = await core.netGuard.policy
+        switch state {
+        case .cellular, .constrained:
+            guard policy != .allow else { return }
+            let videoTasks = await core.downloadQueue.tasks()
+            let panTasks = (try? await panEngine.listTasks()) ?? []
+            let activeVideoCount = videoTasks.filter { $0.status == .queued || $0.status == .running }.count
+            let activePanCount = panTasks.filter(\.isActive).count
+            let heldVideoCount = videoTasks.filter(\.heldByNetwork).count
+
+            if activeVideoCount > 0 {
+                await core.downloadQueue.pauseAll(reason: .meteredNetwork)
+            }
+            if activePanCount > 0 {
+                try? await panEngine.pauseAll()
+                pausedPanForMeteredNetwork = true
+            }
+
+            let totalAffected = max(activeVideoCount, heldVideoCount) + activePanCount
+            if policy == .ask && totalAffected > 0 {
+                await presentMeteredPrompt(pausedCount: totalAffected, force: false)
+            }
+            if activeVideoCount > 0 || activePanCount > 0 {
+                refreshSidebarMetadata()
+            }
+
+        case .wifi:
+            isMeteredPromptPresented = false
+            meteredPausedCount = 0
+            meteredRemainingBytes = 0
+            let videoTasks = await core.downloadQueue.tasks()
+            let hasHeldVideo = videoTasks.contains(where: \.heldByNetwork)
+            if hasHeldVideo {
+                await core.downloadQueue.resumeHeldByNetwork()
+            }
+            if pausedPanForMeteredNetwork {
+                pausedPanForMeteredNetwork = false
+                try? await panEngine.resumeAll()
+            }
+            if hasHeldVideo {
+                refreshSidebarMetadata()
+            }
+
+        case .offline:
+            break
+        }
+    }
+
+    func presentMeteredPrompt(
+        pausedCount: Int = 0,
+        remainingBytes: Int64? = nil,
+        force: Bool = false
+    ) async {
+        if !force {
+            let policy = await core.netGuard.policy
+            guard policy == .ask else { return }
+        }
+        let videoTasks = await core.downloadQueue.tasks()
+        let panTasks = (try? await panEngine.listTasks()) ?? []
+        let heldVideoCount = videoTasks.filter(\.heldByNetwork).count
+        let pausedPanCount = pausedPanForMeteredNetwork ? panTasks.filter { $0.status == .paused }.count : 0
+        let computedCount = heldVideoCount + pausedPanCount
+        let computedRemaining: Int64 = {
+            if let remainingBytes { return remainingBytes }
+            let videoRem = videoTasks
+                .filter { $0.heldByNetwork || $0.status == .paused }
+                .reduce(Int64(0)) { sum, task in
+                    guard let total = task.totalBytes, total > task.downloadedBytes else { return sum }
+                    return sum + (total - task.downloadedBytes)
+                }
+            let panRem = panTasks
+                .filter { $0.status == .paused }
+                .reduce(Int64(0)) { sum, task in
+                    guard task.totalBytes > task.downloadedBytes else { return sum }
+                    return sum + (task.totalBytes - task.downloadedBytes)
+                }
+            return videoRem + panRem
+        }()
+
+        let effectiveCount = max(pausedCount, computedCount)
+        guard force || effectiveCount > 0 else { return }
+        meteredPausedCount = effectiveCount
+        meteredRemainingBytes = computedRemaining
+        isMeteredPromptPresented = true
+    }
+
+    func allowCellularAndResumeAll() async {
+        await core.netGuard.setPolicy(.allow)
+        await core.downloadQueue.resumeHeldByNetwork()
+        let videoTasks = await core.downloadQueue.tasks()
+        for task in videoTasks where task.status == .paused {
+            await core.downloadQueue.resume(taskID: task.id, bypassMeteredGuard: true)
+        }
+        try? await panEngine.resumeAll()
+        pausedPanForMeteredNetwork = false
+        isMeteredPromptPresented = false
+        meteredPausedCount = 0
+        meteredRemainingBytes = 0
+        refreshSidebarMetadata()
+    }
+
+    func waitForWiFi() async {
+        isMeteredPromptPresented = false
+        let videoTasks = await core.downloadQueue.tasks()
+        if videoTasks.contains(where: { $0.status == .queued || $0.status == .running }) {
+            await core.downloadQueue.pauseAll(reason: .meteredNetwork)
+        }
+        let panTasks = (try? await panEngine.listTasks()) ?? []
+        if panTasks.contains(where: \.isActive) {
+            try? await panEngine.pauseAll()
+            pausedPanForMeteredNetwork = true
+        }
+        refreshSidebarMetadata()
+    }
+
     private func applyPreferencesToUI(_ prefs: AppPreferences, avatarData: Data?, avatarImage: UIImage?) {
         if let mode = AppThemeMode(rawValue: prefs.themeRawValue) {
             themeMode = mode
@@ -429,7 +603,7 @@ final class AppEnvironment {
         self.avatarImage = avatarImage
     }
 
-    private func startBackgroundEventObservers() {
+    func startBackgroundEventObservers() {
         if queueEventsTask == nil {
             let queue = core.downloadQueue
             queueEventsTask = Task.detached(priority: .utility) { [weak self] in
@@ -445,9 +619,24 @@ final class AppEnvironment {
                         await MainActor.run { [weak self] in
                             self?.scheduleSidebarMetadataRefresh(includeLibrary: false)
                         }
-                    case .meteredGuardTriggered:
-                        break
+                    case .meteredGuardTriggered(let pausedCount):
+                        await MainActor.run { [weak self] in
+                            Task { [weak self] in
+                                await self?.presentMeteredPrompt(pausedCount: pausedCount)
+                            }
+                        }
                     }
+                }
+            }
+        }
+
+        if netGuardEventsTask == nil {
+            let netGuard = core.netGuard
+            netGuardEventsTask = Task.detached(priority: .utility) { [weak self] in
+                let stream = await netGuard.stateStream()
+                for await state in stream {
+                    if Task.isCancelled { break }
+                    await self?.handleNetworkStateChange(state)
                 }
             }
         }
@@ -455,13 +644,19 @@ final class AppEnvironment {
         if panEventsTask == nil {
             panEventsTask = PanEngineSeam.startEventRelay(
                 panEngine: panEngine,
-                progressStore: core.progressStore
-            ) { [weak self] tasks in
-                let includesCompletion = tasks.contains { $0.status == .done }
-                Task { @MainActor [weak self] in
-                    self?.scheduleSidebarMetadataRefresh(includeLibrary: includesCompletion)
+                progressStore: core.progressStore,
+                onTasksChanged: { [weak self] tasks in
+                    let includesCompletion = tasks.contains { $0.status == .done }
+                    Task { @MainActor [weak self] in
+                        self?.scheduleSidebarMetadataRefresh(includeLibrary: includesCompletion)
+                    }
+                },
+                onCaptchaAsked: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        await self?.checkPendingCaptchas()
+                    }
                 }
-            }
+            )
         }
     }
 
@@ -503,7 +698,8 @@ final class AppEnvironment {
             panEngine: FakePanEngine(),
             media: .preview,
             isPanEngineLive: false,
-            initiallyReady: true
+            initiallyReady: true,
+            suppressOnboarding: true
         )
     }
 
@@ -513,7 +709,8 @@ final class AppEnvironment {
             panEngine: FakePanEngine(),
             media: .preview,
             isPanEngineLive: false,
-            initiallyReady: true
+            initiallyReady: true,
+            suppressOnboarding: true
         )
     }
 }

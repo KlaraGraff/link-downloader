@@ -61,18 +61,6 @@ struct PanView: View {
                 PanAccountsSheet(viewModel: vm)
             }
         }
-        .sheet(item: Binding(
-            get: { viewModel?.activeCaptcha },
-            set: { newValue in
-                if newValue == nil {
-                    viewModel?.activeCaptcha = nil
-                }
-            }
-        )) { challenge in
-            if let vm = viewModel {
-                PanCaptchaSheet(challenge: challenge, viewModel: vm)
-            }
-        }
         .sensoryFeedback(Motion.Feedback.submitLink, trigger: feedbackTrigger)
         .task {
             if viewModel == nil {
@@ -80,7 +68,7 @@ struct PanView: View {
                 viewModel = vm
                 vm.startEventListener()
                 await vm.refreshAccounts()
-                await vm.checkPendingCaptchas()
+                await env.checkPendingCaptchas()
             }
             await consumePendingLinkIfNeeded()
         }
@@ -143,7 +131,7 @@ struct PanView: View {
         .background(palette.background.ignoresSafeArea())
         .refreshable {
             await vm.refreshAccounts()
-            await vm.checkPendingCaptchas()
+            await env.checkPendingCaptchas()
         }
     }
 

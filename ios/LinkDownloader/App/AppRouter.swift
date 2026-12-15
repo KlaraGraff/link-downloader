@@ -103,6 +103,7 @@ final class AppRouter {
     var isSidebarOpen: Bool = false
     var activeSheet: AppSheet?
     var pendingInputText: String = ""
+    var pendingAutoSubmit: Bool = false
     var toastMessage: String?
 
     private let persistenceDefaults: UserDefaults?
