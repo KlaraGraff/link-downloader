@@ -171,9 +171,10 @@ if preferred_name:
             print(d["udid"])
             sys.exit(0)
 
-# Prefer a clean Shutdown simulator (avoid hijacking an already-Booted simulator used elsewhere)
+# Shared warm pool (owner rule): reuse an already-Booted iPhone simulator first; boot a new one only if none is booted.
+booted = [d for _, d in candidates if d.get("state") == "Booted" and d["name"].startswith("iPhone ")]
 shutdown = [d for _, d in candidates if d.get("state") == "Shutdown" and d["name"].startswith("iPhone ")]
-pool = shutdown or [d for _, d in candidates if d["name"].startswith("iPhone ")] or [d for _, d in candidates]
+pool = booted or shutdown or [d for _, d in candidates if d["name"].startswith("iPhone ")] or [d for _, d in candidates]
 print(pool[0]["udid"])
 PY
 }
@@ -199,7 +200,8 @@ wait_for_simulator_slot() {
       vms="$(tart list 2>/dev/null | awk '$NF == "running" { c++ } END { print c+0 }')"
     fi
     used_q=$(( vms * 4 + booted ))
-    if [[ $(( used_q + 1 )) -le "$MAX_BUDGET_QUARTERS" ]]; then
+    # At most 2 simulators machine-wide, and the 2.0-unit VM/simulator budget.
+    if [[ "$booted" -lt 2 && $(( used_q + 1 )) -le "$MAX_BUDGET_QUARTERS" ]]; then
       return 0
     fi
     if [[ $((waited % 30)) -eq 0 ]]; then
@@ -209,12 +211,8 @@ wait_for_simulator_slot() {
     waited=$((waited + 5))
   done
 }
-cleanup_simulator() {
-  if [[ "$SIM_WAS_BOOTED" == "0" && -n "${SIM_UDID:-}" ]]; then
-    xcrun simctl shutdown "$SIM_UDID" >/dev/null 2>&1 || true
-  fi
-}
-trap cleanup_simulator EXIT
+# Do not shut the simulator down afterwards: it stays in the shared warm pool;
+# the com.maple.sim-pool LaunchAgent shuts idle simulators down after 15 minutes.
 echo "==> Using Simulator destination: $SIM_DEST (was_booted=$SIM_WAS_BOOTED)"
 
 mkdir -p "$BUILD_DIR" "$DERIVED_DATA"
