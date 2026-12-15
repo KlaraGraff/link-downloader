@@ -14,24 +14,22 @@ struct TelegramChannelView: View {
     @State private var feedbackTrigger: Int = 0
 
     var body: some View {
-        VStack(spacing: 0) {
-            List {
-                channelHeaderSection
-                categoryAndScanSection
-                mediaItemsSection
-            }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background(palette.background.ignoresSafeArea())
-            .searchable(
-                text: $viewModel.filterText,
-                placement: .navigationBarDrawer(displayMode: .always),
-                prompt: "按文件名、标题或正文筛选"
-            )
-
+        List {
+            channelHeaderSection
+            categoryAndScanSection
+            mediaItemsSection
+        }
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(palette.background.ignoresSafeArea())
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             bottomDownloadBar
         }
-        .background(palette.background.ignoresSafeArea())
+        .searchable(
+            text: $viewModel.filterText,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "按文件名、标题或正文筛选"
+        )
         .navigationTitle(channel.title.isEmpty ? "频道媒体" : channel.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -152,28 +150,30 @@ struct TelegramChannelView: View {
                         let count = kind == .post
                             ? channel.postItems.count
                             : (channel.counts[kind.rawValue] ?? viewModel.itemsByKind[kind]?.count ?? 0)
-                        Button {
-                            feedbackTrigger += 1
-                            Task {
-                                await viewModel.switchKind(
-                                    kind,
-                                    animation: Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)
-                                )
-                            }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: iconForKind(kind))
-                                    .font(.caption)
-                                Text(count > 0 ? "\(kind.displayName) \(count)" : kind.displayName)
-                                    .font(.caption.weight(.medium))
-                            }
-                            .foregroundStyle(selected ? palette.onAccent : palette.textSecondary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(selected ? palette.accent : palette.surface, in: Capsule())
-                            .overlay(Capsule().stroke(selected ? Color.clear : palette.border, lineWidth: 1))
+                        Toggle(
+                            isOn: Binding(
+                                get: { selected },
+                                set: { _ in
+                                    feedbackTrigger += 1
+                                    Task {
+                                        await viewModel.switchKind(
+                                            kind,
+                                            animation: Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)
+                                        )
+                                    }
+                                }
+                            )
+                        ) {
+                            Label(
+                                count > 0 ? "\(kind.displayName) \(count)" : kind.displayName,
+                                systemImage: iconForKind(kind)
+                            )
+                            .font(.caption.weight(.medium))
                         }
-                        .buttonStyle(.plain)
+                        .toggleStyle(.button)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                        .tint(palette.accent)
                     }
                 }
                 .padding(.vertical, 2)
@@ -345,59 +345,55 @@ struct TelegramChannelView: View {
     }
 
     private var bottomDownloadBar: some View {
-        VStack(spacing: 0) {
-            Divider().overlay(palette.border)
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(viewModel.selectedItemIDs.isEmpty ? "勾选要下载的媒体" : "已选 \(viewModel.selectedItemIDs.count) 项")
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(palette.text)
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(viewModel.selectedItemIDs.isEmpty ? "勾选要下载的媒体" : "已选 \(viewModel.selectedItemIDs.count) 项")
+                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(palette.text)
+                    .contentTransition(.numericText())
+                    .animation(
+                        Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
+                        value: viewModel.selectedItemIDs.count
+                    )
+                if viewModel.selectedBytesTotal > 0 {
+                    Text("预计 \(ByteCountFormatter.string(fromByteCount: viewModel.selectedBytesTotal, countStyle: .file))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(palette.textTertiary)
                         .contentTransition(.numericText())
                         .animation(
                             Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
-                            value: viewModel.selectedItemIDs.count
+                            value: viewModel.selectedBytesTotal
                         )
-                    if viewModel.selectedBytesTotal > 0 {
-                        Text("预计 \(ByteCountFormatter.string(fromByteCount: viewModel.selectedBytesTotal, countStyle: .file))")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(palette.textTertiary)
-                            .contentTransition(.numericText())
-                            .animation(
-                                Motion.resolve(Motion.numericTransition, reduceMotion: reduceMotion),
-                                value: viewModel.selectedBytesTotal
-                            )
-                    }
                 }
-
-                Spacer()
-
-                Button {
-                    downloadSelected()
-                } label: {
-                    HStack(spacing: 6) {
-                        if viewModel.isAddingTasks {
-                            ProgressView()
-                                .tint(palette.onPrimary)
-                        } else {
-                            Image(systemName: "arrow.down.circle.fill")
-                        }
-                        Text("批量下载")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .foregroundStyle(viewModel.selectedItemIDs.isEmpty ? palette.textQuaternary : palette.onPrimary)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
-                    .background(
-                        viewModel.selectedItemIDs.isEmpty ? palette.subtle : palette.primary,
-                        in: Capsule()
-                    )
-                }
-                .buttonStyle(ClaudePressButtonStyle())
-                .disabled(viewModel.selectedItemIDs.isEmpty || viewModel.isAddingTasks)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(palette.surface)
+
+            Spacer()
+
+            Button {
+                downloadSelected()
+            } label: {
+                HStack(spacing: 6) {
+                    if viewModel.isAddingTasks {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.down.circle.fill")
+                    }
+                    Text("批量下载")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(viewModel.selectedItemIDs.isEmpty ? palette.textTertiary : palette.onPrimary)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .tint(palette.primary)
+            .disabled(viewModel.selectedItemIDs.isEmpty || viewModel.isAddingTasks)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.bar)
+        .overlay(alignment: .top) {
+            Divider().overlay(palette.border)
         }
     }
 

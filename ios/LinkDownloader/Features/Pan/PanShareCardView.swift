@@ -302,14 +302,12 @@ struct PanShareCardView: View {
                                 )
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 10)
-                        .foregroundStyle(summary.count > 0 ? palette.onPrimary : palette.textQuaternary)
-                        .background(
-                            summary.count > 0 ? palette.primary : palette.subtle,
-                            in: RoundedRectangle(cornerRadius: 12)
-                        )
+                        .foregroundStyle(summary.count > 0 ? palette.onPrimary : palette.textTertiary)
                     }
-                    .buttonStyle(ClaudePressButtonStyle())
+                    .buttonStyle(.borderedProminent)
+                    .buttonBorderShape(.roundedRectangle(radius: 12))
+                    .controlSize(.large)
+                    .tint(palette.primary)
                     .disabled(summary.count == 0 || share.isAddingTasks)
                 }
             }

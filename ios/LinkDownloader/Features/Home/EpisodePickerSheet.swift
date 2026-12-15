@@ -41,7 +41,8 @@ struct EpisodePickerSheet: View {
                     .padding(.vertical, 8)
 
                 episodeList
-
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 bottomActionPanel
             }
             .background(palette.background.ignoresSafeArea())
@@ -280,8 +281,6 @@ struct EpisodePickerSheet: View {
 
     private var bottomActionPanel: some View {
         VStack(spacing: 10) {
-            Divider().overlay(palette.border)
-
             Toggle("解析完自动下载", isOn: $autoDownload)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(palette.text)
@@ -313,33 +312,31 @@ struct EpisodePickerSheet: View {
                         )
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(pickedByURL.isEmpty ? palette.textTertiary : palette.onAccent)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .background(
-                    pickedByURL.isEmpty ? palette.subtle : palette.accent,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
             }
-            .buttonStyle(ClaudePressButtonStyle())
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.roundedRectangle(radius: 14))
+            .controlSize(.large)
+            .tint(palette.accent)
             .disabled(pickedByURL.isEmpty)
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
-        .padding(.top, 6)
-        .background(palette.surface)
+        .padding(.top, 10)
+        .background(.bar)
+        .overlay(alignment: .top) {
+            Divider().overlay(palette.border)
+        }
         .animation(Motion.resolve(Motion.sheetTransition, reduceMotion: reduceMotion), value: autoDownload)
     }
 
     private func chipButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
             .font(.caption.weight(.medium))
-            .foregroundStyle(palette.textSecondary)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(palette.surface, in: Capsule())
-            .overlay(Capsule().stroke(palette.borderStrong, lineWidth: 1))
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            .tint(palette.textSecondary)
     }
 
     // MARK: - Helpers

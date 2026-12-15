@@ -222,17 +222,18 @@ struct QRScannerView: View {
             PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                 Label("从相册选图片识别二维码", systemImage: "photo.on.rectangle")
                     .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(vm.isScanningPhoto ? palette.textTertiary : palette.onPrimary)
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .foregroundStyle(palette.onPrimary)
-                    .background(palette.primary, in: RoundedRectangle(cornerRadius: 14))
             }
-            .buttonStyle(ClaudePressButtonStyle())
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.roundedRectangle(radius: 14))
+            .controlSize(.large)
+            .tint(palette.primary)
             .disabled(vm.isScanningPhoto)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
-        .background(palette.surface)
+        .background(.bar)
         .overlay(alignment: .top) {
             Divider().overlay(palette.border)
         }

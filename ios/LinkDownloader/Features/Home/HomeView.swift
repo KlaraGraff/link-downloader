@@ -19,22 +19,31 @@ struct HomeView: View {
     @State private var isDownloadOptionsPresented: Bool = false
     @FocusState private var isInputFocused: Bool
 
+    private var showsEmptyState: Bool {
+        viewModel.cards.isEmpty || viewModel.showFreshEmptyState
+    }
+
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                if viewModel.cards.isEmpty || viewModel.showFreshEmptyState {
+            ZStack {
+                if showsEmptyState {
                     emptyHero
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .contentShape(Rectangle())
                         .onTapGesture {
                             isInputFocused = false
                         }
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
                 } else {
                     resultCardList
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
                 }
-
+            }
+            .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: showsEmptyState)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 composerBar
                     .padding(.horizontal, 12)
+                    .padding(.top, 6)
                     .padding(.bottom, 10)
             }
             .background(palette.background.ignoresSafeArea())
@@ -396,11 +405,11 @@ struct HomeView: View {
                 Label("全部下载", systemImage: "arrow.down.circle.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(viewModel.readyVideoCount > 0 ? palette.onPrimary : palette.textTertiary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(viewModel.readyVideoCount > 0 ? palette.primary : palette.subtle, in: Capsule())
             }
-            .buttonStyle(ClaudePressButtonStyle())
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            .tint(palette.primary)
             .disabled(viewModel.readyVideoCount == 0)
         }
         .padding(.horizontal, 4)
@@ -499,7 +508,7 @@ struct HomeView: View {
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(palette.text)
                         .frame(width: 36, height: 36)
-                        .background(palette.subtle, in: Circle())
+                        .background(.thinMaterial, in: Circle())
                         .overlay(Circle().stroke(palette.border, lineWidth: 1))
                 }
                 .accessibilityLabel("更多操作")
@@ -534,12 +543,11 @@ struct HomeView: View {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 10, weight: .semibold))
                     }
-                    .foregroundStyle(palette.textSecondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(palette.subtle, in: Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.small)
+                .tint(palette.textSecondary)
                 .accessibilityLabel("下载选项")
 
                 Spacer(minLength: 4)
@@ -555,6 +563,7 @@ struct HomeView: View {
                             .foregroundStyle(palette.textQuaternary)
                     }
                     .buttonStyle(.plain)
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.75).combined(with: .opacity))
                     .accessibilityLabel("清空输入")
                 }
 
@@ -562,15 +571,13 @@ struct HomeView: View {
                     submitText(viewModel.inputText)
                 } label: {
                     Image(systemName: "arrow.up")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(trimmedInput.isEmpty ? palette.textTertiary : palette.onAccent)
-                        .frame(width: 36, height: 36)
-                        .background(
-                            trimmedInput.isEmpty ? palette.subtle : palette.accent,
-                            in: Circle()
-                        )
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: 22, height: 22)
                 }
-                .buttonStyle(ClaudePressButtonStyle())
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.circle)
+                .controlSize(.regular)
+                .tint(palette.accent)
                 .disabled(trimmedInput.isEmpty)
                 .sensoryFeedback(Motion.Feedback.submitLink, trigger: submitTriggerCount)
                 .accessibilityLabel("解析链接")
@@ -578,7 +585,7 @@ struct HomeView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .stroke(palette.border, lineWidth: 1)
