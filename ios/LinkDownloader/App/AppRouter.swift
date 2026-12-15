@@ -116,6 +116,7 @@ final class AppRouter {
 
     private let persistenceDefaults: UserDefaults?
     private let persistenceKey: String
+    private let torrentCachesDirectory: URL
     private var toastTask: Task<Void, Never>?
     private var queuedPanPayload: String = ""
     private var queuedTelegramPayload: String = ""
@@ -123,10 +124,14 @@ final class AppRouter {
     init(
         userDefaults: UserDefaults? = nil,
         persistenceKey: String = AppRouter.persistedDestinationKey,
-        restorePersistedDestination: Bool = false
+        restorePersistedDestination: Bool = false,
+        torrentCachesDirectory: URL? = nil
     ) {
         self.persistenceDefaults = userDefaults
         self.persistenceKey = persistenceKey
+        self.torrentCachesDirectory = torrentCachesDirectory
+            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
         if restorePersistedDestination,
            let defaults = userDefaults,
            let data = defaults.data(forKey: persistenceKey),
@@ -215,8 +220,16 @@ final class AppRouter {
         }
     }
 
-    /// Handles `linkdl://parse?url=...`, `linkdl://open?tab=...`, `magnet:?...`, and `thunder://...` deep links.
+    /// Handles `linkdl://parse?url=...`, `linkdl://open?tab=...`, `magnet:?...`, `thunder://...`,
+    /// and system-opened local `.torrent` file URLs (Files / WeChat "Open in...").
     func handleIncomingURL(_ url: URL) {
+        if url.isFileURL, TorrentImporter.isTorrentFileURL(url) {
+            Task { [weak self] in
+                await self?.handleIncomingTorrentURL(url)
+            }
+            return
+        }
+
         let scheme = (url.scheme ?? "").lowercased()
         switch scheme {
         case "magnet":
@@ -244,6 +257,18 @@ final class AppRouter {
         if let rawTarget = components.queryItems?.first(where: { $0.name == "url" })?.value,
            !rawTarget.isEmpty {
             deliverPendingInput(rawTarget, autoSubmit: true, toast: "已接收链接，开始解析")
+        }
+    }
+
+    func handleIncomingTorrentURL(_ url: URL) async {
+        do {
+            let cachedURL = try await TorrentImporter.importTorrent(
+                from: url,
+                cachesDirectory: torrentCachesDirectory
+            )
+            deliverPendingInput(cachedURL.path, autoSubmit: true, toast: "已导入种子文件，开始解析")
+        } catch {
+            showToast("打开种子文件失败：\(error.localizedDescription)")
         }
     }
 

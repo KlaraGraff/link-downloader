@@ -593,6 +593,16 @@ final class HomeViewModel {
         await parseCard(card, probeCollection: probeCollection)
     }
 
+    /// Copies a local `.torrent` file into the app cache directory off the main thread and hands its path to `panEngine`.
+    func importTorrent(from sourceURL: URL) async throws -> (cachedURL: URL, panLinks: [PanLink]) {
+        let cachedURL = try await TorrentImporter.importTorrent(
+            from: sourceURL,
+            cachesDirectory: storagePaths.caches
+        )
+        let detected = await panEngine.detectAll(text: cachedURL.path).filter { $0.provider != .telegram }
+        return (cachedURL, detected)
+    }
+
     func removeCard(id: String) async {
         activeCardRegistry.remove(id)
         await parseService.cancel(cardID: id)

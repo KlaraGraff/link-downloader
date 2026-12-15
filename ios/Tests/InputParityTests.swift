@@ -377,4 +377,120 @@ final class InputParityTests: XCTestCase {
         let mixedSnippet = "视频 https://youtu.be/dQw4w9WgXcQ\n网盘 https://pan.quark.cn/s/abc123 提取码: 1234"
         XCTAssertEqual(ShareLinkPayloadBuilder.extractPayload(from: mixedSnippet), mixedSnippet)
     }
+
+    // MARK: - #29 Local .torrent Document Type, Cache Importer & PanEngine Handoff
+
+    func testInfoPlistDeclaresTorrentDocumentTypeAndUTImportedType() throws {
+        let docTypes = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "CFBundleDocumentTypes") as? [[String: Any]])
+        let contentTypes = docTypes
+            .compactMap { $0["LSItemContentTypes"] as? [String] }
+            .flatMap { $0 }
+        XCTAssertTrue(contentTypes.contains("org.bittorrent.torrent"))
+
+        let importedTypes = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: "UTImportedTypeDeclarations") as? [[String: Any]])
+        let torrentDecl = try XCTUnwrap(importedTypes.first { ($0["UTTypeIdentifier"] as? String) == "org.bittorrent.torrent" })
+        let tagSpec = try XCTUnwrap(torrentDecl["UTTypeTagSpecification"] as? [String: Any])
+        let extensions = (tagSpec["public.filename-extension"] as? [String]) ?? []
+        let mimeTypes = (tagSpec["public.mime-type"] as? [String]) ?? []
+        XCTAssertTrue(extensions.contains("torrent"))
+        XCTAssertTrue(mimeTypes.contains("application/x-bittorrent"))
+    }
+
+    func testTorrentImporterCopiesValidTorrentToCacheAndRejectsInvalidFiles() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ld-torrent-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let cachesDir = tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        let sourceDir = tempRoot.appendingPathComponent("Source", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDir, withIntermediateDirectories: true)
+
+        // Valid .torrent payload (minimal bencode dictionary)
+        let sampleBytes = Data("d8:announce25:http://tracker.local/test4:infod4:name4:demo12:piece lengthi16384e6:pieces20:12345678901234567890ee".utf8)
+        let validSource = sourceDir.appendingPathComponent("my \"sample\" video.torrent")
+        try sampleBytes.write(to: validSource)
+
+        let cachedURL = try TorrentImporter.copyToCache(from: validSource, cachesDirectory: cachesDir)
+        XCTAssertTrue(cachedURL.path.hasPrefix(cachesDir.appendingPathComponent("torrents").path))
+        XCTAssertEqual(cachedURL.pathExtension.lowercased(), "torrent")
+        XCTAssertFalse(cachedURL.lastPathComponent.contains("\""))
+        XCTAssertEqual(try Data(contentsOf: cachedURL), sampleBytes)
+
+        // Empty .torrent file rejected
+        let emptySource = sourceDir.appendingPathComponent("empty.torrent")
+        try Data().write(to: emptySource)
+        XCTAssertThrowsError(try TorrentImporter.copyToCache(from: emptySource, cachesDirectory: cachesDir)) { error in
+            XCTAssertEqual(error as? TorrentImportError, .emptyFile)
+        }
+
+        // Non-.torrent extension rejected
+        let wrongExt = sourceDir.appendingPathComponent("notes.txt")
+        try Data("hello".utf8).write(to: wrongExt)
+        XCTAssertThrowsError(try TorrentImporter.copyToCache(from: wrongExt, cachesDirectory: cachesDir)) { error in
+            XCTAssertEqual(error as? TorrentImportError, .notATorrentFile)
+        }
+
+        // Directory named *.torrent rejected
+        let dirSource = sourceDir.appendingPathComponent("folder.torrent", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirSource, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try TorrentImporter.copyToCache(from: dirSource, cachesDirectory: cachesDir)) { error in
+            XCTAssertEqual(error as? TorrentImportError, .notATorrentFile)
+        }
+    }
+
+    func testHomeViewModelImportTorrentCopiesToCacheAndHandsPathToPanEngine() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ld-vm-torrent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let sourceURL = tempRoot.appendingPathComponent("ubuntu.torrent")
+        try Data("d4:infod4:name6:ubuntuee".utf8).write(to: sourceURL)
+
+        let panEngine = MultiDetectPanEngine()
+        let vm = HomeViewModel(
+            parseService: ConcurrencyTrackingParseService(),
+            downloadQueue: FakeDownloadQueue(),
+            panEngine: panEngine,
+            storagePaths: paths
+        )
+
+        let result = try await vm.importTorrent(from: sourceURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: result.cachedURL.path))
+        XCTAssertTrue(result.cachedURL.path.hasPrefix(paths.caches.appendingPathComponent("torrents").path))
+        XCTAssertEqual(result.panLinks.count, 1)
+        XCTAssertEqual(result.panLinks.first?.provider, .torrent)
+        XCTAssertEqual(result.panLinks.first?.url, result.cachedURL.path)
+
+        let detectedTexts = await panEngine.detectedTexts
+        XCTAssertEqual(detectedTexts, [result.cachedURL.path])
+    }
+
+    func testAppRouterHandlesIncomingTorrentFileURLByCopyingToCacheAndAutoSubmitting() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ld-router-torrent-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let cachesDir = tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        let sourceURL = tempRoot.appendingPathComponent("wechat-share.torrent")
+        try Data("d4:infod4:name4:demoee".utf8).write(to: sourceURL)
+
+        let router = AppRouter(torrentCachesDirectory: cachesDir)
+        router.navigate(to: .settings)
+
+        await router.handleIncomingTorrentURL(sourceURL)
+
+        XCTAssertEqual(router.destination, .home)
+        XCTAssertTrue(router.shouldAutoSubmitPendingInput)
+        XCTAssertTrue(router.pendingInputText.hasPrefix(cachesDir.appendingPathComponent("torrents").path))
+        XCTAssertTrue(router.pendingInputText.hasSuffix(".torrent"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: router.pendingInputText))
+    }
 }

@@ -17,6 +17,7 @@ struct HomeView: View {
     @State private var pasteTriggerCount: Int = 0
     @State private var submitTriggerCount: Int = 0
     @State private var isDownloadOptionsPresented: Bool = false
+    @State private var isTorrentImporterPresented: Bool = false
     @State private var deferredAutoSubmitText: String?
     @FocusState private var isInputFocused: Bool
 
@@ -213,6 +214,13 @@ struct HomeView: View {
                 )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+            }
+            .fileImporter(
+                isPresented: $isTorrentImporterPresented,
+                allowedContentTypes: TorrentImporter.allowedContentTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                handleTorrentImportResult(result)
             }
         }
     }
@@ -472,6 +480,12 @@ struct HomeView: View {
                         router.navigate(to: .pan)
                     } label: {
                         Label("网盘分享", systemImage: "externaldrive")
+                    }
+
+                    Button {
+                        isTorrentImporterPresented = true
+                    } label: {
+                        Label("打开本地种子 (.torrent)", systemImage: "doc.badge.plus")
                     }
 
                     Button {
@@ -753,6 +767,44 @@ struct HomeView: View {
         if currentSlot != greetingSlot {
             greetingSlot = currentSlot
             greeting = Greetings.pick(nickname: env.nickname, avoiding: greeting)
+        }
+    }
+
+    private func handleTorrentImportResult(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            router.showToast("选择种子文件失败：\(error.localizedDescription)")
+        case .success(let urls):
+            guard let pickedURL = urls.first else { return }
+            isInputFocused = false
+            Task {
+                viewModel.bindIfNeeded(core: env.core, panEngine: env.panEngine)
+                do {
+                    if !env.isEngineReady {
+                        let cachedURL = try await TorrentImporter.importTorrent(
+                            from: pickedURL,
+                            cachesDirectory: env.core.paths.caches
+                        )
+                        deferredAutoSubmitText = cachedURL.path
+                        router.showToast("已导入种子文件，等待引擎就绪后解析")
+                        return
+                    }
+                    let imported = try await viewModel.importTorrent(from: pickedURL)
+                    guard !imported.panLinks.isEmpty else {
+                        router.showToast("未能识别该种子文件，请确认文件完整后重试")
+                        return
+                    }
+                    let payload = HomeViewModel.formatPanLinksPayload(imported.panLinks)
+                    router.stagePanLinks(
+                        imported.panLinks,
+                        payload: payload.isEmpty ? imported.cachedURL.path : payload,
+                        navigateNow: true
+                    )
+                    router.showToast("已打开本地种子，已转至网盘页")
+                } catch {
+                    router.showToast("打开种子文件失败：\(error.localizedDescription)")
+                }
+            }
         }
     }
 
