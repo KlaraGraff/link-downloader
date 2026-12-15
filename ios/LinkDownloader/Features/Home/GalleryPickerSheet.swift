@@ -82,7 +82,8 @@ struct GalleryPickerSheet: View {
                     .padding(.horizontal, 12)
                     .padding(.bottom, 16)
                 }
-
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
                 bottomBar
             }
             .background(palette.background.ignoresSafeArea())
@@ -227,8 +228,6 @@ struct GalleryPickerSheet: View {
 
     private var bottomBar: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Divider().overlay(palette.border)
-
             if saveModeOptions.count > 1 {
                 HStack(spacing: 10) {
                     Text("实况存法")
@@ -268,21 +267,21 @@ struct GalleryPickerSheet: View {
                         )
                 }
                 .font(.subheadline.weight(.semibold))
-                .foregroundStyle(chosenIndices.isEmpty ? palette.textTertiary : palette.onAccent)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .background(
-                    chosenIndices.isEmpty ? palette.subtle : palette.accent,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
             }
-            .buttonStyle(ClaudePressButtonStyle())
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.roundedRectangle(radius: 14))
+            .controlSize(.large)
+            .tint(palette.accent)
             .disabled(chosenIndices.isEmpty)
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
-        .padding(.top, 6)
-        .background(palette.surface)
+        .padding(.top, 10)
+        .background(.bar)
+        .overlay(alignment: .top) {
+            Divider().overlay(palette.border)
+        }
     }
 
     private func toggle(_ index: Int) {
@@ -301,12 +300,10 @@ struct GalleryPickerSheet: View {
     private func actionChip(_ title: String, action: @escaping () -> Void) -> some View {
         Button(title, action: action)
             .font(.caption.weight(.medium))
-            .foregroundStyle(palette.text)
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(palette.surface, in: Capsule())
-            .overlay(Capsule().stroke(palette.borderStrong, lineWidth: 1))
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            .tint(palette.textSecondary)
     }
 
     private func badge(_ text: String) -> some View {

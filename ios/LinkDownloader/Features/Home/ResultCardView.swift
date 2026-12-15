@@ -30,12 +30,16 @@ struct ResultCardView: View {
             switch card.state {
             case .parsing(let waitingInQueue, let note):
                 parsingContent(waitingInQueue: waitingInQueue, note: note)
+                    .transition(.opacity)
             case .video(let media, let selectedOptionIndex, let pickedImages):
                 videoContent(media: media, selectedOptionIndex: selectedOptionIndex, pickedImages: pickedImages)
+                    .transition(.opacity)
             case .playlist(let sheet):
                 playlistContent(sheet: sheet)
+                    .transition(.opacity)
             case .error(let errorInfo):
                 errorContent(info: errorInfo)
+                    .transition(.opacity)
             }
         }
         .padding(14)
@@ -171,42 +175,29 @@ struct ResultCardView: View {
 
                     if HomeFormatting.supportsComments(platform: media.platform, url: media.sourceURL) {
                         Button(action: onOpenCommentsSheet) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "text.bubble")
-                                Text(media.commentCount > 0 ? "评论 \(HomeFormatting.count(media.commentCount))" : "评论导出")
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(palette.textSecondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(palette.subtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .stroke(palette.borderStrong, lineWidth: 1)
+                            Label(
+                                media.commentCount > 0 ? "评论 \(HomeFormatting.count(media.commentCount))" : "评论导出",
+                                systemImage: "text.bubble"
                             )
+                            .font(.caption.weight(.medium))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                        .tint(palette.textSecondary)
                     }
 
                     if let collection = media.collection {
                         Button {
                             onOpenCollection(media.key)
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "list.bullet")
-                                Text(collectionChipLabel(collection))
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(palette.textSecondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(palette.subtle, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .stroke(palette.borderStrong, lineWidth: 1)
-                            )
+                            Label(collectionChipLabel(collection), systemImage: "list.bullet")
+                                .font(.caption.weight(.medium))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.bordered)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                        .tint(palette.textSecondary)
                     }
                 }
             }
@@ -234,15 +225,12 @@ struct ResultCardView: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(palette.textTertiary)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(palette.background, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(palette.borderStrong, lineWidth: 1)
-                    )
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 2)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.roundedRectangle(radius: 12))
+                .tint(palette.textSecondary)
                 .accessibilityLabel("选择清晰度")
             }
 
@@ -312,17 +300,13 @@ struct ResultCardView: View {
                     downloadTapCount += 1
                     onDownload()
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "arrow.down.circle.fill")
-                        Text(card.enqueuedCount > 0 ? "再次下载" : "下载")
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(palette.onPrimary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                    .background(palette.primary, in: Capsule())
+                    Label(card.enqueuedCount > 0 ? "再次下载" : "下载", systemImage: "arrow.down.circle.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.onPrimary)
                 }
-                .buttonStyle(ClaudePressButtonStyle())
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(palette.primary)
             }
         }
     }
@@ -422,21 +406,14 @@ struct ResultCardView: View {
     }
 
     private func flagToggleChip(title: String, systemImage: String, isOn: Binding<Bool>) -> some View {
-        Button {
-            isOn.wrappedValue.toggle()
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: isOn.wrappedValue ? "checkmark.circle.fill" : systemImage)
-                    .font(.caption2)
-                Text(title)
-                    .font(.caption.weight(.medium))
-            }
-            .foregroundStyle(isOn.wrappedValue ? palette.accent : palette.textTertiary)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(isOn.wrappedValue ? palette.tintAccent : palette.subtle, in: Capsule())
+        Toggle(isOn: isOn) {
+            Label(title, systemImage: isOn.wrappedValue ? "checkmark.circle.fill" : systemImage)
+                .font(.caption.weight(.medium))
         }
-        .buttonStyle(.plain)
+        .toggleStyle(.button)
+        .buttonBorderShape(.capsule)
+        .controlSize(.small)
+        .tint(palette.accent)
     }
 
     // MARK: - Playlist State
@@ -495,17 +472,13 @@ struct ResultCardView: View {
                 Button {
                     onOpenPlaylist(sheet)
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "list.bullet")
-                        Text("选择视频（\(sheet.entries.count)）")
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(palette.onPrimary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                    .background(palette.primary, in: Capsule())
+                    Label("选择视频（\(sheet.entries.count)）", systemImage: "list.bullet")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.onPrimary)
                 }
-                .buttonStyle(ClaudePressButtonStyle())
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .tint(palette.primary)
             }
         }
     }
