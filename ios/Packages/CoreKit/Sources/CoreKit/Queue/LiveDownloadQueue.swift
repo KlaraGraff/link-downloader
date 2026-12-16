@@ -158,6 +158,10 @@ public actor LiveDownloadQueue: DownloadQueue {
     public static let longDownloadNotificationDurationThreshold: Double = 300
     /// Minimum interval between post-processing progress dispatches (~4 Hz max).
     private static let postProcessProgressMinIntervalSeconds: CFAbsoluteTime = 0.25
+    /// Maximum estimated task size (150 MB) eligible for inline merge/save during a bounded
+    /// ~25 s background `URLSession` wake. Larger tasks defer merging to foreground app open.
+    public static let maxInlineBackgroundFinishBytes: Int64 = 150 * 1024 * 1024
+    private static let backgroundReadyToMergeNote = "已下载完成，打开 App 即可快速合并保存"
 
     private let store: any DownloadStore
     private let progressStore: any ProgressStore
@@ -172,6 +176,7 @@ public actor LiveDownloadQueue: DownloadQueue {
     private let notifier: any NotificationDelivering
     private let availableDiskSpace: AvailableDiskSpaceProvider
     private let maxConcurrencyOverride: Int?
+    private let maxInlineBackgroundFinishBytesLimit: Int64
 
     private var tasksByID: [String: DownloadTaskRecord] = [:]
     private var orderedIDs: [String] = [] // newest first
@@ -198,7 +203,8 @@ public actor LiveDownloadQueue: DownloadQueue {
         postProcessor: MediaPostProcessor = .passthrough,
         notifier: any NotificationDelivering = LocalNotifier(),
         maxConcurrentDownloads: Int? = nil,
-        availableDiskSpace: @escaping AvailableDiskSpaceProvider = { LiveDownloadQueue.defaultAvailableDiskSpace(at: $0) }
+        availableDiskSpace: @escaping AvailableDiskSpaceProvider = { LiveDownloadQueue.defaultAvailableDiskSpace(at: $0) },
+        maxInlineBackgroundFinishBytes: Int64 = LiveDownloadQueue.maxInlineBackgroundFinishBytes
     ) {
         self.store = store
         self.progressStore = progressStore
@@ -212,6 +218,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         self.postProcessor = postProcessor
         self.notifier = notifier
         self.availableDiskSpace = availableDiskSpace
+        self.maxInlineBackgroundFinishBytesLimit = max(0, maxInlineBackgroundFinishBytes)
         if let maxConcurrentDownloads {
             self.maxConcurrencyOverride = min(max(maxConcurrentDownloads, 1), 3)
         } else {
@@ -330,6 +337,28 @@ public actor LiveDownloadQueue: DownloadQueue {
             return
         }
 
+        if current.status == .backgroundDownloading {
+            pausingIDs.insert(taskID)
+            cancellingIDs.remove(taskID)
+            backgroundHandingOffIDs.remove(taskID)
+            _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
+            pausingIDs.remove(taskID)
+            guard let latest = tasksByID[taskID],
+                  DownloadStateMachine.canTransition(from: latest.status, to: .paused),
+                  !cancellingIDs.contains(taskID) else {
+                return
+            }
+            let downloadedFromProgress = await latestProgressDownloadedBytes(for: taskID, baseline: latest.downloadedBytes)
+            await persistTransition(
+                taskID: taskID,
+                to: .paused,
+                heldByNetwork: (reason == .meteredNetwork) ? true : latest.heldByNetwork,
+                downloadedBytes: downloadedFromProgress
+            )
+            await progressStore.remove(taskID: taskID)
+            return
+        }
+
         // Currently running / post-processing: mark pausing, stop Python, and cancel the worker task.
         pausingIDs.insert(taskID)
         cancellingIDs.remove(taskID)
@@ -347,31 +376,12 @@ public actor LiveDownloadQueue: DownloadQueue {
     public func resume(taskID: String, bypassMeteredGuard: Bool) async {
         ensureNetGuardObserverStarted()
         wireBackgroundTransferIfNeeded()
-        guard let current = tasksByID[taskID] else { return }
-        guard current.status == .paused,
-              DownloadStateMachine.canTransition(from: current.status, to: .queued) else {
-            return
-        }
-
-        pausingIDs.remove(taskID)
-        cancellingIDs.remove(taskID)
-
-        let exempt = bypassMeteredGuard ? true : current.exemptFromNetworkGuard
-        let updated = current.updating(
-            status: .queued,
-            heldByNetwork: false,
-            exemptFromNetworkGuard: exempt,
-            errorMessage: nil
+        _ = await transitionToQueuedForForeground(
+            taskID: taskID,
+            allowBackgroundDownloading: false,
+            bypassMeteredGuard: bypassMeteredGuard,
+            scheduleImmediately: true
         )
-        tasksByID[taskID] = updated
-        try? await store.upsertTask(updated)
-        broadcast(.taskUpdated(updated))
-
-        if (updated.totalBytes ?? 0) >= Self.longDownloadNotificationByteThreshold {
-            requestNotificationAuthorizationIfNeeded()
-        }
-
-        await scheduleNextIfNeeded()
     }
 
     public func cancel(taskID: String) async {
@@ -385,8 +395,18 @@ public actor LiveDownloadQueue: DownloadQueue {
         backgroundHandingOffIDs.remove(taskID)
         cancellingIDs.insert(taskID)
 
+        // Cancel any active or residual background `URLSession` tasks before cleaning `workDir`
+        // so in-flight background delegates cannot recreate files after `rm -rf`.
+        _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: false)
+
+        guard let latest = tasksByID[taskID],
+              DownloadStateMachine.canTransition(from: latest.status, to: .cancelled) else {
+            cancellingIDs.remove(taskID)
+            return
+        }
+
         if let handle = runningHandles[taskID] {
-            if current.status == .paused {
+            if latest.status == .paused {
                 // Worker already transitioned to `.paused` and is finishing teardown;
                 // drain its slot so we finalize `.cancelled` and clean up work artifacts below.
                 await handle.value
@@ -400,7 +420,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
 
         await persistTransition(taskID: taskID, to: .cancelled, heldByNetwork: false, errorMessage: "已取消")
-        await cleanupWorkArtifacts(for: current)
+        await cleanupWorkArtifacts(for: latest)
         await progressStore.remove(taskID: taskID)
         await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
         cancellingIDs.remove(taskID)
@@ -453,10 +473,12 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     public func remove(taskID: String) async {
         guard let current = tasksByID[taskID], !current.status.isActive else { return }
+        _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: false)
+        guard let latest = tasksByID[taskID], !latest.status.isActive else { return }
         tasksByID.removeValue(forKey: taskID)
         orderedIDs.removeAll { $0 == taskID }
         try? await store.deleteTask(id: taskID)
-        await cleanupWorkArtifacts(for: current)
+        await cleanupWorkArtifacts(for: latest)
         await progressStore.remove(taskID: taskID)
         broadcast(.taskRemoved(taskID))
     }
@@ -479,23 +501,26 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     /// Suspends an active/queued task for Tier 2 `URLSession` background handoff without
     /// cancelling it or deleting `work/<taskID>/` or `bg_chunks`.
-    /// Returns `true` if the task is eligible and suspended (or already paused), or `false`
-    /// if the task is in a post-processing/non-pausable stage (`.merging`, `.converting`,
-    /// `.burning`, `.saving`, `.finishing`, `.done`, `.cancelled`, `.failed`).
+    /// Returns `true` if the task is eligible and transitioned to `.backgroundDownloading` (or already `.paused`),
+    /// or `false` if already `.backgroundDownloading` or in a post-processing/non-pausable stage
+    /// (`.merging`, `.converting`, `.burning`, `.saving`, `.finishing`, `.done`, `.cancelled`, `.failed`).
     public func suspendForBackgroundHandoff(taskID: String) async -> Bool {
         guard let current = tasksByID[taskID] else { return true }
+        if current.status == .backgroundDownloading {
+            return false
+        }
         if current.status == .paused {
             return true
         }
         if current.status.isPostProcessing {
             return false
         }
-        guard DownloadStateMachine.canTransition(from: current.status, to: .paused) else {
+        guard DownloadStateMachine.canTransition(from: current.status, to: .backgroundDownloading) else {
             return false
         }
 
         if current.status == .queued {
-            await persistTransition(taskID: taskID, to: .paused)
+            await persistTransition(taskID: taskID, to: .backgroundDownloading)
             return true
         }
 
@@ -509,32 +534,102 @@ public actor LiveDownloadQueue: DownloadQueue {
         handle?.cancel()
         if let handle {
             await handle.value
+        } else if tasksByID[taskID]?.status == .running {
+            await persistTransition(taskID: taskID, to: .backgroundDownloading)
+            backgroundHandingOffIDs.remove(taskID)
         }
         return true
     }
 
+    /// Reclaims background-transferred tasks back to foreground multi-connection Python downloads.
+    /// Merges externally reclaimed `taskIDs` with all local `.backgroundDownloading` records.
+    public func reclaimFromBackground(taskIDs: [String]) async {
+        ensureNetGuardObserverStarted()
+        wireBackgroundTransferIfNeeded()
+
+        let passedSet = Set(taskIDs)
+        var mergedIDs: [String] = []
+        var seen: Set<String> = []
+        for id in taskIDs where seen.insert(id).inserted {
+            mergedIDs.append(id)
+        }
+        for id in orderedIDs.reversed() {
+            if tasksByID[id]?.status == .backgroundDownloading, seen.insert(id).inserted {
+                mergedIDs.append(id)
+            }
+        }
+        guard !mergedIDs.isEmpty else { return }
+
+        var shouldSchedule = false
+        for taskID in mergedIDs {
+            guard let current = tasksByID[taskID] else { continue }
+            let isEligible = current.status == .backgroundDownloading
+                || (passedSet.contains(taskID) && current.status == .paused)
+            guard isEligible, DownloadStateMachine.canTransition(from: current.status, to: .queued) else {
+                continue
+            }
+
+            if current.heldByNetwork, await netGuard.isBlocked {
+                if current.status == .backgroundDownloading {
+                    _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
+                    await persistTransition(taskID: taskID, to: .paused, heldByNetwork: true)
+                    await progressStore.remove(taskID: taskID)
+                }
+                continue
+            }
+
+            let allowPaused = passedSet.contains(taskID)
+            if await transitionToQueuedForForeground(
+                taskID: taskID,
+                allowBackgroundDownloading: true,
+                allowPaused: allowPaused,
+                bypassMeteredGuard: false,
+                scheduleImmediately: false
+            ) {
+                shouldSchedule = true
+            }
+        }
+
+        if shouldSchedule {
+            await scheduleNextIfNeeded()
+        }
+    }
+
     /// Automatically resumes tasks whose Tier 2 background `URLSession` chunks finished reconciling
     /// so they complete muxing, saving to Photos/Files, history recording, cleanup, and notification.
+    /// During bounded background wakes (`waitForCompletion == true`), tasks larger than
+    /// `maxInlineBackgroundFinishBytes` defer merging until the user opens the app to avoid 25 s truncation.
     public func resumeAfterBackgroundReconciliation(taskIDs: [String], waitForCompletion: Bool = false) async {
         guard !taskIDs.isEmpty else { return }
 
         if tasksByID.isEmpty {
-            _ = try? await store.resetInterruptedTasksToPaused()
+            let wakingSet = waitForCompletion ? Set(taskIDs) : []
+            if !waitForCompletion {
+                _ = try? await store.resetInterruptedTasksToPaused()
+            }
             let persisted = (try? await store.fetchAllTasks()) ?? []
             orderedIDs = []
             for record in persisted {
-                tasksByID[record.id] = record
+                if waitForCompletion && !wakingSet.contains(record.id) {
+                    let recoveredStatus = DownloadStateMachine.statusAfterAppRestart(
+                        from: record.status,
+                        hasSavedURI: record.savedURI != nil
+                    )
+                    tasksByID[record.id] = recoveredStatus == record.status ? record : record.updating(status: recoveredStatus)
+                } else {
+                    tasksByID[record.id] = record
+                }
                 orderedIDs.append(record.id)
             }
         }
 
         wireBackgroundTransferIfNeeded()
         ensureNetGuardObserverStarted()
-        try? await pythonRuntime.start()
 
-        var resumedIDs: [String] = []
+        var inlineTaskIDs: [String] = []
         for taskID in taskIDs {
-            guard let record = tasksByID[taskID], record.status == .paused else {
+            guard let record = tasksByID[taskID],
+                  record.status == .backgroundDownloading || record.status == .paused else {
                 continue
             }
             let chunks = (try? await store.fetchChunks(taskID: taskID, states: nil)) ?? []
@@ -545,8 +640,35 @@ public actor LiveDownloadQueue: DownloadQueue {
             if record.heldByNetwork, await netGuard.isBlocked {
                 continue
             }
-            await resume(taskID: taskID, bypassMeteredGuard: false)
-            resumedIDs.append(taskID)
+
+            if waitForCompletion {
+                let estimatedBytes = await estimatedTaskTotalBytes(for: record)
+                if estimatedBytes > maxInlineBackgroundFinishBytesLimit {
+                    await markBackgroundReadyToMerge(taskID: taskID, record: record, estimatedBytes: estimatedBytes)
+                    continue
+                }
+            }
+
+            inlineTaskIDs.append(taskID)
+        }
+
+        guard !inlineTaskIDs.isEmpty else { return }
+
+        try? await pythonRuntime.start()
+
+        var resumedIDs: [String] = []
+        for taskID in inlineTaskIDs {
+            if await transitionToQueuedForForeground(
+                taskID: taskID,
+                allowBackgroundDownloading: true,
+                bypassMeteredGuard: false,
+                scheduleImmediately: false
+            ) {
+                resumedIDs.append(taskID)
+            }
+        }
+        if !resumedIDs.isEmpty {
+            await scheduleNextIfNeeded()
         }
 
         guard waitForCompletion, !resumedIDs.isEmpty else { return }
@@ -589,10 +711,23 @@ public actor LiveDownloadQueue: DownloadQueue {
             orderedIDs.append(record.id)
         }
         wireBackgroundTransferIfNeeded()
-        // Reconcile any background URLSession chunks that completed while the app was terminated.
-        _ = try? await backgroundTransfer.reconcilePendingChunks()
-
         ensureNetGuardObserverStarted()
+
+        // Reconcile any background URLSession chunks that completed while the app was terminated
+        // (auto-resuming fully completed tasks via `onChunksReconciled`), then reclaim any leftover
+        // background tasks so no stale `URLSession` tasks or orphan `bg_chunks` remain.
+        _ = try? await backgroundTransfer.reconcilePendingChunks()
+        _ = await backgroundTransfer.reclaimAllToForeground()
+
+        // Resume large tasks that finished downloading in background and deferred merging to app open.
+        let deferredReadyIDs = orderedIDs.reversed().filter { id in
+            guard let record = tasksByID[id] else { return false }
+            return record.status == .paused && record.note == Self.backgroundReadyToMergeNote
+        }
+        if !deferredReadyIDs.isEmpty {
+            await resumeAfterBackgroundReconciliation(taskIDs: deferredReadyIDs, waitForCompletion: false)
+        }
+
         broadcast(.snapshot(orderedTasks()))
     }
 
@@ -602,7 +737,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         for id in orderedIDs {
             guard let record = tasksByID[id] else { continue }
-            guard record.status == .queued || record.status == .running else { continue }
+            guard record.status == .queued || record.status == .running || record.status == .backgroundDownloading else { continue }
             if reason == .meteredNetwork && record.exemptFromNetworkGuard { continue }
             await pause(taskID: id, reason: reason)
             pausedCount += 1
@@ -1117,7 +1252,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             }
         }
 
-        if cancellingIDs.contains(taskID), finalStatus == .paused {
+        if cancellingIDs.contains(taskID), finalStatus == .paused || finalStatus == .backgroundDownloading {
             finalStatus = .cancelled
             wasBackgroundHandoff = false
             await persistTransition(taskID: taskID, to: .cancelled, heldByNetwork: false, errorMessage: "已取消")
@@ -1554,8 +1689,8 @@ public actor LiveDownloadQueue: DownloadQueue {
         let wasBackgroundHandoff: Bool
         if backgroundHandingOffIDs.contains(taskID) {
             wasBackgroundHandoff = true
-            finalStatus = .paused
-            await persistTransition(taskID: taskID, to: .paused)
+            finalStatus = .backgroundDownloading
+            await persistTransition(taskID: taskID, to: .backgroundDownloading)
         } else if pausingIDs.contains(taskID) {
             wasBackgroundHandoff = false
             finalStatus = .paused
@@ -1567,6 +1702,162 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
         await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
         return (finalStatus, wasBackgroundHandoff)
+    }
+
+    @discardableResult
+    private func transitionToQueuedForForeground(
+        taskID: String,
+        allowBackgroundDownloading: Bool,
+        allowPaused: Bool = true,
+        bypassMeteredGuard: Bool,
+        scheduleImmediately: Bool
+    ) async -> Bool {
+        func isEligible(_ status: DownloadStatus) -> Bool {
+            (allowPaused && status == .paused) || (allowBackgroundDownloading && status == .backgroundDownloading)
+        }
+
+        guard let current = tasksByID[taskID],
+              isEligible(current.status),
+              DownloadStateMachine.canTransition(from: current.status, to: .queued) else {
+            return false
+        }
+
+        pausingIDs.remove(taskID)
+        cancellingIDs.remove(taskID)
+        backgroundHandingOffIDs.remove(taskID)
+
+        // Ensure any residual background `URLSession` tasks are cancelled and completed chunks flushed
+        // before foreground Python touches `.part` / `.part.vdstate`.
+        _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
+
+        guard let latest = tasksByID[taskID],
+              isEligible(latest.status),
+              DownloadStateMachine.canTransition(from: latest.status, to: .queued),
+              !cancellingIDs.contains(taskID) else {
+            return false
+        }
+
+        let downloadedBytes = await latestProgressDownloadedBytes(for: taskID, baseline: latest.downloadedBytes) ?? latest.downloadedBytes
+        let exempt = bypassMeteredGuard ? true : latest.exemptFromNetworkGuard
+        let updated: DownloadTaskRecord
+        if latest.note == Self.backgroundReadyToMergeNote || latest.errorMessage != nil {
+            updated = DownloadTaskRecord(
+                id: latest.id,
+                title: latest.title,
+                platform: latest.platform,
+                optionLabel: latest.optionLabel,
+                status: .queued,
+                flags: latest.flags,
+                errorMessage: nil,
+                createdAt: latest.createdAt,
+                mediaKey: latest.mediaKey,
+                sourceURL: latest.sourceURL,
+                optionIndex: latest.optionIndex,
+                savedTag: latest.savedTag,
+                clipRange: latest.clipRange,
+                pickedImageIndices: latest.pickedImageIndices,
+                heldByNetwork: false,
+                exemptFromNetworkGuard: exempt,
+                workDirectory: latest.workDirectory,
+                downloadedBytes: downloadedBytes,
+                totalBytes: latest.totalBytes,
+                savedURI: latest.savedURI,
+                savedWhere: latest.savedWhere,
+                note: latest.note == Self.backgroundReadyToMergeNote ? nil : latest.note,
+                updatedAt: Date(),
+                optionResolution: latest.optionResolution
+            )
+        } else {
+            updated = latest.updating(
+                status: .queued,
+                heldByNetwork: false,
+                exemptFromNetworkGuard: exempt,
+                downloadedBytes: downloadedBytes
+            )
+        }
+        tasksByID[taskID] = updated
+        try? await store.upsertTask(updated)
+        broadcast(.taskUpdated(updated))
+
+        if (updated.totalBytes ?? 0) >= Self.longDownloadNotificationByteThreshold {
+            requestNotificationAuthorizationIfNeeded()
+        }
+
+        if scheduleImmediately {
+            await scheduleNextIfNeeded()
+        }
+        return true
+    }
+
+    private func markBackgroundReadyToMerge(
+        taskID: String,
+        record: DownloadTaskRecord,
+        estimatedBytes: Int64
+    ) async {
+        let resolvedTotal = max(record.totalBytes ?? 0, estimatedBytes)
+        let resolvedDownloaded = max(record.downloadedBytes, resolvedTotal)
+        let updated = record.updating(
+            status: .backgroundDownloading,
+            downloadedBytes: resolvedDownloaded,
+            totalBytes: resolvedTotal > 0 ? resolvedTotal : nil,
+            note: Self.backgroundReadyToMergeNote
+        )
+        tasksByID[taskID] = updated
+        try? await store.upsertTask(updated)
+        broadcast(.taskUpdated(updated))
+
+        await progressStore.update(TaskProgress(
+            taskID: LiveProgressStore.videoKey(for: taskID),
+            fractionCompleted: 1.0,
+            downloadedBytes: resolvedDownloaded,
+            totalBytes: resolvedTotal > 0 ? resolvedTotal : nil,
+            speedBytesPerSecond: 0,
+            stageLabel: Self.backgroundReadyToMergeNote
+        ))
+        await notifier.notifyBackgroundReadyToMerge(taskID: taskID, title: record.title)
+    }
+
+    private func estimatedTaskTotalBytes(for record: DownloadTaskRecord) async -> Int64 {
+        let recordBytes = max(0, record.totalBytes ?? 0)
+        guard !record.workDirectory.isEmpty else { return recordBytes }
+        let workDir = URL(fileURLWithPath: record.workDirectory, isDirectory: true)
+        let diskBytes = await Self.workDirectoryMediaBytes(at: workDir)
+        return max(recordBytes, diskBytes)
+    }
+
+    private static func workDirectoryMediaBytes(at workDir: URL) async -> Int64 {
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            guard let items = try? fm.contentsOfDirectory(
+                at: workDir,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return Int64(0)
+            }
+            var total: Int64 = 0
+            for url in items {
+                let ext = url.pathExtension.lowercased()
+                if ext == "vdstate" || ext == "json" || ext == "xml" || ext == "srt" || ext == "vtt" || ext == "ass" {
+                    continue
+                }
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      values.isRegularFile == true,
+                      let size = values.fileSize,
+                      size > 0 else {
+                    continue
+                }
+                total += Int64(size)
+            }
+            return total
+        }.value
+    }
+
+    private func latestProgressDownloadedBytes(for taskID: String, baseline: Int64) async -> Int64? {
+        let snapshot = await progressStore.snapshot()
+        let entry = snapshot[LiveProgressStore.videoKey(for: taskID)] ?? snapshot[taskID]
+        guard let bytes = entry?.downloadedBytes, bytes > baseline else { return nil }
+        return bytes
     }
 
     // MARK: - Disk Space Preflight & Ready Artifact Helpers

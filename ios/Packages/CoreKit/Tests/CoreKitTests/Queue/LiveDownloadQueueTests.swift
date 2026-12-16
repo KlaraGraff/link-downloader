@@ -1159,6 +1159,410 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertEqual(finalAuthCount, 1)
     }
 
+    func testBackgroundHandoffAndReclaimMultiRoundTripWithoutDoubleWriteOrOrphanChunks() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Queue-BgRoundTrip-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let mediaSaver = NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend())
+        let library = FakeLibrary()
+        let notifier = RecordingNotifier()
+
+        let totalSize = 64_000
+        let stepSize = 16_000
+        let fullPayload = Data((0..<totalSize).map { UInt8(($0 * 31 + 7) & 0xFF) })
+        let mockURL = URL(string: "https://cdn.example.test/roundtrip-\(UUID().uuidString).mp4")!
+        QueueRangeMockURLProtocol.register(url: mockURL, data: fullPayload, holdFromRequestIndex: 1)
+        defer { QueueRangeMockURLProtocol.unregister(url: mockURL) }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [QueueRangeMockURLProtocol.self]
+
+        let runtime = RoundTripHandoffMockRuntime(
+            fullPayload: fullPayload,
+            stepBytes: stepSize,
+            streamURL: mockURL,
+            maxChunkBytes: Int64(stepSize)
+        )
+        let transfer = LiveBackgroundTransfer(
+            store: store,
+            pythonRuntime: runtime,
+            progressStore: progressStore,
+            netGuard: netGuard,
+            notifier: notifier,
+            paths: paths,
+            sessionConfiguration: sessionConfig
+        )
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: progressStore,
+            pythonRuntime: runtime,
+            mediaSaver: mediaSaver,
+            library: library,
+            backgroundTransfer: transfer,
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: .passthrough,
+            notifier: notifier
+        )
+
+        let media = ParsedMedia(
+            id: "rt-1",
+            key: "BiliBili:BVRT",
+            title: "多轮前后台交接回归",
+            platform: "B站",
+            sourceURL: "https://www.bilibili.com/video/BVRT",
+            options: [MediaOption(id: 0, label: "1080P", container: "mp4", sizeBytes: Int64(totalSize), tag: "1080P")]
+        )
+        let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+        let workDir = paths.workDirectory(forTaskID: task.id)
+
+        // Round 1 foreground: wait until Python writes [0, 16_000) and parks waiting for cancel.
+        try await waitUntil(timeout: 5.0) {
+            let starts = await runtime.downloadStartCount
+            let firstOffset = await runtime.observedDoneOffsets.first
+            return starts >= 1 && firstOffset == 0
+        }
+
+        // Round 1 background handoff: task stays active as `.backgroundDownloading`.
+        await transfer.handleAppDidEnterBackground(activeTaskIDs: [task.id], isExpired: { false }) { id in
+            await queue.pause(taskID: id, reason: .backgroundSuspended)
+        }
+        let afterRound1Handoff = await queue.tasks().first(where: { $0.id == task.id })
+        XCTAssertEqual(afterRound1Handoff?.status, .backgroundDownloading)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: BackgroundHandoffPlanStore.planURL(paths: paths, taskID: task.id).path))
+
+        // Wait for the first background slice [16_000, 32_000) to finish and flush to `.part`
+        // while subsequent slices remain held in-flight.
+        try await waitUntil(timeout: 5.0) {
+            let completed = (try? await store.fetchChunks(taskID: task.id, states: [.completed])) ?? []
+            return completed.contains { $0.startOffset == 16_000 && $0.localFilePath == nil }
+        }
+
+        // Return to foreground mid-transfer: reclaim cancels held slices, flushes completed chunk, clears bg_chunks.
+        let reclaimedIDs = await transfer.reclaimAllToForeground()
+        XCTAssertEqual(reclaimedIDs, [task.id])
+        await queue.reclaimFromBackground(taskIDs: reclaimedIDs)
+
+        let chunksAfterReclaim = try await store.fetchChunks(taskID: task.id, states: nil)
+        XCTAssertTrue(chunksAfterReclaim.isEmpty, "Reclaiming to foreground must leave zero orphan bg_chunks")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: BackgroundHandoffPlanStore.planURL(paths: paths, taskID: task.id).path))
+
+        // Foreground Python resumes from 32_000 (proving background slice was imported without double-write)
+        // and advances [32_000, 48_000).
+        try await waitUntil(timeout: 5.0) {
+            await runtime.downloadStartCount >= 2
+        }
+        let offsets = await runtime.observedDoneOffsets
+        XCTAssertEqual(offsets, [0, 32_000], "Second foreground download must start after the flushed background slice")
+
+        // Round 2 background handoff: allow remaining slice [48_000, 64_000) to complete.
+        QueueRangeMockURLProtocol.register(url: mockURL, data: fullPayload, holdFromRequestIndex: nil)
+        await transfer.handleAppDidEnterBackground(activeTaskIDs: [task.id], isExpired: { false }) { id in
+            await queue.pause(taskID: id, reason: .backgroundSuspended)
+        }
+        let afterRound2Handoff = await queue.tasks().first(where: { $0.id == task.id })
+        XCTAssertEqual(afterRound2Handoff?.status, .backgroundDownloading)
+
+        // Calling suspendForBackgroundHandoff again while already `.backgroundDownloading` returns false.
+        let duplicateSuspend = await queue.suspendForBackgroundHandoff(taskID: task.id)
+        XCTAssertFalse(duplicateSuspend)
+
+        let round2Chunks = try await store.fetchChunks(taskID: task.id, states: nil)
+        XCTAssertEqual(round2Chunks.count, 1, "Round 2 handoff must have only the remaining [48_000, 64_000) slice")
+        XCTAssertEqual(round2Chunks.first?.startOffset, 48_000)
+        XCTAssertEqual(round2Chunks.first?.endOffset, 64_000)
+
+        try await waitUntil(timeout: 5.0) {
+            let done = (try? await store.fetchChunks(taskID: task.id, states: [.completed])) ?? []
+            return done.count == 1
+        }
+
+        // Simulate background URLSession finish wake -> small file completes inline.
+        let completionFired = ActorBox<Bool>(false)
+        await transfer.handleBackgroundSessionEvents(identifier: LiveBackgroundTransfer.defaultSessionIdentifier) {
+            Task { await completionFired.mutate { $0 = true } }
+        }
+        transfer.handleBackgroundSessionFinished(identifier: LiveBackgroundTransfer.defaultSessionIdentifier)
+
+        try await waitUntil(timeout: 10.0) {
+            let fired = await completionFired.value
+            let status = await queue.tasks().first(where: { $0.id == task.id })?.status
+            return fired && status == .done
+        }
+
+        let finalTasks = await queue.tasks()
+        let finalRecord = try XCTUnwrap(finalTasks.first(where: { $0.id == task.id }))
+        let savedURL = try XCTUnwrap(finalRecord.savedURI.flatMap(URL.init(string:)))
+        XCTAssertEqual(try Data(contentsOf: savedURL), fullPayload, "Final file must match payload bit-for-bit across multi-round handoffs")
+        let remainingChunks = try await store.fetchChunks(taskID: task.id, states: nil)
+        XCTAssertTrue(remainingChunks.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.path))
+    }
+
+    func testBackgroundDownloadingPauseCancelRemoveMeteredAndResumeInvokeCancelAndReclaim() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Queue-BgControls-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let spyTransfer = SpyQueueBackgroundTransfer()
+        let notifier = RecordingNotifier()
+        let runtime = ResumableGatedDownloadRuntime()
+
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: progressStore,
+            pythonRuntime: runtime,
+            mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()),
+            library: FakeLibrary(),
+            backgroundTransfer: spyTransfer,
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: .passthrough,
+            notifier: notifier
+        )
+
+        let media = ParsedMedia(
+            id: "bg-ctrl-1",
+            key: "BiliBili:BVCtrl1",
+            title: "后台控制测试 1",
+            platform: "B站",
+            sourceURL: "https://www.bilibili.com/video/BVCtrl1",
+            options: [MediaOption(id: 0, label: "1080P", container: "mp4", sizeBytes: 10_000, tag: "1080P")]
+        )
+        let task1 = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+        let workDir1 = paths.workDirectory(forTaskID: task1.id)
+        try await waitUntil(timeout: 5.0) {
+            let starts = await runtime.startedCount
+            let status = await queue.tasks().first(where: { $0.id == task1.id })?.status
+            return starts >= 1 && status == .running
+        }
+
+        // Transition to `.backgroundDownloading` via suspendForBackgroundHandoff.
+        let suspended = await queue.suspendForBackgroundHandoff(taskID: task1.id)
+        XCTAssertTrue(suspended)
+        let task1BgStatus = await queue.tasks().first(where: { $0.id == task1.id })?.status
+        XCTAssertEqual(task1BgStatus, .backgroundDownloading)
+        let duplicateSuspend1 = await queue.suspendForBackgroundHandoff(taskID: task1.id)
+        XCTAssertFalse(duplicateSuspend1)
+
+        // 1. User pause on `.backgroundDownloading` calls cancelAndReclaim(flushCompleted: true) -> `.paused`.
+        await queue.pause(taskID: task1.id, reason: .user)
+        let task1PausedStatus = await queue.tasks().first(where: { $0.id == task1.id })?.status
+        XCTAssertEqual(task1PausedStatus, .paused)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workDir1.path))
+        let afterPauseCalls = await spyTransfer.cancelAndReclaimCalls
+        XCTAssertEqual(afterPauseCalls.last, SpyQueueBackgroundTransfer.ReclaimCall(taskID: task1.id, flushCompleted: true, workDirExisted: true))
+
+        // 2. Resume clears any residual background transfer with cancelAndReclaim(flushCompleted: true) before Python starts.
+        await queue.resume(taskID: task1.id, bypassMeteredGuard: false)
+        try await waitUntil(timeout: 5.0) {
+            let starts = await runtime.startedCount
+            let status = await queue.tasks().first(where: { $0.id == task1.id })?.status
+            return starts >= 2 && status == .running
+        }
+        let afterResumeCalls = await spyTransfer.cancelAndReclaimCalls
+        XCTAssertEqual(afterResumeCalls.count, 2)
+        XCTAssertEqual(afterResumeCalls.last?.taskID, task1.id)
+        XCTAssertEqual(afterResumeCalls.last?.flushCompleted, true)
+
+        // 3. Metered `pauseAll` includes `.backgroundDownloading`.
+        let suspendedAgain = await queue.suspendForBackgroundHandoff(taskID: task1.id)
+        XCTAssertTrue(suspendedAgain)
+        let task1BgAgain = await queue.tasks().first(where: { $0.id == task1.id })?.status
+        XCTAssertEqual(task1BgAgain, .backgroundDownloading)
+        await queue.pauseAll(reason: .meteredNetwork)
+        let afterMetered = await queue.tasks().first(where: { $0.id == task1.id })
+        XCTAssertEqual(afterMetered?.status, .paused)
+        XCTAssertEqual(afterMetered?.heldByNetwork, true)
+        let afterMeteredCalls = await spyTransfer.cancelAndReclaimCalls
+        XCTAssertEqual(afterMeteredCalls.count, 3)
+        XCTAssertEqual(afterMeteredCalls.last?.flushCompleted, true)
+
+        // 4. `remove` on `.paused` calls cancelAndReclaim(flushCompleted: false) BEFORE deleting `workDir`.
+        await spyTransfer.setWorkDirToCheck(workDir1, forTaskID: task1.id)
+        await queue.remove(taskID: task1.id)
+        let removedTask1 = await queue.tasks().first(where: { $0.id == task1.id })
+        XCTAssertNil(removedTask1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir1.path))
+        let afterRemoveCalls = await spyTransfer.cancelAndReclaimCalls
+        XCTAssertEqual(afterRemoveCalls.last, SpyQueueBackgroundTransfer.ReclaimCall(taskID: task1.id, flushCompleted: false, workDirExisted: true))
+
+        // 5. `cancel` on `.backgroundDownloading` calls cancelAndReclaim(flushCompleted: false) BEFORE deleting `workDir`.
+        let task2 = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+        let workDir2 = paths.workDirectory(forTaskID: task2.id)
+        try await waitUntil(timeout: 5.0) {
+            let starts = await runtime.startedCount
+            let status = await queue.tasks().first(where: { $0.id == task2.id })?.status
+            return starts >= 3 && status == .running
+        }
+        let suspended2 = await queue.suspendForBackgroundHandoff(taskID: task2.id)
+        XCTAssertTrue(suspended2)
+        let task2BgStatus = await queue.tasks().first(where: { $0.id == task2.id })?.status
+        XCTAssertEqual(task2BgStatus, .backgroundDownloading)
+
+        await spyTransfer.setWorkDirToCheck(workDir2, forTaskID: task2.id)
+        await queue.cancel(taskID: task2.id)
+        let task2CancelledStatus = await queue.tasks().first(where: { $0.id == task2.id })?.status
+        XCTAssertEqual(task2CancelledStatus, .cancelled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir2.path))
+        let afterCancelCalls = await spyTransfer.cancelAndReclaimCalls
+        XCTAssertEqual(afterCancelCalls.last, SpyQueueBackgroundTransfer.ReclaimCall(taskID: task2.id, flushCompleted: false, workDirExisted: true))
+
+        // 6. `recoverAfterLaunch` calls `reclaimAllToForeground()`.
+        await queue.recoverAfterLaunch()
+        let reclaimAllCount = await spyTransfer.reclaimAllCallCount
+        XCTAssertEqual(reclaimAllCount, 1)
+    }
+
+    func testBackgroundWakeInlineFinishesBelowThresholdAndDefersLargeMergeToForegroundReclaim() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Queue-BgThreshold-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let mediaSaver = NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend())
+        let library = FakeLibrary()
+        let spyNotifier = BackgroundWakeSpyNotifier()
+        let runtime = SkipExistingDualStreamRuntime()
+        let mergeCount = ActorBox<Int>(0)
+
+        let postProcessor = MediaPostProcessor(
+            merge: { videoURL, _, outputURL, onProgress in
+                await mergeCount.mutate { $0 += 1 }
+                onProgress(0.5)
+                try Data(contentsOf: videoURL).write(to: outputURL)
+                onProgress(1.0)
+                return outputURL
+            }
+        )
+
+        // Inject 1 KB threshold so small (512 B) merges inline and large (4 KB) defers to foreground open.
+        let thresholdBytes: Int64 = 1_024
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: progressStore,
+            pythonRuntime: runtime,
+            mediaSaver: mediaSaver,
+            library: library,
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: postProcessor,
+            notifier: spyNotifier,
+            maxInlineBackgroundFinishBytes: thresholdBytes
+        )
+
+        // Prepare Task 1 (small: 384 B video + 128 B audio = 512 B <= 1 KB threshold).
+        let smallID = "bg-small-inline"
+        let smallWorkDir = paths.workDirectory(forTaskID: smallID)
+        try FileManager.default.createDirectory(at: smallWorkDir, withIntermediateDirectories: true)
+        try Data(repeating: 0xAA, count: 384).write(to: smallWorkDir.appendingPathComponent("video.mp4"))
+        try Data(repeating: 0xBB, count: 128).write(to: smallWorkDir.appendingPathComponent("audio.m4a"))
+        try await store.upsertTask(DownloadTaskRecord(
+            id: smallID,
+            title: "小文件后台直合",
+            platform: "B站",
+            optionLabel: "720P",
+            status: .backgroundDownloading,
+            mediaKey: "BiliBili:BVSmall",
+            sourceURL: "https://www.bilibili.com/video/BVSmall",
+            optionIndex: 0,
+            savedTag: "720P",
+            workDirectory: smallWorkDir.path,
+            totalBytes: 512
+        ))
+
+        // Prepare Task 2 (large: 3 KB video + 1 KB audio = 4 KB > 1 KB threshold; totalBytes nil to verify disk measurement).
+        let largeID = "bg-large-defer"
+        let largeWorkDir = paths.workDirectory(forTaskID: largeID)
+        try FileManager.default.createDirectory(at: largeWorkDir, withIntermediateDirectories: true)
+        try Data(repeating: 0xCC, count: 3_072).write(to: largeWorkDir.appendingPathComponent("video.mp4"))
+        try Data(repeating: 0xDD, count: 1_024).write(to: largeWorkDir.appendingPathComponent("audio.m4a"))
+        try await store.upsertTask(DownloadTaskRecord(
+            id: largeID,
+            title: "2.76 GB 4K 大视频",
+            platform: "B站",
+            optionLabel: "4K",
+            status: .backgroundDownloading,
+            mediaKey: "BiliBili:BVLarge276",
+            sourceURL: "https://www.bilibili.com/video/BVLarge276",
+            optionIndex: 0,
+            savedTag: "4K",
+            workDirectory: largeWorkDir.path,
+            totalBytes: nil
+        ))
+
+        // 1. Background wake for small task completes inline inside `resumeAfterBackgroundReconciliation`.
+        await queue.resumeAfterBackgroundReconciliation(taskIDs: [smallID], waitForCompletion: true)
+        let smallStatus = await queue.tasks().first(where: { $0.id == smallID })?.status
+        XCTAssertEqual(smallStatus, .done)
+        let mergesAfterSmall = await mergeCount.value
+        XCTAssertEqual(mergesAfterSmall, 1)
+        let readyAfterSmall = await spyNotifier.readyToMergeTaskIDs
+        XCTAssertTrue(readyAfterSmall.isEmpty)
+
+        // 2. Background wake for large task MUST NOT merge inline; stays `.backgroundDownloading` + notifies user.
+        await queue.resumeAfterBackgroundReconciliation(taskIDs: [largeID], waitForCompletion: true)
+        let mergesAfterLargeWake = await mergeCount.value
+        XCTAssertEqual(mergesAfterLargeWake, 1, "Large task (> threshold) must NOT invoke merge during background wake")
+
+        let deferredTasks = await queue.tasks()
+        let deferredLarge = try XCTUnwrap(deferredTasks.first(where: { $0.id == largeID }))
+        XCTAssertEqual(deferredLarge.status, .backgroundDownloading)
+        XCTAssertEqual(deferredLarge.note, "已下载完成，打开 App 即可快速合并保存")
+        let progressSnap = await progressStore.snapshot()
+        let largeProgress = try XCTUnwrap(progressSnap[LiveProgressStore.videoKey(for: largeID)])
+        XCTAssertEqual(largeProgress.fractionCompleted, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(largeProgress.stageLabel, "已下载完成，打开 App 即可快速合并保存")
+        let readyNotifs = await spyNotifier.readyToMergeTaskIDs
+        XCTAssertEqual(readyNotifs, [largeID])
+
+        // 3. Opening the app triggers `reclaimFromBackground`, which merges & saves the large task immediately.
+        await queue.reclaimFromBackground(taskIDs: [])
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == largeID })?.status == .done
+        }
+        let finalMerges = await mergeCount.value
+        XCTAssertEqual(finalMerges, 2)
+        let completedTasks = await queue.tasks()
+        let completedLarge = try XCTUnwrap(completedTasks.first(where: { $0.id == largeID }))
+        XCTAssertEqual(completedLarge.status, .done)
+        XCTAssertNil(completedLarge.note, "Temporary ready-to-merge note must be cleared once completed")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: largeWorkDir.path))
+        let completedNotifs = await spyNotifier.completedTaskIDs
+        XCTAssertEqual(Set(completedNotifs), Set([smallID, largeID]))
+    }
+
     private func waitUntil(timeout: TimeInterval, condition: @escaping () async -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -1592,4 +1996,362 @@ private actor AuthorizationSpyNotifier: NotificationDelivering {
     func notifyBackgroundPaused(pausedCount: Int) async {}
     func notifyMeteredPaused(pausedCount: Int, remainingBytes: Int64) async {}
     func cancelMeteredNotification() async {}
+}
+
+private actor BackgroundWakeSpyNotifier: NotificationDelivering {
+    private(set) var completedTaskIDs: [String] = []
+    private(set) var readyToMergeTaskIDs: [String] = []
+
+    func requestAuthorizationIfNeeded() async {}
+    func notifyDownloadCompleted(taskID: String, title: String, tag: String, savedWhere: String) async {
+        completedTaskIDs.append(taskID)
+    }
+    func notifyDownloadFailed(taskID: String, title: String, error: String) async {}
+    func notifyBackgroundPaused(pausedCount: Int) async {}
+    func notifyBackgroundReadyToMerge(taskID: String, title: String) async {
+        readyToMergeTaskIDs.append(taskID)
+    }
+    func notifyMeteredPaused(pausedCount: Int, remainingBytes: Int64) async {}
+    func cancelMeteredNotification() async {}
+}
+
+private actor ResumableGatedDownloadRuntime: PythonRuntime {
+    private(set) var startedCount = 0
+    private var cancelledIDs: Set<String> = []
+
+    func start() async throws {}
+    func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
+    func diagnostics() async -> RuntimeDiagnostics {
+        RuntimeDiagnostics(pythonVersion: "3.13", ytdlpVersion: "test", extractorCount: 1, preloadDurationMs: 1, isReady: true)
+    }
+
+    func cancelTask(taskID: String) async {
+        cancelledIDs.insert(taskID)
+    }
+
+    func call(function: String, argsJSON: String) async throws -> String {
+        guard function == PythonBridgeFunction.download else {
+            return "{\"ok\":true,\"data\":{}}"
+        }
+        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
+        let taskID = (args["task_id"] as? String) ?? ""
+        let outDir = (args["out_dir"] as? String) ?? NSTemporaryDirectory()
+        cancelledIDs.remove(taskID)
+        try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+        let partPath = URL(fileURLWithPath: outDir).appendingPathComponent("partial.part")
+        try Data("partial".utf8).write(to: partPath)
+
+        startedCount += 1
+        for _ in 0..<250 {
+            if cancelledIDs.contains(taskID) || Task.isCancelled {
+                return "{\"ok\":true,\"data\":{\"error\":\"已取消\",\"cancelled\":true}}"
+            }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        return "{\"ok\":true,\"data\":{\"error\":\"timeout\"}}"
+    }
+}
+
+private actor SpyQueueBackgroundTransfer: BackgroundTransfer {
+    struct ReclaimCall: Equatable, Sendable {
+        let taskID: String
+        let flushCompleted: Bool
+        let workDirExisted: Bool
+    }
+
+    private(set) var cancelAndReclaimCalls: [ReclaimCall] = []
+    private(set) var reclaimAllCallCount = 0
+    private var workDirChecksByTaskID: [String: URL] = [:]
+
+    func setWorkDirToCheck(_ url: URL, forTaskID taskID: String) {
+        workDirChecksByTaskID[taskID] = url
+    }
+
+    func beginContinuedProcessing(taskID: String, title: String) async {}
+    func updateContinuedProgress(taskID: String, completedBytes: Int64, totalBytes: Int64) async {}
+    func endContinuedProcessing(taskID: String, success: Bool) async {}
+    func prepareHandoff(taskID: String) async throws -> [BackgroundChunkRange] { [] }
+    func handleBackgroundSessionEvents(identifier: String, completionHandler: @escaping @Sendable () -> Void) async {
+        completionHandler()
+    }
+    func reconcilePendingChunks() async throws -> Int { 0 }
+    func reconcilePendingChunks(forTaskID taskID: String) async throws -> Int { 0 }
+
+    func cancelAndReclaim(taskID: String, flushCompleted: Bool) async -> Bool {
+        let existed: Bool
+        if let dir = workDirChecksByTaskID[taskID] {
+            existed = FileManager.default.fileExists(atPath: dir.path)
+        } else {
+            existed = true
+        }
+        cancelAndReclaimCalls.append(ReclaimCall(taskID: taskID, flushCompleted: flushCompleted, workDirExisted: existed))
+        return true
+    }
+
+    func reclaimAllToForeground() async -> [String] {
+        reclaimAllCallCount += 1
+        return []
+    }
+}
+
+private actor RoundTripHandoffMockRuntime: PythonRuntime {
+    let fullPayload: Data
+    let stepBytes: Int
+    let streamURL: URL
+    let maxChunkBytes: Int64
+
+    private(set) var downloadStartCount = 0
+    private(set) var observedDoneOffsets: [Int64] = []
+    private var cancelledIDs: Set<String> = []
+    private var workDirsByTaskID: [String: URL] = [:]
+
+    init(fullPayload: Data, stepBytes: Int, streamURL: URL, maxChunkBytes: Int64) {
+        self.fullPayload = fullPayload
+        self.stepBytes = stepBytes
+        self.streamURL = streamURL
+        self.maxChunkBytes = maxChunkBytes
+    }
+
+    func start() async throws {}
+    func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
+    func diagnostics() async -> RuntimeDiagnostics {
+        RuntimeDiagnostics(pythonVersion: "3.13", ytdlpVersion: "test", extractorCount: 1, preloadDurationMs: 1, isReady: true)
+    }
+
+    func cancelTask(taskID: String) async {
+        cancelledIDs.insert(taskID)
+    }
+
+    func call(function: String, argsJSON: String) async throws -> String {
+        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
+        switch function {
+        case PythonBridgeFunction.download:
+            let taskID = (args["task_id"] as? String) ?? ""
+            let outDir = (args["out_dir"] as? String) ?? NSTemporaryDirectory()
+            let workDir = URL(fileURLWithPath: outDir, isDirectory: true)
+            try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+            workDirsByTaskID[taskID] = workDir
+            cancelledIDs.remove(taskID)
+
+            let finalURL = workDir.appendingPathComponent("video.mp4", isDirectory: false)
+            let partURL = workDir.appendingPathComponent("video.mp4.part", isDirectory: false)
+            let stateURL = workDir.appendingPathComponent("video.mp4.part.vdstate", isDirectory: false)
+
+            // If background URLSession already completed and renamed the stream, finish immediately.
+            if FileManager.default.fileExists(atPath: finalURL.path) {
+                let payload: [String: Any] = [
+                    "ok": true,
+                    "data": [
+                        "files": [finalURL.path],
+                        "subs": [],
+                        "title": "多轮前后台交接回归",
+                        "tag": "1080P",
+                        "index": 0,
+                        "ext": "mp4"
+                    ]
+                ]
+                let data = try JSONSerialization.data(withJSONObject: payload)
+                return String(data: data, encoding: .utf8)!
+            }
+
+            let existingSnapshot = try? VDStateFile.read(at: stateURL)
+            let currentDone = existingSnapshot?.segments.first?.remainingStart ?? 0
+            observedDoneOffsets.append(currentDone)
+            downloadStartCount += 1
+
+            let total = Int64(fullPayload.count)
+            let nextDone = min(total, currentDone + Int64(stepBytes))
+            var partData: Data
+            if FileManager.default.fileExists(atPath: partURL.path),
+               let loaded = try? Data(contentsOf: partURL),
+               loaded.count == fullPayload.count {
+                partData = loaded
+            } else {
+                partData = Data(count: fullPayload.count)
+            }
+            if nextDone > currentDone {
+                partData.replaceSubrange(
+                    Int(currentDone)..<Int(nextDone),
+                    with: fullPayload.subdata(in: Int(currentDone)..<Int(nextDone))
+                )
+            }
+            try partData.write(to: partURL)
+            try VDStateFile.write(
+                VDStateFile.Snapshot(
+                    total: total,
+                    segments: [VDStateFile.Segment(start: 0, end: total, done: nextDone)]
+                ),
+                to: stateURL
+            )
+
+            // Wait for background handoff cancellation.
+            for _ in 0..<250 {
+                if cancelledIDs.contains(taskID) || Task.isCancelled {
+                    return "{\"ok\":true,\"data\":{\"error\":\"已取消\",\"cancelled\":true}}"
+                }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            return "{\"ok\":true,\"data\":{\"error\":\"timeout\"}}"
+
+        case PythonBridgeFunction.handoffExport:
+            let taskID = (args["task_id"] as? String) ?? ""
+            guard let workDir = workDirsByTaskID[taskID] else {
+                return "{\"ok\":true,\"data\":{\"supportsBackgroundHandoff\":false,\"streams\":[]}}"
+            }
+            let partURL = workDir.appendingPathComponent("video.mp4.part", isDirectory: false)
+            let stateURL = workDir.appendingPathComponent("video.mp4.part.vdstate", isDirectory: false)
+            let snapshot = try VDStateFile.read(at: stateURL)
+            let ranges = snapshot.segments.compactMap { seg -> [String: Any]? in
+                guard seg.remainingLength > 0 else { return nil }
+                return [
+                    "streamIndex": 0,
+                    "startOffset": seg.remainingStart,
+                    "endOffset": seg.end
+                ]
+            }
+            let payload: [String: Any] = [
+                "ok": true,
+                "data": [
+                    "taskID": taskID,
+                    "supportsBackgroundHandoff": true,
+                    "streams": [[
+                        "streamIndex": 0,
+                        "urlCandidates": [streamURL.absoluteString],
+                        "headers": [:],
+                        "partFilePath": partURL.path,
+                        "stateFilePath": stateURL.path,
+                        "totalBytes": snapshot.total,
+                        "maxChunkBytes": maxChunkBytes,
+                        "remainingRanges": ranges
+                    ]]
+                ]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return String(data: data, encoding: .utf8)!
+
+        case PythonBridgeFunction.handoffImport:
+            let doneRanges = (args["done_ranges"] as? [[String: Any]]) ?? []
+            var rangesByPartPath: [String: [HandoffDoneRange]] = [:]
+            for item in doneRanges {
+                guard let partPath = item["part_file_path"] as? String,
+                      let start = (item["start_offset"] as? NSNumber)?.int64Value,
+                      let end = (item["end_offset"] as? NSNumber)?.int64Value else {
+                    continue
+                }
+                rangesByPartPath[partPath, default: []].append(
+                    HandoffDoneRange(partFilePath: partPath, startOffset: start, endOffset: end)
+                )
+            }
+            for (partPath, ranges) in rangesByPartPath {
+                let stateURL = URL(fileURLWithPath: partPath + ".vdstate", isDirectory: false)
+                let snap = try VDStateFile.subtractCompletedRanges(ranges, in: stateURL)
+                if snap.isComplete, partPath.hasSuffix(".part") {
+                    let finalPath = String(partPath.dropLast(5))
+                    let fm = FileManager.default
+                    if fm.fileExists(atPath: finalPath) { try? fm.removeItem(atPath: finalPath) }
+                    try fm.moveItem(atPath: partPath, toPath: finalPath)
+                    try? fm.removeItem(at: stateURL)
+                }
+            }
+            return "{\"ok\":true,\"data\":{\"imported\":\(doneRanges.count)}}"
+
+        default:
+            return "{\"ok\":true,\"data\":{}}"
+        }
+    }
+}
+
+private final class QueueRangeMockURLProtocol: URLProtocol, @unchecked Sendable {
+    struct Entry {
+        let data: Data
+        let holdFromRequestIndex: Int?
+    }
+
+    private static let lock = NSLock()
+    private static var entries: [URL: Entry] = [:]
+    private static var requestCountByURL: [URL: Int] = [:]
+
+    private let instanceLock = NSLock()
+    private var finished = false
+
+    static func register(url: URL, data: Data, holdFromRequestIndex: Int? = nil) {
+        lock.lock()
+        entries[url] = Entry(data: data, holdFromRequestIndex: holdFromRequestIndex)
+        requestCountByURL[url] = 0
+        lock.unlock()
+    }
+
+    static func unregister(url: URL) {
+        lock.lock()
+        entries.removeValue(forKey: url)
+        requestCountByURL.removeValue(forKey: url)
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let url = request.url else { return false }
+        lock.lock()
+        let exists = entries[url] != nil
+        lock.unlock()
+        return exists
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let (entry, reqIndex): (Entry?, Int) = Self.lock.withLock {
+            let idx = Self.requestCountByURL[url] ?? 0
+            Self.requestCountByURL[url] = idx + 1
+            return (Self.entries[url], idx)
+        }
+        guard let entry else { return }
+
+        if let holdIdx = entry.holdFromRequestIndex, reqIndex >= holdIdx {
+            return
+        }
+
+        let total = entry.data.count
+        var start = 0
+        var endInclusive = total - 1
+        var statusCode = 200
+        if let rangeHeader = request.value(forHTTPHeaderField: "Range"),
+           rangeHeader.hasPrefix("bytes=") {
+            let parts = rangeHeader.dropFirst("bytes=".count).split(separator: "-")
+            if parts.count == 2, let s = Int(parts[0]), let e = Int(parts[1]) {
+                start = max(0, s)
+                endInclusive = min(total - 1, e)
+                statusCode = 206
+            }
+        }
+        let slice = entry.data.subdata(in: start..<(endInclusive + 1))
+        var headers: [String: String] = ["Content-Length": "\(slice.count)"]
+        if statusCode == 206 {
+            headers["Content-Range"] = "bytes \(start)-\(endInclusive)/\(total)"
+        }
+        guard let response = HTTPURLResponse(
+            url: url,
+            statusCode: statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: headers
+        ) else {
+            return
+        }
+
+        instanceLock.lock()
+        let alreadyFinished = finished
+        finished = true
+        instanceLock.unlock()
+        guard !alreadyFinished else { return }
+
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: slice)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {
+        instanceLock.lock()
+        finished = true
+        instanceLock.unlock()
+    }
 }

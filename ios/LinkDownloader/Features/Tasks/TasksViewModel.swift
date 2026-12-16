@@ -130,7 +130,9 @@ final class TaskRowModel: Identifiable {
     var isPausable: Bool {
         switch source {
         case .video:
-            return downloadStatus == .queued || downloadStatus == .running
+            return downloadStatus == .queued
+                || downloadStatus == .running
+                || downloadStatus == .backgroundDownloading
         case .pan:
             return isActive
         }

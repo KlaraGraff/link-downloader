@@ -751,6 +751,65 @@ final class HomeAndTasksTests: XCTestCase {
         XCTAssertEqual(vm.progressTickCount, tickCountAfterStop)
     }
 
+    func testBackgroundDownloadingRowIsActivePausableDeterminateAndPolledAtFourHz() async throws {
+        let bgVideo = DownloadTaskRecord(
+            id: "v-bg",
+            title: "后台下载中的 4K 视频",
+            platform: "B站",
+            optionLabel: "4K",
+            status: .backgroundDownloading,
+            downloadedBytes: 500_000_000,
+            totalBytes: 2_000_000_000
+        )
+        let queue = FakeDownloadQueue(initialTasks: [bgVideo])
+        let progressStore = FakeProgressStore()
+        let vm = TasksViewModel(
+            downloadQueue: queue,
+            progressStore: progressStore,
+            panEngine: FakePanEngine(),
+            netGuard: FakeNetGuard(),
+            tickIntervalNanoseconds: 60_000_000
+        )
+
+        await vm.reload()
+        let row = try XCTUnwrap(vm.rows.first(where: { $0.rawTaskID == "v-bg" }))
+
+        XCTAssertTrue(row.isActive, ".backgroundDownloading row must be active")
+        XCTAssertFalse(row.isPaused, ".backgroundDownloading row must not appear paused")
+        XCTAssertTrue(row.isPausable, ".backgroundDownloading row must be pausable")
+        XCTAssertTrue(row.isCancellable, ".backgroundDownloading row must be cancellable")
+        XCTAssertFalse(row.isIndeterminate, ".backgroundDownloading row must use determinate linear progress")
+        XCTAssertEqual(row.statusLabel, "后台下载中")
+        XCTAssertEqual(vm.activeCount, 1)
+        XCTAssertTrue(vm.canPauseAll)
+
+        vm.filter = .active
+        XCTAssertEqual(vm.filteredRows.map(\.rawTaskID), ["v-bg"])
+
+        vm.startProgressTicker()
+        await progressStore.update(
+            TaskProgress(
+                taskID: "video:v-bg",
+                fractionCompleted: 0.65,
+                downloadedBytes: 1_300_000_000,
+                totalBytes: 2_000_000_000,
+                speedBytesPerSecond: 0,
+                stageLabel: "后台下载中"
+            )
+        )
+        try? await Task.sleep(nanoseconds: 140_000_000)
+        vm.stopProgressTicker()
+
+        XCTAssertGreaterThanOrEqual(vm.progressTickCount, 1)
+        XCTAssertEqual(row.fractionCompleted, 0.65, accuracy: 0.001)
+        XCTAssertEqual(row.downloadedBytes, 1_300_000_000)
+
+        await vm.pause(row: row)
+        XCTAssertTrue(row.isPaused)
+        XCTAssertFalse(row.isActive)
+        XCTAssertFalse(row.isPausable)
+    }
+
     // MARK: 6. Metered Network Guard Interaction
 
     func testMeteredNetworkGuardPausesTasksPromptsAndResumesOnAllowCellularOrWiFi() async {
