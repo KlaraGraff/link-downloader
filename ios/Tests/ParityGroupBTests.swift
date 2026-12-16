@@ -511,6 +511,162 @@ final class ParityGroupBTests: XCTestCase {
         XCTAssertFalse(secondLaunchEnv.checkShouldPresentOnboarding())
     }
 
+    // MARK: - PR 1: Post-Processing Cancellation Mapping, Idle Timer & Background Grace Period
+
+    func testMediaPostProcessorFactoryMapsMediaKitCancelledToCancellationError() async throws {
+        struct CancellingMuxer: Muxer {
+            func merge(_ request: MuxRequest, onProgress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+                throw MediaKitError.cancelled
+            }
+            func remuxFragmentedMP4(
+                inputURL: URL,
+                outputURL: URL,
+                onProgress: @escaping @Sendable (Double) -> Void
+            ) async throws -> URL {
+                throw MediaKitError.cancelled
+            }
+            func inspectMedia(at url: URL) async throws -> MediaFileInfo { MediaFileInfo() }
+            func isMPEGTS(at url: URL) -> Bool { false }
+        }
+        struct CancellingTSRemuxer: TSRemuxer {
+            func remuxTS(inputURL: URL, outputURL: URL) async throws -> URL {
+                throw MediaKitError.cancelled
+            }
+        }
+        struct CancellingGifMaker: GifMaker {
+            func makeGIF(_ request: GifRequest) async throws -> URL {
+                throw MediaKitError.cancelled
+            }
+        }
+        struct CancellingDanmakuComposer: DanmakuComposer {
+            func render(videoURL: URL, danmakuXMLURL: URL, outputURL: URL) async throws -> URL {
+                throw MediaKitError.cancelled
+            }
+        }
+
+        let media = MediaServices(
+            muxer: CancellingMuxer(),
+            tsRemuxer: CancellingTSRemuxer(),
+            mediaCaps: FakeMediaCaps(),
+            gifMaker: CancellingGifMaker(),
+            livePhotoWriter: FakeLivePhotoWriter(),
+            clipReader: FakeClipReader(),
+            danmakuComposer: CancellingDanmakuComposer()
+        )
+        let processor = MediaPostProcessorFactory.make(media: media, pythonRuntime: FakePythonRuntime())
+        let dummy = URL(fileURLWithPath: "/tmp/dummy.mp4")
+
+        do {
+            _ = try await processor.merge(dummy, dummy, dummy) { _ in }
+            XCTFail("Expected CancellationError from merge")
+        } catch is CancellationError {
+            // expected
+        } catch {
+            XCTFail("Expected CancellationError from merge, got \(error)")
+        }
+
+        do {
+            _ = try await processor.remuxTS(dummy, dummy)
+            XCTFail("Expected CancellationError from remuxTS")
+        } catch is CancellationError {
+            // expected
+        } catch {
+            XCTFail("Expected CancellationError from remuxTS, got \(error)")
+        }
+
+        do {
+            _ = try await processor.makeGIF(dummy, dummy, 1024) { _ in }
+            XCTFail("Expected CancellationError from makeGIF")
+        } catch is CancellationError {
+            // expected
+        } catch {
+            XCTFail("Expected CancellationError from makeGIF, got \(error)")
+        }
+
+        let burn = try XCTUnwrap(processor.burnDanmaku)
+        do {
+            _ = try await burn(dummy, dummy, dummy, 60, 75) { _ in }
+            XCTFail("Expected CancellationError from burnDanmaku")
+        } catch is CancellationError {
+            // expected
+        } catch {
+            XCTFail("Expected CancellationError from burnDanmaku, got \(error)")
+        }
+    }
+
+    func testAppEnvironmentCoordinatesIdleTimerAndPostProcessingBackgroundTask() async throws {
+        let mergingTask = DownloadTaskRecord(
+            id: "merge-bg-1",
+            title: "大文件合并",
+            platform: "B站",
+            optionLabel: "4K",
+            status: .merging
+        )
+        let queue = GroupBEventDownloadQueue(tasks: [mergingTask])
+        let core = makeTestCoreServices(downloadQueue: queue)
+
+        var idleStates: [Bool] = []
+        var startedBGNames: [String] = []
+        var endedBGIDs: [UIBackgroundTaskIdentifier] = []
+        var capturedExpiration: (@MainActor () -> Void)?
+        let syntheticBGID = UIBackgroundTaskIdentifier(rawValue: 42)
+
+        let env = AppEnvironment(
+            core: core,
+            panEngine: GroupBTestPanEngine(),
+            media: .preview,
+            initiallyReady: true,
+            suppressOnboarding: true,
+            setIdleTimerDisabled: { disabled in
+                idleStates.append(disabled)
+            },
+            beginBackgroundTask: { name, expiration in
+                startedBGNames.append(name)
+                capturedExpiration = expiration
+                return syntheticBGID
+            },
+            endBackgroundTask: { id in
+                endedBGIDs.append(id)
+            }
+        )
+
+        env.startBackgroundEventObservers()
+        try? await Task.sleep(nanoseconds: 40_000_000)
+
+        // Entering `.merging` disables idle timer.
+        await queue.emit(.taskUpdated(mergingTask))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(idleStates, [true])
+
+        // Entering background while `.merging` requests `beginBackgroundTask` without immediately pausing.
+        env.handleDidEnterBackground()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(startedBGNames, ["LinkDownloader.PostProcessing"])
+        let pausedBeforeExpiry = await queue.pausedCalls
+        XCTAssertTrue(pausedBeforeExpiry.isEmpty)
+
+        // When the background task expires, AppEnvironment gracefully pauses the merging task and ends the assertion.
+        let expire = try XCTUnwrap(capturedExpiration)
+        expire()
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        let pausedAfterExpiry = await queue.pausedCalls
+        XCTAssertEqual(pausedAfterExpiry.map(\.taskID), ["merge-bg-1"])
+        XCTAssertEqual(pausedAfterExpiry.map(\.reason), [.backgroundSuspended])
+        XCTAssertEqual(endedBGIDs, [syntheticBGID])
+
+        // Transitioning out of post-processing restores idle timer to false.
+        let pausedRecord = DownloadTaskRecord(
+            id: "merge-bg-1",
+            title: "大文件合并",
+            platform: "B站",
+            optionLabel: "4K",
+            status: .paused
+        )
+        await queue.emit(.taskUpdated(pausedRecord))
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(idleStates, [true, false])
+    }
+
     private func makeTestCoreServices(
         downloadQueue: any DownloadQueue = FakeDownloadQueue(),
         netGuard: any NetGuard = FakeNetGuard(),
@@ -576,8 +732,14 @@ private actor GroupBTestNetGuard: NetGuard {
 }
 
 private actor GroupBEventDownloadQueue: DownloadQueue {
+    struct PauseCall: Equatable, Sendable {
+        let taskID: String
+        let reason: PauseReason
+    }
+
     private var items: [DownloadTaskRecord]
     private var continuations: [UUID: AsyncStream<DownloadQueueEvent>.Continuation] = [:]
+    private(set) var pausedCalls: [PauseCall] = []
 
     init(tasks: [DownloadTaskRecord]) {
         self.items = tasks
@@ -593,7 +755,9 @@ private actor GroupBEventDownloadQueue: DownloadQueue {
     ) async throws -> DownloadTaskRecord {
         fatalError("Unused in test")
     }
-    func pause(taskID: String, reason: PauseReason) async {}
+    func pause(taskID: String, reason: PauseReason) async {
+        pausedCalls.append(PauseCall(taskID: taskID, reason: reason))
+    }
     func resume(taskID: String, bypassMeteredGuard: Bool) async {}
     func cancel(taskID: String) async {}
     func retry(taskID: String) async {}

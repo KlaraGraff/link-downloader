@@ -57,58 +57,78 @@ enum MediaPostProcessorFactory {
     ) -> MediaPostProcessor {
         MediaPostProcessor(
             merge: { videoURL, audioURL, outputURL, onProgress in
-                let request = MuxRequest(
-                    videoURL: videoURL,
-                    audioURL: audioURL,
-                    outputURL: outputURL,
-                    preserveDolbyVision: true
-                )
-                return try await media.muxer.merge(request, onProgress: onProgress)
+                try await mapCancellation {
+                    let request = MuxRequest(
+                        videoURL: videoURL,
+                        audioURL: audioURL,
+                        outputURL: outputURL,
+                        preserveDolbyVision: true
+                    )
+                    return try await media.muxer.merge(request, onProgress: onProgress)
+                }
             },
             isMPEGTS: { fileURL in
                 media.muxer.isMPEGTS(at: fileURL)
             },
             remuxTS: { inputURL, outputURL in
-                try await media.tsRemuxer.remuxTS(inputURL: inputURL, outputURL: outputURL)
+                try await mapCancellation {
+                    try await media.tsRemuxer.remuxTS(inputURL: inputURL, outputURL: outputURL)
+                }
             },
             makeGIF: { sourceVideoURL, outputGIFURL, maxBytes, onProgress in
-                let request = GifRequest(
-                    sourceVideoURL: sourceVideoURL,
-                    outputGIFURL: outputGIFURL,
-                    maxBytes: maxBytes
-                )
-                let result = try await media.gifMaker.makeGIFDetailed(request, onProgress: onProgress)
-                return (url: result.outputURL, note: result.note)
+                try await mapCancellation {
+                    let request = GifRequest(
+                        sourceVideoURL: sourceVideoURL,
+                        outputGIFURL: outputGIFURL,
+                        maxBytes: maxBytes
+                    )
+                    let result = try await media.gifMaker.makeGIFDetailed(request, onProgress: onProgress)
+                    return (url: result.outputURL, note: result.note)
+                }
             },
             exportClip: { taskID, mediaKey, optionIndex, range, workDir, onProgress in
-                try await exportClipViaPythonAndMediaKit(
-                    taskID: taskID,
-                    mediaKey: mediaKey,
-                    optionIndex: optionIndex,
-                    range: range,
-                    workDir: workDir,
-                    runtime: pythonRuntime,
-                    media: media,
-                    onProgress: onProgress
-                )
+                try await mapCancellation {
+                    try await exportClipViaPythonAndMediaKit(
+                        taskID: taskID,
+                        mediaKey: mediaKey,
+                        optionIndex: optionIndex,
+                        range: range,
+                        workDir: workDir,
+                        runtime: pythonRuntime,
+                        media: media,
+                        onProgress: onProgress
+                    )
+                }
             },
             burnDanmaku: { videoURL, layoutJSONURL, outputURL, fps, areaPercent, onProgress in
-                let options = DanmakuRenderOptions(
-                    targetFPS: fps,
-                    allowHEVCFallback: true,
-                    preferFPSOverResolution: false,
-                    displayAreaPercent: areaPercent
-                )
-                let result = try await media.danmakuComposer.renderWithLayout(
-                    videoURL: videoURL,
-                    danmakuLayoutJSONURL: layoutJSONURL,
-                    outputURL: outputURL,
-                    options: options,
-                    onProgress: onProgress
-                )
-                return (url: result.outputURL, note: result.note)
+                try await mapCancellation {
+                    let options = DanmakuRenderOptions(
+                        targetFPS: fps,
+                        allowHEVCFallback: true,
+                        preferFPSOverResolution: false,
+                        displayAreaPercent: areaPercent
+                    )
+                    let result = try await media.danmakuComposer.renderWithLayout(
+                        videoURL: videoURL,
+                        danmakuLayoutJSONURL: layoutJSONURL,
+                        outputURL: outputURL,
+                        options: options,
+                        onProgress: onProgress
+                    )
+                    return (url: result.outputURL, note: result.note)
+                }
             }
         )
+    }
+
+    /// Maps `MediaKitError.cancelled` to Swift's `CancellationError` so `CoreKit.LiveDownloadQueue`
+    /// classifies cancelled post-processing/muxing as `.paused`/`.cancelled` instead of `.failed`.
+    private static func mapCancellation<T>(_ operation: () async throws -> T) async throws -> T {
+        do {
+            return try await operation()
+        } catch MediaKitError.cancelled {
+            throw CancellationError()
+        }
     }
 
     private static func exportClipViaPythonAndMediaKit(

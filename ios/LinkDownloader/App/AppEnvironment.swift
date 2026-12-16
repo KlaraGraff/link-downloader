@@ -44,10 +44,25 @@ final class AppEnvironment {
     var meteredPausedCount: Int = 0
     var meteredRemainingBytes: Int64 = 0
 
+    typealias IdleTimerSetter = @MainActor (Bool) -> Void
+    typealias BackgroundTaskStarter = @MainActor (
+        _ name: String,
+        _ expirationHandler: @escaping @MainActor () -> Void
+    ) -> UIBackgroundTaskIdentifier
+    typealias BackgroundTaskEnder = @MainActor (UIBackgroundTaskIdentifier) -> Void
+
     private let onboardingDefaults: UserDefaults
     private let keychainStore: KeychainStore
     private let suppressOnboarding: Bool
+    private let setIdleTimerDisabled: IdleTimerSetter
+    private let beginBackgroundTask: BackgroundTaskStarter
+    private let endBackgroundTask: BackgroundTaskEnder
     private var didBootstrap = false
+    private var isInBackground = false
+    private var postProcessingTaskIDs: Set<String> = []
+    private var finishingTaskIDs: Set<String> = []
+    private var isIdleTimerDisabledForPostProcessing = false
+    private var postProcessingBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var pausedPanForBackground = false
     private var pausedPanForMeteredNetwork = false
     private var queueEventsTask: Task<Void, Never>?
@@ -89,7 +104,20 @@ final class AppEnvironment {
         initiallyReady: Bool = true,
         keychainStore: KeychainStore = KeychainStore(inMemoryKeyData: nil),
         onboardingDefaults: UserDefaults = .standard,
-        suppressOnboarding: Bool = false
+        suppressOnboarding: Bool = false,
+        setIdleTimerDisabled: @escaping IdleTimerSetter = { disabled in
+            UIApplication.shared.isIdleTimerDisabled = disabled
+        },
+        beginBackgroundTask: @escaping BackgroundTaskStarter = { name, expirationHandler in
+            UIApplication.shared.beginBackgroundTask(withName: name) {
+                Task { @MainActor in
+                    expirationHandler()
+                }
+            }
+        },
+        endBackgroundTask: @escaping BackgroundTaskEnder = { taskID in
+            UIApplication.shared.endBackgroundTask(taskID)
+        }
     ) {
         self.core = core
         self.panEngine = panEngine
@@ -99,6 +127,9 @@ final class AppEnvironment {
         self.keychainStore = keychainStore
         self.onboardingDefaults = onboardingDefaults
         self.suppressOnboarding = suppressOnboarding
+        self.setIdleTimerDisabled = setIdleTimerDisabled
+        self.beginBackgroundTask = beginBackgroundTask
+        self.endBackgroundTask = endBackgroundTask
     }
 
     func checkShouldPresentOnboarding() -> Bool {
@@ -324,7 +355,7 @@ final class AppEnvironment {
                 let recent = await coreServices.library.recentDownloads(limit: 12)
                 let secs = await coreServices.library.sections().filter { !$0.isHidden }
                 let active = tasks.filter(\.status.isActive).count + panTasks.filter(\.isActive).count
-                return (diag, active, recent, secs, startError)
+                return (diag, active, recent, secs, startError, tasks)
             }.value
 
             guard let self else { return }
@@ -333,6 +364,7 @@ final class AppEnvironment {
             self.recentDownloads = startupOutcome.2
             self.sections = startupOutcome.3
             self.startupErrorMessage = startupOutcome.4
+            self.applyQueueSnapshot(startupOutcome.5)
             self.isEngineReady = true
             self.startBackgroundEventObservers()
             await self.checkPendingCaptchas()
@@ -405,15 +437,27 @@ final class AppEnvironment {
     }
 
     func handleDidEnterBackground() {
+        isInBackground = true
+        if !postProcessingTaskIDs.isEmpty || !finishingTaskIDs.isEmpty {
+            beginPostProcessingBackgroundTaskIfNeeded()
+        }
+
         let coreServices = core
         let pan = panEngine
         Task { [weak self] in
-            let didPausePan = await Task.detached(priority: .utility) {
+            let (hasPostProcessing, didPausePan) = await Task.detached(priority: .utility) {
                 let videoTasks = await coreServices.downloadQueue.tasks()
-                let activeVideoIDs = videoTasks.filter(\.status.isActive).map(\.id)
+                let hasPostProcessing = videoTasks.contains {
+                    $0.status.isPostProcessing || $0.status == .finishing
+                }
+                // Do not hand off post-processing/saving tasks to Tier 2 URLSession (which would cancel them);
+                // keep them running via `beginBackgroundTask` and only pause gracefully if time expires.
+                let handoffCandidateIDs = videoTasks
+                    .filter { $0.status.isActive && !$0.status.isPostProcessing && $0.status != .finishing }
+                    .map(\.id)
                 if let liveTransfer = coreServices.backgroundTransfer as? LiveBackgroundTransfer,
-                   !activeVideoIDs.isEmpty {
-                    await liveTransfer.handleAppDidEnterBackground(activeTaskIDs: activeVideoIDs) { taskID in
+                   !handoffCandidateIDs.isEmpty {
+                    await liveTransfer.handleAppDidEnterBackground(activeTaskIDs: handoffCandidateIDs) { taskID in
                         await coreServices.downloadQueue.pause(taskID: taskID, reason: .backgroundSuspended)
                     }
                 }
@@ -423,15 +467,21 @@ final class AppEnvironment {
                 if hasActivePan {
                     try? await pan.pauseAll()
                 }
-                return hasActivePan
+                return (hasPostProcessing, hasActivePan)
             }.value
-            if let self, didPausePan {
+            guard let self else { return }
+            if hasPostProcessing && self.isInBackground {
+                self.beginPostProcessingBackgroundTaskIfNeeded()
+            }
+            if didPausePan {
                 self.pausedPanForBackground = true
             }
         }
     }
 
     func handleDidBecomeActive() {
+        isInBackground = false
+        endPostProcessingBackgroundTask()
         guard didBootstrap else { return }
         let shouldResumePan = pausedPanForBackground
         pausedPanForBackground = false
@@ -638,12 +688,24 @@ final class AppEnvironment {
                 for await event in stream {
                     if Task.isCancelled { break }
                     switch event {
-                    case .taskCompleted:
+                    case .taskCompleted(let record, _):
                         await MainActor.run { [weak self] in
+                            self?.applyQueueTaskUpdate(record)
                             self?.scheduleSidebarMetadataRefresh(includeLibrary: true)
                         }
-                    case .snapshot, .taskUpdated, .taskRemoved:
+                    case .snapshot(let tasks):
                         await MainActor.run { [weak self] in
+                            self?.applyQueueSnapshot(tasks)
+                            self?.scheduleSidebarMetadataRefresh(includeLibrary: false)
+                        }
+                    case .taskUpdated(let record):
+                        await MainActor.run { [weak self] in
+                            self?.applyQueueTaskUpdate(record)
+                            self?.scheduleSidebarMetadataRefresh(includeLibrary: false)
+                        }
+                    case .taskRemoved(let taskID):
+                        await MainActor.run { [weak self] in
+                            self?.applyQueueTaskRemoved(taskID)
                             self?.scheduleSidebarMetadataRefresh(includeLibrary: false)
                         }
                     case .meteredGuardTriggered(let pausedCount):
@@ -681,6 +743,74 @@ final class AppEnvironment {
                 }
             )
         }
+    }
+
+    // MARK: - Post-Processing Idle Timer & Background Grace Period
+
+    private func applyQueueSnapshot(_ tasks: [DownloadTaskRecord]) {
+        postProcessingTaskIDs = Set(tasks.filter(\.status.isPostProcessing).map(\.id))
+        finishingTaskIDs = Set(tasks.filter { $0.status == .finishing }.map(\.id))
+        syncPostProcessingRuntimeState()
+    }
+
+    private func applyQueueTaskUpdate(_ record: DownloadTaskRecord) {
+        if record.status.isPostProcessing {
+            postProcessingTaskIDs.insert(record.id)
+        } else {
+            postProcessingTaskIDs.remove(record.id)
+        }
+        if record.status == .finishing {
+            finishingTaskIDs.insert(record.id)
+        } else {
+            finishingTaskIDs.remove(record.id)
+        }
+        syncPostProcessingRuntimeState()
+    }
+
+    private func applyQueueTaskRemoved(_ taskID: String) {
+        postProcessingTaskIDs.remove(taskID)
+        finishingTaskIDs.remove(taskID)
+        syncPostProcessingRuntimeState()
+    }
+
+    private func syncPostProcessingRuntimeState() {
+        let shouldDisableIdleTimer = !postProcessingTaskIDs.isEmpty
+        if shouldDisableIdleTimer != isIdleTimerDisabledForPostProcessing {
+            isIdleTimerDisabledForPostProcessing = shouldDisableIdleTimer
+            setIdleTimerDisabled(shouldDisableIdleTimer)
+        }
+        if postProcessingTaskIDs.isEmpty && finishingTaskIDs.isEmpty {
+            endPostProcessingBackgroundTask()
+        }
+    }
+
+    private func beginPostProcessingBackgroundTaskIfNeeded() {
+        guard postProcessingBackgroundTaskID == .invalid else { return }
+        postProcessingBackgroundTaskID = beginBackgroundTask("LinkDownloader.PostProcessing") { [weak self] in
+            self?.handlePostProcessingBackgroundTaskExpired()
+        }
+    }
+
+    private func handlePostProcessingBackgroundTaskExpired() {
+        guard isInBackground, postProcessingBackgroundTaskID != .invalid else {
+            endPostProcessingBackgroundTask()
+            return
+        }
+        let coreServices = core
+        Task { @MainActor [weak self] in
+            let tasks = await coreServices.downloadQueue.tasks()
+            for task in tasks where task.status.isPostProcessing {
+                await coreServices.downloadQueue.pause(taskID: task.id, reason: .backgroundSuspended)
+            }
+            self?.endPostProcessingBackgroundTask()
+        }
+    }
+
+    private func endPostProcessingBackgroundTask() {
+        let taskID = postProcessingBackgroundTaskID
+        guard taskID != .invalid else { return }
+        postProcessingBackgroundTaskID = .invalid
+        endBackgroundTask(taskID)
     }
 
     private nonisolated static func containerString(
