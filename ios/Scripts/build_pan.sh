@@ -111,7 +111,8 @@ go get \
   github.com/bluenviron/mediacommon/v2@v2.10.1 \
   github.com/bluenviron/mediacommon/v2/pkg/formats/mpegts@v2.10.1 \
   github.com/bluenviron/mediacommon/v2/pkg/formats/pmp4@v2.10.1 \
-  github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4@v2.10.1
+  github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4@v2.10.1 \
+  github.com/Eyevinn/mp4ff@v0.65.0
 
 go vet -tags nowebtorrent,purego_utp ./mobile ./mobile/remux
 

@@ -332,6 +332,7 @@ Caches/tmp                                Python 的 TMPDIR；Nuke 的缩略图�
 | requests、urllib3、idna、charset-normalizer、certifi、segno | PyPI | Apache-2.0 / MIT / BSD-3 / MIT / MPL-2.0 / BSD-3 | 和安卓同版本 | 和安卓 Chaquopy 装的同一组纯 Python 包 |
 | gomobile（golang.org/x/mobile） | https://github.com/golang/mobile | BSD-3 | 不打标签，最近提交 2026-12-10 | Go 官方的移动端绑定工具，直接生成 xcframework 和 Swift 能用的头文件 |
 | mediacommon | https://github.com/bluenviron/mediacommon | MIT | v2.10.1（2026-12-01） | 纯 Go 的 MPEG-TS 读取 + MP4 写入（`mpegts`、`pmp4`），MediaMTX 用的就是它；编进同一个 Pan.xcframework，不用 ffmpeg。依赖 go-astits（MIT）、abema/go-mp4（MIT，v1.8.0，2026-12-08） |
+| Eyevinn/mp4ff | https://github.com/Eyevinn/mp4ff | MIT | v0.65.0（2026-12-10） | 专注 ISO BMFF / DASH fMP4 的零运行时依赖纯 Go 库；支持 `DecModeLazyMdat` 惰性跳过 `mdat` 实现 O(N) 低内存双轨合并，原生 64 位 `co64`（>4 GiB）、`hev1→hvc1` 规范化与 `dvcC`/`colr`/`elst`/`tkhd` 保留，绕开 Apple CoreMedia 对千级 `moof` 分片的 O(fragments²) 退化；仅引入 iOS 构建副本，不改上游 `pan/` |
 | GRDB.swift | https://github.com/groue/GRDB.swift | MIT | v7.12.1（2026-11-30） | Swift 端的下载记账（频繁写、后台唤醒时也要写），WAL、并发读写安全、可观察查询；SwiftData 不适合这种高频写入 |
 | Nuke（含 NukeUI） | https://github.com/kean/Nuke | MIT | 14.0.0（2026-11-22） | 列表里的封面：按显示尺寸缩小解码、预取、磁盘缓存，滚动流畅 |
 | XcodeGen | https://github.com/yonaskolb/XcodeGen | MIT | 2.49.1（2026-12-10） | 用 `project.yml` 生成工程，避免 `.xcodeproj` 合并冲突；比 Tuist 轻 |
