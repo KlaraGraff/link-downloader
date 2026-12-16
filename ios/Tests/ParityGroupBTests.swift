@@ -192,11 +192,16 @@ final class ParityGroupBTests: XCTestCase {
             prompt: "请再次输入验证码"
         )
 
+        let (captchaSuite, captchaDefaults) = try AppTestIsolationGuard.makeIsolatedUserDefaults(prefix: "captcha")
+        defer { captchaDefaults.removePersistentDomain(forName: captchaSuite) }
+
         let env = AppEnvironment(
             core: .emptyPreview,
             panEngine: pan,
             media: .preview,
-            initiallyReady: true
+            initiallyReady: true,
+            onboardingDefaults: captchaDefaults,
+            suppressOnboarding: true
         )
 
         let captchaAskedExpectation = expectation(description: "PanEngineSeam relays .captchaAsked")
@@ -245,7 +250,7 @@ final class ParityGroupBTests: XCTestCase {
 
     // MARK: - #42 Global Metered Network Guard
 
-    func testGlobalMeteredNetworkGuardHandlesCellularWiFiAndAllowCellular() async {
+    func testGlobalMeteredNetworkGuardHandlesCellularWiFiAndAllowCellular() async throws {
         let video = DownloadTaskRecord(
             id: "v-metered",
             title: "4K 纪录片",
@@ -269,7 +274,17 @@ final class ParityGroupBTests: XCTestCase {
         let pan = GroupBTestPanEngine(tasks: [panTask])
         let core = makeTestCoreServices(downloadQueue: queue, netGuard: netGuard)
 
-        let env = AppEnvironment(core: core, panEngine: pan, media: .preview, initiallyReady: true)
+        let (meteredSuite, meteredDefaults) = try AppTestIsolationGuard.makeIsolatedUserDefaults(prefix: "metered")
+        defer { meteredDefaults.removePersistentDomain(forName: meteredSuite) }
+
+        let env = AppEnvironment(
+            core: core,
+            panEngine: pan,
+            media: .preview,
+            initiallyReady: true,
+            onboardingDefaults: meteredDefaults,
+            suppressOnboarding: true
+        )
         XCTAssertFalse(env.isMeteredPromptPresented)
 
         // Switching to cellular under .ask pauses both video & pan tasks and triggers global prompt.
@@ -502,6 +517,7 @@ final class ParityGroupBTests: XCTestCase {
         library: any Library = FakeLibrary()
     ) -> CoreServices {
         CoreServices(
+            paths: .temporary(root: FileManager.default.temporaryDirectory.appendingPathComponent("ld-groupb-test", isDirectory: true)),
             pythonRuntime: FakePythonRuntime(),
             parseService: FakeParseService(),
             downloadQueue: downloadQueue,

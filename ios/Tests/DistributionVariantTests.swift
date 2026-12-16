@@ -13,13 +13,18 @@ final class DistributionVariantTests: XCTestCase {
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        let paths = StoragePaths(
-            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
-            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
-            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
-        )
+        let paths = StoragePaths.temporary(root: tempRoot)
+        let (suiteName, defaults) = try AppTestIsolationGuard.makeIsolatedUserDefaults(prefix: "dist")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let preferencesStore = try XCTUnwrap(UserDefaultsPreferencesStore(suiteName: suiteName))
 
-        let env = AppEnvironment.live(paths: paths)
+        let env = AppEnvironment.live(
+            paths: paths,
+            keychainStore: KeychainStore(inMemoryKeyData: nil),
+            preferencesStore: preferencesStore,
+            onboardingDefaults: defaults
+        )
+        try AppTestIsolationGuard.assertIsolatedEnvironment(env, label: "DistributionVariantTests")
         let service = try XCTUnwrap(env.core.coreUpdateService as? PythonCoreUpdateService)
         let settingsVM = SettingsViewModel(
             pythonRuntime: FakePythonRuntime(),

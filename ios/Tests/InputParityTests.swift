@@ -247,8 +247,10 @@ final class InputParityTests: XCTestCase {
         XCTAssertEqual(lines[3], "/tmp/torrents/ubuntu.torrent")
     }
 
-    func testAppRouterStagesAndPromotesPanAndTelegramLinksWithPassword() {
-        let router = AppRouter()
+    func testAppRouterStagesAndPromotesPanAndTelegramLinksWithPassword() throws {
+        let tempRoot = try AppTestIsolationGuard.makeIsolatedTempRoot(prefix: "router-pan")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let router = AppRouter(torrentCachesDirectory: tempRoot)
         let baidu = PanLink(provider: .baidu, url: "https://pan.baidu.com/s/1abcXYZ", id: "1abcXYZ", pwd: "9999")
         let tg = TelegramLink(url: "https://t.me/swift_channel/7", username: "swift_channel", postID: 7)
 
@@ -310,8 +312,10 @@ final class InputParityTests: XCTestCase {
         XCTAssertTrue(schemes.contains("thunder"))
     }
 
-    func testAppRouterHandlesMagnetThunderAndShareDeepLinksWithAutoSubmit() {
-        let router = AppRouter()
+    func testAppRouterHandlesMagnetThunderAndShareDeepLinksWithAutoSubmit() throws {
+        let tempRoot = try AppTestIsolationGuard.makeIsolatedTempRoot(prefix: "router-magnet")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let router = AppRouter(torrentCachesDirectory: tempRoot)
         router.navigate(to: .settings)
 
         let magnetStr = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Demo"

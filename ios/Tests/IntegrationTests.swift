@@ -29,16 +29,22 @@ final class IntegrationTests: XCTestCase {
         let tempRoot = try makeTempDirectory(prefix: "env-live")
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        let paths = StoragePaths(
-            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
-            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
-            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
-        )
+        let paths = StoragePaths.temporary(root: tempRoot)
+        let (suiteName, defaults) = try AppTestIsolationGuard.makeIsolatedUserDefaults(prefix: "env-live")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let preferencesStore = try XCTUnwrap(UserDefaultsPreferencesStore(suiteName: suiteName))
+        let keychain = KeychainStore(inMemoryKeyData: nil)
 
         do {
             let start = CFAbsoluteTimeGetCurrent()
-            let env = AppEnvironment.live(paths: paths)
+            let env = AppEnvironment.live(
+                paths: paths,
+                keychainStore: keychain,
+                preferencesStore: preferencesStore,
+                onboardingDefaults: defaults
+            )
             let initMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            try AppTestIsolationGuard.assertIsolatedEnvironment(env, label: "testAppEnvironmentLive")
 
             XCTAssertTrue(env.core.pythonRuntime is EmbeddedPythonRuntime)
             XCTAssertTrue(env.core.hostServices is HostServicesImpl)
