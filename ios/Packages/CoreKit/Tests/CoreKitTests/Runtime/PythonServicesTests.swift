@@ -43,7 +43,7 @@ private actor StubPythonRuntime: PythonRuntime {
 
 final class PythonServicesTests: XCTestCase {
     func testParseServiceDecodesVideoGalleryCollectionAndError() async throws {
-        let host = HostServicesImpl(keychainStore: KeychainStore(inMemoryKeyData: nil))
+        let host = HostServicesImpl(keychainStore: KeychainStore.inMemory())
         let singleVideoEnvelope = """
         {
           "ok": true,
@@ -165,7 +165,7 @@ final class PythonServicesTests: XCTestCase {
     }
 
     func testAuthCoreUpdateAndHelpServicesDecodeResponses() async throws {
-        let host = HostServicesImpl(keychainStore: KeychainStore(inMemoryKeyData: nil))
+        let host = HostServicesImpl(keychainStore: KeychainStore.inMemory())
         let runtime = StubPythonRuntime(
             responses: [
                 PythonBridgeFunction.biliStatus: "{\"ok\":true,\"data\":{\"logged_in\":true,\"name\":\"Maple\",\"vip\":true,\"vip_label\":\"年度大会员\"}}",
@@ -335,7 +335,7 @@ final class PythonServicesTests: XCTestCase {
 
     func testHostServicesThrottlesCoreUpdateAndCommentProgressAt4HzWhilePassingStageChangesImmediately() async throws {
         let host = HostServicesImpl(
-            keychainStore: KeychainStore(inMemoryKeyData: nil),
+            keychainStore: KeychainStore.inMemory(),
             progressThrottleInterval: .milliseconds(120)
         )
 

@@ -70,6 +70,16 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
         downloadProgressObserver = nil
     }
 
+    /// Returns `true` when the underlying `KeychainStore` uses `SystemKeychainBacking`.
+    public var usesSystemKeychainBacking: Bool {
+        keychainStore.usesSystemKeychainBacking
+    }
+
+    /// Returns `true` when the underlying `KeychainStore` uses `InMemoryKeychainBacking`.
+    public var usesInMemoryKeychainBacking: Bool {
+        keychainStore.usesInMemoryBacking
+    }
+
     // MARK: - Dynamic Callback Registration (used by Parse/CoreUpdate/Clip services)
 
     public func registerParseNoteHandler(cardID: String, handler: @escaping @Sendable (String) -> Bool) {

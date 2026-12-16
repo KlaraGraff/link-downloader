@@ -6,7 +6,7 @@ final class KeychainAndJSRunnerTests: XCTestCase {
     // MARK: - KeychainStore / VDS1 AES-256-GCM
 
     func testKeychainStoreAESGCMRoundTripAndVDS1Format() throws {
-        let store = KeychainStore(inMemoryKeyData: nil)
+        let store = KeychainStore.inMemory()
         let plaintext = Data("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1893456000\tSID\tabc123\n".utf8)
 
         let vds1A = try store.protectVDS1(plaintext)
@@ -40,11 +40,48 @@ final class KeychainAndJSRunnerTests: XCTestCase {
     }
 
     func testKeychainStoreHexSecretPersistence() throws {
-        let store = KeychainStore(inMemoryKeyData: nil)
+        let store = KeychainStore.inMemory()
         let key1 = try store.loadOrCreateHexSecret(account: StoragePaths.Keychain.panEngineKeyAccount, byteCount: 32)
         let key2 = try store.loadOrCreateHexSecret(account: StoragePaths.Keychain.panEngineKeyAccount, byteCount: 32)
         XCTAssertEqual(key1.count, 64)
         XCTAssertEqual(key1, key2)
+    }
+
+    func testKeychainStoreDefaultAndHostServicesUseSystemBackingAndInMemoryIsExplicit() throws {
+        // Zero-argument and service-only initializers must resolve to SystemKeychainBacking (never in-memory).
+        let defaultStore = KeychainStore()
+        XCTAssertTrue(defaultStore.usesSystemKeychainBacking)
+        XCTAssertFalse(defaultStore.usesInMemoryBacking)
+
+        let customServiceStore = KeychainStore(service: "io.github.klaragraff.linkdownloader.test-check")
+        XCTAssertTrue(customServiceStore.usesSystemKeychainBacking)
+        XCTAssertFalse(customServiceStore.usesInMemoryBacking)
+
+        let defaultHostServices = HostServicesImpl()
+        XCTAssertTrue(defaultHostServices.usesSystemKeychainBacking)
+        XCTAssertFalse(defaultHostServices.usesInMemoryKeychainBacking)
+
+        // In-memory backing is only reachable via explicit factory or explicit backing injection.
+        let inMemoryStore = KeychainStore.inMemory()
+        XCTAssertTrue(inMemoryStore.usesInMemoryBacking)
+        XCTAssertFalse(inMemoryStore.usesSystemKeychainBacking)
+
+        let seededKey = Data(repeating: 0x42, count: 32)
+        let seededA = KeychainStore.inMemory(keyData: seededKey)
+        let seededB = KeychainStore.inMemory(keyData: seededKey)
+        XCTAssertTrue(seededA.usesInMemoryBacking)
+        XCTAssertFalse(seededA.usesSystemKeychainBacking)
+        let payload = Data("seeded-secret".utf8)
+        let sealed = try seededA.protectVDS1(payload)
+        XCTAssertEqual(try seededB.unprotectVDS1(sealed), payload)
+
+        let explicitBackingStore = KeychainStore(backing: InMemoryKeychainBacking())
+        XCTAssertTrue(explicitBackingStore.usesInMemoryBacking)
+        XCTAssertFalse(explicitBackingStore.usesSystemKeychainBacking)
+
+        let isolatedHostServices = HostServicesImpl(keychainStore: .inMemory())
+        XCTAssertTrue(isolatedHostServices.usesInMemoryKeychainBacking)
+        XCTAssertFalse(isolatedHostServices.usesSystemKeychainBacking)
     }
 
     // MARK: - JSRunner / android_bridge.v8_script Compatibility

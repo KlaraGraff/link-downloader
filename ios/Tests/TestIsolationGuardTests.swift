@@ -222,7 +222,54 @@ final class AppTestIsolationGuardTests: XCTestCase {
             XCTAssertEqual(err as? AppTestIsolationViolation, .systemKeychain(label: "KeychainStore"))
         }
 
+        XCTAssertThrowsError(
+            try AppTestIsolationGuard.assertIsolatedKeychainStore(KeychainStore())
+        ) { err in
+            XCTAssertEqual(err as? AppTestIsolationViolation, .systemKeychain(label: "KeychainStore"))
+        }
+
         let unisolatedEnv = AppEnvironment.live()
         XCTAssertThrowsError(try AppTestIsolationGuard.assertIsolatedEnvironment(unisolatedEnv))
+    }
+
+    @MainActor
+    func testAppEnvironmentLiveDefaultUsesSystemKeychainAndInMemoryIsExplicit() throws {
+        let liveEnv = AppEnvironment.live()
+        XCTAssertTrue(liveEnv.usesSystemKeychain)
+        XCTAssertFalse(liveEnv.usesInMemoryKeychain)
+
+        let hostServices = try XCTUnwrap(liveEnv.core.hostServices as? HostServicesImpl)
+        XCTAssertTrue(hostServices.usesSystemKeychainBacking)
+        XCTAssertFalse(hostServices.usesInMemoryKeychainBacking)
+
+        // When paths, preferences, and onboarding defaults are isolated but keychainStore is left at its
+        // default, assertIsolatedEnvironment must specifically reject it for using the system Keychain.
+        let tempRoot = try AppTestIsolationGuard.makeIsolatedTempRoot(prefix: "live-default-keychain")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let (suiteName, defaults) = try AppTestIsolationGuard.makeIsolatedUserDefaults(prefix: "live-default-keychain")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let systemKeychainEnv = AppEnvironment.live(
+            paths: .temporary(root: tempRoot),
+            preferencesStore: UserDefaultsPreferencesStore.inMemory(),
+            onboardingDefaults: defaults
+        )
+        XCTAssertTrue(systemKeychainEnv.usesSystemKeychain)
+        XCTAssertFalse(systemKeychainEnv.usesInMemoryKeychain)
+        XCTAssertThrowsError(
+            try AppTestIsolationGuard.assertIsolatedEnvironment(systemKeychainEnv, label: "liveDefaultKeychain")
+        ) { err in
+            XCTAssertEqual(
+                err as? AppTestIsolationViolation,
+                .systemKeychain(label: "liveDefaultKeychain.keychainStore")
+            )
+        }
+
+        // Preview/test initializer and XCTest sharedLive explicitly opt into in-memory Keychain.
+        let previewEnv = AppEnvironment()
+        XCTAssertTrue(previewEnv.usesInMemoryKeychain)
+        XCTAssertFalse(previewEnv.usesSystemKeychain)
+        XCTAssertTrue(AppEnvironment.sharedLive.usesInMemoryKeychain)
+        XCTAssertFalse(AppEnvironment.sharedLive.usesSystemKeychain)
     }
 }

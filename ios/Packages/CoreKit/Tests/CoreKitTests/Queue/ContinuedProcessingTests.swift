@@ -9,7 +9,7 @@ final class ContinuedProcessingTests: XCTestCase {
     func testHostServicesThrottlesDownloadProgressObserverAndFlushesOnCompletion() async throws {
         let progressStore = LiveProgressStore()
         let host = HostServicesImpl(
-            keychainStore: KeychainStore(inMemoryKeyData: nil),
+            keychainStore: KeychainStore.inMemory(),
             progressStore: progressStore
         )
         let recorder = DownloadObserverRecorder()
