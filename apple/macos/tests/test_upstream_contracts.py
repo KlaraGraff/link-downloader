@@ -6,11 +6,13 @@ Fails fast when an upstream upgrade changes a function signature that Apple adap
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 if ROOT not in sys.path:
@@ -138,7 +140,7 @@ class UpstreamContractTests(unittest.TestCase):
     def test_gui_adapters_apply_theme_pan_and_version(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from app import gui, pan, settings_dialog, theme, update_ui
-        from apple.macos.version import DISPLAY_VERSION
+        from apple.macos.version import DISPLAY_VERSION, FORK_REPO
 
         bootstrap.install_gui_adapters()
         self.assertEqual(theme.DEFAULT_SANS, "PingFang SC")
@@ -146,15 +148,18 @@ class UpstreamContractTests(unittest.TestCase):
         self.assertEqual(theme.DEFAULT_LATIN, "Helvetica Neue")
         self.assertTrue(callable(pan._extra_env))
         self.assertEqual(gui.APP_VERSION, DISPLAY_VERSION)
+        self.assertEqual(gui.GITHUB_URL, f"https://github.com/{FORK_REPO}")
         self.assertEqual(settings_dialog.APP_VERSION, DISPLAY_VERSION)
         self.assertEqual(update_ui.APP_VERSION, DISPLAY_VERSION)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS only")
     def test_about_page_terms_disclaimer_offscreen(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-        from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
+        from PySide6.QtCore import QUrl
+        from PySide6.QtWidgets import QApplication, QPushButton, QVBoxLayout, QWidget
         from app import settings_dialog, theme
         from apple.macos.adapters import about_terms
+        from apple.macos.version import FORK_REPO
 
         app = QApplication.instance() or QApplication([])
         theme.apply(app, "light")
@@ -174,6 +179,12 @@ class UpstreamContractTests(unittest.TestCase):
         panel = _StubPanel()
         settings_dialog.SettingsPanel._page_about(panel, lay)
 
+        github_btns = [b for b in container.findChildren(QPushButton) if b.text() == "GitHub 项目主页"]
+        self.assertEqual(len(github_btns), 1)
+        with mock.patch.object(settings_dialog.QDesktopServices, "openUrl") as mock_open:
+            github_btns[0].click()
+        mock_open.assert_called_once_with(QUrl(f"https://github.com/{FORK_REPO}"))
+
         self.assertTrue(hasattr(panel, "about_terms_summary"))
         self.assertTrue(hasattr(panel, "about_terms_link"))
         summary_text = panel.about_terms_summary.text()
@@ -192,6 +203,52 @@ class UpstreamContractTests(unittest.TestCase):
         dlg = about_terms.build_terms_dialog(host, md)
         self.assertIsNotNone(dlg)
         self.assertIn("合理使用范围", dlg.terms_viewer.toPlainText())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS only")
+    def test_core_adapters_keep_android_update_check_on_upstream_api(self):
+        from app import app_update
+        from apple.shared import app_update_apple
+
+        expected_upstream_api = app_update_apple.api_url_for("android")
+        self.assertEqual(app_update._API, expected_upstream_api)
+
+        payload = {
+            "tag_name": "v2.9.0",
+            "html_url": "https://github.com/MoyerZhang-Claude/link-downloader/releases/tag/v2.9.0",
+            "published_at": "2026-12-16T00:00:00Z",
+            "body": "### 修复\n- [安卓版] 测试修复\n",
+            "assets": [
+                {
+                    "name": "LinkDownloader-2.9.0-android.apk",
+                    "browser_download_url": "https://example.invalid/LinkDownloader-2.9.0-android.apk",
+                    "size": 30_000_000,
+                    "digest": "sha256:" + "ab" * 32,
+                }
+            ],
+        }
+        seen: list[str] = []
+
+        class _Resp:
+            def read(self):
+                return json.dumps(payload).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class _FakeOpener:
+            def open(self, req, timeout=10):
+                seen.append(req.full_url)
+                return _Resp()
+
+        with mock.patch.object(app_update, "_opener", return_value=_FakeOpener()):
+            rel = app_update.check("android", current="2.8.1")
+
+        self.assertEqual(seen, [expected_upstream_api])
+        self.assertIsNotNone(rel)
+        self.assertEqual(rel["version"], "2.9.0")
 
 
 if __name__ == "__main__":

@@ -18,7 +18,6 @@ def install(gui: bool = False) -> None:
 
         app_update.REPO = app_update_apple.FORK_REPO
         app_update.RELEASES_PAGE = app_update_apple.releases_page_for("macos")
-        app_update._API = app_update_apple.api_url_for("macos")
 
         def mac_parse_notes(body, platform):
             if platform in app_update_apple.APPLE_PLATFORMS:

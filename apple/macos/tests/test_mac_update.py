@@ -469,6 +469,68 @@ class MacUpdateTests(unittest.TestCase):
         self.assertFalse(core_policy.allows_core_update("mas"))
         self.assertFalse(core_policy.allows_runtime_update("mas"))
 
+    def test_mac_adapter_routes_desktop_to_fork_and_android_to_upstream(self):
+        from apple.macos.adapters import app_update as app_update_adapter
+
+        saved = (
+            app_update.REPO,
+            app_update.RELEASES_PAGE,
+            app_update._API,
+            app_update.check,
+            app_update.parse_release,
+            app_update.parse_notes,
+            app_update_adapter._installed,
+        )
+        android_rel = {
+            "tag_name": "v9.9.9",
+            "html_url": "https://github.com/MoyerZhang-Claude/link-downloader/releases/tag/v9.9.9",
+            "published_at": "2026-12-16T00:00:00Z",
+            "body": "### 修复\n- [安卓版] 测试修复\n",
+            "assets": [
+                {
+                    "name": "LinkDownloader-9.9.9-android.apk",
+                    "browser_download_url": "https://example.invalid/LinkDownloader-9.9.9-android.apk",
+                    "size": 30_000_000,
+                    "digest": "sha256:" + "ef" * 32,
+                }
+            ],
+        }
+        try:
+            app_update_adapter._installed = False
+            app_update_adapter.install(gui=False)
+
+            self.assertEqual(app_update._API, app_update_apple.api_url_for("android"))
+
+            seen: list[str] = []
+            with mock.patch.object(app_update_apple, "_opener", return_value=_FakeOpener(mac_release(), seen)):
+                mrel = app_update.check("windows", current="2.8.1-mac.1")
+                mrel_direct = app_update.check("macos", current="2.8.1-mac.1")
+            self.assertEqual(mrel["version"], "2.8.1-mac.2")
+            self.assertEqual(mrel_direct["version"], "2.8.1-mac.2")
+
+            with mock.patch.object(app_update, "_opener", return_value=_FakeOpener(android_rel, seen)):
+                arel = app_update.check("android", current="2.4.1")
+            self.assertEqual(arel["version"], "9.9.9")
+
+            self.assertEqual(
+                seen,
+                [
+                    "https://api.github.com/repos/KlaraGraff/link-downloader/releases/latest",
+                    "https://api.github.com/repos/KlaraGraff/link-downloader/releases/latest",
+                    "https://api.github.com/repos/MoyerZhang-Claude/link-downloader/releases/latest",
+                ],
+            )
+        finally:
+            (
+                app_update.REPO,
+                app_update.RELEASES_PAGE,
+                app_update._API,
+                app_update.check,
+                app_update.parse_release,
+                app_update.parse_notes,
+                app_update_adapter._installed,
+            ) = saved
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
