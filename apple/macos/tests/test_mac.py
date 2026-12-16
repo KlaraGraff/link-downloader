@@ -11,9 +11,13 @@ import unittest
 if sys.platform != 'darwin':
     sys.exit('只能在 macOS 上运行')
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-sys.path.insert(0, ROOT)
-_tmp = tempfile.TemporaryDirectory()
-os.environ['APPDATA'] = os.path.realpath(_tmp.name)
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation  # noqa: E402
+
+_ISO_ROOT = install_test_isolation(prefix='ld-mac-test-')
+_tmp = tempfile.TemporaryDirectory(dir=_ISO_ROOT)
 
 from apple.macos import bootstrap  # noqa: E402
 bootstrap.install_core_adapters()
@@ -21,6 +25,8 @@ bootstrap.install_core_adapters()
 from app import browser, danmaku, gdrive, help_guide, logsafe, proc_job, secure_store  # noqa: E402
 from app.config import DATA, ffmpeg_dir  # noqa: E402
 from apple.macos import mac_native as mac, wording as osutil  # noqa: E402
+
+assert_runtime_isolated()
 
 
 def alive(pid):
@@ -38,6 +44,9 @@ def wait_for(cond, timeout):
 
 
 class Mac(unittest.TestCase):
+    def setUp(self):
+        assert_runtime_isolated()
+
     @classmethod
     def tearDownClass(cls):
         mac.forget_key()

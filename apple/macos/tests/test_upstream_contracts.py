@@ -16,23 +16,28 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-_tmp = tempfile.TemporaryDirectory()
-os.environ.setdefault("APPDATA", os.path.realpath(_tmp.name))
+from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation  # noqa: E402
+
+install_test_isolation(prefix="ld-contracts-test-")
 
 from apple.macos import bootstrap  # noqa: E402
 
 if sys.platform == "darwin":
     bootstrap.install_core_adapters()
 
+assert_runtime_isolated()
+
 
 class UpstreamContractTests(unittest.TestCase):
+    def setUp(self):
+        assert_runtime_isolated()
+
     @classmethod
     def tearDownClass(cls):
         if sys.platform == "darwin":
             from apple.macos import mac_native
 
             mac_native.forget_key()
-        _tmp.cleanup()
 
     def test_core_upstream_signatures(self):
         from app import app_update, core, danmaku, gdrive, help_guide, logsafe, proc_job, runtime_update, secure_store

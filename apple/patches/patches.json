@@ -9,6 +9,7 @@
   "apple_owned_files": [
     ".github/workflows/mac-build.yml",
     ".github/workflows/ios-release.yml",
+    "conftest.py",
     "使用文档/Mac版说明.md",
     "使用文档/iOS版说明.md",
     "使用文档/Apple版使用条款与免责声明.md",
@@ -204,6 +205,26 @@
         "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_upstream_contracts.py"
       ],
       "removal_condition": "Removed only if macOS moves to native SwiftUI (Stage 2)"
+    },
+    {
+      "id": "P11",
+      "title": "Test isolation bootstrap in tools/test_app_update.py",
+      "category": "c_local_only",
+      "platforms": ["macos", "ios"],
+      "files": [
+        "tools/test_app_update.py"
+      ],
+      "max_changed_lines": 6,
+      "reason": "Ensures standalone unittest runs redirect APPDATA/HOME/XDG_* into a temp dir before importing app.* and fail fast on real user data paths.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Fork test-isolation guard wired to apple/shared/test_isolation.py."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "/Users/OA/Creation/link/.venv/bin/python tools/test_app_update.py"
+      ],
+      "removal_condition": "Removed if upstream adopts equivalent test isolation"
     }
   ]
 }

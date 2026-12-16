@@ -15,6 +15,8 @@ import urllib.error
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from apple.shared.test_isolation import install_test_isolation  # noqa: E402
+install_test_isolation(prefix='ld-app-update-test-')
 
 from app import app_update, fastdl  # noqa: E402
 
