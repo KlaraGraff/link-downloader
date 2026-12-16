@@ -108,25 +108,67 @@ func resolvePath(p string) string {
 	if err != nil {
 		abs = filepath.Clean(p)
 	}
-	// Resolve symlinks for the deepest existing ancestor so symlinks targeting
-	// non-existent children inside real user directories are still caught.
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		return filepath.Clean(resolved)
 	}
-	var tail []string
-	cur := abs
-	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return filepath.Clean(abs)
+	// filepath.EvalSymlinks fails on dangling symlinks (when the target does not
+	// exist yet on disk). Resolve component-by-component via os.Lstat/os.Readlink
+	// so dangling symlinks targeting forbidden real user paths are still caught.
+	return resolveWithDanglingSymlinks(abs, 0)
+}
+
+func resolveWithDanglingSymlinks(abs string, depth int) string {
+	const maxLinks = 40
+	abs = filepath.Clean(abs)
+	if depth >= maxLinks {
+		return abs
+	}
+
+	vol := filepath.VolumeName(abs)
+	rest := strings.TrimPrefix(abs, vol)
+	sep := string(filepath.Separator)
+	leadingSep := strings.HasPrefix(rest, sep)
+	parts := strings.Split(strings.TrimPrefix(rest, sep), sep)
+
+	cur := vol
+	if leadingSep {
+		cur += sep
+	}
+
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
 		}
-		tail = append([]string{filepath.Base(cur)}, tail...)
-		cur = parent
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			parts := append([]string{resolved}, tail...)
-			return filepath.Clean(filepath.Join(parts...))
+		if cur == "" {
+			cur = part
+		} else {
+			cur = filepath.Join(cur, part)
+		}
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if i+1 < len(parts) {
+				cur = filepath.Join(append([]string{cur}, parts[i+1:]...)...)
+			}
+			return filepath.Clean(cur)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(cur)
+			if err != nil {
+				if i+1 < len(parts) {
+					cur = filepath.Join(append([]string{cur}, parts[i+1:]...)...)
+				}
+				return filepath.Clean(cur)
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			if i+1 < len(parts) {
+				target = filepath.Join(append([]string{target}, parts[i+1:]...)...)
+			}
+			return resolveWithDanglingSymlinks(target, depth+1)
 		}
 	}
+	return filepath.Clean(cur)
 }
 
 func normCase(p string) string {

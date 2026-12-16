@@ -84,18 +84,23 @@ func TestGuardFiresOnSymlinkEscapingToRealData(t *testing.T) {
 		t.Skip("symlink creation requires elevated privileges on Windows")
 	}
 	realHome := RealHomeDirs()[0]
-	target := filepath.Join(realHome, "Library", "Application Support", "VideoDownloader")
-	link := filepath.Join(t.TempDir(), "escape")
-	if err := os.Symlink(target, link); err != nil {
-		t.Fatalf("symlink failed: %v", err)
+	targets := []string{
+		filepath.Join(realHome, "Library", "Application Support", "VideoDownloader"),
+		filepath.Join(realHome, ".config", "VideoDownloader"),
+		filepath.Join(realHome, ".config", "PanDL", "nonexistent-sub"),
 	}
-
-	if err := AssertIsolatedPath(link, "symlink"); err == nil {
-		t.Fatalf("expected guard to fail on escaping symlink %q -> %q", link, target)
-	}
-	nested := filepath.Join(link, "pan", "accounts.dat")
-	if err := AssertIsolatedPath(nested, "nested through symlink"); err == nil {
-		t.Fatalf("expected guard to fail on nested path through escaping symlink %q", nested)
+	for i, target := range targets {
+		link := filepath.Join(t.TempDir(), "escape")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("case %d: symlink failed: %v", i, err)
+		}
+		if err := AssertIsolatedPath(link, "symlink"); err == nil {
+			t.Fatalf("case %d: expected guard to fail on escaping symlink %q -> %q", i, link, target)
+		}
+		nested := filepath.Join(link, "pan", "accounts.dat")
+		if err := AssertIsolatedPath(nested, "nested through symlink"); err == nil {
+			t.Fatalf("case %d: expected guard to fail on nested path through escaping symlink %q", i, nested)
+		}
 	}
 }
 
