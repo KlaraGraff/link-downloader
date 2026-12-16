@@ -176,12 +176,14 @@ struct TasksView: View {
             }
             .onChange(of: viewModel.isMeteredPromptPresented) { _, presented in
                 guard presented else { return }
+                let forced = viewModel.isMeteredPromptForced
                 viewModel.isMeteredPromptPresented = false
+                viewModel.isMeteredPromptForced = false
                 Task {
                     await env.presentMeteredPrompt(
                         pausedCount: viewModel.meteredPausedCount,
                         remainingBytes: viewModel.remainingBytesForHeldTasks,
-                        force: true
+                        force: forced
                     )
                 }
             }

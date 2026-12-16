@@ -747,8 +747,10 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
 
         if reason == .meteredNetwork && pausedCount > 0 {
-            broadcast(.meteredGuardTriggered(pausedCount: pausedCount))
-            await notifier.notifyMeteredPaused(pausedCount: pausedCount, remainingBytes: remainingBytes)
+            if !(await netGuard.hasDeclinedCellularPrompt) {
+                broadcast(.meteredGuardTriggered(pausedCount: pausedCount))
+                await notifier.notifyMeteredPaused(pausedCount: pausedCount, remainingBytes: remainingBytes)
+            }
         }
     }
 
@@ -801,9 +803,11 @@ public actor LiveDownloadQueue: DownloadQueue {
             // Metered network guard check before launching download.
             if await netGuard.isBlocked && !record.exemptFromNetworkGuard {
                 await persistTransition(taskID: nextID, to: .paused, heldByNetwork: true)
-                broadcast(.meteredGuardTriggered(pausedCount: 1))
-                let rem = max(0, (record.totalBytes ?? 0) - record.downloadedBytes)
-                await notifier.notifyMeteredPaused(pausedCount: 1, remainingBytes: rem)
+                if !(await netGuard.hasDeclinedCellularPrompt) {
+                    broadcast(.meteredGuardTriggered(pausedCount: 1))
+                    let rem = max(0, (record.totalBytes ?? 0) - record.downloadedBytes)
+                    await notifier.notifyMeteredPaused(pausedCount: 1, remainingBytes: rem)
+                }
                 continue
             }
 
@@ -2036,12 +2040,12 @@ public actor LiveDownloadQueue: DownloadQueue {
         guard netGuardObserverTask == nil else { return }
         netGuardObserverTask = Task.detached(priority: .utility) { [weak self, netGuard] in
             let stream = await netGuard.stateStream()
-            for await _ in stream {
+            for await state in stream {
                 guard !Task.isCancelled, let self else { break }
                 let blocked = await netGuard.isBlocked
                 if blocked {
                     await self.pauseAll(reason: .meteredNetwork)
-                } else {
+                } else if state != .offline {
                     await self.resumeHeldByNetwork()
                 }
             }

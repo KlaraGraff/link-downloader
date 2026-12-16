@@ -1,7 +1,257 @@
+import Network
 import XCTest
 @testable import CoreKit
 
+private final class FakeNetworkPathMonitor: NetworkPathMonitoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable (NetworkPathSnapshot) -> Void)?
+    private var queue: DispatchQueue?
+    private(set) var didStart = false
+    private(set) var didCancel = false
+
+    func start(queue: DispatchQueue, handler: @escaping @Sendable (NetworkPathSnapshot) -> Void) {
+        lock.lock()
+        self.queue = queue
+        self.handler = handler
+        self.didStart = true
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        self.didCancel = true
+        self.handler = nil
+        lock.unlock()
+    }
+
+    func emit(_ snapshot: NetworkPathSnapshot) {
+        let (targetQueue, targetHandler): (DispatchQueue?, (@Sendable (NetworkPathSnapshot) -> Void)?) = lock.withLock {
+            (queue, handler)
+        }
+        guard let targetHandler else { return }
+        if let targetQueue {
+            targetQueue.async {
+                targetHandler(snapshot)
+            }
+        } else {
+            targetHandler(snapshot)
+        }
+    }
+}
+
 final class LiveNetGuardAndPreferencesTests: XCTestCase {
+    private func waitUntil(timeout: TimeInterval = 2.0, condition: @escaping () async -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if await condition() { return }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("Timed out waiting for condition after \(timeout)s")
+    }
+
+    func testFakePathProviderClassifiesWiFiVariantsCellularAndInitialUnknownState() async throws {
+        let monitor = FakeNetworkPathMonitor()
+        let guardService = LiveNetGuard(
+            policy: .ask,
+            startMonitor: true,
+            consentForgetDelaySeconds: 0.05,
+            pathMonitor: monitor
+        )
+        XCTAssertTrue(monitor.didStart)
+
+        // 1. Initial unknown state (before first monitor callback) must NOT be treated as cellular or blocked.
+        var state = await guardService.currentState()
+        var blocked = await guardService.isBlocked
+        var allowsCellular = await guardService.allowsCellularAccess
+        XCTAssertEqual(state, .wifi)
+        XCTAssertFalse(blocked)
+        XCTAssertFalse(allowsCellular)
+
+        // 2. Wi-Fi only -> .wifi, not blocked.
+        monitor.emit(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesWiFi: true,
+            availableInterfaceTypes: [.wifi]
+        ))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        state = await guardService.currentState()
+        blocked = await guardService.isBlocked
+        XCTAssertEqual(state, .wifi)
+        XCTAssertFalse(blocked)
+
+        // 3. Wi-Fi + cellular available (including dual-path Wi-Fi Assist) -> .wifi, not blocked.
+        monitor.emit(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesWiFi: true,
+            usesCellular: false,
+            availableInterfaceTypes: [.wifi, .cellular]
+        ))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        state = await guardService.currentState()
+        blocked = await guardService.isBlocked
+        XCTAssertEqual(state, .wifi)
+        XCTAssertFalse(blocked)
+
+        monitor.emit(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesWiFi: true,
+            usesCellular: true,
+            availableInterfaceTypes: [.wifi, .cellular],
+            isExpensive: true
+        ))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        state = await guardService.currentState()
+        blocked = await guardService.isBlocked
+        XCTAssertEqual(state, .wifi)
+        XCTAssertFalse(blocked)
+
+        // 4. Expensive Wi-Fi (Personal Hotspot / portable 5G Wi-Fi router / VPN) -> .wifi, not blocked.
+        monitor.emit(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesWiFi: true,
+            availableInterfaceTypes: [.wifi, .cellular],
+            isExpensive: true,
+            isConstrained: false
+        ))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        state = await guardService.currentState()
+        blocked = await guardService.isBlocked
+        XCTAssertEqual(state, .wifi)
+        XCTAssertFalse(blocked)
+
+        // 5. Constrained Wi-Fi (Low Data Mode on Wi-Fi) -> .wifi, not blocked.
+        monitor.emit(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesWiFi: true,
+            availableInterfaceTypes: [.wifi, .cellular],
+            isExpensive: true,
+            isConstrained: true
+        ))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        state = await guardService.currentState()
+        blocked = await guardService.isBlocked
+        XCTAssertEqual(state, .wifi)
+        XCTAssertFalse(blocked)
+
+        // 6. Wired Ethernet (even expensive/constrained with cellular available) -> .wifi, not blocked.
+        monitor.emit(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesWiredEthernet: true,
+            availableInterfaceTypes: [.wiredEthernet, .cellular],
+            isExpensive: true,
+            isConstrained: true
+        ))
+        try await Task.sleep(nanoseconds: 30_000_000)
+        state = await guardService.currentState()
+        blocked = await guardService.isBlocked
+        XCTAssertEqual(state, .wifi)
+        XCTAssertFalse(blocked)
+
+        // 7. Unsatisfied path (even with cellular/expensive flags) -> .offline, not blocked.
+        monitor.emit(NetworkPathSnapshot(
+            isSatisfied: false,
+            usesCellular: true,
+            availableInterfaceTypes: [.cellular],
+            isExpensive: true
+        ))
+        try await waitUntil { await guardService.currentState() == .offline }
+        blocked = await guardService.isBlocked
+        XCTAssertFalse(blocked)
+
+        // 8. Cellular only -> .cellular, blocked under .ask and .wifiOnly.
+        monitor.emit(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesWiFi: false,
+            usesWiredEthernet: false,
+            usesCellular: true,
+            availableInterfaceTypes: [.cellular],
+            isExpensive: true
+        ))
+        try await waitUntil { await guardService.currentState() == .cellular }
+        blocked = await guardService.isBlocked
+        allowsCellular = await guardService.allowsCellularAccess
+        XCTAssertTrue(blocked)
+        XCTAssertFalse(allowsCellular)
+
+        // 9. Back to expensive + constrained Wi-Fi -> immediately unblocked.
+        monitor.emit(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesWiFi: true,
+            availableInterfaceTypes: [.wifi, .cellular],
+            isExpensive: true,
+            isConstrained: true
+        ))
+        try await waitUntil { await guardService.currentState() == .wifi }
+        blocked = await guardService.isBlocked
+        XCTAssertFalse(blocked)
+    }
+
+    func testNetGuardRemembersCellularDeclineAcrossPathUpdatesOfflineAndSamePolicySave() async throws {
+        let monitor = FakeNetworkPathMonitor()
+        let guardService = LiveNetGuard(
+            policy: .ask,
+            startMonitor: true,
+            consentForgetDelaySeconds: 0.15,
+            pathMonitor: monitor
+        )
+
+        monitor.emit(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesCellular: true,
+            availableInterfaceTypes: [.cellular],
+            isExpensive: true
+        ))
+        try await waitUntil { await guardService.currentState() == .cellular }
+
+        var declined = await guardService.hasDeclinedCellularPrompt
+        XCTAssertFalse(declined)
+
+        // User declines cellular ("Wait for Wi-Fi").
+        await guardService.recordCellularDeclined()
+        declined = await guardService.hasDeclinedCellularPrompt
+        let blocked = await guardService.isBlocked
+        var allowsCellular = await guardService.allowsCellularAccess
+        XCTAssertTrue(declined)
+        XCTAssertTrue(blocked)
+        XCTAssertFalse(allowsCellular)
+
+        // Repeated cellular updates, offline->cellular flicker, and no-op setPolicy(.ask) keep decline remembered.
+        monitor.emit(NetworkPathSnapshot(isSatisfied: false, usesCellular: true))
+        try await waitUntil { await guardService.currentState() == .offline }
+        monitor.emit(NetworkPathSnapshot(isSatisfied: true, usesCellular: true, isExpensive: true))
+        try await waitUntil { await guardService.currentState() == .cellular }
+        await guardService.setPolicy(.ask)
+
+        declined = await guardService.hasDeclinedCellularPrompt
+        XCTAssertTrue(declined)
+
+        // Brief Wi-Fi flap shorter than grace period preserves decline.
+        monitor.emit(NetworkPathSnapshot(isSatisfied: true, usesWiFi: true))
+        try await waitUntil { await guardService.currentState() == .wifi }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        monitor.emit(NetworkPathSnapshot(isSatisfied: true, usesCellular: true, isExpensive: true))
+        try await waitUntil { await guardService.currentState() == .cellular }
+        declined = await guardService.hasDeclinedCellularPrompt
+        XCTAssertTrue(declined)
+
+        // Stable Wi-Fi past grace period clears decline.
+        monitor.emit(NetworkPathSnapshot(isSatisfied: true, usesWiFi: true))
+        try await waitUntil { await guardService.currentState() == .wifi }
+        try await waitUntil(timeout: 2.0) { await !guardService.hasDeclinedCellularPrompt }
+        declined = await guardService.hasDeclinedCellularPrompt
+        XCTAssertFalse(declined)
+
+        // Explicit cellular consent clears decline and enables allowsCellularAccess.
+        monitor.emit(NetworkPathSnapshot(isSatisfied: true, usesCellular: true, isExpensive: true))
+        try await waitUntil { await guardService.currentState() == .cellular }
+        await guardService.recordCellularDeclined()
+        await guardService.grantTemporaryCellularConsent()
+        declined = await guardService.hasDeclinedCellularPrompt
+        allowsCellular = await guardService.allowsCellularAccess
+        XCTAssertFalse(declined)
+        XCTAssertTrue(allowsCellular)
+    }
+
     func testNetGuardPoliciesAndTemporaryConsent() async throws {
         let guardService = LiveNetGuard(
             policy: .ask,

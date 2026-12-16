@@ -566,8 +566,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
         let plan = loadOrCacheHandoffPlan(forTaskID: taskID)
         let streamsByIndex = Dictionary(uniqueKeysWithValues: (plan?.streams ?? []).map { ($0.streamIndex, $0) })
-        let allowsExpensive = !(await netGuard.isBlocked)
-        let urlSession = getOrCreateURLSession(allowsExpensive: allowsExpensive)
+        let allowsCellular = await netGuard.allowsCellularAccess
+        let urlSession = getOrCreateURLSession()
 
         var updates: [(chunkID: Int64, sessionTaskIdentifier: Int)] = []
         var tasksToResume: [URLSessionDownloadTask] = []
@@ -593,7 +593,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 chunk: chunk,
                 urlCandidates: candidates,
                 urlIndex: 0,
-                allowsExpensive: allowsExpensive
+                allowsCellular: allowsCellular
             )
             updates.append((chunkID: chunk.id, sessionTaskIdentifier: downloadTask.taskIdentifier))
             tasksToResume.append(downloadTask)
@@ -683,8 +683,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             backgroundCompletionHandlers[identifier] = completionHandler
         }
 
-        let allowsExpensive = !(await netGuard.isBlocked)
-        _ = getOrCreateURLSession(allowsExpensive: allowsExpensive)
+        _ = getOrCreateURLSession()
 
         if identifier != sessionIdentifier {
             // Unknown identifier: complete immediately so iOS does not penalize the app.
@@ -909,7 +908,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
     // MARK: - URLSession Management & Delegate Callbacks
 
-    private func getOrCreateURLSession(allowsExpensive: Bool) -> URLSession {
+    private func getOrCreateURLSession() -> URLSession {
         stateLock.lock()
         defer { stateLock.unlock() }
         if let existing = session {
@@ -924,7 +923,11 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             config.isDiscretionary = false
             config.sessionSendsLaunchEvents = true
         }
-        config.allowsExpensiveNetworkAccess = allowsExpensive
+        // Keep session-level cellular/expensive/constrained enabled so per-request `allowsCellularAccess`
+        // can cleanly block cellular without blocking hotspot/Low-Data-Mode Wi-Fi or freezing policy changes.
+        config.allowsCellularAccess = true
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
 
         let proxy = BackgroundSessionDelegateProxy(owner: self)
         let newSession = URLSession(configuration: config, delegate: proxy, delegateQueue: delegateQueue)
@@ -940,10 +943,12 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         chunk: BackgroundChunkRecord,
         urlCandidates: [String],
         urlIndex: Int,
-        allowsExpensive: Bool
+        allowsCellular: Bool
     ) -> URLSessionDownloadTask {
         var request = URLRequest(url: url)
-        request.allowsExpensiveNetworkAccess = allowsExpensive
+        request.allowsCellularAccess = allowsCellular
+        request.allowsExpensiveNetworkAccess = true
+        request.allowsConstrainedNetworkAccess = true
         for (key, value) in headers {
             if key.lowercased() == "range" { continue }
             request.setValue(value, forHTTPHeaderField: key)
@@ -1121,8 +1126,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 let nextIndex = meta.urlIndex + 1
                 if nextIndex < meta.urlCandidates.count,
                    let nextURL = URL(string: meta.urlCandidates[nextIndex]) {
-                    let allowsExpensive = !(await self.netGuard.isBlocked)
-                    let urlSession = self.getOrCreateURLSession(allowsExpensive: allowsExpensive)
+                    let allowsCellular = await self.netGuard.allowsCellularAccess
+                    let urlSession = self.getOrCreateURLSession()
                     let chunkRecord = BackgroundChunkRecord(
                         id: meta.chunkID,
                         taskID: meta.taskID,
@@ -1139,7 +1144,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                         chunk: chunkRecord,
                         urlCandidates: meta.urlCandidates,
                         urlIndex: nextIndex,
-                        allowsExpensive: allowsExpensive
+                        allowsCellular: allowsCellular
                     )
                     do {
                         try await self.store.markChunksDownloading([
@@ -1230,7 +1235,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         var targetSession = stateLock.withLock { session }
         #if os(iOS)
         if targetSession == nil && reattachIfNeeded && customSessionConfiguration == nil {
-            targetSession = getOrCreateURLSession(allowsExpensive: !(await netGuard.isBlocked))
+            targetSession = getOrCreateURLSession()
         }
         #endif
         guard let targetSession else { return 0 }

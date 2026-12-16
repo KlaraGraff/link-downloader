@@ -231,9 +231,29 @@ public extension BackgroundTransfer {
 public protocol NetGuard: Sendable {
     var policy: MeteredNetworkPolicy { get async }
     var isBlocked: Bool { get async }
+    var allowsCellularAccess: Bool { get async }
+    var hasDeclinedCellularPrompt: Bool { get async }
     func currentState() async -> NetworkPathState
     func setPolicy(_ policy: MeteredNetworkPolicy) async
+    func recordCellularDeclined() async
+    func clearCellularDeclined() async
     func stateStream() async -> AsyncStream<NetworkPathState>
+}
+
+public extension NetGuard {
+    var allowsCellularAccess: Bool {
+        get async {
+            await policy == .allow
+        }
+    }
+
+    var hasDeclinedCellularPrompt: Bool {
+        get async { false }
+    }
+
+    func recordCellularDeclined() async {}
+
+    func clearCellularDeclined() async {}
 }
 
 // MARK: - Media Saving & Library (PLAN.md §7 / §9 / §15.4)

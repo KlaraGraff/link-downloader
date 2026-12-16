@@ -1563,6 +1563,85 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertEqual(Set(completedNotifs), Set([smallID, largeID]))
     }
 
+    func testMeteredQueueDoesNotRepromptAfterDeclineAndDoesNotResumeOnOffline() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Queue-Decline-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let netGuard = LiveNetGuard(policy: .ask, initialState: .cellular, startMonitor: false)
+        await netGuard.recordCellularDeclined()
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let runtime = ControllableDownloadRuntime(delayNanoseconds: 20_000_000)
+
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: LiveProgressStore(),
+            pythonRuntime: runtime,
+            mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()),
+            library: FakeLibrary(),
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: .passthrough,
+            notifier: NoopNotifier()
+        )
+
+        let stream = await queue.events()
+        let triggeredCountBox = ActorBox<Int>(0)
+        let observer = Task {
+            for await event in stream {
+                if case .meteredGuardTriggered = event {
+                    await triggeredCountBox.mutate { $0 += 1 }
+                }
+            }
+        }
+        defer { observer.cancel() }
+
+        let media = ParsedMedia(
+            id: "net-decline-1",
+            key: "BiliBili:BVDecline",
+            title: "拒绝流量后再入队测试",
+            platform: "B站",
+            sourceURL: "https://www.bilibili.com/video/BVDecline",
+            options: [MediaOption(id: 0, label: "1080P", container: "mp4", tag: "1080P")]
+        )
+        let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+
+        try await waitUntil(timeout: 3.0) {
+            let rec = await queue.tasks().first(where: { $0.id == task.id })
+            return rec?.status == .paused && rec?.heldByNetwork == true
+        }
+        try await Task.sleep(nanoseconds: 60_000_000)
+        let triggeredCount = await triggeredCountBox.value
+        XCTAssertEqual(triggeredCount, 0, "Enqueuing after user declined cellular must hold silently without re-prompting")
+
+        // Transitioning to offline must NOT resume held tasks.
+        await netGuard.simulatePathState(.offline)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let duringOffline = await queue.tasks().first(where: { $0.id == task.id })
+        XCTAssertEqual(duringOffline?.status, .paused)
+        XCTAssertEqual(duringOffline?.heldByNetwork, true)
+
+        // Returning to expensive/constrained Wi-Fi automatically resumes and completes.
+        await netGuard.simulatePathSnapshot(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesWiFi: true,
+            availableInterfaceTypes: [.wifi, .cellular],
+            isExpensive: true,
+            isConstrained: true
+        ))
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == task.id })?.status == .done
+        }
+    }
+
     private func waitUntil(timeout: TimeInterval, condition: @escaping () async -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {

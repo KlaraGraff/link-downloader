@@ -1,6 +1,7 @@
 import CoreKit
 import Foundation
 import MediaKit
+import Network
 import PanKit
 import UIKit
 import XCTest
@@ -890,6 +891,130 @@ final class ParityGroupBTests: XCTestCase {
         XCTAssertEqual(pauseAllReasonsAfterWaitForWiFi, [.meteredNetwork, .meteredNetwork])
     }
 
+    func testAppEnvironmentNeverPromptsOnWiFiVariantsIncludingHotspotConstrainedAndInitialUnknown() async throws {
+        let video = DownloadTaskRecord(
+            id: "v-wifi-only",
+            title: "Wi-Fi 下载任务",
+            platform: "B站",
+            optionLabel: "4K",
+            status: .running,
+            downloadedBytes: 50_000_000,
+            totalBytes: 500_000_000
+        )
+        let queue = GroupBEventDownloadQueue(tasks: [video])
+        let pathMonitor = GroupBFakeNetworkPathMonitor()
+        let netGuard = LiveNetGuard(
+            policy: .ask,
+            startMonitor: true,
+            consentForgetDelaySeconds: 60.0,
+            pathMonitor: pathMonitor
+        )
+        let core = makeTestCoreServices(downloadQueue: queue, netGuard: netGuard)
+        let env = AppEnvironment(
+            core: core,
+            panEngine: GroupBTestPanEngine(),
+            media: .preview,
+            initiallyReady: true,
+            suppressOnboarding: true
+        )
+        env.startBackgroundEventObservers()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // Initial unknown state before monitor delivers first update must never prompt or pause.
+        XCTAssertFalse(env.isMeteredPromptPresented)
+        var pauseReasons = await queue.pauseAllReasons
+        XCTAssertTrue(pauseReasons.isEmpty)
+
+        // Wi-Fi only, Wi-Fi + cellular available, expensive Wi-Fi (hotspot), and constrained Wi-Fi.
+        let wifiSnapshots: [NetworkPathSnapshot] = [
+            NetworkPathSnapshot(isSatisfied: true, usesWiFi: true, availableInterfaceTypes: [.wifi]),
+            NetworkPathSnapshot(isSatisfied: true, usesWiFi: true, availableInterfaceTypes: [.wifi, .cellular]),
+            NetworkPathSnapshot(isSatisfied: true, usesWiFi: true, availableInterfaceTypes: [.wifi, .cellular], isExpensive: true),
+            NetworkPathSnapshot(isSatisfied: true, usesWiFi: true, availableInterfaceTypes: [.wifi, .cellular], isExpensive: true, isConstrained: true)
+        ]
+        for snapshot in wifiSnapshots {
+            pathMonitor.emit(snapshot)
+            try? await Task.sleep(nanoseconds: 40_000_000)
+            XCTAssertFalse(env.isMeteredPromptPresented)
+            let state = await netGuard.currentState()
+            XCTAssertEqual(state, .wifi)
+        }
+
+        // Even a stale `.meteredGuardTriggered` event while on Wi-Fi must never present the prompt.
+        await queue.emit(.meteredGuardTriggered(pausedCount: 1))
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertFalse(env.isMeteredPromptPresented)
+        pauseReasons = await queue.pauseAllReasons
+        XCTAssertTrue(pauseReasons.isEmpty)
+    }
+
+    func testAppEnvironmentRemembersUserDeclinedWaitForWiFiAndDoesNotReprompt() async throws {
+        let video = DownloadTaskRecord(
+            id: "v-decline",
+            title: "蜂窝测试视频",
+            platform: "B站",
+            optionLabel: "1080P",
+            status: .running,
+            downloadedBytes: 20_000_000,
+            totalBytes: 200_000_000
+        )
+        let queue = GroupBEventDownloadQueue(tasks: [video])
+        let pathMonitor = GroupBFakeNetworkPathMonitor()
+        let netGuard = LiveNetGuard(
+            policy: .ask,
+            startMonitor: true,
+            consentForgetDelaySeconds: 60.0,
+            pathMonitor: pathMonitor
+        )
+        let core = makeTestCoreServices(downloadQueue: queue, netGuard: netGuard)
+        let env = AppEnvironment(
+            core: core,
+            panEngine: GroupBTestPanEngine(),
+            media: .preview,
+            initiallyReady: true,
+            suppressOnboarding: true
+        )
+        env.startBackgroundEventObservers()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        // Genuine cellular-only path triggers pause and prompt once.
+        pathMonitor.emit(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesWiFi: false,
+            usesWiredEthernet: false,
+            usesCellular: true,
+            availableInterfaceTypes: [.cellular],
+            isExpensive: true
+        ))
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(env.isMeteredPromptPresented)
+
+        // User says no ("等连上 Wi-Fi").
+        await env.waitForWiFi()
+        XCTAssertFalse(env.isMeteredPromptPresented)
+        let declined = await netGuard.hasDeclinedCellularPrompt
+        XCTAssertTrue(declined)
+
+        // Offline -> cellular flicker, repeated handleNetworkStateChange, and new `.meteredGuardTriggered` must NOT re-prompt.
+        pathMonitor.emit(NetworkPathSnapshot(isSatisfied: false, usesCellular: true))
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        pathMonitor.emit(NetworkPathSnapshot(isSatisfied: true, usesCellular: true, isExpensive: true))
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertFalse(env.isMeteredPromptPresented)
+
+        await env.handleNetworkStateChange(.cellular)
+        XCTAssertFalse(env.isMeteredPromptPresented)
+
+        await queue.emit(.meteredGuardTriggered(pausedCount: 1))
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertFalse(env.isMeteredPromptPresented)
+
+        // No-op policy save (e.g. saving unrelated settings) must NOT re-prompt.
+        await netGuard.setPolicy(.ask)
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertFalse(env.isMeteredPromptPresented)
+    }
+
     private func makeTestCoreServices(
         downloadQueue: any DownloadQueue = FakeDownloadQueue(),
         backgroundTransfer: any BackgroundTransfer = FakeBackgroundTransfer(),
@@ -1130,4 +1255,35 @@ private actor GroupBRecordingBackgroundTransfer: BackgroundTransfer {
     }
 
     func isContinuedProcessingActive(for taskID: String) async -> Bool { false }
+}
+
+private final class GroupBFakeNetworkPathMonitor: NetworkPathMonitoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var queue: DispatchQueue?
+    private var handler: (@Sendable (NetworkPathSnapshot) -> Void)?
+
+    func start(queue: DispatchQueue, handler: @escaping @Sendable (NetworkPathSnapshot) -> Void) {
+        lock.lock()
+        self.queue = queue
+        self.handler = handler
+        lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        self.handler = nil
+        lock.unlock()
+    }
+
+    func emit(_ snapshot: NetworkPathSnapshot) {
+        let (targetQueue, targetHandler): (DispatchQueue?, (@Sendable (NetworkPathSnapshot) -> Void)?) = lock.withLock {
+            (queue, handler)
+        }
+        guard let targetHandler else { return }
+        if let targetQueue {
+            targetQueue.async { targetHandler(snapshot) }
+        } else {
+            targetHandler(snapshot)
+        }
+    }
 }
