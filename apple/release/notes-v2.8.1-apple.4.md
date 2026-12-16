@@ -11,6 +11,9 @@
 - **[iOS 合并提速]** 新增基于 `mp4ff`（MIT 协议）的线性流式 MP4/fMP4 合并器，显著加快 B站等大体积视频的合并速度；遇到不兼容流时自动回退到原生 AVFoundation 合并。
 - **[iOS 失败保留已下载文件]** 合并或保存到相册失败时不再删除已下载的音视频分片，点击重试会直接复用本地已下载文件，无需重新下载。
 - **[iOS 流量提醒修复]** 仅在纯蜂窝移动网络下触发流量确认弹窗，不再误将 Wi-Fi 识别为蜂窝流量，并记住「等连上 Wi-Fi」选择不再反复弹窗。
+- **[iOS 钥匙串持久化修复]** 应用加密密钥与登录凭据改回保存在系统钥匙串中，重启应用后不再丢失登录状态。
+- **[iOS 更新说明优化]** 设置与更新检查页现仅展示与 iOS 相关的更新条目、格式化后的发布日期及完整 Apple 版本号（如 `2.8.1-apple.4`）。
+- **[macOS 关于页链接修复]** 「关于」弹窗中的 GitHub 链接现指向 Apple 版移植仓库（`KlaraGraff/link-downloader`）。
 - **[隐私政策]** 新增 [Apple 版隐私政策](https://github.com/KlaraGraff/link-downloader/blob/apple/apple/PRIVACY.md)（不收集任何用户数据）。
 - **[测试隔离]** 自动化测试（Python / Swift / Go / macOS）不再触碰真实用户数据目录、系统钥匙串或废纸篓。
 
@@ -50,6 +53,9 @@
 - **[iOS Faster Video Merging]** Added a new linear streaming MP4/fMP4 merger powered by `mp4ff` (MIT license), making large Bilibili and other segmented video merges much faster, with automatic fallback to AVFoundation.
 - **[iOS Keep Downloads on Failure]** Downloaded media streams are now preserved if merging or saving fails, so retrying reuses the already-downloaded files instead of downloading them again.
 - **[iOS Cellular Prompt Fix]** Only prompts for mobile-data confirmation on active cellular-only connections (no false prompts on Wi-Fi) and remembers choosing "Wait for Wi-Fi" without re-prompting.
+- **[iOS Keychain Persistence Fix]** Encryption keys and login credentials are now persisted in the system Keychain so sessions survive app restarts.
+- **[iOS Update Screen Polish]** The update check and About screens now show iOS-relevant release notes, formatted release dates, and the full Apple version number (e.g., `2.8.1-apple.4`).
+- **[macOS About Link Fix]** The GitHub link in the About dialog now points to the Apple fork repository (`KlaraGraff/link-downloader`).
 - **[Privacy Policy]** Added the [Apple Builds Privacy Policy](https://github.com/KlaraGraff/link-downloader/blob/apple/apple/PRIVACY.md) (zero data collection).
 - **[Test Isolation]** Automated test suites (Python, Swift, Go, macOS) no longer touch real user data directories, Keychain items, or Trash.
 
