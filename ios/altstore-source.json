@@ -26,7 +26,7 @@
           "date": "2026-12-16",
           "localizedDescription": "Apple 合并发布 v2.8.1-apple.4（与 macOS 同步发布，未签名侧载 IPA）。",
           "downloadURL": "https://github.com/KlaraGraff/link-downloader/releases/download/v2.8.1-apple.4/LinkDownloader-2.8.1-ios.4-unsigned.ipa",
-          "size": 45965144,
+          "size": 46051618,
           "minOSVersion": "17.0"
         },
         {
