@@ -4,12 +4,27 @@
   "apple_owned_prefixes": [
     "apple/",
     "ios/",
-    "docs/screenshots/"
+    "docs/screenshots/",
+    "pan/internal/testiso/"
   ],
   "apple_owned_files": [
     ".github/workflows/mac-build.yml",
     ".github/workflows/ios-release.yml",
     "conftest.py",
+    "pan/internal/account/testmain_test.go",
+    "pan/internal/core/testmain_test.go",
+    "pan/internal/engine/testmain_test.go",
+    "pan/internal/fsutil/testmain_test.go",
+    "pan/internal/provider/baidu/testmain_test.go",
+    "pan/internal/provider/direct/testmain_test.go",
+    "pan/internal/provider/mega/testmain_test.go",
+    "pan/internal/provider/pan123/testmain_test.go",
+    "pan/internal/provider/pikpak/testmain_test.go",
+    "pan/internal/provider/quark/testmain_test.go",
+    "pan/internal/provider/telegram/testmain_test.go",
+    "pan/internal/provider/torrent/testmain_test.go",
+    "pan/internal/queue/testmain_test.go",
+    "pan/internal/share/testmain_test.go",
     "使用文档/Mac版说明.md",
     "使用文档/iOS版说明.md",
     "使用文档/Apple版使用条款与免责声明.md",
