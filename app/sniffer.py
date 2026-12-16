@@ -32,6 +32,24 @@ _FILE_EXT = {'.mp4': 'MP4', '.flv': 'FLV', '.webm': 'WebM', '.mov': 'MOV', '.m4v
 _DRM_URL = re.compile(r'widevine|playready|fairplay|/license|licen[cs]e[_-]?server|/drm[/?]|getlicense', re.I)
 _DRM_KEY = re.compile(r'com\.widevine|com\.microsoft\.playready|com\.apple\.streamingkeydelivery|urn:uuid:edef8ba9|'
                       r'urn:uuid:9a04f079|METHOD=SAMPLE-AES', re.I)
+# 明显不是正片的：广告、片头预告，或常见占位视频文件名（empty2.mp4、blank.mp4、placeholder.mp4 等）
+_AD = re.compile(r'(?:^|[/._-])(?:ads?|advert|promo|preroll|pre-roll|trailer)(?:[/._-]|$)', re.I)
+_PLACEHOLDER_NAME = re.compile(r'^(?:empty|blank|placeholder|dummy|noop|spacer)(?:[_-]?\d+)?$', re.I)
+
+
+def is_ad(url):
+    """地址路径是否像广告、片头预告。"""
+    return bool(_AD.search(urlparse(url).path or ''))
+
+
+def is_placeholder(url):
+    """地址路径/文件名是否像占位视频或广告（如 empty2.mp4、blank.mp4、/ads/...）。"""
+    path = urlparse(url).path or ''
+    if _AD.search(path):
+        return True
+    name = path.rsplit('/', 1)[-1]
+    stem = name.rsplit('.', 1)[0] if '.' in name else name
+    return bool(_PLACEHOLDER_NAME.match(stem))
 
 
 def _browser_for(url):
@@ -354,10 +372,14 @@ class Sniffer:
             elif (hdrs.get('content-length') or '').isdigit():
                 size = int(hdrs['content-length'])
             root = self._root.get(session, session)
-            res = Resource(key, kind, url, label, page_url=req.get('doc') or self._page_url.get(root) or self.url,
+            page_url = req.get('doc') or self._page_url.get(root) or self.url
+            req_headers = dict(req.get('headers') or {})
+            if not req_headers and page_url.startswith('http'):
+                req_headers = {'Referer': page_url}
+            res = Resource(key, kind, url, label, page_url=page_url,
                            page_title=self.title,
-                           headers=dict(req.get('headers') or {}), mime=mime, size=size if kind == 'file' else 0,
-                           small=kind == 'file' and 0 < size < SMALL, ts=time.time(),
+                           headers=req_headers, mime=mime, size=size if kind == 'file' else 0,
+                           small=(kind == 'file' and 0 < size < SMALL) or is_placeholder(url), ts=time.time(),
                            live=label == 'FLV' and not size,          # 服务器不说有多大的 FLV：正在播的直播
                            protected=self.drm and kind != 'file')
             if kind in ('hls', 'dash'):

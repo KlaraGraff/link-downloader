@@ -17,7 +17,7 @@ import re
 from urllib.parse import urljoin, urlparse
 
 from .login_check import main_domain
-from .sniffer import SMALL, Resource, _ext, parse_m3u8, parse_mpd
+from .sniffer import SMALL, _AD, Resource, _ext, is_ad, is_placeholder, parse_m3u8, parse_mpd
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
       'Chrome/131.0.0.0 Safari/537.36')
@@ -29,7 +29,10 @@ _TYPE_KIND = {'hls': ('hls', 'HLS'), 'm3u8': ('hls', 'HLS'), 'application/x-mpeg
               'flv': ('file', 'FLV'), 'video/x-flv': ('file', 'FLV'), 'webm': ('file', 'WebM'),
               'video/webm': ('file', 'WebM')}
 # 网页里的绝对地址（后缀是媒体格式的）
-_ABS = re.compile(r'''https?://[^\s"'<>()\\]+?\.(?:m3u8|mpd|mp4|m4v|webm|flv|mov|mkv)(?:\?[^\s"'<>\\]*)?(?=["'\s<>\\)]|$)''', re.I)
+_ABS = re.compile(
+    r'''https?://[^\s"'`<>()\\]+?\.(?:m3u8|mpd|mp4|m4v|webm|flv|mov|mkv)(?:\?[^\s"'`<>\\]*)?(?=["'\s`<>\\)]|$)''',
+    re.I,
+)
 # <video src> / <source src> 的相对地址
 _TAG_SRC = re.compile(r'''<(?:video|source)\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']''', re.I)
 # 播放器配置里的 {"url": "…", "type": "hls"}（地址可能没有后缀）
@@ -38,8 +41,9 @@ _TYPE_URL = re.compile(r'''"type"\s*:\s*"([^"]+)"\s*,\s*"(?:url|src|file)"\s*:\s
 _IFRAME = re.compile(r'''<iframe\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']''', re.I)
 _TITLE = re.compile(r'''<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)''', re.I)
 _TITLE2 = re.compile(r'<title[^>]*>([^<]+)</title>', re.I)
-# 明显不是正片的：广告、片头预告
-_AD = re.compile(r'(?:^|[/._-])(?:ads?|advert|promo|preroll|pre-roll|trailer)(?:[/._-]|$)', re.I)
+_JS_ESC = re.compile(r'\\\\/|\\/|\\u002f|\\x2f|\\u0026|\\x26|\\u003d|\\x3d|\\u003f|\\x3f', re.I)
+_JS_ESC_MAP = {'\\\\/': '/', '\\/': '/', '\\u002f': '/', '\\x2f': '/', '\\u0026': '&', '\\x26': '&',
+               '\\u003d': '=', '\\x3d': '=', '\\u003f': '?', '\\x3f': '?'}
 
 
 class SniffError(Exception):
@@ -57,14 +61,17 @@ def _session():
         return s, False
 
 
+def _unescape_js(text):
+    return _JS_ESC.sub(lambda m: _JS_ESC_MAP[m.group(0).lower()], text)
+
+
 def _variants(text):
-    """同一段网页文字的几种写法：原文、HTML 实体解开、JSON 转义（\\/、\\u002F）解开。"""
+    """同一段网页文字的几种写法：原文、HTML 实体解开、JSON/JS 转义（\\/、\\u002F、\\x2f 等）解开。"""
     out = [text]
     t = html.unescape(text)
     if t != text:
         out.append(t)
-    t2 = t.replace('\\/', '/').replace('\\u002F', '/').replace('\\u002f', '/').replace('\\u0026', '&') \
-        .replace('\\x2F', '/').replace('\\x26', '&')
+    t2 = _unescape_js(t)
     if t2 != t:
         out.append(t2)
     return out
@@ -82,7 +89,7 @@ def find_in_html(text, base):
 
     def add(u, kind, label, hint=''):
         # 原文里 JSON 转义过的地址（https:\/\/…）先还原，不然会被当成相对地址拼到网页地址后面
-        u = html.unescape(u.strip()).replace('\\/', '/').replace('\\u002F', '/').replace('\\u0026', '&')
+        u = _unescape_js(html.unescape(u.strip()))
         if not u or u.startswith(('data:', 'blob:', 'javascript:')) or '\\' in u:
             return
         u = urljoin(base, u)
@@ -262,7 +269,7 @@ def _probe(session, res, timeout=12):
             n = (r.headers.get('Content-Range') or '').rpartition('/')[2] or r.headers.get('Content-Length') or ''
             if n.isdigit():
                 res.size = int(n)
-                res.small = 0 < res.size < SMALL
+                res.small = res.small or (0 < res.size < SMALL)
             ctype = (r.headers.get('Content-Type') or '').split(';')[0].strip().lower()
             if ctype.startswith(('text/', 'image/')):
                 return False
@@ -345,7 +352,7 @@ def sniff_static(url, cookies=None, log=None, timeout=20):
                     fr.close()
             except Exception:  # noqa: BLE001
                 continue
-    out = _resources(session, found, page, title)
+    out = ordered(_resources(session, found, page, title))
     if log:
         log('info', f'网页嗅探（读网页源码）：{page} → 找到 {len(out)} 个视频地址')
     return title, out
@@ -353,14 +360,15 @@ def sniff_static(url, cookies=None, log=None, timeout=20):
 
 def _resources(session, found, page, title, ua=UA, referer=None):
     """[(地址, 种类, 标签, 字段名)] → [Resource]：去掉广告，读一下播放列表 / 文件大小。referer：{地址: 网页请求它时的 Referer}"""
+    cands = [item for item in found if not is_ad(item[0])]
+    # 清单（HLS / DASH）与非占位项优先进入前 20 个探测名额，避免被大量小文件挤出
+    cands.sort(key=lambda item: (is_placeholder(item[0]), item[1] not in ('hls', 'dash')))
     out = []
-    for u, kind, label, hint in found[:20]:
-        if _AD.search(urlparse(u).path):
-            continue
+    for u, kind, label, hint in cands[:20]:
         ref = (referer or {}).get(u) or page
         res = Resource(f'{kind}:{urlparse(u).hostname}{urlparse(u).path}', kind, u, label, page_url=page, page_title=title,
                        headers={'Referer': ref, 'Origin': f'{urlparse(ref).scheme}://{urlparse(ref).netloc}', 'User-Agent': ua},
-                       codec=_codec_of_hint(hint))
+                       codec=_codec_of_hint(hint), small=is_placeholder(u))
         if _probe(session, res):
             out.append(res)
     return out
@@ -378,15 +386,39 @@ def from_browser(data, url, log=None):
     drm = bool(data.get('drm'))
     for r in out:
         r.protected = r.protected or drm and r.kind != 'file'
+    out = ordered(out)
     if log:
         log('info', f'网页嗅探（后台打开网页）：{page} → 播放器请求了 {len(hits)} 个，一共找到 {len(out)} 个视频地址')
     return title, out, drm
 
 
+def is_strong(res, min_size=SMALL):
+    """足够可信的正片候选：非占位/广告的 HLS/DASH 清单，或已知体积达标的媒体文件。"""
+    if res.protected or is_placeholder(res.url):
+        return False
+    if res.kind in ('hls', 'dash'):
+        return True
+    return res.size >= min_size
+
+
+def _rank_key(res):
+    """候选排序键（越小越优先）：可下载 > 非占位 > 非小文件 > 清单优先于大文件 > 清晰度 > 时长 > 体积。"""
+    placeholder = is_placeholder(res.url)
+    if res.kind in ('hls', 'dash'):
+        kind_rank = 0
+    elif res.size >= SMALL:
+        kind_rank = 1
+    elif not res.size:
+        kind_rank = 2
+    else:
+        kind_rank = 3
+    return (res.protected, placeholder, res.small, kind_rank,
+            -(max(res.heights) if res.heights else 0), -(res.duration or 0), -(res.size or 0))
+
+
 def ordered(resources):
-    """排序：能下载的在前；正片（不是小文件）在前；有清晰度信息的、时长长的在前。"""
-    return sorted(resources, key=lambda r: (r.protected, r.small, -(max(r.heights) if r.heights else 0),
-                                            -(r.duration or 0)))
+    """排序：能下载的在前；正片（非占位、非小文件）在前；清单与大文件优先，其次清晰度、时长、体积。"""
+    return sorted(resources, key=_rank_key)
 
 
 def describe(res):
@@ -416,9 +448,11 @@ def dump(resources):
                       ensure_ascii=False)
 
 
-def sniff_dynamic(url, on_change=None, stopped=lambda: False, max_wait=30, quiet=6, log=None, _attach=None):
+def sniff_dynamic(url, on_change=None, stopped=lambda: False, max_wait=40, quiet=6, log=None, _attach=None,
+                  min_size=SMALL):
     """后台无界面地打开网页、自动静音播放，监听网络请求找视频地址（电脑版，要有 Edge / Chrome）。
-    找到资源后再等 quiet 秒没有新的就结束，最多 max_wait 秒；stopped() 返回 True 时提前结束。
+    仅在捕获到强候选（非占位/广告的 HLS/DASH 清单，或体积达标的媒体文件）且静默 quiet 秒后提前结束；
+    否则等待最多 max_wait 秒后返回按评分排序的全部候选；stopped() 返回 True 时提前结束。
     返回 (Sniffer, {资源 key: 下载这个资源要带的 Cookie（CDP 格式）})。打不开浏览器抛 BrowserError。"""
     import time
     from . import browser, sniffer
@@ -429,19 +463,25 @@ def sniff_dynamic(url, on_change=None, stopped=lambda: False, max_wait=30, quiet
         cookies = {}
         try:
             sn.start()
-            t0 = last_t = time.monotonic()
-            last_n = 0
+            poll = min(1.5, max(0.2, quiet / 2))
+            min_wait = min(8.0, quiet + 2.0)
+            t0 = last_strong_t = time.monotonic()
+            last_strong_n = 0
             while not stopped() and sn.running and time.monotonic() - t0 < max_wait:
-                time.sleep(1.5)
+                time.sleep(poll)
                 now = time.monotonic()
                 if now - t0 > 2:
                     sn.autoplay()
-                n = len(sn.resources)
-                if n != last_n:
-                    last_n, last_t = n, now
-                if n and now - last_t > quiet and now - t0 > 8:
+                with sn._lock:
+                    strong_n = sum(1 for r in sn.resources if is_strong(r, min_size=min_size))
+                if strong_n != last_strong_n:
+                    last_strong_n, last_strong_t = strong_n, now
+                if strong_n and now - last_strong_t > quiet and now - t0 > min_wait:
                     break
-            for r in list(sn.resources):
+            with sn._lock:
+                sn.resources = ordered(sn.resources)
+                snapshot = list(sn.resources)
+            for r in snapshot:
                 try:
                     cookies[r.key] = sn.cookies_for(r.url)
                 except Exception:  # noqa: BLE001

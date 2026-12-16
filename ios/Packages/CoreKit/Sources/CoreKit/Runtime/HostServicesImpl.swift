@@ -488,7 +488,7 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
         case HostCallbackKind.pageWatch:
             let url = (payload["url"] as? String) ?? ""
             let script = (payload["script"] as? String) ?? ""
-            let result = Self.awaitAsync(timeout: 35) {
+            let result = Self.awaitAsync(timeout: 50) {
                 try await self.pageFetcher.watch(url: url, autoplayScript: script)
             }
             switch result {
