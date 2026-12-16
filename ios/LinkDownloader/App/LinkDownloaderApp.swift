@@ -34,6 +34,7 @@ struct LinkDownloaderApp: App {
                 }
                 .onAppear {
                     appDelegate.backgroundTransfer = environment.core.backgroundTransfer
+                    appDelegate.appEnvironment = environment
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     switch newPhase {

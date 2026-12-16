@@ -7,6 +7,8 @@ import os
 /// Application delegate wiring BGTaskScheduler registration, background URLSession wakeups,
 /// and Debug responsiveness diagnostics (PLAN.md §4 / §6 / §8 / WO-08).
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    nonisolated static let backgroundHandoffTaskName = "LinkDownloader.BackgroundHandoff"
+
     static let processingTaskIdentifier: String = {
         let bundleID = Bundle.main.bundleIdentifier ?? "io.github.klaragraff.linkdownloader"
         return "\(bundleID).processing"
@@ -18,6 +20,28 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     /// Injectable for tests; defaults to `AppEnvironment.sharedLive.core.backgroundTransfer`.
     var backgroundTransfer: (any BackgroundTransfer)?
+
+    /// Injectable for tests; defaults to `AppEnvironment.sharedLive`.
+    weak var appEnvironment: AppEnvironment?
+
+    /// Injectable notification center for tests; defaults to `.default`.
+    var notificationCenter: NotificationCenter = .default
+
+    /// Injectable background task assertion hooks for tests.
+    var beginBackgroundTask: BackgroundHandoffAssertion.TaskStarter = { name, expirationHandler in
+        UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: expirationHandler)
+    }
+    var endBackgroundTask: BackgroundHandoffAssertion.TaskEnder = { taskID in
+        UIApplication.shared.endBackgroundTask(taskID)
+    }
+
+    private var didEnterBackgroundObserver: NSObjectProtocol?
+
+    deinit {
+        if let observer = didEnterBackgroundObserver {
+            notificationCenter.removeObserver(observer)
+        }
+    }
 
     /// Kernel process start timestamp (`kp_proc.p_starttime`) for accurate cold-start measurement.
     static func elapsedSinceProcessStartMs() -> Int {
@@ -42,6 +66,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
         let activeTransfer = backgroundTransfer ?? AppEnvironment.sharedLive.core.backgroundTransfer
         backgroundTransfer = activeTransfer
+        registerDidEnterBackgroundObserver()
 
         // Note: Per iOS 26+ BGTaskScheduler rules, `io.github.klaragraff.linkdownloader.download.*`
         // stays in Info.plist `BGTaskSchedulerPermittedIdentifiers` while each concrete task ID is
@@ -63,6 +88,39 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
         Self.logger.debug("AppDelegate didFinishLaunching complete")
         return true
+    }
+
+    /// Registers a synchronous (`queue: nil`) main-thread observer for `UIApplication.didEnterBackgroundNotification`
+    /// so background task assertions are acquired immediately before SwiftUI `scenePhase` hops (multi-scene safe).
+    func registerDidEnterBackgroundObserver() {
+        guard didEnterBackgroundObserver == nil else { return }
+        didEnterBackgroundObserver = notificationCenter.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleDidEnterBackgroundNotification()
+        }
+    }
+
+    private func handleDidEnterBackgroundNotification() {
+        let deliverOnMain: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            let assertion = BackgroundHandoffAssertion.begin(
+                name: Self.backgroundHandoffTaskName,
+                beginTask: self.beginBackgroundTask,
+                endTask: self.endBackgroundTask
+            )
+            let targetEnvironment = self.appEnvironment ?? AppEnvironment.sharedLive
+            targetEnvironment.handleDidEnterBackground(assertion: assertion)
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated(deliverOnMain)
+        } else {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated(deliverOnMain)
+            }
+        }
     }
 
     func application(
@@ -95,6 +153,125 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             work.cancel()
             task.setTaskCompleted(success: false)
         }
+    }
+}
+
+/// Thread-safe, idempotent wrapper around a synchronously acquired `UIApplication` background task assertion.
+final class BackgroundHandoffAssertion: @unchecked Sendable {
+    typealias TaskStarter = @MainActor (
+        _ name: String,
+        _ expirationHandler: @escaping @Sendable () -> Void
+    ) -> UIBackgroundTaskIdentifier
+    typealias TaskEnder = @MainActor (UIBackgroundTaskIdentifier) -> Void
+
+    private let lock = NSLock()
+    private var _isExpired = false
+    private var _ended = false
+    private var _taskID: UIBackgroundTaskIdentifier = .invalid
+    private let endTask: TaskEnder
+
+    var isExpired: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isExpired
+    }
+
+    var isValid: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _taskID != .invalid && !_ended && !_isExpired
+    }
+
+    var taskIdentifier: UIBackgroundTaskIdentifier {
+        lock.lock()
+        defer { lock.unlock() }
+        return _taskID
+    }
+
+    private init(endTask: @escaping TaskEnder) {
+        self.endTask = endTask
+    }
+
+    @MainActor
+    static func begin(
+        name: String = AppDelegate.backgroundHandoffTaskName,
+        beginTask: TaskStarter = { name, onExpire in
+            UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: onExpire)
+        },
+        endTask: @escaping TaskEnder = { id in
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    ) -> BackgroundHandoffAssertion {
+        let assertion = BackgroundHandoffAssertion(endTask: endTask)
+        let acquiredID = beginTask(name) { [weak assertion] in
+            assertion?.markExpiredAndEnd()
+        }
+        assertion.attach(taskID: acquiredID)
+        return assertion
+    }
+
+    @MainActor
+    private func attach(taskID acquiredID: UIBackgroundTaskIdentifier) {
+        let shouldEndImmediately: Bool
+        lock.lock()
+        if _ended || _isExpired {
+            shouldEndImmediately = (acquiredID != .invalid)
+            _taskID = .invalid
+            _ended = true
+        } else {
+            _taskID = acquiredID
+            shouldEndImmediately = false
+        }
+        lock.unlock()
+
+        if shouldEndImmediately {
+            endTask(acquiredID)
+        }
+    }
+
+    func markExpiredAndEnd() {
+        finish(markExpired: true)
+    }
+
+    func end() {
+        finish(markExpired: false)
+    }
+
+    private func finish(markExpired: Bool) {
+        let idToEnd: UIBackgroundTaskIdentifier
+        lock.lock()
+        if markExpired {
+            _isExpired = true
+        }
+        if !_ended, _taskID != .invalid {
+            idToEnd = _taskID
+            _taskID = .invalid
+            _ended = true
+        } else {
+            idToEnd = .invalid
+            _ended = true
+        }
+        lock.unlock()
+
+        guard idToEnd != .invalid else { return }
+        endOnMainActor(idToEnd)
+    }
+
+    private func endOnMainActor(_ id: UIBackgroundTaskIdentifier) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                endTask(id)
+            }
+        } else {
+            let endTask = self.endTask
+            Task { @MainActor in
+                endTask(id)
+            }
+        }
+    }
+
+    deinit {
+        end()
     }
 }
 

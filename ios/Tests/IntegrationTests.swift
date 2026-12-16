@@ -122,6 +122,94 @@ final class IntegrationTests: XCTestCase {
     }
 
     @MainActor
+    func testAppDelegateDidEnterBackgroundNotificationTriggersSynchronousAssertionAndEndsAfterHandoff() async throws {
+        let runningTask = DownloadTaskRecord(
+            id: "int-bg-handoff-1",
+            title: "后台同步断言测试",
+            platform: "B站",
+            optionLabel: "1080P",
+            status: .running
+        )
+        let queue = FakeDownloadQueue(initialTasks: [runningTask])
+        let spy = SpyBackgroundTransfer()
+        let handoffEntered = expectation(description: "BackgroundTransfer.handleAppDidEnterBackground entered")
+        let handoffGate = AsyncGate()
+        spy.onHandoff = { isExpired in
+            let expiredAtEntry = isExpired?() ?? true
+            handoffEntered.fulfill()
+            await handoffGate.wait()
+            return expiredAtEntry
+        }
+
+        let tempRoot = try makeTempDirectory(prefix: "appdelegate-bg")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let (suiteName, defaults) = try AppTestIsolationGuard.makeIsolatedUserDefaults(prefix: "appdelegate-bg")
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let core = CoreServices(
+            paths: .temporary(root: tempRoot),
+            pythonRuntime: FakePythonRuntime(),
+            parseService: FakeParseService(),
+            downloadQueue: queue,
+            progressStore: FakeProgressStore(),
+            backgroundTransfer: spy,
+            netGuard: FakeNetGuard(),
+            library: FakeLibrary(),
+            hostServices: FakeHostServices()
+        )
+        let env = AppEnvironment(
+            core: core,
+            panEngine: FakePanEngine(),
+            media: .preview,
+            initiallyReady: true,
+            onboardingDefaults: defaults,
+            suppressOnboarding: true
+        )
+
+        let center = NotificationCenter()
+        let delegate = AppDelegate()
+        delegate.notificationCenter = center
+        delegate.appEnvironment = env
+        delegate.backgroundTransfer = spy
+
+        let syntheticID = UIBackgroundTaskIdentifier(rawValue: 707)
+        var startedNames: [String] = []
+        var startedOnMain: [Bool] = []
+        var endedIDs: [UIBackgroundTaskIdentifier] = []
+        let endedExpectation = expectation(description: "endBackgroundTask called after handoff")
+
+        delegate.beginBackgroundTask = { name, _ in
+            startedNames.append(name)
+            startedOnMain.append(Thread.isMainThread)
+            return syntheticID
+        }
+        delegate.endBackgroundTask = { id in
+            endedIDs.append(id)
+            if id == syntheticID {
+                endedExpectation.fulfill()
+            }
+        }
+        delegate.registerDidEnterBackgroundObserver()
+
+        center.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+
+        // Assertion must be acquired synchronously on the main thread before post() returns.
+        XCTAssertEqual(startedNames, [AppDelegate.backgroundHandoffTaskName])
+        XCTAssertEqual(startedOnMain, [true])
+        XCTAssertTrue(endedIDs.isEmpty)
+
+        await fulfillment(of: [handoffEntered], timeout: 2.0)
+        XCTAssertEqual(spy.handoffBatches, [["int-bg-handoff-1"]])
+        XCTAssertTrue(endedIDs.isEmpty, "Assertion must remain active while handoff is still executing")
+
+        await handoffGate.open()
+        await fulfillment(of: [endedExpectation], timeout: 2.0)
+
+        XCTAssertEqual(endedIDs, [syntheticID])
+        XCTAssertEqual(spy.expiredAtEntryValues, [false])
+    }
+
+    @MainActor
     func testMainThreadWatchdogRecordsZeroStallsDuringNormalExecution() async throws {
         let watchdog = MainThreadWatchdog(thresholdMs: 100.0, pollIntervalMs: 25.0)
         watchdog.resetStats()
@@ -501,11 +589,26 @@ final class IntegrationTests: XCTestCase {
 private final class SpyBackgroundTransfer: BackgroundTransfer, @unchecked Sendable {
     private let lock = NSLock()
     private var _identifiers: [String] = []
+    private var _handoffBatches: [[String]] = []
+    private var _expiredAtEntryValues: [Bool] = []
+    var onHandoff: (@Sendable ((@Sendable () -> Bool)?) async -> Bool)?
 
     var receivedIdentifiers: [String] {
         lock.lock()
         defer { lock.unlock() }
         return _identifiers
+    }
+
+    var handoffBatches: [[String]] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _handoffBatches
+    }
+
+    var expiredAtEntryValues: [Bool] {
+        lock.lock()
+        defer { lock.unlock() }
+        return _expiredAtEntryValues
     }
 
     func beginContinuedProcessing(taskID: String, title: String) async {}
@@ -518,6 +621,25 @@ private final class SpyBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         completionHandler()
     }
 
+    func handleAppDidEnterBackground(
+        activeTaskIDs: [String],
+        isExpired: (@Sendable () -> Bool)?,
+        onPauseTask: @escaping @Sendable (String) async -> Void
+    ) async {
+        let handler = lock.withLock {
+            _handoffBatches.append(activeTaskIDs)
+            return onHandoff
+        }
+        let expired = if let handler {
+            await handler(isExpired)
+        } else {
+            isExpired?() ?? false
+        }
+        lock.withLock {
+            _expiredAtEntryValues.append(expired)
+        }
+    }
+
     private func record(_ identifier: String) {
         lock.lock()
         _identifiers.append(identifier)
@@ -526,6 +648,27 @@ private final class SpyBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
     func reconcilePendingChunks() async throws -> Int { 0 }
     func reconcilePendingChunks(forTaskID taskID: String) async throws -> Int { 0 }
+}
+
+private actor AsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
 }
 
 private actor HandoffMockPythonRuntime: PythonRuntime {
