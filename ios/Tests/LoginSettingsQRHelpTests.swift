@@ -154,8 +154,17 @@ private actor MockCoreUpdateService: CoreUpdateService {
         version: "0.2.0",
         pageURL: URL(string: "https://github.com/KlaraGraff/link-downloader/releases/tag/v0.2.0"),
         notes: "修复解析与性能优化",
+        sections: [
+            AppReleaseNoteSection(title: "修复", items: ["修复解析与性能优化"])
+        ],
         publishedAt: "2026-12-15"
     )
+    var lastCheckedVersion: String?
+    var lastCheckedBuild: String?
+
+    func setNextRelease(_ release: AppReleaseInfo) {
+        nextRelease = release
+    }
 
     func info() async -> CoreUpdateInfo { currentInfo }
 
@@ -187,8 +196,10 @@ private actor MockCoreUpdateService: CoreUpdateService {
         currentInfo = CoreUpdateInfo(currentVersion: "2026.12.12", bundledVersion: "2026.12.12")
     }
 
-    func checkAppUpdate(currentVersion: String) async throws -> AppReleaseInfo {
-        nextRelease
+    func checkAppUpdate(currentVersion: String, buildVersion: String?) async throws -> AppReleaseInfo {
+        lastCheckedVersion = currentVersion
+        lastCheckedBuild = buildVersion
+        return nextRelease
     }
 }
 
@@ -431,9 +442,22 @@ final class LoginSettingsQRHelpTests: XCTestCase {
         XCTAssertTrue(didReset)
         XCTAssertFalse(vm.coreInfo?.isOverrideActive ?? true)
 
-        await vm.checkAppUpdate(currentVersion: "0.1.0")
+        await vm.checkAppUpdate(currentVersion: "2.8.1", buildVersion: "3")
         XCTAssertEqual(vm.latestAppRelease?.version, "0.2.0")
         XCTAssertTrue(vm.latestAppRelease?.hasNewVersion ?? false)
+        XCTAssertEqual(vm.latestAppRelease?.sections.first?.title, "修复")
+        let checkedVer = await updater.lastCheckedVersion
+        let checkedBuild = await updater.lastCheckedBuild
+        XCTAssertEqual(checkedVer, "2.8.1")
+        XCTAssertEqual(checkedBuild, "3")
+        XCTAssertEqual(vm.statusMessage, "发现新版本 v0.2.0，可通过发布页或 AltStore / SideStore 源更新")
+
+        // Verify up-to-date toast uses full v2.8.1-apple.<build> display version
+        await updater.setNextRelease(AppReleaseInfo(version: ""))
+        await vm.checkAppUpdate(currentVersion: "2.8.1", buildVersion: "4")
+        XCTAssertEqual(vm.statusMessage, "当前 App（v2.8.1-apple.4）已是最新版本")
+        let upToDateBuild = await updater.lastCheckedBuild
+        XCTAssertEqual(upToDateBuild, "4")
 
         // Verify PLAN.md §11 license coverage.
         let names = Set(LicensesView.dependencies.map(\.name))
@@ -692,6 +716,107 @@ final class LoginSettingsQRHelpTests: XCTestCase {
         vm.openTour(at: 99)
         XCTAssertTrue(vm.isTourSheetPresented)
         XCTAssertEqual(vm.activeTourStepIndex, 1)
+    }
+
+    func testAppReleaseNotesViewAndUpdateSectionRenderOnSimulator() async {
+        let renderedInline = AppReleaseNotesView.inlineMarkdown("合并发布（`v2.8.1-apple.4`）与 **iOS 专属** 优化")
+        XCTAssertTrue(String(renderedInline.characters).contains("v2.8.1-apple.4"))
+        XCTAssertTrue(String(renderedInline.characters).contains("iOS 专属"))
+
+        let vm = SettingsViewModel(
+            pythonRuntime: MockPythonRuntime(),
+            coreUpdateService: MockCoreUpdateService(),
+            netGuard: FakeNetGuard(),
+            preferencesStore: FakePreferencesStore(),
+            distribution: .sideload
+        )
+        vm.latestAppRelease = AppReleaseInfo(
+            version: "2.8.1-apple.4",
+            pageURL: URL(string: "https://github.com/KlaraGraff/link-downloader/releases/tag/v2.8.1-apple.4"),
+            notes: "raw fallback notes should not be shown when sections exist",
+            sections: [
+                AppReleaseNoteSection(
+                    title: "新功能",
+                    items: [
+                        "macOS 与 iOS 合并为同一 GitHub Release（`v2.8.1-apple.4`）",
+                        "检查更新仅展示 **iOS 端** 变更与本地化发布日期"
+                    ]
+                ),
+                AppReleaseNoteSection(
+                    title: "修复",
+                    items: [
+                        "统一显示完整版本号 `v2.8.1-apple.<build>` 并按 Info.plist build 比对"
+                    ]
+                )
+            ],
+            publishedAt: "2026-12-16T08:15:00Z"
+        )
+
+        let rootView = NavigationStack {
+            RuntimeSelfCheckView(
+                viewModel: vm,
+                appShortVersion: "2.8.1",
+                appBuildVersion: "3"
+            )
+        }
+        .environment(AppEnvironment.preview)
+        .environment(\.locale, Locale(identifier: "zh_Hans_CN"))
+
+        let hosting = UIHostingController(rootView: rootView)
+        let windowSize = CGSize(width: 393, height: 852)
+        let window: UIWindow
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            window = UIWindow(windowScene: scene)
+        } else {
+            window = UIWindow(frame: CGRect(origin: .zero, size: windowSize))
+        }
+        window.frame = CGRect(origin: .zero, size: windowSize)
+        window.rootViewController = hosting
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        hosting.view.setNeedsLayout()
+        hosting.view.layoutIfNeeded()
+        try? await Task.sleep(for: .milliseconds(350))
+
+        func findScrollView(in view: UIView) -> UIScrollView? {
+            if let sv = view as? UIScrollView, sv.contentSize.height > sv.bounds.height {
+                return sv
+            }
+            for sub in view.subviews {
+                if let found = findScrollView(in: sub) {
+                    return found
+                }
+            }
+            return nil
+        }
+
+        if let scrollView = findScrollView(in: hosting.view) {
+            let maxY = max(
+                -scrollView.adjustedContentInset.top,
+                scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
+            )
+            scrollView.setContentOffset(CGPoint(x: 0, y: maxY), animated: false)
+            scrollView.layoutIfNeeded()
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2.0
+        let renderer = UIGraphicsImageRenderer(size: window.bounds.size, format: format)
+        let image = renderer.image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        XCTAssertGreaterThan(image.size.width, 0)
+        XCTAssertGreaterThan(image.size.height, 0)
+
+        let attachment = XCTAttachment(image: image)
+        attachment.name = "ios-update-section.png"
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     // MARK: - Helper

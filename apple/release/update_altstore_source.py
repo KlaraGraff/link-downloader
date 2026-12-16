@@ -19,6 +19,7 @@ import plistlib
 import re
 import sys
 from typing import Any
+from urllib.parse import quote, urlsplit, urlunsplit
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 DEFAULT_SOURCE = REPO_ROOT / "ios" / "altstore-source.json"
@@ -54,6 +55,15 @@ def combined_ipa_url(repo: str, version: str, apple_release: int) -> str:
     tag = combined_tag(version, apple_release)
     name = combined_ipa_name(version, apple_release)
     return f"https://github.com/{repo}/releases/download/{tag}/{name}"
+
+
+def percent_encode_url(url: str) -> str:
+    """Percent-encode non-ASCII characters in URL path/query/fragment without double-encoding."""
+    parts = urlsplit(url)
+    path = quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
+    query = quote(parts.query, safe="=&/:@!$'()*+,;?-._~%")
+    fragment = quote(parts.fragment, safe="/:@!$&'()*+,;=?-._~%")
+    return urlunsplit((parts.scheme, parts.netloc, path, query, fragment))
 
 
 def update_source_dict(
@@ -125,6 +135,9 @@ def update_source_dict(
 
     versions.insert(0, entry)
     app["versions"] = versions
+    for news_item in result.get("news") or []:
+        if isinstance(news_item, dict) and isinstance(news_item.get("url"), str) and news_item["url"]:
+            news_item["url"] = percent_encode_url(news_item["url"])
     return result
 
 

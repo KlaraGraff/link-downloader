@@ -5,6 +5,13 @@ import SwiftUI
 struct RuntimeSelfCheckView: View {
     let viewModel: SettingsViewModel
     let appShortVersion: String
+    let appBuildVersion: String?
+
+    init(viewModel: SettingsViewModel, appShortVersion: String, appBuildVersion: String? = nil) {
+        self.viewModel = viewModel
+        self.appShortVersion = appShortVersion
+        self.appBuildVersion = appBuildVersion
+    }
 
     @Environment(AppEnvironment.self) private var env
     @Environment(\.palette) private var palette
@@ -13,7 +20,11 @@ struct RuntimeSelfCheckView: View {
     @State private var isResetConfirmPresented = false
     @State private var feedbackTrigger = 0
 
-    private static let forkReleasesURL = URL(string: "https://github.com/KlaraGraff/link-downloader/releases")!
+    private static let forkReleasesURL = AppReleaseInfo.defaultReleasesURL
+
+    private var appDisplayVersion: String {
+        AppVersionFormatter.displayVersion(shortVersion: appShortVersion, buildVersion: appBuildVersion)
+    }
 
     var body: some View {
         Form {
@@ -232,11 +243,16 @@ struct RuntimeSelfCheckView: View {
 
     private var appVersionSection: some View {
         Section {
-            LabeledContent("当前 App 版本", value: "v\(appShortVersion)")
+            LabeledContent("当前 App 版本", value: appDisplayVersion)
 
             Button {
                 feedbackTrigger += 1
-                Task { await viewModel.checkAppUpdate(currentVersion: appShortVersion) }
+                Task {
+                    await viewModel.checkAppUpdate(
+                        currentVersion: appShortVersion,
+                        buildVersion: appBuildVersion
+                    )
+                }
             } label: {
                 HStack {
                     Label("检查 App 新版本", systemImage: "app.badge")
@@ -250,31 +266,11 @@ struct RuntimeSelfCheckView: View {
 
             if let release = viewModel.latestAppRelease {
                 if release.hasNewVersion {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("发现新版本 v\(release.version)")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(palette.accent)
-                            Spacer()
-                            if !release.publishedAt.isEmpty {
-                                Text(release.publishedAt)
-                                    .font(.caption)
-                                    .foregroundStyle(palette.textTertiary)
-                            }
-                        }
-
-                        if !release.notes.isEmpty {
-                            Text(release.notes)
-                                .font(.footnote)
-                                .foregroundStyle(palette.textSecondary)
-                        }
-
-                        Link(destination: release.pageURL ?? Self.forkReleasesURL) {
-                            Label("前往 GitHub 发布页查看 IPA / AltStore 源", systemImage: "arrow.up.right.square")
-                                .font(.subheadline.weight(.medium))
-                        }
-                    }
-                    .padding(.vertical, 4)
+                    AppReleaseNotesView(
+                        release: release,
+                        linkTitle: "前往 GitHub 发布页查看 IPA / AltStore 源",
+                        fallbackURL: Self.forkReleasesURL
+                    )
                 } else {
                     Label("当前已是最新版本", systemImage: "checkmark.circle")
                         .font(.footnote)
@@ -291,7 +287,7 @@ struct RuntimeSelfCheckView: View {
 
 #Preview {
     NavigationStack {
-        RuntimeSelfCheckView(viewModel: SettingsViewModel(), appShortVersion: "0.1.0")
+        RuntimeSelfCheckView(viewModel: SettingsViewModel(), appShortVersion: "2.8.1", appBuildVersion: "3")
     }
     .environment(AppEnvironment.preview)
 }

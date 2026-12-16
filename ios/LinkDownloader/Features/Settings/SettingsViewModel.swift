@@ -166,16 +166,24 @@ final class SettingsViewModel {
         }
     }
 
-    func checkAppUpdate(currentVersion: String) async {
+    func checkAppUpdate(currentVersion: String, buildVersion: String? = nil) async {
         isCheckingAppUpdate = true
         defer { isCheckingAppUpdate = false }
         do {
-            let release = try await coreUpdateService.checkAppUpdate(currentVersion: currentVersion)
+            let release = try await coreUpdateService.checkAppUpdate(
+                currentVersion: currentVersion,
+                buildVersion: buildVersion
+            )
             latestAppRelease = release
             if release.hasNewVersion {
-                statusMessage = "发现新版本 v\(release.version)，可通过发布页或 AltStore / SideStore 源更新"
+                let nextDisplay = AppVersionFormatter.displayVersion(release.version)
+                statusMessage = "发现新版本 \(nextDisplay)，可通过发布页或 AltStore / SideStore 源更新"
             } else {
-                statusMessage = "当前 App（v\(currentVersion)）已是最新版本"
+                let currentDisplay = AppVersionFormatter.displayVersion(
+                    shortVersion: currentVersion,
+                    buildVersion: buildVersion
+                )
+                statusMessage = "当前 App（\(currentDisplay)）已是最新版本"
             }
             errorMessage = nil
         } catch {

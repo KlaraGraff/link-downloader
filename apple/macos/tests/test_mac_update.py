@@ -423,6 +423,29 @@ class MacUpdateTests(unittest.TestCase):
         self.assertEqual(len(updated_again["apps"][0]["versions"]), len(versions))
         self.assertEqual(updated_again["apps"][0]["versions"][0]["size"], 47_000_000)
 
+        # news[0].url must remain strictly ASCII percent-encoded without double-encoding
+        expected_news_url = (
+            "https://github.com/KlaraGraff/link-downloader/blob/apple/"
+            "%E4%BD%BF%E7%94%A8%E6%96%87%E6%A1%A3/iOS%E7%89%88%E8%AF%B4%E6%98%8E.md"
+        )
+        self.assertEqual(original["news"][0]["url"], expected_news_url)
+        self.assertTrue(original["news"][0]["url"].isascii())
+        self.assertEqual(updated["news"][0]["url"], expected_news_url)
+        self.assertEqual(updated_again["news"][0]["url"], expected_news_url)
+
+        # Raw non-ASCII news URL is percent-encoded by update_source_dict
+        unencoded = json.loads(json.dumps(original))
+        unencoded["news"][0]["url"] = "https://github.com/KlaraGraff/link-downloader/blob/apple/使用文档/iOS版说明.md"
+        reencoded = update_altstore_source.update_source_dict(
+            unencoded,
+            version="2.8.1",
+            apple_release=3,
+            size=46_123_456,
+            repo="KlaraGraff/link-downloader",
+            date_str="2026-12-16",
+        )
+        self.assertEqual(reencoded["news"][0]["url"], expected_news_url)
+
     def test_make_release_dry_run_and_filename_validation(self):
         script = pathlib.Path(ROOT) / "apple" / "release" / "make_release.sh"
         ver, rel, _repo = update_altstore_source.read_apple_meta()

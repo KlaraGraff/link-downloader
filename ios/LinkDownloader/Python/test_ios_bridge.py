@@ -563,6 +563,104 @@ class IosBridgeUnitTests(unittest.TestCase):
             if prev is not None:
                 os.environ["LD_DISABLE_CORE_UPDATE"] = prev
 
+    def test_app_check_forwards_build_and_platform_filtered_sections(self) -> None:
+        from unittest import mock
+        from apple.shared import app_update_apple
+
+        prev = os.environ.pop("LD_DISABLE_CORE_UPDATE", None)
+        combined_release = {
+            "tag_name": "v2.8.1-apple.5",
+            "html_url": "https://github.com/KlaraGraff/link-downloader/releases/tag/v2.8.1-apple.5",
+            "published_at": "2026-12-16T10:30:00Z",
+            "body": (
+                "非官方 Apple 版。\n\n"
+                "## 更新内容\n\n"
+                "### 新功能\n"
+                "- [Apple 版] 合并发布与统一版本号\n"
+                "- [Mac 版] 仅 macOS 托盘优化\n"
+                "- [iOS 版] 更新说明按平台过滤\n\n"
+                "### 修复\n"
+                "- 修复解析重试\n\n"
+                "## 下载文件\n\n"
+                "| 平台 | 文件名 | 大小（字节） | SHA-256 |\n"
+                "| --- | --- | ---: | --- |\n"
+                "| macOS | `LinkDownloader-2.8.1-mac.5-macos-arm64.dmg` | 100 | `deadbeef` |\n"
+                "| iOS | `LinkDownloader-2.8.1-ios.5-unsigned.ipa` | 200 | `cafebabe` |\n"
+            ),
+            "assets": [
+                {
+                    "name": "LinkDownloader-2.8.1-mac.5-macos-arm64.dmg",
+                    "browser_download_url": "https://example.com/mac.dmg",
+                    "size": 100,
+                },
+                {
+                    "name": "LinkDownloader-2.8.1-ios.5-unsigned.ipa",
+                    "browser_download_url": "https://example.com/ios.ipa",
+                    "size": 200,
+                },
+            ],
+        }
+
+        class _FakeResponse:
+            def __init__(self, payload: dict) -> None:
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self) -> bytes:
+                return self._raw
+
+            def __enter__(self) -> "_FakeResponse":
+                return self
+
+            def __exit__(self, *_exc: object) -> bool:
+                return False
+
+        class _FakeOpener:
+            def open(self, _req: object, timeout: int = 10) -> _FakeResponse:
+                return _FakeResponse(combined_release)
+
+        try:
+            with mock.patch.object(app_update_apple, "_opener", return_value=_FakeOpener()):
+                # Running app build (4) is preferred over apple/version.json and detects .5 update
+                raw = ios_bridge.dispatch("app_check", json.dumps({"current": "2.8.1", "build": "4"}))
+                env = json.loads(raw)
+                self.assertTrue(env["ok"])
+                data = env["data"]
+                self.assertTrue(data["ok"])
+                self.assertEqual(data["version"], "2.8.1-apple.5")
+                self.assertEqual(
+                    data["sections"],
+                    [
+                        {"title": "新功能", "items": ["合并发布与统一版本号", "更新说明按平台过滤"]},
+                        {"title": "修复", "items": ["修复解析重试"]},
+                    ],
+                )
+                joined = json.dumps(data["sections"], ensure_ascii=False)
+                self.assertNotIn("Mac 版", joined)
+                self.assertNotIn("仅 macOS", joined)
+                self.assertNotIn("SHA-256", joined)
+                self.assertNotIn("cafebabe", joined)
+
+                # Running app build (5) matches remote v2.8.1-apple.5 even if version.json is lower
+                raw_same = ios_bridge.dispatch("app_check", json.dumps({"current": "2.8.1", "build": "5"}))
+                env_same = json.loads(raw_same)
+                self.assertTrue(env_same["ok"])
+                self.assertTrue(env_same["data"]["ok"])
+                self.assertEqual(env_same["data"]["version"], "")
+                self.assertEqual(env_same["data"]["sections"], [])
+
+            # Missing build falls back to apple/version.json
+            with mock.patch.object(app_update_apple, "check", return_value=None) as m_fallback:
+                ios_bridge.dispatch("app_check", json.dumps({"current": app_update_apple.APP_VERSION}))
+            m_fallback.assert_called_once_with("ios", current=app_update_apple.current_version("ios"))
+
+            # Explicit build overrides apple/version.json even when current == APP_VERSION
+            with mock.patch.object(app_update_apple, "check", return_value=None) as m_override:
+                ios_bridge.dispatch("app_check", json.dumps({"current": app_update_apple.APP_VERSION, "build": "99"}))
+            m_override.assert_called_once_with("ios", current=f"{app_update_apple.APP_VERSION}-apple.99")
+        finally:
+            if prev is not None:
+                os.environ["LD_DISABLE_CORE_UPDATE"] = prev
+
     def test_set_proxy_updates_env_and_android_bridge_settings(self) -> None:
         keys = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
         saved = {k: os.environ.get(k) for k in keys}

@@ -105,8 +105,12 @@ public final class PythonCoreUpdateService: CoreUpdateService, @unchecked Sendab
         }
     }
 
-    public func checkAppUpdate(currentVersion: String) async throws -> AppReleaseInfo {
-        let args = try PythonBridgeJSON.encode(["current": currentVersion])
+    public func checkAppUpdate(currentVersion: String, buildVersion: String? = nil) async throws -> AppReleaseInfo {
+        var payload: [String: Any] = ["current": currentVersion]
+        if let build = buildVersion?.trimmingCharacters(in: .whitespacesAndNewlines), !build.isEmpty {
+            payload["build"] = build
+        }
+        let args = try PythonBridgeJSON.encode(payload)
         let raw = try await runtime.call(function: PythonBridgeFunction.appCheck, argsJSON: args)
         let dict = try PythonBridgeJSON.unwrapDictionary(raw, function: PythonBridgeFunction.appCheck)
         if let ok = PythonBridgeJSON.boolValue(dict["ok"]), !ok {
@@ -115,11 +119,26 @@ public final class PythonCoreUpdateService: CoreUpdateService, @unchecked Sendab
         }
         let version = (dict["version"] as? String) ?? ""
         let pageRaw = (dict["page"] as? String) ?? ""
+        let sections = Self.decodeSections(dict["sections"])
         return AppReleaseInfo(
             version: version,
             pageURL: pageRaw.isEmpty ? nil : URL(string: pageRaw),
             notes: (dict["notes"] as? String) ?? "",
+            sections: sections,
             publishedAt: (dict["published"] as? String) ?? ""
         )
+    }
+
+    static func decodeSections(_ raw: Any?) -> [AppReleaseNoteSection] {
+        guard let entries = raw as? [[String: Any]] else { return [] }
+        return entries.compactMap { entry in
+            let title = ((entry["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawItems = (entry["items"] as? [Any]) ?? []
+            let items = rawItems
+                .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !items.isEmpty else { return nil }
+            return AppReleaseNoteSection(title: title, items: items)
+        }
     }
 }
