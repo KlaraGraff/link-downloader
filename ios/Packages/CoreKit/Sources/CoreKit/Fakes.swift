@@ -633,6 +633,7 @@ public actor FakeBackgroundTransfer: BackgroundTransfer {
 public actor FakeNetGuard: NetGuard {
     public var policy: MeteredNetworkPolicy
     private var state: NetworkPathState
+    private var declinedCellularPrompt: Bool = false
 
     public init(policy: MeteredNetworkPolicy = .ask, state: NetworkPathState = .wifi) {
         self.policy = policy
@@ -648,16 +649,38 @@ public actor FakeNetGuard: NetGuard {
         }
     }
 
+    public var allowsCellularAccess: Bool {
+        policy == .allow
+    }
+
+    public var hasDeclinedCellularPrompt: Bool {
+        declinedCellularPrompt
+    }
+
     public func currentState() async -> NetworkPathState {
         state
     }
 
     public func setPolicy(_ policy: MeteredNetworkPolicy) async {
+        if self.policy != policy {
+            declinedCellularPrompt = false
+        }
         self.policy = policy
     }
 
     public func setState(_ state: NetworkPathState) async {
         self.state = state
+        if state == .wifi {
+            declinedCellularPrompt = false
+        }
+    }
+
+    public func recordCellularDeclined() async {
+        declinedCellularPrompt = true
+    }
+
+    public func clearCellularDeclined() async {
+        declinedCellularPrompt = false
     }
 
     public func stateStream() async -> AsyncStream<NetworkPathState> {

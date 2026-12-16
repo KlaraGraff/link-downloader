@@ -1,5 +1,6 @@
 import CoreKit
 import Foundation
+import Network
 import PanKit
 import XCTest
 @testable import LinkDownloader
@@ -874,6 +875,68 @@ final class HomeAndTasksTests: XCTestCase {
         XCTAssertEqual(updatedPolicy, .allow)
         XCTAssertFalse(vm.isMeteredPromptPresented)
         XCTAssertEqual(vm.activeCount, 2)
+    }
+
+    func testTasksViewModelDoesNotRepromptAfterWaitForWiFiOrOnWiFiVariants() async {
+        let video = DownloadTaskRecord(
+            id: "v-decline-vm",
+            title: "蜂窝拒绝记忆测试",
+            platform: "B站",
+            optionLabel: "1080P",
+            status: .running,
+            downloadedBytes: 100_000_000,
+            totalBytes: 400_000_000
+        )
+        let queue = FakeDownloadQueue(initialTasks: [video])
+        let netGuard = LiveNetGuard(policy: .ask, initialState: .wifi, startMonitor: false, consentForgetDelaySeconds: 60.0)
+        let vm = TasksViewModel(
+            downloadQueue: queue,
+            progressStore: FakeProgressStore(),
+            panEngine: FakePanEngine(),
+            netGuard: netGuard
+        )
+
+        await vm.reload()
+
+        // Expensive/constrained Wi-Fi with cellular available stays `.wifi` and never prompts.
+        await netGuard.simulatePathSnapshot(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesWiFi: true,
+            availableInterfaceTypes: [.wifi, .cellular],
+            isExpensive: true,
+            isConstrained: true
+        ))
+        await vm.handleNetworkStateChange(await netGuard.currentState())
+        XCTAssertFalse(vm.isMeteredPromptPresented)
+        XCTAssertEqual(vm.activeCount, 1)
+
+        // Cellular-only pauses and prompts once (non-forced).
+        await netGuard.simulatePathSnapshot(NetworkPathSnapshot(
+            isSatisfied: true,
+            usesCellular: true,
+            availableInterfaceTypes: [.cellular],
+            isExpensive: true
+        ))
+        await vm.handleNetworkStateChange(.cellular)
+        XCTAssertTrue(vm.isMeteredPromptPresented)
+        XCTAssertFalse(vm.isMeteredPromptForced)
+
+        // User chooses "等连上 Wi-Fi" -> dismissed and remembered.
+        await vm.waitForWiFi()
+        XCTAssertFalse(vm.isMeteredPromptPresented)
+
+        // Re-subscribing / re-emitting cellular state (e.g. re-opening TasksView) does NOT re-prompt.
+        await vm.handleNetworkStateChange(.cellular)
+        XCTAssertFalse(vm.isMeteredPromptPresented)
+
+        // Explicitly tapping Resume on the held row while on cellular prompts with `isMeteredPromptForced == true`.
+        if let heldRow = vm.rows.first(where: { $0.rawTaskID == "v-decline-vm" }) {
+            await vm.resume(row: heldRow)
+            XCTAssertTrue(vm.isMeteredPromptPresented)
+            XCTAssertTrue(vm.isMeteredPromptForced)
+        } else {
+            XCTFail("Expected held video row")
+        }
     }
 
     func testDownloadOptionsPopoverAreaIncludes10PercentAndPersistsFlagsAsynchronously() async {

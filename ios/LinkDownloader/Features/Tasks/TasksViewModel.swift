@@ -292,10 +292,12 @@ final class TasksViewModel {
     var rows: [TaskRowModel] = []
     var totalSpeedBytesPerSecond: Int64 = 0
     var isMeteredPromptPresented: Bool = false
+    var isMeteredPromptForced: Bool = false
     var meteredPausedCount: Int = 0
     var networkState: NetworkPathState = .wifi
     var lastToastMessage: String?
 
+    private var declinedCellularPromptLocally: Bool = false
     private(set) var progressTickCount: Int = 0
 
     private var tickerTask: Task<Void, Never>?
@@ -475,10 +477,12 @@ final class TasksViewModel {
 
     func resume(row: TaskRowModel, bypassMeteredGuard: Bool = false) async {
         if !bypassMeteredGuard && row.heldByNetwork {
+            let state = await netGuard.currentState()
             let blocked = await netGuard.isBlocked
             let policy = await netGuard.policy
-            if blocked && policy == .ask {
+            if (state == .cellular || state == .constrained) && blocked && policy == .ask {
                 meteredPausedCount = max(1, heldByNetworkCount)
+                isMeteredPromptForced = true
                 isMeteredPromptPresented = true
                 return
             }
@@ -542,10 +546,12 @@ final class TasksViewModel {
     }
 
     func resumeAll() async {
+        let state = await netGuard.currentState()
         let blocked = await netGuard.isBlocked
         let policy = await netGuard.policy
-        if blocked && policy == .ask {
+        if (state == .cellular || state == .constrained) && blocked && policy == .ask {
             meteredPausedCount = max(1, rows.filter(\.isPaused).count)
+            isMeteredPromptForced = true
             isMeteredPromptPresented = true
             return
         }
@@ -565,6 +571,8 @@ final class TasksViewModel {
     }
 
     func allowCellularAndResumeAll() async {
+        declinedCellularPromptLocally = false
+        await netGuard.clearCellularDeclined()
         await netGuard.setPolicy(.allow)
         await downloadQueue.resumeHeldByNetwork()
         for row in rows where row.source == .video && row.isPaused {
@@ -572,12 +580,16 @@ final class TasksViewModel {
         }
         try? await panEngine.resumeAll()
         isMeteredPromptPresented = false
+        isMeteredPromptForced = false
         meteredPausedCount = 0
         await reload()
     }
 
     func waitForWiFi() async {
         isMeteredPromptPresented = false
+        isMeteredPromptForced = false
+        declinedCellularPromptLocally = true
+        await netGuard.recordCellularDeclined()
         if activeCount > 0 {
             await downloadQueue.pauseAll(reason: .meteredNetwork)
             try? await panEngine.pauseAll()
@@ -616,12 +628,17 @@ final class TasksViewModel {
                 try? await panEngine.pauseAll()
                 await reload()
             }
-            if policy == .ask && (pausableCount > 0 || heldByNetworkCount > 0) {
+            let guardDeclined = await netGuard.hasDeclinedCellularPrompt
+            let declined = declinedCellularPromptLocally || guardDeclined
+            if policy == .ask && !declined && (pausableCount > 0 || heldByNetworkCount > 0) {
                 meteredPausedCount = max(pausableCount, heldByNetworkCount)
+                isMeteredPromptForced = false
                 isMeteredPromptPresented = true
             }
         case .wifi:
+            declinedCellularPromptLocally = false
             isMeteredPromptPresented = false
+            isMeteredPromptForced = false
             if heldByNetworkCount > 0 {
                 await downloadQueue.resumeHeldByNetwork()
                 try? await panEngine.resumeAll()
@@ -630,6 +647,23 @@ final class TasksViewModel {
         case .offline:
             break
         }
+    }
+
+    private func presentAutomaticMeteredPromptIfAllowed(pausedCount: Int) async {
+        let state = await netGuard.currentState()
+        guard state == .cellular || state == .constrained else {
+            isMeteredPromptPresented = false
+            isMeteredPromptForced = false
+            return
+        }
+        let policy = await netGuard.policy
+        guard policy == .ask else { return }
+        let guardDeclined = await netGuard.hasDeclinedCellularPrompt
+        let declined = declinedCellularPromptLocally || guardDeclined
+        guard !declined else { return }
+        meteredPausedCount = max(pausedCount, heldByNetworkCount)
+        isMeteredPromptForced = false
+        isMeteredPromptPresented = true
     }
 
     private func handleQueueEvent(_ event: DownloadQueueEvent) {
@@ -650,8 +684,9 @@ final class TasksViewModel {
                 lastToastMessage = toastMessage
             }
         case .meteredGuardTriggered(let pausedCount):
-            meteredPausedCount = max(pausedCount, heldByNetworkCount)
-            isMeteredPromptPresented = true
+            Task { @MainActor [weak self] in
+                await self?.presentAutomaticMeteredPromptIfAllowed(pausedCount: pausedCount)
+            }
         }
     }
 

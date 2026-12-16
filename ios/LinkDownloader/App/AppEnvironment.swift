@@ -75,6 +75,7 @@ final class AppEnvironment {
     private var postProcessingBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var pausedPanForBackground = false
     private var pausedPanForMeteredNetwork = false
+    private var declinedCellularPromptLocally = false
     private var queueEventsTask: Task<Void, Never>?
     private var panEventsTask: Task<Void, Never>?
     private var sidebarRefreshTask: Task<Void, Never>?
@@ -700,6 +701,7 @@ final class AppEnvironment {
             }
 
         case .wifi:
+            declinedCellularPromptLocally = false
             isMeteredPromptPresented = false
             meteredPausedCount = 0
             meteredRemainingBytes = 0
@@ -726,9 +728,17 @@ final class AppEnvironment {
         remainingBytes: Int64? = nil,
         force: Bool = false
     ) async {
+        // Never prompt about mobile data while on Wi-Fi or offline (including stale async events).
+        let currentState = await core.netGuard.currentState()
+        guard currentState == .cellular || currentState == .constrained else {
+            isMeteredPromptPresented = false
+            return
+        }
         if !force {
             let policy = await core.netGuard.policy
             guard policy == .ask else { return }
+            let guardDeclined = await core.netGuard.hasDeclinedCellularPrompt
+            guard !(declinedCellularPromptLocally || guardDeclined) else { return }
         }
         let videoTasks = await core.downloadQueue.tasks()
         let panTasks = (try? await panEngine.listTasks()) ?? []
@@ -760,6 +770,8 @@ final class AppEnvironment {
     }
 
     func allowCellularAndResumeAll() async {
+        declinedCellularPromptLocally = false
+        await core.netGuard.clearCellularDeclined()
         await core.netGuard.setPolicy(.allow)
         await core.downloadQueue.resumeHeldByNetwork()
         let videoTasks = await core.downloadQueue.tasks()
@@ -776,6 +788,8 @@ final class AppEnvironment {
 
     func waitForWiFi() async {
         isMeteredPromptPresented = false
+        declinedCellularPromptLocally = true
+        await core.netGuard.recordCellularDeclined()
         let videoTasks = await core.downloadQueue.tasks()
         if videoTasks.contains(where: {
             $0.status == .queued || $0.status == .running || $0.status == .backgroundDownloading

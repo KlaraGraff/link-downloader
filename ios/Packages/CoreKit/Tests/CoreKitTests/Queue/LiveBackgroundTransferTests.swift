@@ -1126,6 +1126,82 @@ final class LiveBackgroundTransferTests: XCTestCase {
         )
     }
 
+    func testBackgroundRequestBlocksCellularUnderAskWhileAllowingExpensiveAndConstrainedWiFi() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-BG-CellularPolicy-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let taskID = "bg-wifi-policy-1"
+        let workDir = paths.workDirectory(forTaskID: taskID)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        let payload = Self.deterministicBytes(count: 64 * 1024, seed: 42)
+        let url = URL(string: "https://bg-policy-test.local/\(UUID().uuidString)/stream.m4s")!
+        RangeMockURLProtocol.register(url: url, data: payload)
+        defer { RangeMockURLProtocol.unregister(url: url) }
+
+        let partURL = workDir.appendingPathComponent("video.m4s.part")
+        let stateURL = workDir.appendingPathComponent("video.m4s.part.vdstate")
+        FileManager.default.createFile(atPath: partURL.path, contents: Data(count: payload.count))
+        try VDStateFile.write(
+            VDStateFile.Snapshot(
+                total: Int64(payload.count),
+                segments: [VDStateFile.Segment(start: 0, end: Int64(payload.count), done: 0)]
+            ),
+            to: stateURL
+        )
+        try await store.upsertTask(DownloadTaskRecord(
+            id: taskID,
+            title: "蜂窝策略测试",
+            platform: "B站",
+            optionLabel: "1080P",
+            status: .running,
+            workDirectory: workDir.path,
+            totalBytes: Int64(payload.count)
+        ))
+
+        let runtime = HandoffMockPythonRuntime(
+            taskID: taskID,
+            partURL: partURL,
+            stateURL: stateURL,
+            streamURL: url,
+            maxChunkBytes: 0
+        )
+        let netGuard = LiveNetGuard(policy: .ask, initialState: .wifi, startMonitor: false)
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [RangeMockURLProtocol.self]
+
+        let transfer = LiveBackgroundTransfer(
+            store: store,
+            pythonRuntime: runtime,
+            progressStore: LiveProgressStore(),
+            netGuard: netGuard,
+            notifier: NoopNotifier(),
+            paths: paths,
+            sessionConfiguration: sessionConfig
+        )
+
+        let ranges = try await transfer.prepareHandoff(taskID: taskID)
+        XCTAssertEqual(ranges.count, 1)
+
+        let deadline = Date().addingTimeInterval(3.0)
+        while Date() < deadline {
+            if RangeMockURLProtocol.metrics(for: url).totalRequests >= 1 { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let metrics = RangeMockURLProtocol.metrics(for: url)
+        XCTAssertEqual(metrics.totalRequests, 1)
+        XCTAssertEqual(metrics.capturedAllowsCellular, [false], "Under .ask without cellular consent, background URLRequest must forbid cellular")
+        XCTAssertEqual(metrics.capturedAllowsExpensive, [true], "Hotspot/expensive Wi-Fi must remain allowed")
+        XCTAssertEqual(metrics.capturedAllowsConstrained, [true], "Low Data Mode Wi-Fi must remain allowed")
+    }
+
     private static func deterministicBytes(count: Int, seed: UInt64) -> Data {
         var bytes = Data(count: count)
         bytes.withUnsafeMutableBytes { rawBuffer in
@@ -1159,6 +1235,9 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         var totalRequests: Int = 0
         var cancelledRequests: Int = 0
         var capturedHeaders: [[String: String]] = []
+        var capturedAllowsCellular: [Bool] = []
+        var capturedAllowsExpensive: [Bool] = []
+        var capturedAllowsConstrained: [Bool] = []
     }
 
     private static let lock = NSLock()
@@ -1220,6 +1299,9 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
             m.peakInFlight = m.currentInFlight
         }
         m.capturedHeaders.append(request.allHTTPHeaderFields ?? [:])
+        m.capturedAllowsCellular.append(request.allowsCellularAccess)
+        m.capturedAllowsExpensive.append(request.allowsExpensiveNetworkAccess)
+        m.capturedAllowsConstrained.append(request.allowsConstrainedNetworkAccess)
         Self.metricsByURL[url] = m
         Self.lock.unlock()
 
