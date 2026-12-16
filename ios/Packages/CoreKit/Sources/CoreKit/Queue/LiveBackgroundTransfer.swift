@@ -306,12 +306,9 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
     #endif
 
-    private func isContinuedProcessingActive(for taskID: String) -> Bool {
+    public func isContinuedProcessingActive(for taskID: String) async -> Bool {
         #if canImport(BackgroundTasks) && os(iOS)
-        stateLock.lock()
-        let active = activeContinuedTasks[taskID] != nil
-        stateLock.unlock()
-        return active
+        return stateLock.withLock { activeContinuedTasks[taskID] != nil }
         #else
         return false
         #endif
@@ -667,7 +664,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
         var pausedCount = 0
         for taskID in activeTaskIDs {
-            if isContinuedProcessingActive(for: taskID) {
+            if await isContinuedProcessingActive(for: taskID) {
                 continue
             }
             let eligible: Bool

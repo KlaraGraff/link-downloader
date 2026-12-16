@@ -100,12 +100,39 @@ public protocol DownloadStore: Sendable {
     func resetInterruptedTasksToPaused() async throws -> [DownloadTaskRecord]
 
     func insertChunks(_ chunks: [BackgroundChunkRecord]) async throws
+    func replaceChunks(taskID: String, with chunks: [BackgroundChunkRecord]) async throws -> [BackgroundChunkRecord]
     func markChunkDownloading(chunkID: Int64, sessionTaskIdentifier: Int) async throws
+    func markChunksDownloading(_ updates: [(chunkID: Int64, sessionTaskIdentifier: Int)]) async throws
     func markChunkCompleted(chunkID: Int64, localFilePath: String) async throws
+    func markChunkFlushedToPart(chunkID: Int64) async throws
     func markChunkFailed(chunkID: Int64) async throws
     func fetchChunks(taskID: String, states: Set<BackgroundChunkState>?) async throws -> [BackgroundChunkRecord]
+    func fetchTaskIDsWithChunks(states: Set<BackgroundChunkState>) async throws -> [String]
     func markChunksReconciled(chunkIDs: [Int64]) async throws
     func deleteChunks(taskID: String) async throws
+}
+
+public extension DownloadStore {
+    func replaceChunks(taskID: String, with chunks: [BackgroundChunkRecord]) async throws -> [BackgroundChunkRecord] {
+        try await deleteChunks(taskID: taskID)
+        try await insertChunks(chunks)
+        return try await fetchChunks(taskID: taskID, states: nil)
+    }
+
+    func markChunksDownloading(_ updates: [(chunkID: Int64, sessionTaskIdentifier: Int)]) async throws {
+        for update in updates {
+            try await markChunkDownloading(
+                chunkID: update.chunkID,
+                sessionTaskIdentifier: update.sessionTaskIdentifier
+            )
+        }
+    }
+
+    func markChunkFlushedToPart(chunkID: Int64) async throws {}
+
+    func fetchTaskIDsWithChunks(states: Set<BackgroundChunkState>) async throws -> [String] {
+        []
+    }
 }
 
 // MARK: - Download Queue & Throttled Progress (PLAN.md §6 / §7 / §15.2)
@@ -129,6 +156,7 @@ public protocol DownloadQueue: Sendable {
     func recoverAfterLaunch() async
     func pauseAll(reason: PauseReason) async
     func resumeHeldByNetwork() async
+    func reclaimFromBackground(taskIDs: [String]) async
     func events() async -> AsyncStream<DownloadQueueEvent>
 }
 
@@ -144,6 +172,8 @@ public extension DownloadQueue {
     func resume(taskID: String) async {
         await resume(taskID: taskID, bypassMeteredGuard: false)
     }
+
+    func reclaimFromBackground(taskIDs: [String]) async {}
 }
 
 /// Lock-protected, throttled progress store (PLAN.md §6: UI reads dirty snapshots at <= 4 Hz).
@@ -167,6 +197,34 @@ public protocol BackgroundTransfer: Sendable {
     func handleBackgroundSessionEvents(identifier: String, completionHandler: @escaping @Sendable () -> Void) async
     func reconcilePendingChunks() async throws -> Int
     func reconcilePendingChunks(forTaskID taskID: String) async throws -> Int
+    func handleAppDidEnterBackground(
+        activeTaskIDs: [String],
+        isExpired: (@Sendable () -> Bool)?,
+        onPauseTask: @escaping @Sendable (String) async -> Void
+    ) async
+    func cancelAndReclaim(taskID: String, flushCompleted: Bool) async -> Bool
+    func reclaimAllToForeground() async -> [String]
+    func isContinuedProcessingActive(for taskID: String) async -> Bool
+}
+
+public extension BackgroundTransfer {
+    func handleAppDidEnterBackground(
+        activeTaskIDs: [String],
+        isExpired: (@Sendable () -> Bool)?,
+        onPauseTask: @escaping @Sendable (String) async -> Void
+    ) async {}
+
+    func cancelAndReclaim(taskID: String, flushCompleted: Bool) async -> Bool {
+        false
+    }
+
+    func reclaimAllToForeground() async -> [String] {
+        []
+    }
+
+    func isContinuedProcessingActive(for taskID: String) async -> Bool {
+        false
+    }
 }
 
 /// Cellular / constrained network guard (PLAN.md §4 / §8 / §15.2).

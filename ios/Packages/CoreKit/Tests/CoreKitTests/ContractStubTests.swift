@@ -110,4 +110,155 @@ final class ContractStubTests: XCTestCase {
         let raw = try transport.call(function: PythonBridgeFunction.diagnostics, argsJSON: "{}")
         XCTAssertTrue(raw.contains("\"ok\":true"))
     }
+
+    func testBackgroundDownloadingStatusPropertiesAndStateMachineEdges() {
+        let bg = DownloadStatus.backgroundDownloading
+        XCTAssertEqual(bg.rawValue, "backgroundDownloading")
+        XCTAssertTrue(bg.isActive)
+        XCTAssertTrue(bg.isCancellable)
+        XCTAssertFalse(bg.isPostProcessing)
+        XCTAssertFalse(bg.isTerminal)
+        XCTAssertFalse(bg.isResumable)
+        XCTAssertFalse(bg.isRetryable)
+        XCTAssertEqual(bg.localizedLabel, "后台下载中")
+
+        // Exhaustive check of edges INTO `.backgroundDownloading`.
+        let allowedSources: Set<DownloadStatus> = [.queued, .running, .backgroundDownloading]
+        for source in DownloadStatus.allCases {
+            XCTAssertEqual(
+                DownloadStateMachine.canTransition(from: source, to: .backgroundDownloading),
+                allowedSources.contains(source),
+                "Unexpected transition \(source) -> .backgroundDownloading"
+            )
+        }
+
+        // Exhaustive check of edges OUT OF `.backgroundDownloading`.
+        let allowedTargets: Set<DownloadStatus> = [
+            .backgroundDownloading,
+            .queued,
+            .paused,
+            .merging,
+            .converting,
+            .burning,
+            .saving,
+            .failed,
+            .cancelled
+        ]
+        for target in DownloadStatus.allCases {
+            XCTAssertEqual(
+                DownloadStateMachine.canTransition(from: .backgroundDownloading, to: target),
+                allowedTargets.contains(target),
+                "Unexpected transition .backgroundDownloading -> \(target)"
+            )
+        }
+
+        // Restart recovery & work directory preservation.
+        XCTAssertEqual(
+            DownloadStateMachine.statusAfterAppRestart(from: .backgroundDownloading, hasSavedURI: false),
+            .paused
+        )
+        XCTAssertEqual(
+            DownloadStateMachine.statusAfterAppRestart(from: .backgroundDownloading, hasSavedURI: true),
+            .paused
+        )
+        XCTAssertTrue(
+            DownloadStateMachine.preservesWorkDirectory(on: .backgroundDownloading, failedDuringDownload: false)
+        )
+        XCTAssertTrue(
+            DownloadStateMachine.preservesWorkDirectory(on: .backgroundDownloading, failedDuringDownload: true)
+        )
+    }
+
+    func testBackgroundChunkIsWholeFileProperty() {
+        let wholeRange = BackgroundChunkRange(streamIndex: 1, startOffset: 0, endOffset: -1)
+        XCTAssertTrue(wholeRange.isWholeFile)
+        XCTAssertEqual(wholeRange.length, 0)
+
+        let zeroRange = BackgroundChunkRange(streamIndex: 0, startOffset: 0, endOffset: 0)
+        XCTAssertFalse(zeroRange.isWholeFile)
+
+        let normalRange = BackgroundChunkRange(streamIndex: 0, startOffset: 0, endOffset: 4096)
+        XCTAssertFalse(normalRange.isWholeFile)
+        XCTAssertEqual(normalRange.length, 4096)
+
+        let wholeRecord = BackgroundChunkRecord(
+            taskID: "t-whole",
+            streamIndex: 1,
+            partFilePath: "/work/a.m4a.part",
+            startOffset: 0,
+            endOffset: -1
+        )
+        XCTAssertTrue(wholeRecord.isWholeFile)
+
+        let normalRecord = BackgroundChunkRecord(
+            taskID: "t-normal",
+            streamIndex: 0,
+            partFilePath: "/work/v.mp4.part",
+            startOffset: 0,
+            endOffset: 8192
+        )
+        XCTAssertFalse(normalRecord.isWholeFile)
+    }
+
+    func testFakeDownloadStoreBatchReplaceFlushAndProtocolContracts() async throws {
+        let store: any DownloadStore = FakeDownloadStore(initialTasks: [
+            DownloadTaskRecord(id: "t1", title: "T1", platform: "B站", optionLabel: "1080P", status: .backgroundDownloading),
+            DownloadTaskRecord(id: "t2", title: "T2", platform: "B站", optionLabel: "720P", status: .running)
+        ])
+
+        try await store.insertChunks([
+            BackgroundChunkRecord(taskID: "t1", streamIndex: 0, partFilePath: "/work/old.part", startOffset: 0, endOffset: 512, state: .downloading),
+            BackgroundChunkRecord(taskID: "t2", streamIndex: 0, partFilePath: "/work/t2.part", startOffset: 0, endOffset: 512, state: .pending)
+        ])
+
+        let replaced = try await store.replaceChunks(taskID: "t1", with: [
+            BackgroundChunkRecord(taskID: "t1", streamIndex: 0, partFilePath: "/work/v.part", startOffset: 0, endOffset: 1024, state: .pending),
+            BackgroundChunkRecord(taskID: "t1", streamIndex: 0, partFilePath: "/work/v.part", startOffset: 1024, endOffset: 2048, state: .pending)
+        ])
+        XCTAssertEqual(replaced.count, 2)
+        XCTAssertGreaterThan(replaced[0].id, 0)
+        XCTAssertGreaterThan(replaced[1].id, replaced[0].id)
+
+        // Old orphan chunk for t1 is gone; t2 chunk is untouched.
+        let t1All = try await store.fetchChunks(taskID: "t1", states: nil)
+        XCTAssertEqual(t1All.map(\.id), replaced.map(\.id))
+        let t2All = try await store.fetchChunks(taskID: "t2", states: nil)
+        XCTAssertEqual(t2All.count, 1)
+
+        try await store.markChunksDownloading([
+            (chunkID: replaced[0].id, sessionTaskIdentifier: 101),
+            (chunkID: replaced[1].id, sessionTaskIdentifier: 102)
+        ])
+        let downloading = try await store.fetchChunks(taskID: "t1", states: [.downloading])
+        XCTAssertEqual(downloading.count, 2)
+        XCTAssertEqual(downloading.map(\.sessionTaskIdentifier), [101, 102])
+
+        try await store.markChunkCompleted(chunkID: replaced[0].id, localFilePath: "/work/bg/c0.bin")
+        try await store.markChunkFlushedToPart(chunkID: replaced[0].id)
+        let completed = try await store.fetchChunks(taskID: "t1", states: [.completed])
+        XCTAssertEqual(completed.count, 1)
+        XCTAssertNil(completed[0].localFilePath)
+
+        let taskIDs = try await store.fetchTaskIDsWithChunks(states: [.completed, .pending])
+        XCTAssertEqual(Set(taskIDs), Set(["t1", "t2"]))
+        let emptyTaskIDs = try await store.fetchTaskIDsWithChunks(states: [])
+        XCTAssertTrue(emptyTaskIDs.isEmpty)
+
+        // Verify new BackgroundTransfer / DownloadQueue / NotificationDelivering protocol methods compile and work.
+        let transfer: any BackgroundTransfer = FakeBackgroundTransfer()
+        await transfer.handleAppDidEnterBackground(activeTaskIDs: ["t1"], isExpired: { false }) { _ in }
+        let reclaimed = await transfer.cancelAndReclaim(taskID: "t1", flushCompleted: true)
+        XCTAssertFalse(reclaimed)
+        let reclaimedAll = await transfer.reclaimAllToForeground()
+        XCTAssertTrue(reclaimedAll.isEmpty)
+        let continuedActive = await transfer.isContinuedProcessingActive(for: "t1")
+        XCTAssertFalse(continuedActive)
+
+        let queue: any DownloadQueue = FakeDownloadQueue()
+        await queue.reclaimFromBackground(taskIDs: ["t1"])
+
+        let notifier: any NotificationDelivering = LocalNotifier(isEnabled: false)
+        await notifier.notifyBackgroundReadyToMerge(taskID: "t1", title: "示例视频")
+        await NoopNotifier().notifyBackgroundReadyToMerge(taskID: "t1", title: "示例视频")
+    }
 }

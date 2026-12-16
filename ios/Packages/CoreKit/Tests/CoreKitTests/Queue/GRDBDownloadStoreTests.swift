@@ -151,4 +151,152 @@ final class GRDBDownloadStoreTests: XCTestCase {
         let resourceValues = try dbURL.resourceValues(forKeys: [.isExcludedFromBackupKey])
         XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
     }
+
+    func testAtomicReplaceChunksBatchDownloadingFlushAndZeroNewMigrations() async throws {
+        let store = try GRDBDownloadStore.inMemory()
+
+        // Zero schema migration guarantee: latest migration must remain v2_downloads_option_resolution.
+        let migrations = try await store.appliedMigrations()
+        XCTAssertEqual(migrations, [
+            "v1_downloads_and_bg_chunks",
+            "v2_downloads_option_resolution"
+        ])
+
+        // Persist `.backgroundDownloading` task without any schema migration.
+        let taskA = DownloadTaskRecord(
+            id: "task-a",
+            title: "B站 4K 长视频",
+            platform: "B站",
+            optionLabel: "4K",
+            status: .backgroundDownloading
+        )
+        let taskB = DownloadTaskRecord(
+            id: "task-b",
+            title: "其他任务",
+            platform: "YouTube",
+            optionLabel: "1080P",
+            status: .running
+        )
+        try await store.upsertTask(taskA)
+        try await store.upsertTask(taskB)
+
+        let fetchedA = try await store.fetchTask(id: "task-a")
+        XCTAssertEqual(fetchedA?.status, .backgroundDownloading)
+
+        // Seed stale/orphan chunks for task-a and an unrelated chunk for task-b.
+        try await store.insertChunks([
+            BackgroundChunkRecord(
+                taskID: "task-a",
+                streamIndex: 0,
+                partFilePath: "/work/a/old.part",
+                startOffset: 0,
+                endOffset: 8_388_608,
+                state: .downloading,
+                sessionTaskIdentifier: 999
+            ),
+            BackgroundChunkRecord(
+                taskID: "task-a",
+                streamIndex: 0,
+                partFilePath: "/work/a/old.part",
+                startOffset: 8_388_608,
+                endOffset: 16_777_216,
+                state: .failed
+            ),
+            BackgroundChunkRecord(
+                taskID: "task-b",
+                streamIndex: 0,
+                partFilePath: "/work/b/v.part",
+                startOffset: 0,
+                endOffset: 4096,
+                state: .pending
+            )
+        ])
+        let oldAChunks = try await store.fetchChunks(taskID: "task-a", states: nil)
+        XCTAssertEqual(oldAChunks.count, 2)
+        let maxOldID = oldAChunks.map(\.id).max() ?? 0
+
+        // Atomically replace task-a chunks in a single transaction, backfilling AUTOINCREMENT IDs.
+        let storeProtocol: any DownloadStore = store
+        let replaced = try await storeProtocol.replaceChunks(taskID: "task-a", with: [
+            BackgroundChunkRecord(
+                taskID: "task-a",
+                streamIndex: 0,
+                partFilePath: "/work/a/v.part",
+                startOffset: 0,
+                endOffset: 67_108_864,
+                state: .pending
+            ),
+            BackgroundChunkRecord(
+                taskID: "task-a",
+                streamIndex: 0,
+                partFilePath: "/work/a/v.part",
+                startOffset: 67_108_864,
+                endOffset: 134_217_728,
+                state: .pending
+            ),
+            BackgroundChunkRecord(
+                taskID: "task-a",
+                streamIndex: 1,
+                partFilePath: "/work/a/a.part",
+                startOffset: 0,
+                endOffset: -1,
+                state: .pending
+            )
+        ])
+        XCTAssertEqual(replaced.count, 3)
+        XCTAssertGreaterThan(replaced[0].id, maxOldID)
+        XCTAssertGreaterThan(replaced[1].id, replaced[0].id)
+        XCTAssertGreaterThan(replaced[2].id, replaced[1].id)
+        XCTAssertTrue(replaced[2].isWholeFile)
+
+        // Old orphan rows must be completely cleared while task-b remains intact.
+        let currentA = try await storeProtocol.fetchChunks(taskID: "task-a", states: nil)
+        XCTAssertEqual(currentA.map(\.id), replaced.map(\.id))
+        let currentB = try await storeProtocol.fetchChunks(taskID: "task-b", states: nil)
+        XCTAssertEqual(currentB.count, 1)
+
+        // Batch mark first two chunks as downloading in a single transaction.
+        try await storeProtocol.markChunksDownloading([
+            (chunkID: replaced[0].id, sessionTaskIdentifier: 11),
+            (chunkID: replaced[1].id, sessionTaskIdentifier: 12)
+        ])
+        let downloadingA = try await storeProtocol.fetchChunks(taskID: "task-a", states: [.downloading])
+        XCTAssertEqual(downloadingA.count, 2)
+        XCTAssertEqual(downloadingA.map(\.sessionTaskIdentifier), [11, 12])
+        let stillPendingA = try await storeProtocol.fetchChunks(taskID: "task-a", states: [.pending])
+        XCTAssertEqual(stillPendingA.map(\.id), [replaced[2].id])
+
+        // Mark completed with temp file, then flush to `.part` (clears `local_file`, stays `.completed`).
+        try await storeProtocol.markChunkCompleted(chunkID: replaced[0].id, localFilePath: "/work/a/bg/chunk_0.bin")
+        let beforeFlush = try await storeProtocol.fetchChunks(taskID: "task-a", states: [.completed])
+        XCTAssertEqual(beforeFlush.count, 1)
+        XCTAssertEqual(beforeFlush[0].localFilePath, "/work/a/bg/chunk_0.bin")
+
+        try await storeProtocol.markChunkFlushedToPart(chunkID: replaced[0].id)
+        let afterFlush = try await storeProtocol.fetchChunks(taskID: "task-a", states: [.completed])
+        XCTAssertEqual(afterFlush.count, 1)
+        XCTAssertEqual(afterFlush[0].id, replaced[0].id)
+        XCTAssertEqual(afterFlush[0].state, .completed)
+        XCTAssertNil(afterFlush[0].localFilePath)
+
+        // Verify `fetchTaskIDsWithChunks(states:)` through protocol existential.
+        let completedTaskIDs = try await storeProtocol.fetchTaskIDsWithChunks(states: [.completed])
+        XCTAssertEqual(completedTaskIDs, ["task-a"])
+        let activeTaskIDs = try await storeProtocol.fetchTaskIDsWithChunks(states: [.pending, .downloading])
+        XCTAssertEqual(Set(activeTaskIDs), Set(["task-a", "task-b"]))
+
+        // Replacing with an empty array deletes all chunks for task-a without affecting task-b.
+        let cleared = try await storeProtocol.replaceChunks(taskID: "task-a", with: [])
+        XCTAssertTrue(cleared.isEmpty)
+        let remainingA = try await storeProtocol.fetchChunks(taskID: "task-a", states: nil)
+        XCTAssertTrue(remainingA.isEmpty)
+        let remainingB = try await storeProtocol.fetchChunks(taskID: "task-b", states: nil)
+        XCTAssertEqual(remainingB.count, 1)
+
+        // Restart recovery maps `.backgroundDownloading` to `.paused`.
+        let recovered = try await store.resetInterruptedTasksToPaused()
+        let recoveredByID = Dictionary(uniqueKeysWithValues: recovered.map { ($0.id, $0) })
+        XCTAssertEqual(recoveredByID["task-a"]?.status, .paused)
+        XCTAssertEqual(recoveredByID["task-b"]?.status, .paused)
+    }
 }

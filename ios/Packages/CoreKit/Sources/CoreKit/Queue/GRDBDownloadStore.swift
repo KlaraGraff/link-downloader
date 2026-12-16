@@ -221,6 +221,26 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         }
     }
 
+    public func replaceChunks(
+        taskID: String,
+        with chunks: [BackgroundChunkRecord]
+    ) async throws -> [BackgroundChunkRecord] {
+        let dbWriter = try await writerProvider.resolve()
+        return try await dbWriter.write { db in
+            try db.execute(sql: "DELETE FROM bg_chunks WHERE task_id = ?", arguments: [taskID])
+            var inserted: [BackgroundChunkRecord] = []
+            inserted.reserveCapacity(chunks.count)
+            for chunk in chunks {
+                var row = BackgroundChunkRow(from: chunk)
+                row.id = nil
+                row.task_id = taskID
+                try row.insert(db)
+                inserted.append(row.toDomain())
+            }
+            return inserted
+        }
+    }
+
     public func markChunkDownloading(chunkID: Int64, sessionTaskIdentifier: Int) async throws {
         let dbWriter = try await writerProvider.resolve()
         let now = Date().timeIntervalSince1970
@@ -236,6 +256,31 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         }
     }
 
+    public func markChunksDownloading(
+        _ updates: [(chunkID: Int64, sessionTaskIdentifier: Int)]
+    ) async throws {
+        guard !updates.isEmpty else { return }
+        let dbWriter = try await writerProvider.resolve()
+        let now = Date().timeIntervalSince1970
+        try await dbWriter.write { db in
+            for update in updates {
+                try db.execute(
+                    sql: """
+                        UPDATE bg_chunks
+                        SET state = ?, session_task_id = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                    arguments: [
+                        BackgroundChunkState.downloading.rawValue,
+                        update.sessionTaskIdentifier,
+                        now,
+                        update.chunkID
+                    ]
+                )
+            }
+        }
+    }
+
     public func markChunkCompleted(chunkID: Int64, localFilePath: String) async throws {
         let dbWriter = try await writerProvider.resolve()
         let now = Date().timeIntervalSince1970
@@ -247,6 +292,21 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
                     WHERE id = ?
                     """,
                 arguments: [BackgroundChunkState.completed.rawValue, localFilePath, now, chunkID]
+            )
+        }
+    }
+
+    public func markChunkFlushedToPart(chunkID: Int64) async throws {
+        let dbWriter = try await writerProvider.resolve()
+        let now = Date().timeIntervalSince1970
+        try await dbWriter.write { db in
+            try db.execute(
+                sql: """
+                    UPDATE bg_chunks
+                    SET state = ?, local_file = NULL, updated_at = ?
+                    WHERE id = ?
+                    """,
+                arguments: [BackgroundChunkState.completed.rawValue, now, chunkID]
             )
         }
     }
@@ -345,6 +405,14 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         let dbWriter = try await writerProvider.resolve()
         return try await dbWriter.read { db in
             try String.fetchOne(db, sql: "PRAGMA journal_mode") ?? ""
+        }
+    }
+
+    /// Reads applied GRDB migration identifiers in execution order (for zero-migration verification in tests).
+    public func appliedMigrations() async throws -> [String] {
+        let dbWriter = try await writerProvider.resolve()
+        return try await dbWriter.read { db in
+            try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations ORDER BY rowid ASC")
         }
     }
 }
