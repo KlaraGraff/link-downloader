@@ -95,7 +95,7 @@ def install_gui_adapters() -> None:
         hotkey as hotkey_adapter,
         pan_ui as pan_ui_adapter,
     )
-    from apple.macos.version import DISPLAY_VERSION
+    from apple.macos.version import DISPLAY_VERSION, FORK_REPO
 
     # Theme defaults for macOS (keeps app/theme.py platform-neutral).
     theme.DEFAULT_LATIN = "Helvetica Neue"
@@ -121,8 +121,9 @@ def install_gui_adapters() -> None:
 
     pan.engine_path = mac_engine_path
 
-    # GUI / Settings version display & Finder reveal + dynamic wording adapters.
+    # GUI / Settings version display, GitHub link & Finder reveal + dynamic wording adapters.
     gui.APP_VERSION = DISPLAY_VERSION
+    gui.GITHUB_URL = f"https://github.com/{FORK_REPO}"
     gui.reveal_in_explorer = pan_ui_adapter.mac_reveal
     settings_dialog.APP_VERSION = DISPLAY_VERSION
 
