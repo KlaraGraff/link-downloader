@@ -991,6 +991,174 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.path))
     }
 
+    func testMergeProgressPreservesDownloadedAndTotalBytesAndThrottlesUpdates() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Queue-MergeProg-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let mediaSaver = NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend())
+        let runtime = SkipExistingDualStreamRuntime(videoSize: 2048, audioSize: 512)
+        let spyNotifier = AuthorizationSpyNotifier()
+
+        let expectedTotalBytes: Int64 = 2_760_000_000
+        let observedDuringMerge = ActorBox<TaskProgress?>(nil)
+        let mergeEntered = ActorBox<Bool>(false)
+        let allowMergeFinish = ActorBox<Bool>(false)
+
+        let postProcessor = MediaPostProcessor(
+            merge: { _, _, outputURL, onProgress in
+                await mergeEntered.mutate { $0 = true }
+                // Emit a burst of updates within <5ms; throttle should pass first (0.42) and suppress rapid duplicates.
+                onProgress(0.42)
+                onProgress(0.43)
+                onProgress(0.44)
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                let snap = await progressStore.snapshot()
+                let entry = snap.values.first
+                await observedDuringMerge.mutate { $0 = entry }
+                while !(await allowMergeFinish.value) {
+                    try? await Task.sleep(nanoseconds: 15_000_000)
+                }
+                try Data("merged-video-bytes".utf8).write(to: outputURL)
+                onProgress(1.0)
+                return outputURL
+            }
+        )
+
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: progressStore,
+            pythonRuntime: runtime,
+            mediaSaver: mediaSaver,
+            library: FakeLibrary(),
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: postProcessor,
+            notifier: spyNotifier
+        )
+
+        let media = ParsedMedia(
+            id: "merge-prog-1",
+            key: "BiliBili:BVMergeProg",
+            title: "2.76GB 合并进度测试",
+            platform: "B站",
+            sourceURL: "https://www.bilibili.com/video/BVMergeProg",
+            options: [MediaOption(id: 0, label: "4K", container: "mp4", sizeBytes: expectedTotalBytes, tag: "4K", streamCount: 2)]
+        )
+        let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+
+        try await waitUntil(timeout: 5.0) {
+            await observedDuringMerge.value != nil
+        }
+
+        let observedProgress = await observedDuringMerge.value
+        let mergeProgress = try XCTUnwrap(observedProgress)
+        XCTAssertEqual(mergeProgress.stageLabel, "合并音视频")
+        XCTAssertEqual(mergeProgress.fractionCompleted, 0.42, accuracy: 0.001)
+        XCTAssertGreaterThan(mergeProgress.downloadedBytes, 0, "Merge progress must never reset downloadedBytes to 0 B")
+        XCTAssertEqual(mergeProgress.downloadedBytes, 2560)
+        XCTAssertEqual(mergeProgress.totalBytes, expectedTotalBytes, "Merge progress must preserve totalBytes")
+
+        await allowMergeFinish.mutate { $0 = true }
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == task.id })?.status == .done
+        }
+    }
+
+    func testNotificationAuthorizationRequestedOnlyForLongOrMergingTasksNeverAtLaunch() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Queue-NotifAuth-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let mediaSaver = NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend())
+        let runtime = ControllableDownloadRuntime(delayNanoseconds: 10_000_000)
+        let spyNotifier = AuthorizationSpyNotifier()
+
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: LiveProgressStore(),
+            pythonRuntime: runtime,
+            mediaSaver: mediaSaver,
+            library: FakeLibrary(),
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: .passthrough,
+            notifier: spyNotifier
+        )
+
+        // 1. Launch recovery must NEVER ask for notification permission.
+        await queue.recoverAfterLaunch()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let afterLaunch = await spyNotifier.authorizationRequestCount
+        XCTAssertEqual(afterLaunch, 0, "App launch recovery must never request notification permission")
+
+        // 2. Small single-stream download (5 MB, 30 s) must NOT prompt for notifications.
+        let smallMedia = ParsedMedia(
+            id: "small-1",
+            key: "BiliBili:BVSmall",
+            title: "短视频",
+            platform: "B站",
+            sourceURL: "https://www.bilibili.com/video/BVSmall",
+            durationSeconds: 30,
+            options: [MediaOption(id: 0, label: "720P", container: "mp4", sizeBytes: 5 * 1024 * 1024, tag: "720P", streamCount: 1)]
+        )
+        let smallTask = try await queue.enqueue(media: smallMedia, optionIndex: 0, flags: DownloadFlags())
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == smallTask.id })?.status == .done
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let afterSmall = await spyNotifier.authorizationRequestCount
+        XCTAssertEqual(afterSmall, 0, "Short single-stream download should not trigger notification prompt")
+
+        // 3. Large or dual-stream (merging) download triggers notification authorization once.
+        let largeMergingMedia = ParsedMedia(
+            id: "large-1",
+            key: "BiliBili:BVLarge",
+            title: "4K 双流长视频",
+            platform: "B站",
+            sourceURL: "https://www.bilibili.com/video/BVLarge",
+            durationSeconds: 3600,
+            options: [MediaOption(id: 0, label: "4K", container: "mp4", sizeBytes: 2_760_000_000, tag: "4K", streamCount: 2)]
+        )
+        let largeTask = try await queue.enqueue(media: largeMergingMedia, optionIndex: 0, flags: DownloadFlags())
+        try await waitUntil(timeout: 5.0) {
+            await spyNotifier.authorizationRequestCount == 1
+        }
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == largeTask.id })?.status == .done
+        }
+
+        // 4. Subsequent large enqueue does not spam notification requests.
+        let secondLarge = try await queue.enqueue(media: largeMergingMedia, optionIndex: 0, flags: DownloadFlags())
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == secondLarge.id })?.status == .done
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let finalAuthCount = await spyNotifier.authorizationRequestCount
+        XCTAssertEqual(finalAuthCount, 1)
+    }
+
     private func waitUntil(timeout: TimeInterval, condition: @escaping () async -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -1410,4 +1578,18 @@ private actor FailOnceMediaSaver: MediaSaver {
     func resolveAsset(savedURI: String) async -> ResolvedMediaAsset {
         await inner.resolveAsset(savedURI: savedURI)
     }
+}
+
+private actor AuthorizationSpyNotifier: NotificationDelivering {
+    private(set) var authorizationRequestCount: Int = 0
+
+    func requestAuthorizationIfNeeded() async {
+        authorizationRequestCount += 1
+    }
+
+    func notifyDownloadCompleted(taskID: String, title: String, tag: String, savedWhere: String) async {}
+    func notifyDownloadFailed(taskID: String, title: String, error: String) async {}
+    func notifyBackgroundPaused(pausedCount: Int) async {}
+    func notifyMeteredPaused(pausedCount: Int, remainingBytes: Int64) async {}
+    func cancelMeteredNotification() async {}
 }

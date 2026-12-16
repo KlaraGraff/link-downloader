@@ -151,6 +151,13 @@ public actor LiveDownloadQueue: DownloadQueue {
     public typealias AvailableDiskSpaceProvider = @Sendable (URL) -> Int64?
 
     private static let readyArtifactManifestName = ".merged_ready.json"
+    /// Minimum estimated size (50 MB) that counts as a long download warranting a
+    /// foreground notification permission prompt before the user switches away.
+    public static let longDownloadNotificationByteThreshold: Int64 = 50 * 1024 * 1024
+    /// Minimum media duration (5 minutes) that counts as a long download when size is unknown.
+    public static let longDownloadNotificationDurationThreshold: Double = 300
+    /// Minimum interval between post-processing progress dispatches (~4 Hz max).
+    private static let postProcessProgressMinIntervalSeconds: CFAbsoluteTime = 0.25
 
     private let store: any DownloadStore
     private let progressStore: any ProgressStore
@@ -173,6 +180,8 @@ public actor LiveDownloadQueue: DownloadQueue {
     private var cancellingIDs: Set<String> = []
     private var backgroundHandingOffIDs: Set<String> = []
     private var didWireBackgroundTransfer = false
+    private var didRequestNotificationAuthorization = false
+    private var lastContinuedProgressReportAt: [String: CFAbsoluteTime] = [:]
     private var continuations: [UUID: AsyncStream<DownloadQueueEvent>.Continuation] = [:]
     private var netGuardObserverTask: Task<Void, Never>?
 
@@ -287,6 +296,15 @@ public actor LiveDownloadQueue: DownloadQueue {
         orderedIDs.insert(record.id, at: 0)
         broadcast(.taskUpdated(record))
 
+        if Self.shouldRequestNotificationAuthorizationOnEnqueue(
+            media: media,
+            option: opt,
+            flags: flags,
+            clipRange: clipRange
+        ) {
+            requestNotificationAuthorizationIfNeeded()
+        }
+
         await scheduleNextIfNeeded()
         return tasksByID[record.id] ?? record
     }
@@ -348,6 +366,10 @@ public actor LiveDownloadQueue: DownloadQueue {
         tasksByID[taskID] = updated
         try? await store.upsertTask(updated)
         broadcast(.taskUpdated(updated))
+
+        if (updated.totalBytes ?? 0) >= Self.longDownloadNotificationByteThreshold {
+            requestNotificationAuthorizationIfNeeded()
+        }
 
         await scheduleNextIfNeeded()
     }
@@ -857,9 +879,27 @@ public actor LiveDownloadQueue: DownloadQueue {
             var consumedSourceFiles: [URL] = []
             var intermediateMergedURL: URL?
 
+            let downloadedFileBytes = files.reduce(Int64(0)) { $0 + Self.fileSize(at: $1) }
+            let progressSnapshot = await progressStore.snapshot()
+            let progressEntry = progressSnapshot[LiveProgressStore.videoKey(for: taskID)] ?? progressSnapshot[taskID]
+            let existingDownloaded = max(tasksByID[taskID]?.downloadedBytes ?? 0, progressEntry?.downloadedBytes ?? 0)
+            let resolvedDownloadedBytes = max(downloadedFileBytes, existingDownloaded)
+            let resolvedTotalBytes: Int64? = {
+                if let existingTotal = tasksByID[taskID]?.totalBytes ?? progressEntry?.totalBytes, existingTotal > 0 {
+                    return max(existingTotal, resolvedDownloadedBytes)
+                }
+                return resolvedDownloadedBytes > 0 ? resolvedDownloadedBytes : nil
+            }()
+
             // 3. Merge dual streams (video + audio) via MediaPostProcessor.merge.
             if files.count >= 2 {
-                await persistTransition(taskID: taskID, to: .merging)
+                requestNotificationAuthorizationIfNeeded()
+                await persistTransition(
+                    taskID: taskID,
+                    to: .merging,
+                    downloadedBytes: resolvedDownloadedBytes > 0 ? resolvedDownloadedBytes : nil,
+                    totalBytes: resolvedTotalBytes
+                )
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "合并音视频")
                 let mergedURL = workDir.appendingPathComponent("merged.mp4", isDirectory: false)
                 Self.removeFileIfExists(mergedURL)
@@ -878,9 +918,12 @@ public actor LiveDownloadQueue: DownloadQueue {
                     )
                 }
 
+                let mergeProgressThrottle = PostProcessProgressThrottle(
+                    minIntervalSeconds: Self.postProcessProgressMinIntervalSeconds
+                )
                 do {
                     outputURL = try await postProcessor.merge(files[0], files[1], mergedURL) { [weak self] fraction in
-                        guard let self else { return }
+                        guard mergeProgressThrottle.shouldEmit(fraction: fraction), let self else { return }
                         Task.detached(priority: .utility) {
                             await self.reportPostProcessProgress(taskID: taskID, fraction: fraction, stage: "合并音视频")
                         }
@@ -906,7 +949,12 @@ public actor LiveDownloadQueue: DownloadQueue {
                 intermediateMergedURL = outputURL
             } else if postProcessor.isMPEGTS(outputURL) {
                 // 4. HLS MPEG-TS -> MP4 remux.
-                await persistTransition(taskID: taskID, to: .converting)
+                await persistTransition(
+                    taskID: taskID,
+                    to: .converting,
+                    downloadedBytes: resolvedDownloadedBytes > 0 ? resolvedDownloadedBytes : nil,
+                    totalBytes: resolvedTotalBytes
+                )
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "转封装 MP4")
                 let remuxURL = workDir.appendingPathComponent("remux.mp4", isDirectory: false)
                 Self.removeFileIfExists(remuxURL)
@@ -1443,8 +1491,37 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     private func finishWorkerSlot(taskID: String, suppressReschedule: Bool = false) async {
         runningHandles.removeValue(forKey: taskID)
+        lastContinuedProgressReportAt.removeValue(forKey: taskID)
         if !suppressReschedule {
             await scheduleNextIfNeeded()
+        }
+    }
+
+    internal static func shouldRequestNotificationAuthorizationOnEnqueue(
+        media: ParsedMedia,
+        option: MediaOption?,
+        flags: DownloadFlags,
+        clipRange: TimeRangeSeconds?
+    ) -> Bool {
+        if flags.danmaku { return true }
+        if let option, option.streamCount >= 2 { return true }
+        if let clipRange {
+            return clipRange.duration >= longDownloadNotificationDurationThreshold
+        }
+        if let sizeBytes = option?.sizeBytes, sizeBytes >= longDownloadNotificationByteThreshold {
+            return true
+        }
+        if let duration = media.durationSeconds, duration >= longDownloadNotificationDurationThreshold {
+            return true
+        }
+        return false
+    }
+
+    private func requestNotificationAuthorizationIfNeeded() {
+        guard !didRequestNotificationAuthorization else { return }
+        didRequestNotificationAuthorization = true
+        Task.detached(priority: .utility) { [notifier] in
+            await notifier.requestAuthorizationIfNeeded()
         }
     }
 
@@ -1584,19 +1661,27 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     private func reportPostProcessProgress(taskID: String, fraction: Double, stage: String) async {
         let clamped = min(max(fraction, 0), 1)
+        let record = tasksByID[taskID]
+        let downloaded = record?.downloadedBytes ?? 0
+        let total = record?.totalBytes
         await progressStore.update(TaskProgress(
             taskID: LiveProgressStore.videoKey(for: taskID),
             fractionCompleted: clamped,
-            downloadedBytes: 0,
-            totalBytes: nil,
+            downloadedBytes: downloaded,
+            totalBytes: total,
             speedBytesPerSecond: 0,
             stageLabel: stage
         ))
-        await backgroundTransfer.updateContinuedProgress(
-            taskID: taskID,
-            completedBytes: Int64(clamped * 1000),
-            totalBytes: 1000
-        )
+        let now = CFAbsoluteTimeGetCurrent()
+        let last = lastContinuedProgressReportAt[taskID] ?? 0
+        if clamped >= 1.0 || (now - last) >= Self.postProcessProgressMinIntervalSeconds {
+            lastContinuedProgressReportAt[taskID] = now
+            await backgroundTransfer.updateContinuedProgress(
+                taskID: taskID,
+                completedBytes: Int64(clamped * 1000),
+                totalBytes: 1000
+            )
+        }
     }
 
     private func persistTransition(
@@ -1688,6 +1773,30 @@ public actor LiveDownloadQueue: DownloadQueue {
 }
 
 // MARK: - Private Wire Types & Errors
+
+/// Lock-protected 4 Hz progress throttle shared across post-processing callbacks.
+private final class PostProcessProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minIntervalSeconds: CFAbsoluteTime
+    private var hasEmitted = false
+    private var lastEmitTime: CFAbsoluteTime = 0
+
+    init(minIntervalSeconds: CFAbsoluteTime) {
+        self.minIntervalSeconds = minIntervalSeconds
+    }
+
+    func shouldEmit(fraction: Double) -> Bool {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        defer { lock.unlock() }
+        if !hasEmitted || fraction >= 1.0 || (now - lastEmitTime) >= minIntervalSeconds {
+            hasEmitted = true
+            lastEmitTime = now
+            return true
+        }
+        return false
+    }
+}
 
 private enum QueueControlError: Error, LocalizedError {
     case interrupted
