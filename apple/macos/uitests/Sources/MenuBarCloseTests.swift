@@ -22,6 +22,15 @@ final class MenuBarCloseTests: XCTestCase {
         "com.brave.Browser",
     ]
 
+    /// Supported browsers actually installed on this machine. Never create an
+    /// `XCUIApplication(bundleIdentifier:)` for a browser that is not installed: XCTest raises
+    /// an uncatchable NSInternalInconsistencyException ("The app representing ... could not be found").
+    private var installedBrowserBundleIDs: [String] {
+        supportedBrowserBundleIDs.filter {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil
+        }
+    }
+
     // Real Qt Accessibility identifiers observed in the VM `R.xcresult` AX snapshot.
     private let settingsNavIdentifier =
         "QApplication.MainWindow.central.SettingsPanel.Card.clear.NavItem"
@@ -165,6 +174,12 @@ final class MenuBarCloseTests: XCTestCase {
                 return "Site login button exists and is disabled because no supported browser " +
                     "(Microsoft Edge, Google Chrome, or Brave Browser) is installed in the VM; " +
                     "skipped opening the external browser Cookie window."
+            }
+
+            guard !self.installedBrowserBundleIDs.isEmpty else {
+                self.closeSettingsPanel(in: app, mainWindow: activeMainWindow, settingsStack: settingsStack)
+                return "No supported browser (Microsoft Edge, Google Chrome, or Brave Browser) " +
+                    "is installed by bundle ID; skipped opening the external browser Cookie window."
             }
 
             // A supported browser is installed: exercise the full browser Cookie login window flow.
@@ -345,7 +360,7 @@ final class MenuBarCloseTests: XCTestCase {
 
     private func browserWindowCounts() -> [String: Int] {
         var counts: [String: Int] = [:]
-        for id in supportedBrowserBundleIDs {
+        for id in installedBrowserBundleIDs {
             let browser = XCUIApplication(bundleIdentifier: id)
             let running = browser.state == .runningForeground || browser.state == .runningBackground
             counts[id] = running ? browser.windows.count : 0
@@ -359,7 +374,7 @@ final class MenuBarCloseTests: XCTestCase {
     ) -> (bundleID: String, app: XCUIApplication)? {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
-            for id in supportedBrowserBundleIDs {
+            for id in installedBrowserBundleIDs {
                 let browser = XCUIApplication(bundleIdentifier: id)
                 if browser.state == .runningForeground || browser.state == .runningBackground {
                     let prior = baseline[id] ?? 0
