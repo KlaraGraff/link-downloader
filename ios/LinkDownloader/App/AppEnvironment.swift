@@ -58,7 +58,13 @@ final class AppEnvironment {
     private let beginBackgroundTask: BackgroundTaskStarter
     private let endBackgroundTask: BackgroundTaskEnder
     private var didBootstrap = false
-    private var isInBackground = false
+    private let isStillInBackgroundFlag = AtomicBoolFlag(false)
+    private var currentBackgroundCycleFlag: AtomicBoolFlag?
+    private var didBeginBackgroundHandoffThisCycle = false
+    private var isInBackground: Bool {
+        get { isStillInBackgroundFlag.current }
+        set { isStillInBackgroundFlag.set(newValue) }
+    }
     private var postProcessingTaskIDs: Set<String> = []
     private var finishingTaskIDs: Set<String> = []
     private var isIdleTimerDisabledForPostProcessing = false
@@ -110,8 +116,14 @@ final class AppEnvironment {
         },
         beginBackgroundTask: @escaping BackgroundTaskStarter = { name, expirationHandler in
             UIApplication.shared.beginBackgroundTask(withName: name) {
-                Task { @MainActor in
-                    expirationHandler()
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        expirationHandler()
+                    }
+                } else {
+                    Task { @MainActor in
+                        expirationHandler()
+                    }
                 }
             }
         },
@@ -436,8 +448,23 @@ final class AppEnvironment {
         }
     }
 
-    func handleDidEnterBackground() {
-        isInBackground = true
+    func handleDidEnterBackground(assertion: BackgroundHandoffAssertion? = nil) {
+        if didBeginBackgroundHandoffThisCycle {
+            assertion?.end()
+            return
+        }
+        didBeginBackgroundHandoffThisCycle = true
+        isStillInBackgroundFlag.set(true)
+
+        let handoffAssertion = assertion ?? makeLocalHandoffAssertion()
+        let stillInBackgroundFlag = isStillInBackgroundFlag
+        let cycleFlag = AtomicBoolFlag(true)
+        currentBackgroundCycleFlag?.set(false)
+        currentBackgroundCycleFlag = cycleFlag
+        let isExpired: @Sendable () -> Bool = {
+            handoffAssertion.isExpired || !stillInBackgroundFlag.current || !cycleFlag.current
+        }
+
         if !postProcessingTaskIDs.isEmpty || !finishingTaskIDs.isEmpty {
             beginPostProcessingBackgroundTaskIfNeeded()
         }
@@ -445,44 +472,65 @@ final class AppEnvironment {
         let coreServices = core
         let pan = panEngine
         Task { [weak self] in
+            defer { handoffAssertion.end() }
             let (hasPostProcessing, didPausePan) = await Task.detached(priority: .utility) {
                 let videoTasks = await coreServices.downloadQueue.tasks()
                 let hasPostProcessing = videoTasks.contains {
                     $0.status.isPostProcessing || $0.status == .finishing
                 }
-                // Do not hand off post-processing/saving tasks to Tier 2 URLSession (which would cancel them);
-                // keep them running via `beginBackgroundTask` and only pause gracefully if time expires.
+                // Do not hand off post-processing/saving tasks (which would cancel them) or tasks
+                // already transferring in background URLSession (`.backgroundDownloading`).
                 let handoffCandidateIDs = videoTasks
-                    .filter { $0.status.isActive && !$0.status.isPostProcessing && $0.status != .finishing }
+                    .filter {
+                        $0.status.isActive
+                            && $0.status != .backgroundDownloading
+                            && !$0.status.isPostProcessing
+                            && $0.status != .finishing
+                    }
                     .map(\.id)
-                if let liveTransfer = coreServices.backgroundTransfer as? LiveBackgroundTransfer,
-                   !handoffCandidateIDs.isEmpty {
-                    await liveTransfer.handleAppDidEnterBackground(activeTaskIDs: handoffCandidateIDs) { taskID in
+                if !handoffCandidateIDs.isEmpty && !isExpired() {
+                    await coreServices.backgroundTransfer.handleAppDidEnterBackground(
+                        activeTaskIDs: handoffCandidateIDs,
+                        isExpired: isExpired
+                    ) { taskID in
                         await coreServices.downloadQueue.pause(taskID: taskID, reason: .backgroundSuspended)
                     }
                 }
 
-                let panTasks = (try? await pan.listTasks()) ?? []
-                let hasActivePan = panTasks.contains(where: \.isActive)
-                if hasActivePan {
-                    try? await pan.pauseAll()
+                var pausedPan = false
+                if !isExpired() {
+                    let panTasks = (try? await pan.listTasks()) ?? []
+                    let hasActivePan = panTasks.contains(where: \.isActive)
+                    if hasActivePan && !isExpired() {
+                        try? await pan.pauseAll()
+                        pausedPan = true
+                    }
                 }
-                return (hasPostProcessing, hasActivePan)
+                return (hasPostProcessing, pausedPan)
             }.value
             guard let self else { return }
             if hasPostProcessing && self.isInBackground {
                 self.beginPostProcessingBackgroundTaskIfNeeded()
             }
             if didPausePan {
-                self.pausedPanForBackground = true
+                if self.isInBackground {
+                    self.pausedPanForBackground = true
+                } else {
+                    Task.detached(priority: .utility) {
+                        try? await pan.resumeAll()
+                    }
+                }
             }
         }
     }
 
     func handleDidBecomeActive() {
-        isInBackground = false
+        isStillInBackgroundFlag.set(false)
+        didBeginBackgroundHandoffThisCycle = false
+        currentBackgroundCycleFlag?.set(false)
+        currentBackgroundCycleFlag = nil
         endPostProcessingBackgroundTask()
-        guard didBootstrap else { return }
+        guard didBootstrap || isEngineReady else { return }
         let shouldResumePan = pausedPanForBackground
         pausedPanForBackground = false
         let coreServices = core
@@ -490,6 +538,8 @@ final class AppEnvironment {
 
         Task { [weak self] in
             await Task.detached(priority: .utility) {
+                let reclaimedIDs = await coreServices.backgroundTransfer.reclaimAllToForeground()
+                await coreServices.downloadQueue.reclaimFromBackground(taskIDs: reclaimedIDs)
                 _ = try? await coreServices.backgroundTransfer.reconcilePendingChunks()
                 if shouldResumePan {
                     try? await pan.resumeAll()
@@ -498,6 +548,18 @@ final class AppEnvironment {
             self?.refreshSidebarMetadata()
             await self?.checkPendingCaptchas()
         }
+    }
+
+    private func makeLocalHandoffAssertion() -> BackgroundHandoffAssertion {
+        BackgroundHandoffAssertion.begin(
+            name: AppDelegate.backgroundHandoffTaskName,
+            beginTask: { name, onExpire in
+                self.beginBackgroundTask(name) {
+                    onExpire()
+                }
+            },
+            endTask: self.endBackgroundTask
+        )
     }
 
     func updateAvatar(data: Data?, predecodedImage: UIImage? = nil) {
@@ -561,7 +623,9 @@ final class AppEnvironment {
             guard policy != .allow else { return }
             let videoTasks = await core.downloadQueue.tasks()
             let panTasks = (try? await panEngine.listTasks()) ?? []
-            let activeVideoCount = videoTasks.filter { $0.status == .queued || $0.status == .running }.count
+            let activeVideoCount = videoTasks.filter {
+                $0.status == .queued || $0.status == .running || $0.status == .backgroundDownloading
+            }.count
             let activePanCount = panTasks.filter(\.isActive).count
             let heldVideoCount = videoTasks.filter(\.heldByNetwork).count
 
@@ -659,7 +723,9 @@ final class AppEnvironment {
     func waitForWiFi() async {
         isMeteredPromptPresented = false
         let videoTasks = await core.downloadQueue.tasks()
-        if videoTasks.contains(where: { $0.status == .queued || $0.status == .running }) {
+        if videoTasks.contains(where: {
+            $0.status == .queued || $0.status == .running || $0.status == .backgroundDownloading
+        }) {
             await core.downloadQueue.pauseAll(reason: .meteredNetwork)
         }
         let panTasks = (try? await panEngine.listTasks()) ?? []
@@ -865,5 +931,26 @@ final class AppEnvironment {
             initiallyReady: true,
             suppressOnboarding: true
         )
+    }
+}
+
+private final class AtomicBoolFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Bool
+
+    init(_ initial: Bool) {
+        self.value = initial
+    }
+
+    var current: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Bool) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
     }
 }

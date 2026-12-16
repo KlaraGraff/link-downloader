@@ -607,9 +607,10 @@ final class ParityGroupBTests: XCTestCase {
 
         var idleStates: [Bool] = []
         var startedBGNames: [String] = []
+        var startedIDsByName: [String: UIBackgroundTaskIdentifier] = [:]
         var endedBGIDs: [UIBackgroundTaskIdentifier] = []
-        var capturedExpiration: (@MainActor () -> Void)?
-        let syntheticBGID = UIBackgroundTaskIdentifier(rawValue: 42)
+        var capturedExpirationsByName: [String: @MainActor () -> Void] = [:]
+        var nextRawID = 41
 
         let env = AppEnvironment(
             core: core,
@@ -621,9 +622,12 @@ final class ParityGroupBTests: XCTestCase {
                 idleStates.append(disabled)
             },
             beginBackgroundTask: { name, expiration in
+                let assignedID = UIBackgroundTaskIdentifier(rawValue: nextRawID)
+                nextRawID += 1
                 startedBGNames.append(name)
-                capturedExpiration = expiration
-                return syntheticBGID
+                startedIDsByName[name] = assignedID
+                capturedExpirationsByName[name] = expiration
+                return assignedID
             },
             endBackgroundTask: { id in
                 endedBGIDs.append(id)
@@ -638,21 +642,35 @@ final class ParityGroupBTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(idleStates, [true])
 
-        // Entering background while `.merging` requests `beginBackgroundTask` without immediately pausing.
+        // Entering background while `.merging` synchronously acquires both BackgroundHandoff and PostProcessing
+        // before any await, without immediately pausing the merge.
         env.handleDidEnterBackground()
+        XCTAssertEqual(
+            startedBGNames,
+            [AppDelegate.backgroundHandoffTaskName, "LinkDownloader.PostProcessing"]
+        )
+        let handoffBGID = try XCTUnwrap(startedIDsByName[AppDelegate.backgroundHandoffTaskName])
+        let postProcessingBGID = try XCTUnwrap(startedIDsByName["LinkDownloader.PostProcessing"])
+
         try? await Task.sleep(nanoseconds: 60_000_000)
-        XCTAssertEqual(startedBGNames, ["LinkDownloader.PostProcessing"])
         let pausedBeforeExpiry = await queue.pausedCalls
         XCTAssertTrue(pausedBeforeExpiry.isEmpty)
+        XCTAssertEqual(
+            endedBGIDs,
+            [handoffBGID],
+            "BackgroundHandoff assertion should end on completion while PostProcessing remains active"
+        )
 
-        // When the background task expires, AppEnvironment gracefully pauses the merging task and ends the assertion.
-        let expire = try XCTUnwrap(capturedExpiration)
-        expire()
+        // When the PostProcessing background task expires, AppEnvironment gracefully pauses the merging task
+        // (paused, not failed, work dir preserved) and ends the PostProcessing assertion.
+        let expirePostProcessing = try XCTUnwrap(capturedExpirationsByName["LinkDownloader.PostProcessing"])
+        expirePostProcessing()
         try? await Task.sleep(nanoseconds: 60_000_000)
         let pausedAfterExpiry = await queue.pausedCalls
         XCTAssertEqual(pausedAfterExpiry.map(\.taskID), ["merge-bg-1"])
         XCTAssertEqual(pausedAfterExpiry.map(\.reason), [.backgroundSuspended])
-        XCTAssertEqual(endedBGIDs, [syntheticBGID])
+        XCTAssertTrue(DownloadStateMachine.preservesWorkDirectory(on: .paused, failedDuringDownload: false))
+        XCTAssertEqual(endedBGIDs, [handoffBGID, postProcessingBGID])
 
         // Transitioning out of post-processing restores idle timer to false.
         let pausedRecord = DownloadTaskRecord(
@@ -667,8 +685,214 @@ final class ParityGroupBTests: XCTestCase {
         XCTAssertEqual(idleStates, [true, false])
     }
 
+    // MARK: - PR 3D: Synchronous Background Handoff Assertion & Foreground Reclaim
+
+    func testHandleDidEnterBackgroundAcquiresTaskSynchronouslyAndDeduplicatesDoubleTrigger() async throws {
+        let running = DownloadTaskRecord(
+            id: "sync-bg-1",
+            title: "同步断言视频",
+            platform: "B站",
+            optionLabel: "1080P",
+            status: .running
+        )
+        let queue = GroupBEventDownloadQueue(tasks: [running])
+        let transfer = GroupBRecordingBackgroundTransfer()
+        let core = makeTestCoreServices(downloadQueue: queue, backgroundTransfer: transfer)
+
+        var startedNames: [String] = []
+        var endedIDs: [UIBackgroundTaskIdentifier] = []
+        let localID = UIBackgroundTaskIdentifier(rawValue: 91)
+
+        let env = AppEnvironment(
+            core: core,
+            panEngine: GroupBTestPanEngine(),
+            media: .preview,
+            initiallyReady: true,
+            suppressOnboarding: true,
+            beginBackgroundTask: { name, _ in
+                startedNames.append(name)
+                return localID
+            },
+            endBackgroundTask: { id in
+                endedIDs.append(id)
+            }
+        )
+
+        // Direct call (single-scene / unit test path) must acquire beginBackgroundTask synchronously before any await.
+        env.handleDidEnterBackground()
+        XCTAssertEqual(startedNames, [AppDelegate.backgroundHandoffTaskName])
+        // Second call in the same background cycle (e.g. SwiftUI scenePhase == .background) is idempotently ignored.
+        env.handleDidEnterBackground()
+        XCTAssertEqual(startedNames, [AppDelegate.backgroundHandoffTaskName])
+
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        let firstCycleBatches = await transfer.handoffBatches
+        XCTAssertEqual(firstCycleBatches, [["sync-bg-1"]])
+        XCTAssertEqual(endedIDs, [localID])
+
+        // Returning to foreground resets the cycle guard; next cycle using an external assertion from AppDelegate
+        // must reuse that assertion and still deduplicate a subsequent scenePhase == .background call.
+        env.handleDidBecomeActive()
+        try? await Task.sleep(nanoseconds: 50_000_000)
+
+        let externalID = UIBackgroundTaskIdentifier(rawValue: 92)
+        var externalEndedIDs: [UIBackgroundTaskIdentifier] = []
+        let externalAssertion = BackgroundHandoffAssertion.begin(
+            name: AppDelegate.backgroundHandoffTaskName,
+            beginTask: { _, _ in externalID },
+            endTask: { id in externalEndedIDs.append(id) }
+        )
+
+        env.handleDidEnterBackground(assertion: externalAssertion)
+        env.handleDidEnterBackground() // SwiftUI scenePhase duplicate
+
+        XCTAssertEqual(startedNames, [AppDelegate.backgroundHandoffTaskName], "External assertion avoids redundant local beginBackgroundTask")
+
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        let secondCycleBatches = await transfer.handoffBatches
+        XCTAssertEqual(secondCycleBatches, [["sync-bg-1"], ["sync-bg-1"]])
+        XCTAssertEqual(externalEndedIDs, [externalID])
+    }
+
+    func testHandleDidBecomeActiveReclaimsInOrderAndExpiresInFlightHandoffImmediately() async throws {
+        let running = DownloadTaskRecord(
+            id: "reclaim-1",
+            title: "回前台交还测试",
+            platform: "B站",
+            optionLabel: "4K",
+            status: .running
+        )
+        let eventLog = GroupBOrderedEventLog()
+        let queue = GroupBEventDownloadQueue(tasks: [running], eventLog: eventLog)
+        let transfer = GroupBRecordingBackgroundTransfer(
+            reclaimResult: ["reclaim-1", "reclaim-2"],
+            eventLog: eventLog
+        )
+
+        let handoffStarted = expectation(description: "In-flight handoff started")
+        let handoffGate = GroupBAsyncGate()
+        let isExpiredBox = GroupBLockedBox<(@Sendable () -> Bool)?>(nil)
+        await transfer.setHandoffHook { isExpired in
+            isExpiredBox.set(isExpired)
+            handoffStarted.fulfill()
+            await handoffGate.wait()
+        }
+
+        let core = makeTestCoreServices(downloadQueue: queue, backgroundTransfer: transfer)
+        let env = AppEnvironment(
+            core: core,
+            panEngine: GroupBTestPanEngine(),
+            media: .preview,
+            initiallyReady: true,
+            suppressOnboarding: true,
+            beginBackgroundTask: { _, _ in UIBackgroundTaskIdentifier(rawValue: 101) },
+            endBackgroundTask: { _ in }
+        )
+
+        env.handleDidEnterBackground()
+        await fulfillment(of: [handoffStarted], timeout: 2.0)
+
+        let isExpired = try XCTUnwrap(isExpiredBox.get())
+        XCTAssertFalse(isExpired(), "isExpired should be false while still in background")
+
+        // Returning to foreground must flip isExpired() to true immediately (synchronously).
+        env.handleDidBecomeActive()
+        XCTAssertTrue(isExpired(), "isExpired must immediately return true upon returning to foreground")
+
+        await handoffGate.open()
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        let recordedEvents = eventLog.snapshot()
+        XCTAssertEqual(
+            recordedEvents,
+            [
+                "reclaimAllToForeground",
+                "reclaimFromBackground:reclaim-1,reclaim-2",
+                "reconcilePendingChunks"
+            ]
+        )
+        let reclaimedBatches = await queue.reclaimedTaskIDBatches
+        XCTAssertEqual(reclaimedBatches, [["reclaim-1", "reclaim-2"]])
+    }
+
+    func testBackgroundDownloadingExcludedFromHandoffCandidatesButControlledByNetGuard() async throws {
+        let running = DownloadTaskRecord(
+            id: "v-running",
+            title: "前台下载",
+            platform: "B站",
+            optionLabel: "1080P",
+            status: .running
+        )
+        let bgDownloading = DownloadTaskRecord(
+            id: "v-bg-downloading",
+            title: "已在后台传输",
+            platform: "B站",
+            optionLabel: "4K",
+            status: .backgroundDownloading,
+            downloadedBytes: 50_000_000,
+            totalBytes: 250_000_000
+        )
+        let merging = DownloadTaskRecord(
+            id: "v-merging",
+            title: "合并中",
+            platform: "B站",
+            optionLabel: "4K",
+            status: .merging
+        )
+
+        let queue = GroupBEventDownloadQueue(tasks: [running, bgDownloading, merging])
+        let transfer = GroupBRecordingBackgroundTransfer()
+        let netGuard = GroupBTestNetGuard(policy: .ask, state: .wifi)
+        let core = makeTestCoreServices(
+            downloadQueue: queue,
+            backgroundTransfer: transfer,
+            netGuard: netGuard
+        )
+
+        let env = AppEnvironment(
+            core: core,
+            panEngine: GroupBTestPanEngine(),
+            media: .preview,
+            initiallyReady: true,
+            suppressOnboarding: true,
+            beginBackgroundTask: { _, _ in UIBackgroundTaskIdentifier(rawValue: 111) },
+            endBackgroundTask: { _ in }
+        )
+
+        env.handleDidEnterBackground()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        let handedOff = await transfer.handoffBatches
+        XCTAssertEqual(handedOff, [["v-running"]], ".backgroundDownloading and .merging must not enter handoffCandidateIDs")
+
+        // Verify a queue containing ONLY a `.backgroundDownloading` task is controlled by NetGuard on cellular and waitForWiFi.
+        let bgOnlyQueue = GroupBEventDownloadQueue(tasks: [bgDownloading])
+        let bgOnlyCore = makeTestCoreServices(downloadQueue: bgOnlyQueue, netGuard: netGuard)
+        let bgOnlyEnv = AppEnvironment(
+            core: bgOnlyCore,
+            panEngine: GroupBTestPanEngine(),
+            media: .preview,
+            initiallyReady: true,
+            suppressOnboarding: true
+        )
+
+        await netGuard.pushState(.cellular)
+        await bgOnlyEnv.handleNetworkStateChange(.cellular)
+        XCTAssertTrue(bgOnlyEnv.isMeteredPromptPresented)
+        XCTAssertEqual(bgOnlyEnv.meteredPausedCount, 1)
+        let pauseAllReasonsAfterCellular = await bgOnlyQueue.pauseAllReasons
+        XCTAssertEqual(pauseAllReasonsAfterCellular, [.meteredNetwork])
+
+        // waitForWiFi also pauses `.backgroundDownloading` tasks.
+        await bgOnlyEnv.waitForWiFi()
+        XCTAssertFalse(bgOnlyEnv.isMeteredPromptPresented)
+        let pauseAllReasonsAfterWaitForWiFi = await bgOnlyQueue.pauseAllReasons
+        XCTAssertEqual(pauseAllReasonsAfterWaitForWiFi, [.meteredNetwork, .meteredNetwork])
+    }
+
     private func makeTestCoreServices(
         downloadQueue: any DownloadQueue = FakeDownloadQueue(),
+        backgroundTransfer: any BackgroundTransfer = FakeBackgroundTransfer(),
         netGuard: any NetGuard = FakeNetGuard(),
         library: any Library = FakeLibrary()
     ) -> CoreServices {
@@ -678,7 +902,7 @@ final class ParityGroupBTests: XCTestCase {
             parseService: FakeParseService(),
             downloadQueue: downloadQueue,
             progressStore: FakeProgressStore(),
-            backgroundTransfer: FakeBackgroundTransfer(),
+            backgroundTransfer: backgroundTransfer,
             netGuard: netGuard,
             library: library,
             hostServices: FakeHostServices()
@@ -739,10 +963,14 @@ private actor GroupBEventDownloadQueue: DownloadQueue {
 
     private var items: [DownloadTaskRecord]
     private var continuations: [UUID: AsyncStream<DownloadQueueEvent>.Continuation] = [:]
+    private let eventLog: GroupBOrderedEventLog?
     private(set) var pausedCalls: [PauseCall] = []
+    private(set) var pauseAllReasons: [PauseReason] = []
+    private(set) var reclaimedTaskIDBatches: [[String]] = []
 
-    init(tasks: [DownloadTaskRecord]) {
+    init(tasks: [DownloadTaskRecord], eventLog: GroupBOrderedEventLog? = nil) {
         self.items = tasks
+        self.eventLog = eventLog
     }
 
     func tasks() async -> [DownloadTaskRecord] { items }
@@ -764,8 +992,14 @@ private actor GroupBEventDownloadQueue: DownloadQueue {
     func remove(taskID: String) async {}
     func clearFinished() async {}
     func recoverAfterLaunch() async {}
-    func pauseAll(reason: PauseReason) async {}
+    func pauseAll(reason: PauseReason) async {
+        pauseAllReasons.append(reason)
+    }
     func resumeHeldByNetwork() async {}
+    func reclaimFromBackground(taskIDs: [String]) async {
+        reclaimedTaskIDBatches.append(taskIDs)
+        eventLog?.append("reclaimFromBackground:\(taskIDs.joined(separator: ","))")
+    }
 
     func emit(_ event: DownloadQueueEvent) {
         for cont in continuations.values {
@@ -786,4 +1020,114 @@ private actor GroupBEventDownloadQueue: DownloadQueue {
     private func removeContinuation(id: UUID) {
         continuations.removeValue(forKey: id)
     }
+}
+
+private final class GroupBLockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ initial: Value) {
+        self.value = initial
+    }
+
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Value) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+}
+
+private final class GroupBOrderedEventLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [String] = []
+
+    func append(_ event: String) {
+        lock.lock()
+        events.append(event)
+        lock.unlock()
+    }
+
+    func snapshot() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return events
+    }
+}
+
+private actor GroupBAsyncGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func open() {
+        isOpen = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+}
+
+private actor GroupBRecordingBackgroundTransfer: BackgroundTransfer {
+    private let reclaimResult: [String]
+    private let eventLog: GroupBOrderedEventLog?
+    private var handoffHook: (@Sendable ((@Sendable () -> Bool)?) async -> Void)?
+    private(set) var handoffBatches: [[String]] = []
+
+    init(reclaimResult: [String] = [], eventLog: GroupBOrderedEventLog? = nil) {
+        self.reclaimResult = reclaimResult
+        self.eventLog = eventLog
+    }
+
+    func setHandoffHook(_ hook: (@Sendable ((@Sendable () -> Bool)?) async -> Void)?) {
+        handoffHook = hook
+    }
+
+    func beginContinuedProcessing(taskID: String, title: String) async {}
+    func updateContinuedProgress(taskID: String, completedBytes: Int64, totalBytes: Int64) async {}
+    func endContinuedProcessing(taskID: String, success: Bool) async {}
+    func prepareHandoff(taskID: String) async throws -> [BackgroundChunkRange] { [] }
+    func handleBackgroundSessionEvents(identifier: String, completionHandler: @escaping @Sendable () -> Void) async {
+        completionHandler()
+    }
+
+    func reconcilePendingChunks() async throws -> Int {
+        eventLog?.append("reconcilePendingChunks")
+        return 0
+    }
+
+    func reconcilePendingChunks(forTaskID taskID: String) async throws -> Int { 0 }
+
+    func handleAppDidEnterBackground(
+        activeTaskIDs: [String],
+        isExpired: (@Sendable () -> Bool)?,
+        onPauseTask: @escaping @Sendable (String) async -> Void
+    ) async {
+        handoffBatches.append(activeTaskIDs)
+        if let handoffHook {
+            await handoffHook(isExpired)
+        }
+    }
+
+    func cancelAndReclaim(taskID: String, flushCompleted: Bool) async -> Bool { false }
+
+    func reclaimAllToForeground() async -> [String] {
+        eventLog?.append("reclaimAllToForeground")
+        return reclaimResult
+    }
+
+    func isContinuedProcessingActive(for taskID: String) async -> Bool { false }
 }
