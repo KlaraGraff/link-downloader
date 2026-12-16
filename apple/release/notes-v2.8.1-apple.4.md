@@ -14,6 +14,7 @@
 - **[iOS 钥匙串持久化修复]** 应用加密密钥与登录凭据改回保存在系统钥匙串中，重启应用后不再丢失登录状态。
 - **[iOS 更新说明优化]** 设置与更新检查页现仅展示与 iOS 相关的更新条目、格式化后的发布日期及完整 Apple 版本号（如 `2.8.1-apple.4`）。
 - **[macOS 关于页链接修复]** 「关于」弹窗中的 GitHub 链接现指向 Apple 版移植仓库（`KlaraGraff/link-downloader`）。
+- **[通用视频嗅探增强]** 更多内嵌播放器或由 JS 动态加载的视频页面现可被正确嗅探解析。
 - **[隐私政策]** 新增 [Apple 版隐私政策](https://github.com/KlaraGraff/link-downloader/blob/apple/apple/PRIVACY.md)（不收集任何用户数据）。
 - **[测试隔离]** 自动化测试（Python / Swift / Go / macOS）不再触碰真实用户数据目录、系统钥匙串或废纸篓。
 
@@ -56,6 +57,7 @@
 - **[iOS Keychain Persistence Fix]** Encryption keys and login credentials are now persisted in the system Keychain so sessions survive app restarts.
 - **[iOS Update Screen Polish]** The update check and About screens now show iOS-relevant release notes, formatted release dates, and the full Apple version number (e.g., `2.8.1-apple.4`).
 - **[macOS About Link Fix]** The GitHub link in the About dialog now points to the Apple fork repository (`KlaraGraff/link-downloader`).
+- **[Better Video Page Sniffing]** More web pages with embedded or JavaScript-loaded videos can now be sniffed and parsed.
 - **[Privacy Policy]** Added the [Apple Builds Privacy Policy](https://github.com/KlaraGraff/link-downloader/blob/apple/apple/PRIVACY.md) (zero data collection).
 - **[Test Isolation]** Automated test suites (Python, Swift, Go, macOS) no longer touch real user data directories, Keychain items, or Trash.
 
