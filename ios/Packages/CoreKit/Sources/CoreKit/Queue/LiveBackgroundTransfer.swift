@@ -8,13 +8,28 @@ import UIKit
 
 /// Three-tier background download transfer manager (PLAN.md §8 / §15.2):
 /// - Tier 1 (iOS 26+): `BGContinuedProcessingTaskRequest` (`.queue`), updates `task.progress`, escalates to Tier 2 on expiration.
-/// - Tier 2: `handoff_export` -> slice <= 8 MB (or `http_chunk_size`) -> batch background `URLSessionDownloadTask` ->
-///   sync move into `work/<id>/bg/` & record in `bg_chunks` -> `reconcilePendingChunks` write back to `.part` & `handoff_import`.
+/// - Tier 2: `handoff_export` -> 64 MB macro-chunks (or stream `maxChunkBytes`) -> bounded sliding-window background
+///   `URLSessionDownloadTask` (max 4 in-flight) -> sync move to `work/<id>/bg/` -> immediate streaming write back into
+///   `.part` + delete `.bin` -> `reconcilePendingChunks` batches `handoff_import` to update `.part.vdstate`.
 /// - Tier 3: `UIApplication.beginBackgroundTask` fallback pause + local notification ("回到 App 继续下载").
 public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendable {
-    public static let defaultSessionIdentifier = "io.github.klaragraff.linkdownloader.bgtransfer"
-    public static let defaultContinuedIdentifierPrefix = "io.github.klaragraff.linkdownloader.download"
-    public static let maxDefaultChunkBytes: Int64 = 8 * 1024 * 1024
+    public static var defaultSessionIdentifier: String { makeSessionIdentifier(bundleIdentifier: Bundle.main.bundleIdentifier) }
+    public static var defaultContinuedIdentifierPrefix: String { makeContinuedIdentifierPrefix(bundleIdentifier: Bundle.main.bundleIdentifier) }
+    public static let defaultMaxConcurrentTasks: Int = 4
+    public static let maxDefaultChunkBytes: Int64 = BackgroundChunkSlicer.defaultMacroChunkBytes
+
+    internal static func makeSessionIdentifier(bundleIdentifier: String?) -> String {
+        "\(normalizedBundleIdentifier(bundleIdentifier)).bgtransfer"
+    }
+
+    internal static func makeContinuedIdentifierPrefix(bundleIdentifier: String?) -> String {
+        "\(normalizedBundleIdentifier(bundleIdentifier)).download"
+    }
+
+    private static func normalizedBundleIdentifier(_ bundleIdentifier: String?) -> String {
+        let trimmed = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? "io.github.klaragraff.linkdownloader" : trimmed
+    }
 
     public typealias ContinuedTaskRegistrar = @Sendable (_ identifier: String) -> Bool
     public typealias ContinuedTaskSubmitter = @Sendable (_ identifier: String, _ title: String, _ subtitle: String) throws -> Void
@@ -30,14 +45,20 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private let paths: StoragePaths
     private let sessionIdentifier: String
     private let continuedIdentifierPrefix: String
+    private let maxConcurrentTasks: Int
     private let customSessionConfiguration: URLSessionConfiguration?
     private let customContinuedTaskRegistrar: ContinuedTaskRegistrar?
     private let customContinuedTaskSubmitter: ContinuedTaskSubmitter?
+    private let chunkWriter = BackgroundChunkStreamWriter()
+    private let pumpGate = TaskSerialGate()
 
     private let stateLock = NSLock()
     private var backgroundCompletionHandlers: [String: @Sendable () -> Void] = [:]
     private var continuedTaskTitles: [String: String] = [:]
     private var customRegisteredContinuedIdentifiers: Set<String> = []
+    private var handoffPlansByTaskID: [String: BackgroundHandoffPlan] = [:]
+    private var reclaimingTaskIDs: Set<String> = []
+    private var discardingTaskIDs: Set<String> = []
     #if canImport(BackgroundTasks) && os(iOS)
     private var activeContinuedTasks: [String: AnyObject] = [:] // holds BGContinuedProcessingTask on iOS 26+
     #endif
@@ -61,7 +82,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         continuedIdentifierPrefix: String = LiveBackgroundTransfer.defaultContinuedIdentifierPrefix,
         sessionConfiguration: URLSessionConfiguration? = nil,
         continuedTaskRegistrar: ContinuedTaskRegistrar? = nil,
-        continuedTaskSubmitter: ContinuedTaskSubmitter? = nil
+        continuedTaskSubmitter: ContinuedTaskSubmitter? = nil,
+        maxConcurrentTasks: Int = LiveBackgroundTransfer.defaultMaxConcurrentTasks
     ) {
         self.store = store
         self.pythonRuntime = pythonRuntime
@@ -71,12 +93,13 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         self.paths = paths
         self.sessionIdentifier = sessionIdentifier
         self.continuedIdentifierPrefix = continuedIdentifierPrefix
+        self.maxConcurrentTasks = max(1, maxConcurrentTasks)
         self.customSessionConfiguration = sessionConfiguration
         self.customContinuedTaskRegistrar = continuedTaskRegistrar
         self.customContinuedTaskSubmitter = continuedTaskSubmitter
 
         let queue = OperationQueue()
-        queue.name = "io.github.klaragraff.linkdownloader.bgtransfer.delegate"
+        queue.name = "\(sessionIdentifier).delegate"
         queue.maxConcurrentOperationCount = 1
         queue.qualityOfService = .utility
         self.delegateQueue = queue
@@ -322,32 +345,12 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
     // MARK: - Tier 2: URLSession Background Handoff
 
-    /// Splits arbitrary `[startOffset, endOffset)` ranges into contiguous sub-ranges of size <= `maxChunkBytes` (<= 8 MB).
+    /// Splits arbitrary `[startOffset, endOffset)` ranges via `BackgroundChunkSlicer` (64 MB default macro-chunks).
     public static func sliceRanges(
         _ ranges: [BackgroundChunkRange],
-        maxChunkBytes: Int64 = LiveBackgroundTransfer.maxDefaultChunkBytes
+        maxChunkBytes: Int64 = BackgroundChunkSlicer.defaultMacroChunkBytes
     ) -> [BackgroundChunkRange] {
-        let limit: Int64
-        if maxChunkBytes <= 0 {
-            limit = maxDefaultChunkBytes
-        } else {
-            limit = min(maxChunkBytes, maxDefaultChunkBytes)
-        }
-        var result: [BackgroundChunkRange] = []
-        for range in ranges {
-            guard range.endOffset > range.startOffset else { continue }
-            var cursor = range.startOffset
-            while cursor < range.endOffset {
-                let end = min(cursor + limit, range.endOffset)
-                result.append(BackgroundChunkRange(
-                    streamIndex: range.streamIndex,
-                    startOffset: cursor,
-                    endOffset: end
-                ))
-                cursor = end
-            }
-        }
-        return result
+        BackgroundChunkSlicer.sliceRanges(ranges, maxChunkBytes: maxChunkBytes)
     }
 
     public func prepareHandoff(taskID: String) async throws -> [BackgroundChunkRange] {
@@ -355,7 +358,14 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         return ranges
     }
 
-    private func prepareHandoffDetailed(taskID: String) async throws -> (eligible: Bool, ranges: [BackgroundChunkRange]) {
+    private func prepareHandoffDetailed(
+        taskID: String,
+        isExpired: @Sendable () -> Bool = { false }
+    ) async throws -> (eligible: Bool, ranges: [BackgroundChunkRange]) {
+        guard !isReclaiming(taskID), !isExpired() else {
+            return (false, [])
+        }
+
         // 1. Suspend the queue worker for background handoff BEFORE cancelling Python so the queue
         //    never misclassifies the interruption as a user cancellation or deletes `work/<taskID>/`.
         let suspendHandler = stateLock.withLock { onSuspendForHandoff }
@@ -365,9 +375,23 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 return (false, [])
             }
         }
+        guard !isReclaiming(taskID), !isExpired() else {
+            return (false, [])
+        }
 
         // 2. Signal Python to stop writing to `.part` / `.vdstate` (idempotent if already cancelled by suspendHandler).
         await pythonRuntime.cancelTask(taskID: taskID)
+        guard !isReclaiming(taskID), !isExpired() else {
+            return (false, [])
+        }
+
+        // Cancel any stray in-flight session tasks for this taskID and reconcile already-completed chunks
+        // before exporting fresh ranges from `.part.vdstate`.
+        _ = await cancelSessionTasks(forTaskID: taskID)
+        _ = try? await reconcilePendingChunks(forTaskID: taskID)
+        guard !isReclaiming(taskID), !isExpired() else {
+            return (false, [])
+        }
 
         // 3. Export remaining direct-URL stream plans from Python `ios_bridge.handoff_export`.
         let argsJSON = try BridgeJSONCodec.encodeObject(["task_id": taskID])
@@ -376,21 +400,45 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         guard payload.supportsBackgroundHandoff, !payload.streams.isEmpty else {
             return (true, [])
         }
+        guard !isReclaiming(taskID), !isExpired() else {
+            return (false, [])
+        }
 
-        // Reconcile any previously completed chunks before scheduling fresh slices.
-        _ = try? await reconcilePendingChunks(forTaskID: taskID)
-
-        // 4. Slice remaining ranges <= 8 MB (or yt-dlp `http_chunk_size`) and persist rows in `bg_chunks`.
+        // 4. Slice remaining ranges via 64 MB macro-chunks (or stream `maxChunkBytes`), build sidecar plan,
+        //    and atomically replace `bg_chunks` in a single SQLite write transaction.
         var chunkRecordsToInsert: [BackgroundChunkRecord] = []
-        var streamMetaByKey: [ChunkMatchKey: HandoffStreamPlan] = [:]
         var allRanges: [BackgroundChunkRange] = []
+        var streamMetas: [BackgroundHandoffStreamMeta] = []
+        var totalPlanBytes: Int64 = 0
+        var totalRemainingBytes: Int64 = 0
 
         for stream in payload.streams {
-            guard !stream.urlCandidates.isEmpty else { continue }
-            let sliced = Self.sliceRanges(stream.remainingRanges, maxChunkBytes: stream.maxChunkBytes)
+            let sliced = stream.urlCandidates.isEmpty
+                ? []
+                : Self.sliceRanges(stream.remainingRanges, maxChunkBytes: stream.maxChunkBytes)
+            let streamRemainingBytes = sliced.reduce(Int64(0)) { partial, range in
+                partial + (range.isWholeFile ? 0 : range.length)
+            }
+            let streamTotalBytes = max(stream.totalBytes, streamRemainingBytes)
+            let streamPreHandoffBytes = max(0, streamTotalBytes - streamRemainingBytes)
+            totalPlanBytes += streamTotalBytes
+            totalRemainingBytes += streamRemainingBytes
+
+            guard !sliced.isEmpty else { continue }
+
+            streamMetas.append(BackgroundHandoffStreamMeta(
+                streamIndex: stream.streamIndex,
+                urlCandidates: stream.urlCandidates,
+                headers: stream.headers,
+                partFilePath: stream.partFilePath,
+                stateFilePath: stream.stateFilePath,
+                totalBytes: streamTotalBytes,
+                preHandoffDownloadedBytes: streamPreHandoffBytes
+            ))
+
             for range in sliced {
                 allRanges.append(range)
-                let record = BackgroundChunkRecord(
+                chunkRecordsToInsert.append(BackgroundChunkRecord(
                     id: 0,
                     taskID: taskID,
                     streamIndex: stream.streamIndex,
@@ -398,51 +446,188 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                     startOffset: range.startOffset,
                     endOffset: range.endOffset,
                     state: .pending
-                )
-                chunkRecordsToInsert.append(record)
-                let key = ChunkMatchKey(
-                    streamIndex: stream.streamIndex,
-                    startOffset: range.startOffset,
-                    endOffset: range.endOffset
-                )
-                streamMetaByKey[key] = stream
+                ))
             }
         }
 
         guard !chunkRecordsToInsert.isEmpty else { return (true, []) }
-        try await store.insertChunks(chunkRecordsToInsert)
+        guard !isReclaiming(taskID), !isExpired() else {
+            return (false, [])
+        }
 
-        // 5. Fetch back inserted `.pending` rows (with SQLite AUTOINCREMENT ids) and batch-enqueue URLSessionDownloadTasks.
-        let pendingRows = try await store.fetchChunks(taskID: taskID, states: [.pending])
+        let preHandoffDownloadedBytes = max(0, totalPlanBytes - totalRemainingBytes)
+        let plan = BackgroundHandoffPlan(
+            taskID: taskID,
+            totalBytes: totalPlanBytes,
+            preHandoffDownloadedBytes: preHandoffDownloadedBytes,
+            streams: streamMetas
+        )
+        try BackgroundHandoffPlanStore.save(plan, paths: paths)
+        stateLock.withLock {
+            handoffPlansByTaskID[taskID] = plan
+        }
+
+        let insertedChunks = try await store.replaceChunks(taskID: taskID, with: chunkRecordsToInsert)
+
+        // 5. Submit only up to `maxConcurrentTasks` (4) slices in a single batched `markChunksDownloading` transaction.
+        _ = try await pumpPendingChunks(
+            forTaskID: taskID,
+            initialPendingChunks: insertedChunks,
+            fallbackMeta: nil
+        )
+
+        return (true, allRanges)
+    }
+
+    /// Pumps `.pending` chunks into `URLSession` up to `maxConcurrentTasks` (4) in-flight slices per task.
+    /// Cold-wake safe: recovers stream URLs & headers from `handoff_plan.json` (or `fallbackMeta`).
+    @discardableResult
+    internal func pumpPendingChunks(
+        forTaskID taskID: String,
+        initialPendingChunks: [BackgroundChunkRecord]? = nil,
+        fallbackMeta: ChunkTaskMetadata? = nil
+    ) async throws -> Int {
+        try await pumpGate.withLock(for: taskID) {
+            try await pumpPendingChunksLocked(
+                forTaskID: taskID,
+                initialPendingChunks: initialPendingChunks,
+                fallbackMeta: fallbackMeta
+            )
+        }
+    }
+
+    @discardableResult
+    private func pumpPendingChunksLocked(
+        forTaskID taskID: String,
+        initialPendingChunks: [BackgroundChunkRecord]?,
+        fallbackMeta: ChunkTaskMetadata?
+    ) async throws -> Int {
+        guard !isReclaiming(taskID) else { return 0 }
+
+        let slots: Int
+        let pendingRows: [BackgroundChunkRecord]
+        if let initialPendingChunks {
+            slots = maxConcurrentTasks
+            pendingRows = initialPendingChunks
+        } else {
+            let activeRows = try await store.fetchChunks(taskID: taskID, states: [.pending, .downloading])
+            let inFlightCount = activeRows.reduce(0) { $0 + ($1.state == .downloading ? 1 : 0) }
+            slots = max(0, maxConcurrentTasks - inFlightCount)
+            guard slots > 0 else { return 0 }
+            pendingRows = activeRows.filter { $0.state == .pending }
+        }
+
+        guard slots > 0, !pendingRows.isEmpty else { return 0 }
+
+        let plan = loadOrCacheHandoffPlan(forTaskID: taskID)
+        let streamsByIndex = Dictionary(uniqueKeysWithValues: (plan?.streams ?? []).map { ($0.streamIndex, $0) })
         let allowsExpensive = !(await netGuard.isBlocked)
         let urlSession = getOrCreateURLSession(allowsExpensive: allowsExpensive)
 
-        for chunk in pendingRows {
-            let matchKey = ChunkMatchKey(
-                streamIndex: chunk.streamIndex,
-                startOffset: chunk.startOffset,
-                endOffset: chunk.endOffset
-            )
-            guard let stream = streamMetaByKey[matchKey],
-                  let firstURLString = stream.urlCandidates.first,
-                  let url = URL(string: firstURLString) else {
+        var updates: [(chunkID: Int64, sessionTaskIdentifier: Int)] = []
+        var tasksToResume: [URLSessionDownloadTask] = []
+
+        for chunk in pendingRows where tasksToResume.count < slots {
+            let candidates: [String]
+            let headers: [String: String]
+            if let stream = streamsByIndex[chunk.streamIndex], !stream.urlCandidates.isEmpty {
+                candidates = stream.urlCandidates
+                headers = stream.headers
+            } else if let fallbackMeta, fallbackMeta.streamIndex == chunk.streamIndex, !fallbackMeta.urlCandidates.isEmpty {
+                candidates = fallbackMeta.urlCandidates
+                headers = fallbackMeta.headers
+            } else {
                 continue
             }
+            guard let firstURL = candidates.first.flatMap(URL.init(string:)) else { continue }
 
             let downloadTask = createDownloadTask(
                 in: urlSession,
-                url: url,
-                headers: stream.headers,
+                url: firstURL,
+                headers: headers,
                 chunk: chunk,
-                urlCandidates: stream.urlCandidates,
+                urlCandidates: candidates,
                 urlIndex: 0,
                 allowsExpensive: allowsExpensive
             )
-            try await store.markChunkDownloading(chunkID: chunk.id, sessionTaskIdentifier: downloadTask.taskIdentifier)
-            downloadTask.resume()
+            updates.append((chunkID: chunk.id, sessionTaskIdentifier: downloadTask.taskIdentifier))
+            tasksToResume.append(downloadTask)
         }
 
-        return (true, allRanges)
+        guard !updates.isEmpty else { return 0 }
+        if isReclaiming(taskID) {
+            tasksToResume.forEach { $0.cancel() }
+            return 0
+        }
+
+        do {
+            try await store.markChunksDownloading(updates)
+        } catch {
+            tasksToResume.forEach { $0.cancel() }
+            throw error
+        }
+        tasksToResume.forEach { $0.resume() }
+        return tasksToResume.count
+    }
+
+    public func cancelAndReclaim(taskID: String, flushCompleted: Bool) async -> Bool {
+        stateLock.withLock {
+            reclaimingTaskIDs.insert(taskID)
+            if !flushCompleted { discardingTaskIDs.insert(taskID) }
+        }
+        defer {
+            stateLock.withLock {
+                reclaimingTaskIDs.remove(taskID)
+                discardingTaskIDs.remove(taskID)
+            }
+        }
+
+        // Wait for any in-flight pump to finish before cancelling session tasks.
+        await pumpGate.withLock(for: taskID) {}
+
+        let chunksBefore = (try? await store.fetchChunks(taskID: taskID, states: nil)) ?? []
+        let cancelledCount = await cancelSessionTasks(
+            forTaskID: taskID,
+            reattachIfNeeded: chunksBefore.contains { $0.state == .downloading }
+        )
+
+        await drainDelegateQueue()
+        await waitForPendingDelegateWrites()
+
+        let existingChunks = (try? await store.fetchChunks(taskID: taskID, states: nil)) ?? chunksBefore
+        let hadCachedPlan = stateLock.withLock { handoffPlansByTaskID[taskID] != nil }
+        let hadDiskPlan = FileManager.default.fileExists(
+            atPath: BackgroundHandoffPlanStore.planURL(paths: paths, taskID: taskID).path
+        )
+        let hadBackgroundState = cancelledCount > 0
+            || existingChunks.contains { $0.state != .reconciled }
+            || hadCachedPlan
+            || hadDiskPlan
+
+        if flushCompleted {
+            _ = try? await reconcilePendingChunks(forTaskID: taskID)
+        }
+
+        try? await store.deleteChunks(taskID: taskID)
+        _ = stateLock.withLock { handoffPlansByTaskID.removeValue(forKey: taskID) }
+        BackgroundHandoffPlanStore.remove(taskID: taskID, paths: paths)
+        await removeBackgroundChunksDirectoryContents(forTaskID: taskID)
+        return hadBackgroundState
+    }
+
+    public func reclaimAllToForeground() async -> [String] {
+        var candidateIDs: [String] = []
+        var seen: Set<String> = []
+        let storeIDs = (try? await store.fetchTaskIDsWithChunks(states: [.pending, .downloading, .completed])) ?? []
+        for taskID in storeIDs + (await activeSessionTaskIDs()) where seen.insert(taskID).inserted {
+            candidateIDs.append(taskID)
+        }
+
+        var reclaimed: [String] = []
+        for taskID in candidateIDs where await cancelAndReclaim(taskID: taskID, flushCompleted: true) {
+            reclaimed.append(taskID)
+        }
+        return reclaimed
     }
 
     public func handleBackgroundSessionEvents(
@@ -475,13 +660,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private func reconcilePendingChunksInternal() async throws -> (count: Int, readyTaskIDs: [String]) {
         await waitForPendingDelegateWrites()
 
-        let taskIDs: [String]
-        if let grdbStore = store as? GRDBDownloadStore {
-            taskIDs = try await grdbStore.fetchTaskIDsWithChunks(states: [.completed])
-        } else {
-            let allTasks = try await store.fetchAllTasks()
-            taskIDs = allTasks.map(\.id)
-        }
+        let taskIDs = try await store.fetchTaskIDsWithChunks(states: [.completed])
 
         var totalReconciled = 0
         var readyTaskIDs: [String] = []
@@ -505,70 +684,31 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         let completedChunks = try await store.fetchChunks(taskID: taskID, states: [.completed])
         guard !completedChunks.isEmpty else { return 0 }
 
-        // Perform all file I/O on a `.utility` background task (never main thread).
-        let (doneRanges, reconciledIDs, filesToCleanup): ([HandoffDoneRange], [Int64], [URL]) =
-            try await Task.detached(priority: .utility) {
-                var ranges: [HandoffDoneRange] = []
-                var ids: [Int64] = []
-                var cleanupURLs: [URL] = []
+        var doneRanges: [HandoffDoneRange] = []
+        var reconciledIDs: [Int64] = []
+        doneRanges.reserveCapacity(completedChunks.count)
+        reconciledIDs.reserveCapacity(completedChunks.count)
 
-                let grouped = Dictionary(grouping: completedChunks, by: \.partFilePath)
-                for (partPath, chunks) in grouped {
-                    let sorted = chunks.sorted { $0.startOffset < $1.startOffset }
-                    let partURL = URL(fileURLWithPath: partPath)
-                    let fm = FileManager.default
-                    let parentDir = partURL.deletingLastPathComponent()
-                    try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
-                    if !fm.fileExists(atPath: partPath) {
-                        fm.createFile(atPath: partPath, contents: nil)
-                    }
-
-                    let writeHandle = try FileHandle(forUpdating: partURL)
-                    defer { try? writeHandle.close() }
-
-                    for chunk in sorted {
-                        guard let localPath = chunk.localFilePath,
-                              fm.fileExists(atPath: localPath) else {
-                            continue
-                        }
-                        let localURL = URL(fileURLWithPath: localPath)
-                        let expectedLen = chunk.endOffset - chunk.startOffset
-                        let attrs = try fm.attributesOfItem(atPath: localPath)
-                        let actualLen = (attrs[.size] as? NSNumber)?.int64Value ?? -1
-                        guard expectedLen > 0, actualLen == expectedLen else {
-                            continue
-                        }
-
-                        try writeHandle.seek(toOffset: UInt64(chunk.startOffset))
-                        let readHandle = try FileHandle(forReadingFrom: localURL)
-                        defer { try? readHandle.close() }
-
-                        while true {
-                            let block = try readHandle.read(upToCount: 256 * 1024)
-                            guard let block, !block.isEmpty else { break }
-                            try writeHandle.write(contentsOf: block)
-                        }
-
-                        ranges.append(HandoffDoneRange(
-                            partFilePath: partPath,
-                            startOffset: chunk.startOffset,
-                            endOffset: chunk.endOffset
-                        ))
-                        ids.append(chunk.id)
-                        cleanupURLs.append(localURL)
-                    }
-
-                    try writeHandle.synchronize()
-                }
-                return (ranges, ids, cleanupURLs)
-            }.value
+        for chunk in completedChunks {
+            let flushed = (try? await chunkWriter.ensureFlushedToPart(chunk: chunk)) ?? false
+            guard flushed else { continue }
+            if chunk.localFilePath != nil {
+                try? await store.markChunkFlushedToPart(chunkID: chunk.id)
+            }
+            doneRanges.append(HandoffDoneRange(
+                partFilePath: chunk.partFilePath,
+                startOffset: chunk.startOffset,
+                endOffset: chunk.endOffset
+            ))
+            reconciledIDs.append(chunk.id)
+        }
 
         guard !reconciledIDs.isEmpty else { return 0 }
 
         // Ensure embedded Python is initialized on cold background wakes before calling `handoff_import`.
         try? await pythonRuntime.start()
 
-        // Notify Python `handoff_import` to atomically update `.part.vdstate` (and rename `.part` if complete).
+        // Notify Python `handoff_import` in one batch to atomically update `.part.vdstate` (and rename `.part` if complete).
         let rangePayload: [[String: Any]] = doneRanges.map { range in
             [
                 "part_file_path": range.partFilePath,
@@ -585,12 +725,13 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
         try await store.markChunksReconciled(chunkIDs: reconciledIDs)
 
-        await Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            for fileURL in filesToCleanup {
-                try? fm.removeItem(at: fileURL)
+        let remaining = (try? await store.fetchChunks(taskID: taskID, states: [.pending, .downloading, .completed, .failed])) ?? []
+        if remaining.isEmpty {
+            BackgroundHandoffPlanStore.remove(taskID: taskID, paths: paths)
+            _ = stateLock.withLock {
+                handoffPlansByTaskID.removeValue(forKey: taskID)
             }
-        }.value
+        }
 
         return reconciledIDs.count
     }
@@ -598,12 +739,16 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     // MARK: - Tier 3: `beginBackgroundTask` Fallback + Local Notification
 
     /// Called when the app transitions to background. Coordinates Tier 1 -> Tier 2 -> Tier 3 fallback.
+    /// When `isExpired` is supplied (synchronously acquired by `AppDelegate` / `AppEnvironment`), no second
+    /// `MainActor.run { beginBackgroundTask }` assertion is created.
     public func handleAppDidEnterBackground(
         activeTaskIDs: [String],
+        isExpired: (@Sendable () -> Bool)? = nil,
         onPauseTask: @escaping @Sendable (String) async -> Void
     ) async {
         guard !activeTaskIDs.isEmpty else { return }
 
+        let effectiveIsExpired: @Sendable () -> Bool
         #if canImport(UIKit) && os(iOS)
         final class ExpirationFlag: @unchecked Sendable {
             private let lock = NSLock()
@@ -641,52 +786,61 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             }
         }
 
-        let flag = ExpirationFlag()
-        let bgID = await MainActor.run {
-            UIApplication.shared.beginBackgroundTask(withName: "LinkDownloader.BackgroundHandoff") {
-                let idToEnd = flag.markExpired()
-                if idToEnd != .invalid {
-                    UIApplication.shared.endBackgroundTask(idToEnd)
+        let fallbackFlag: ExpirationFlag?
+        if let isExpired {
+            effectiveIsExpired = isExpired
+            fallbackFlag = nil
+        } else {
+            let flag = ExpirationFlag()
+            let bgID = await MainActor.run {
+                UIApplication.shared.beginBackgroundTask(withName: "LinkDownloader.BackgroundHandoff") {
+                    let idToEnd = flag.markExpired()
+                    if idToEnd != .invalid {
+                        UIApplication.shared.endBackgroundTask(idToEnd)
+                    }
                 }
             }
+            flag.setTaskID(bgID)
+            effectiveIsExpired = { flag.isExpired }
+            fallbackFlag = flag
         }
-        flag.setTaskID(bgID)
 
         defer {
-            let idToEnd = flag.takeTaskID()
-            if idToEnd != .invalid {
+            if let idToEnd = fallbackFlag?.takeTaskID(), idToEnd != .invalid {
                 Task { @MainActor in
                     UIApplication.shared.endBackgroundTask(idToEnd)
                 }
             }
         }
+        #else
+        effectiveIsExpired = isExpired ?? { false }
         #endif
 
         var pausedCount = 0
         for taskID in activeTaskIDs {
-            if await isContinuedProcessingActive(for: taskID) {
-                continue
-            }
+            if effectiveIsExpired() { break }
+            if await isContinuedProcessingActive(for: taskID) { continue }
+            if effectiveIsExpired() { break }
             let eligible: Bool
             let handedOff: Bool
             do {
-                let outcome = try await prepareHandoffDetailed(taskID: taskID)
+                let outcome = try await prepareHandoffDetailed(taskID: taskID, isExpired: effectiveIsExpired)
                 eligible = outcome.eligible
                 handedOff = !outcome.ranges.isEmpty
             } catch {
                 eligible = true
                 handedOff = false
             }
-            if !eligible {
-                continue
-            }
+            if effectiveIsExpired() { break }
+            if !eligible { continue }
             if !handedOff {
+                if effectiveIsExpired() { break }
                 await onPauseTask(taskID)
                 pausedCount += 1
             }
         }
 
-        if pausedCount > 0 {
+        if pausedCount > 0 && !effectiveIsExpired() {
             await notifier.notifyBackgroundPaused(pausedCount: pausedCount)
         }
     }
@@ -764,6 +918,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             return
         }
 
+        guard !isDiscarding(meta.taskID) else { return }
+
         let expectedBytes = meta.endOffset - meta.startOffset
         if let httpResponse = downloadTask.response as? HTTPURLResponse {
             let validStatus = httpResponse.statusCode == 206
@@ -790,30 +946,42 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
             let attrs = try fm.attributesOfItem(atPath: destURL.path)
             let actualBytes = (attrs[.size] as? NSNumber)?.int64Value ?? -1
-            guard actualBytes == expectedBytes else {
+            guard expectedBytes > 0, actualBytes == expectedBytes else {
                 try? fm.removeItem(at: destURL)
                 recordChunkFailureAsync(meta: meta)
                 return
             }
 
             pendingDelegateWrites.enter()
-            Task.detached(priority: .utility) { [store, progressStore, pendingDelegateWrites] in
-                defer { pendingDelegateWrites.leave() }
-                try? await store.markChunkCompleted(chunkID: meta.chunkID, localFilePath: destURL.path)
-                let allChunks = (try? await store.fetchChunks(taskID: meta.taskID, states: nil)) ?? []
-                let total = allChunks.reduce(Int64(0)) { $0 + ($1.endOffset - $1.startOffset) }
-                let done = allChunks
-                    .filter { $0.state == .completed || $0.state == .reconciled }
-                    .reduce(Int64(0)) { $0 + ($1.endOffset - $1.startOffset) }
-                let fraction = total > 0 ? min(max(Double(done) / Double(total), 0), 1) : 0
-                await progressStore.update(TaskProgress(
-                    taskID: LiveProgressStore.videoKey(for: meta.taskID),
-                    fractionCompleted: fraction,
-                    downloadedBytes: done,
-                    totalBytes: total > 0 ? total : nil,
-                    speedBytesPerSecond: 0,
-                    stageLabel: "后台下载中"
-                ))
+            Task.detached(priority: .utility) { [weak self] in
+                defer { self?.pendingDelegateWrites.leave() }
+                guard let self else { return }
+                if self.isDiscarding(meta.taskID) {
+                    try? FileManager.default.removeItem(at: destURL)
+                    return
+                }
+
+                // 1. Record `.completed` with temp `.bin` path first (crash-safe checkpoint).
+                try? await self.store.markChunkCompleted(chunkID: meta.chunkID, localFilePath: destURL.path)
+
+                // 2. Immediately stream `.bin` into `.part` via fixed buffer, `synchronize()`, and delete `.bin`.
+                do {
+                    try await self.chunkWriter.writeChunkAndDeleteTemp(
+                        localFileURL: destURL,
+                        toPartPath: meta.partFilePath,
+                        startOffset: meta.startOffset,
+                        endOffset: meta.endOffset
+                    )
+                    try? await self.store.markChunkFlushedToPart(chunkID: meta.chunkID)
+                } catch {
+                    // Preserve `.bin` and `local_file` so `reconcilePendingChunks` can retry safely.
+                }
+
+                // 3. Report accurate cumulative progress using `BackgroundHandoffPlan`.
+                await self.reportCumulativeProgress(forTaskID: meta.taskID)
+
+                // 4. Refill the bounded sliding window with the next pending slice (skipped if reclaiming).
+                _ = try? await self.pumpPendingChunks(forTaskID: meta.taskID, fallbackMeta: meta)
             }
         } catch {
             recordChunkFailureAsync(meta: meta)
@@ -849,40 +1017,150 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
 
     private func recordChunkFailureAsync(meta: ChunkTaskMetadata) {
+        guard !isDiscarding(meta.taskID) else { return }
         pendingDelegateWrites.enter()
         Task.detached(priority: .utility) { [weak self] in
             defer { self?.pendingDelegateWrites.leave() }
             guard let self else { return }
-            try? await self.store.markChunkFailed(chunkID: meta.chunkID)
+            await self.pumpGate.withLock(for: meta.taskID) {
+                guard !self.isDiscarding(meta.taskID) else { return }
+                try? await self.store.markChunkFailed(chunkID: meta.chunkID)
+                guard !self.isReclaiming(meta.taskID) else { return }
 
-            // Retry once on the next candidate URL if available.
-            let nextIndex = meta.urlIndex + 1
-            if nextIndex < meta.urlCandidates.count,
-               let nextURL = URL(string: meta.urlCandidates[nextIndex]) {
-                let allowsExpensive = !(await self.netGuard.isBlocked)
-                let urlSession = self.getOrCreateURLSession(allowsExpensive: allowsExpensive)
-                let chunkRecord = BackgroundChunkRecord(
-                    id: meta.chunkID,
-                    taskID: meta.taskID,
-                    streamIndex: meta.streamIndex,
-                    partFilePath: meta.partFilePath,
-                    startOffset: meta.startOffset,
-                    endOffset: meta.endOffset,
-                    state: .downloading
+                // Retry on the next candidate URL if available (keeping this slot bounded).
+                let nextIndex = meta.urlIndex + 1
+                if nextIndex < meta.urlCandidates.count,
+                   let nextURL = URL(string: meta.urlCandidates[nextIndex]) {
+                    let allowsExpensive = !(await self.netGuard.isBlocked)
+                    let urlSession = self.getOrCreateURLSession(allowsExpensive: allowsExpensive)
+                    let chunkRecord = BackgroundChunkRecord(
+                        id: meta.chunkID,
+                        taskID: meta.taskID,
+                        streamIndex: meta.streamIndex,
+                        partFilePath: meta.partFilePath,
+                        startOffset: meta.startOffset,
+                        endOffset: meta.endOffset,
+                        state: .downloading
+                    )
+                    let retryTask = self.createDownloadTask(
+                        in: urlSession,
+                        url: nextURL,
+                        headers: meta.headers,
+                        chunk: chunkRecord,
+                        urlCandidates: meta.urlCandidates,
+                        urlIndex: nextIndex,
+                        allowsExpensive: allowsExpensive
+                    )
+                    do {
+                        try await self.store.markChunksDownloading([
+                            (chunkID: meta.chunkID, sessionTaskIdentifier: retryTask.taskIdentifier)
+                        ])
+                        retryTask.resume()
+                        return
+                    } catch {
+                        retryTask.cancel()
+                    }
+                }
+
+                // Slot freed: pump next pending slice so remaining chunks do not stall.
+                _ = try? await self.pumpPendingChunksLocked(
+                    forTaskID: meta.taskID,
+                    initialPendingChunks: nil,
+                    fallbackMeta: meta
                 )
-                let retryTask = self.createDownloadTask(
-                    in: urlSession,
-                    url: nextURL,
-                    headers: meta.headers,
-                    chunk: chunkRecord,
-                    urlCandidates: meta.urlCandidates,
-                    urlIndex: nextIndex,
-                    allowsExpensive: allowsExpensive
-                )
-                try? await self.store.markChunkDownloading(chunkID: meta.chunkID, sessionTaskIdentifier: retryTask.taskIdentifier)
-                retryTask.resume()
             }
         }
+    }
+
+    private func isReclaiming(_ taskID: String) -> Bool {
+        stateLock.withLock { reclaimingTaskIDs.contains(taskID) }
+    }
+
+    private func isDiscarding(_ taskID: String) -> Bool {
+        stateLock.withLock { discardingTaskIDs.contains(taskID) }
+    }
+
+    private func loadOrCacheHandoffPlan(forTaskID taskID: String) -> BackgroundHandoffPlan? {
+        if let cached = stateLock.withLock({ handoffPlansByTaskID[taskID] }) { return cached }
+        guard let loaded = BackgroundHandoffPlanStore.load(taskID: taskID, paths: paths) else { return nil }
+        stateLock.withLock { handoffPlansByTaskID[taskID] = loaded }
+        return loaded
+    }
+
+    private func reportCumulativeProgress(forTaskID taskID: String) async {
+        let allChunks = (try? await store.fetchChunks(taskID: taskID, states: nil)) ?? []
+        let completedChunkBytes = allChunks
+            .filter { $0.state == .completed || $0.state == .reconciled }
+            .reduce(Int64(0)) { $0 + ($1.isWholeFile ? 0 : max(0, $1.endOffset - $1.startOffset)) }
+
+        let plan = loadOrCacheHandoffPlan(forTaskID: taskID)
+        let totalBytes: Int64
+        let cumulativeDoneBytes: Int64
+        if let plan, plan.totalBytes > 0 {
+            totalBytes = plan.totalBytes
+            cumulativeDoneBytes = min(plan.totalBytes, plan.preHandoffDownloadedBytes + completedChunkBytes)
+        } else {
+            totalBytes = allChunks.reduce(Int64(0)) { $0 + ($1.isWholeFile ? 0 : max(0, $1.endOffset - $1.startOffset)) }
+            cumulativeDoneBytes = completedChunkBytes
+        }
+
+        let fraction = totalBytes > 0 ? min(max(Double(cumulativeDoneBytes) / Double(totalBytes), 0), 1) : 0
+        await progressStore.update(TaskProgress(
+            taskID: LiveProgressStore.videoKey(for: taskID),
+            fractionCompleted: fraction,
+            downloadedBytes: cumulativeDoneBytes,
+            totalBytes: totalBytes > 0 ? totalBytes : nil,
+            speedBytesPerSecond: 0,
+            stageLabel: "后台下载中"
+        ))
+    }
+
+    private func activeSessionTaskIDs() async -> [String] {
+        guard let existingSession = stateLock.withLock({ session }) else { return [] }
+        var seen: Set<String> = []
+        return (await existingSession.allTasks).compactMap { task in
+            guard let taskID = Self.taskID(from: task), seen.insert(taskID).inserted else { return nil }
+            return taskID
+        }
+    }
+
+    private func cancelSessionTasks(forTaskID taskID: String, reattachIfNeeded: Bool = false) async -> Int {
+        var targetSession = stateLock.withLock { session }
+        #if os(iOS)
+        if targetSession == nil && reattachIfNeeded && customSessionConfiguration == nil {
+            targetSession = getOrCreateURLSession(allowsExpensive: !(await netGuard.isBlocked))
+        }
+        #endif
+        guard let targetSession else { return 0 }
+        var cancelled = 0
+        for task in await targetSession.allTasks where Self.taskID(from: task) == taskID {
+            task.cancel()
+            cancelled += 1
+        }
+        return cancelled
+    }
+
+    private static func taskID(from task: URLSessionTask) -> String? {
+        guard let data = task.taskDescription?.data(using: .utf8),
+              let meta = try? JSONDecoder().decode(ChunkTaskMetadata.self, from: data) else {
+            return nil
+        }
+        return meta.taskID
+    }
+
+    private func drainDelegateQueue() async {
+        await withCheckedContinuation { continuation in
+            delegateQueue.addOperation { continuation.resume() }
+        }
+    }
+
+    private func removeBackgroundChunksDirectoryContents(forTaskID taskID: String) async {
+        let bgDir = paths.backgroundChunksDirectory(forTaskID: taskID)
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            guard let items = try? fm.contentsOfDirectory(at: bgDir, includingPropertiesForKeys: nil) else { return }
+            for item in items { try? fm.removeItem(at: item) }
+        }.value
     }
 
     private func popCompletionHandler(for identifier: String) -> (@Sendable () -> Void)? {
@@ -1053,13 +1331,28 @@ private final class BackgroundSessionDelegateProxy: NSObject, URLSessionDownload
     }
 }
 
-private struct ChunkMatchKey: Hashable {
-    let streamIndex: Int
-    let startOffset: Int64
-    let endOffset: Int64
+private actor TaskSerialGate {
+    private var lockedKeys: Set<String> = []
+    private var waitersByKey: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func withLock<T: Sendable>(for key: String, _ operation: () async throws -> T) async rethrows -> T {
+        while lockedKeys.contains(key) {
+            await withCheckedContinuation { waitersByKey[key, default: []].append($0) }
+        }
+        lockedKeys.insert(key)
+        defer {
+            lockedKeys.remove(key)
+            if var waiters = waitersByKey[key], !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                waitersByKey[key] = waiters.isEmpty ? nil : waiters
+                next.resume()
+            }
+        }
+        return try await operation()
+    }
 }
 
-private struct ChunkTaskMetadata: Codable {
+internal struct ChunkTaskMetadata: Codable, Sendable {
     let chunkID: Int64
     let taskID: String
     let streamIndex: Int
