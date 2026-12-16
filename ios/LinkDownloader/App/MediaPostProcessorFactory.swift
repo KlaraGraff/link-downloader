@@ -1,6 +1,8 @@
 import CoreKit
 import Foundation
 import MediaKit
+import PanKit
+import os
 
 /// Bridges Python `clip_read` / `clip_close` into `MediaKit.ClipByteSource` for on-demand remote clipping.
 final class PythonClipByteSource: ClipByteSource, @unchecked Sendable {
@@ -47,24 +49,31 @@ final class PythonClipByteSource: ClipByteSource, @unchecked Sendable {
     }
 }
 
-/// Wires `CoreKit.MediaPostProcessor` to concrete `MediaKit` services (`AVFoundationMuxer`,
-/// `TSRemuxer`, `ImageIOGifMaker`, `AVAssetClipReader`), keeping `CoreKit` and `MediaKit`
-/// free of circular package dependencies (PLAN.md §15.2 / WO-08).
+/// Wires `CoreKit.MediaPostProcessor` to concrete `MediaKit` / `PanKit` services (`GomobileMP4Merger`
+/// with automatic `AVFoundationMuxer` fallback, `TSRemuxer`, `ImageIOGifMaker`, `AVAssetClipReader`),
+/// keeping `CoreKit`, `MediaKit`, and `PanKit` free of circular package dependencies (PLAN.md §15.2 / WO-08).
 enum MediaPostProcessorFactory {
+    private static let logger = Logger(
+        subsystem: "io.github.klaragraff.linkdownloader",
+        category: "MediaPostProcessor"
+    )
+
     static func make(
         media: MediaServices,
-        pythonRuntime: any PythonRuntime
+        pythonRuntime: any PythonRuntime,
+        mp4Merger: GomobileMP4Merger? = PanEngineSeam.makeMP4Merger()
     ) -> MediaPostProcessor {
         MediaPostProcessor(
             merge: { videoURL, audioURL, outputURL, onProgress in
                 try await mapCancellation {
-                    let request = MuxRequest(
+                    try await mergeDualStreams(
                         videoURL: videoURL,
                         audioURL: audioURL,
                         outputURL: outputURL,
-                        preserveDolbyVision: true
+                        mp4Merger: mp4Merger,
+                        fallbackMuxer: media.muxer,
+                        onProgress: onProgress
                     )
-                    return try await media.muxer.merge(request, onProgress: onProgress)
                 }
             },
             isMPEGTS: { fileURL in
@@ -129,6 +138,70 @@ enum MediaPostProcessorFactory {
         } catch MediaKitError.cancelled {
             throw CancellationError()
         }
+    }
+
+    /// Prefers Go `GomobileMP4Merger` (O(N) streaming, `hev1 -> hvc1`) when both inputs are ISOBMFF
+    /// (`ftyp` header), automatically falling back to `AVFoundationMuxer` on any merge error or
+    /// unplayable output while leaving the source streams intact.
+    private static func mergeDualStreams(
+        videoURL: URL,
+        audioURL: URL,
+        outputURL: URL,
+        mp4Merger: GomobileMP4Merger?,
+        fallbackMuxer: any Muxer,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> URL {
+        try Task.checkCancellation()
+
+        if let mp4Merger,
+           GomobileMP4Merger.isISOBMFF(at: videoURL),
+           GomobileMP4Merger.isISOBMFF(at: audioURL) {
+            do {
+                let mergedURL = try await mp4Merger.merge(
+                    videoURL: videoURL,
+                    audioURL: audioURL,
+                    outputURL: outputURL,
+                    onProgress: { fraction in
+                        onProgress(min(max(fraction, 0), 0.99))
+                    }
+                )
+                try Task.checkCancellation()
+                let info = try await fallbackMuxer.inspectMedia(at: mergedURL)
+                try Task.checkCancellation()
+                if info.isPlayable {
+                    onProgress(1.0)
+                    return mergedURL
+                }
+                logger.warning("GomobileMP4Merger output failed isPlayable check; falling back to AVFoundationMuxer.")
+                removeOutputIfDistinct(outputURL, videoURL: videoURL, audioURL: audioURL)
+            } catch is CancellationError {
+                removeOutputIfDistinct(outputURL, videoURL: videoURL, audioURL: audioURL)
+                throw CancellationError()
+            } catch MediaKitError.cancelled {
+                removeOutputIfDistinct(outputURL, videoURL: videoURL, audioURL: audioURL)
+                throw CancellationError()
+            } catch {
+                logger.warning("GomobileMP4Merger failed (\(error.localizedDescription, privacy: .public)); falling back to AVFoundationMuxer.")
+                removeOutputIfDistinct(outputURL, videoURL: videoURL, audioURL: audioURL)
+            }
+        }
+
+        try Task.checkCancellation()
+        let request = MuxRequest(
+            videoURL: videoURL,
+            audioURL: audioURL,
+            outputURL: outputURL,
+            preserveDolbyVision: true
+        )
+        return try await fallbackMuxer.merge(request, onProgress: onProgress)
+    }
+
+    private static func removeOutputIfDistinct(_ outputURL: URL, videoURL: URL, audioURL: URL) {
+        let out = outputURL.standardizedFileURL
+        guard out != videoURL.standardizedFileURL, out != audioURL.standardizedFileURL else {
+            return
+        }
+        try? FileManager.default.removeItem(at: outputURL)
     }
 
     private static func exportClipViaPythonAndMediaKit(
