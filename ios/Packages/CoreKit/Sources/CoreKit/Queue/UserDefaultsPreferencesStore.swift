@@ -1,25 +1,88 @@
 import Foundation
 
+/// Abstracts key-value data storage so production uses `UserDefaults` while unit tests can inject
+/// an in-memory backing without writing plist files into `~/Library/Preferences`.
+public protocol PreferencesKeyValueBacking: Sendable {
+    func data(forKey defaultName: String) -> Data?
+    func set(_ value: Data?, forKey defaultName: String)
+}
+
+/// Production `UserDefaults` backing for `UserDefaultsPreferencesStore`.
+public final class UserDefaultsPreferencesBacking: PreferencesKeyValueBacking, @unchecked Sendable {
+    fileprivate let defaults: UserDefaults
+    fileprivate let suiteName: String?
+
+    public init(userDefaults: UserDefaults = .standard, suiteName: String? = nil) {
+        self.defaults = userDefaults
+        self.suiteName = suiteName
+    }
+
+    public func data(forKey defaultName: String) -> Data? {
+        defaults.data(forKey: defaultName)
+    }
+
+    public func set(_ value: Data?, forKey defaultName: String) {
+        defaults.set(value, forKey: defaultName)
+    }
+}
+
+/// Thread-safe in-memory key-value backing for isolated unit tests (writes nothing to disk).
+public final class InMemoryPreferencesBacking: PreferencesKeyValueBacking, @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String: Data] = [:]
+
+    public init() {}
+
+    public func data(forKey defaultName: String) -> Data? {
+        lock.withLock { storage[defaultName] }
+    }
+
+    public func set(_ value: Data?, forKey defaultName: String) {
+        lock.withLock { storage[defaultName] = value }
+    }
+}
+
 /// `UserDefaults`-backed persistence for lightweight `AppPreferences` (PLAN.md §15.3).
 public final class UserDefaultsPreferencesStore: PreferencesStore, @unchecked Sendable {
     public static let defaultKey = "io.github.klaragraff.linkdownloader.preferences.v1"
 
-    private let defaults: UserDefaults
+    private let backing: any PreferencesKeyValueBacking
     private let key: String
     private let lock = NSLock()
 
-    public init(userDefaults: UserDefaults = .standard, key: String = UserDefaultsPreferencesStore.defaultKey) {
-        self.defaults = userDefaults
+    public init(backing: any PreferencesKeyValueBacking, key: String = UserDefaultsPreferencesStore.defaultKey) {
+        self.backing = backing
         self.key = key
+    }
+
+    public convenience init(userDefaults: UserDefaults = .standard, key: String = UserDefaultsPreferencesStore.defaultKey) {
+        self.init(backing: UserDefaultsPreferencesBacking(userDefaults: userDefaults), key: key)
     }
 
     public convenience init?(suiteName: String, key: String = UserDefaultsPreferencesStore.defaultKey) {
         guard let defaults = UserDefaults(suiteName: suiteName) else { return nil }
-        self.init(userDefaults: defaults, key: key)
+        self.init(backing: UserDefaultsPreferencesBacking(userDefaults: defaults, suiteName: suiteName), key: key)
+    }
+
+    public static func inMemory(key: String = UserDefaultsPreferencesStore.defaultKey) -> UserDefaultsPreferencesStore {
+        UserDefaultsPreferencesStore(backing: InMemoryPreferencesBacking(), key: key)
+    }
+
+    public var usesInMemoryBacking: Bool {
+        backing is InMemoryPreferencesBacking
+    }
+
+    public var usesStandardUserDefaults: Bool {
+        guard let udBacking = backing as? UserDefaultsPreferencesBacking else { return false }
+        return udBacking.defaults === UserDefaults.standard
+    }
+
+    public var suiteName: String? {
+        (backing as? UserDefaultsPreferencesBacking)?.suiteName
     }
 
     public func load() async -> AppPreferences {
-        let data = lock.withLock { defaults.data(forKey: key) }
+        let data = lock.withLock { backing.data(forKey: key) }
         guard let data, let decoded = try? JSONDecoder().decode(AppPreferences.self, from: data) else {
             return AppPreferences()
         }
@@ -29,7 +92,7 @@ public final class UserDefaultsPreferencesStore: PreferencesStore, @unchecked Se
     public func save(_ preferences: AppPreferences) async {
         guard let data = try? JSONEncoder().encode(preferences) else { return }
         lock.withLock {
-            defaults.set(data, forKey: key)
+            backing.set(data, forKey: key)
         }
     }
 }

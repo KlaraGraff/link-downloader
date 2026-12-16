@@ -19,8 +19,10 @@ final class LinkDownloaderTests: XCTestCase {
         )
     }
 
-    func testAppRouterDeepLinkNavigatesHomeAndStoresPendingURL() {
-        let router = AppRouter()
+    func testAppRouterDeepLinkNavigatesHomeAndStoresPendingURL() throws {
+        let tempRoot = try AppTestIsolationGuard.makeIsolatedTempRoot(prefix: "router-deeplink")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let router = AppRouter(torrentCachesDirectory: tempRoot)
         router.navigate(to: .settings)
         XCTAssertEqual(router.destination, .settings)
 

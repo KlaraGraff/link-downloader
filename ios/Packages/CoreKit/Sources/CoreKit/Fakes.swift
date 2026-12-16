@@ -1013,7 +1013,10 @@ public actor FakePreferencesStore: PreferencesStore {
 public extension CoreServices {
     /// Empty-state services for launch and SwiftUI Previews.
     static var emptyPreview: CoreServices {
-        CoreServices(
+        let previewRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ld-preview", isDirectory: true)
+        return CoreServices(
+            paths: .temporary(root: previewRoot),
             pythonRuntime: FakePythonRuntime(),
             parseService: FakeParseService(),
             downloadStore: FakeDownloadStore(),
@@ -1056,7 +1059,10 @@ public extension CoreServices {
             LibrarySection(id: 1, name: "收藏视频", iconName: "folder", kind: .video, itemCount: 1),
             LibrarySection(id: 2, name: "常用网盘", iconName: "externaldrive", kind: .pan, itemCount: 0)
         ]
+        let previewRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ld-preview", isDirectory: true)
         return CoreServices(
+            paths: .temporary(root: previewRoot),
             pythonRuntime: FakePythonRuntime(),
             parseService: FakeParseService(),
             downloadStore: FakeDownloadStore(initialTasks: [sampleTask]),

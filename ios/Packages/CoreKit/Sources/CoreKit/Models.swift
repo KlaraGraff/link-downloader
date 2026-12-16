@@ -1060,6 +1060,14 @@ public struct StoragePaths: Sendable, Equatable {
         return StoragePaths(applicationSupport: appSupport, documents: docs, caches: cache)
     }
 
+    public static func temporary(root: URL) -> StoragePaths {
+        StoragePaths(
+            applicationSupport: root.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: root.appendingPathComponent("Documents", isDirectory: true),
+            caches: root.appendingPathComponent("Caches", isDirectory: true)
+        )
+    }
+
     /// Passed to `android_bridge.init(files_dir, ...)` so `APPDATA` maps `app/config.DATA` to `VideoDownloader/`.
     public var pythonAppDataRoot: URL { applicationSupport }
     public var pythonVideoDownloaderDir: URL { applicationSupport.appendingPathComponent("VideoDownloader", isDirectory: true) }

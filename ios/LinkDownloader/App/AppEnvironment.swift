@@ -45,6 +45,7 @@ final class AppEnvironment {
     var meteredRemainingBytes: Int64 = 0
 
     private let onboardingDefaults: UserDefaults
+    private let keychainStore: KeychainStore
     private let suppressOnboarding: Bool
     private var didBootstrap = false
     private var pausedPanForBackground = false
@@ -55,9 +56,30 @@ final class AppEnvironment {
     private var pendingLibraryMetadataRefresh = false
     private var netGuardEventsTask: Task<Void, Never>?
 
+    var usesInMemoryKeychain: Bool { keychainStore.usesInMemoryBacking }
+    var usesStandardOnboardingDefaults: Bool { onboardingDefaults === UserDefaults.standard }
+
     /// Shared live instance used by both `AppDelegate` (BGTaskScheduler / background URLSession)
     /// and `LinkDownloaderApp` so background wakes reach the active transfer manager.
-    static let sharedLive: AppEnvironment = AppEnvironment.live()
+    /// Under XCTest, boots into a fresh temporary directory with an isolated UserDefaults suite
+    /// and in-memory Keychain so the test host never reads or writes persistent app state.
+    static let sharedLive: AppEnvironment = {
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            let tempRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ld-testhost-\(UUID().uuidString)", isDirectory: true)
+            let suiteName = "io.github.klaragraff.linkdownloader.testhost.\(UUID().uuidString)"
+            let isolatedDefaults = UserDefaults(suiteName: suiteName) ?? .standard
+            let prefsStore: any PreferencesStore = UserDefaultsPreferencesStore(suiteName: suiteName)
+                ?? UserDefaultsPreferencesStore.inMemory()
+            return AppEnvironment.live(
+                paths: .temporary(root: tempRoot),
+                keychainStore: KeychainStore(inMemoryKeyData: nil),
+                preferencesStore: prefsStore,
+                onboardingDefaults: isolatedDefaults
+            )
+        }
+        return AppEnvironment.live()
+    }()
 
     init(
         core: CoreServices = .emptyPreview,
@@ -65,6 +87,7 @@ final class AppEnvironment {
         media: MediaServices = .preview,
         isPanEngineLive: Bool = false,
         initiallyReady: Bool = true,
+        keychainStore: KeychainStore = KeychainStore(inMemoryKeyData: nil),
         onboardingDefaults: UserDefaults = .standard,
         suppressOnboarding: Bool = false
     ) {
@@ -73,6 +96,7 @@ final class AppEnvironment {
         self.media = media
         self.isPanEngineLive = isPanEngineLive
         self.isEngineReady = initiallyReady
+        self.keychainStore = keychainStore
         self.onboardingDefaults = onboardingDefaults
         self.suppressOnboarding = suppressOnboarding
     }
@@ -89,12 +113,13 @@ final class AppEnvironment {
     /// Assembles all production services off-disk-blocking (heavy initialization runs in `bootstrapInBackgroundIfNeeded()`).
     static func live(
         paths: StoragePaths = .live(),
-        pythonHome: String? = nil
+        pythonHome: String? = nil,
+        keychainStore: KeychainStore = KeychainStore(),
+        preferencesStore: any PreferencesStore = UserDefaultsPreferencesStore(),
+        onboardingDefaults: UserDefaults = .standard
     ) -> AppEnvironment {
         let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.8.1"
-        let keychainStore = KeychainStore()
         let progressStore = LiveProgressStore()
-        let preferencesStore = UserDefaultsPreferencesStore()
         let notifier = LocalNotifier()
         let netGuard = LiveNetGuard(policy: .ask, startMonitor: true)
 
@@ -227,7 +252,9 @@ final class AppEnvironment {
             panEngine: panAssembly.engine,
             media: mediaServices,
             isPanEngineLive: panAssembly.isLive,
-            initiallyReady: false
+            initiallyReady: false,
+            keychainStore: keychainStore,
+            onboardingDefaults: onboardingDefaults
         )
     }
 
@@ -240,7 +267,7 @@ final class AppEnvironment {
 
         let coreServices = core
         let pan = panEngine
-        let keychain = KeychainStore()
+        let keychain = keychainStore
 
         Task { [weak self] in
             // 1. Load preferences & pre-decode avatar off main thread and sync appearance immediately.

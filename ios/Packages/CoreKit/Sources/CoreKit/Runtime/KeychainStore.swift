@@ -200,6 +200,11 @@ public final class KeychainStore: @unchecked Sendable {
         self.init(service: service, cryptoKeyAccount: StoragePaths.Keychain.pythonCryptoKeyAccount, backing: mem)
     }
 
+    /// Returns `true` when backed by `InMemoryKeychainBacking` (never touches the system Keychain).
+    public var usesInMemoryBacking: Bool {
+        backing is InMemoryKeychainBacking
+    }
+
     /// Encrypts plaintext using AES-256-GCM; returns `nonce (12B) + ciphertext + tag (16B)`.
     public func encrypt(_ plaintext: Data) throws -> Data {
         let key = try loadOrCreateSymmetricKey()

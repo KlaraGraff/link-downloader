@@ -69,12 +69,10 @@ final class LiveNetGuardAndPreferencesTests: XCTestCase {
     }
 
     func testUserDefaultsPreferencesStoreRoundTrip() async {
-        let suite = "io.github.klaragraff.linkdownloader.tests.\(UUID().uuidString)"
-        guard let store = UserDefaultsPreferencesStore(suiteName: suite) else {
-            XCTFail("Failed to create UserDefaults suite")
-            return
-        }
-        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        // Use an in-memory backing so macOS `swift test` never writes a plist into ~/Library/Preferences/.
+        let store = UserDefaultsPreferencesStore.inMemory()
+        XCTAssertTrue(store.usesInMemoryBacking)
+        XCTAssertFalse(store.usesStandardUserDefaults)
 
         let defaults = await store.load()
         XCTAssertEqual(defaults, AppPreferences())
