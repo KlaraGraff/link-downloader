@@ -10,7 +10,40 @@ import os
 /// cancellation with partial file cleanup, fMP4 remuxing, media inspection, and Dolby Vision
 /// `dvcC` preservation.
 public struct AVFoundationMuxer: Muxer, Sendable {
-    public init() {}
+    public static let dolbyVisionFallbackNote = "杜比视界标记没写进去，已存成普通 HDR"
+    private static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "AVFoundationMuxer")
+
+    typealias DolbyVisionRestorer = @Sendable (DolbyVisionConfiguration, URL) throws -> Void
+    typealias DolbyVisionDetector = @Sendable (URL) -> Bool
+    typealias SampleAppender = @Sendable (AVMediaType, AVAssetWriterInput, CMSampleBuffer) -> Bool
+
+    private let restoreDolbyVision: DolbyVisionRestorer
+    private let hasDolbyVisionBox: DolbyVisionDetector
+    private let appendSample: SampleAppender
+    private let onNote: (@Sendable (String) -> Void)?
+    private let onSampleCopied: (@Sendable (AVMediaType) -> Void)?
+
+    public init(onNote: (@Sendable (String) -> Void)? = nil) {
+        self.restoreDolbyVision = { try DolbyVisionPatcher.restore($0, into: $1) }
+        self.hasDolbyVisionBox = { DolbyVisionPatcher.hasDolbyVisionBox(in: $0) }
+        self.appendSample = { _, input, sample in input.append(sample) }
+        self.onNote = onNote
+        self.onSampleCopied = nil
+    }
+
+    internal init(
+        restoreDolbyVision: @escaping DolbyVisionRestorer = { try DolbyVisionPatcher.restore($0, into: $1) },
+        hasDolbyVisionBox: @escaping DolbyVisionDetector = { DolbyVisionPatcher.hasDolbyVisionBox(in: $0) },
+        appendSample: @escaping SampleAppender = { _, input, sample in input.append(sample) },
+        onNote: (@Sendable (String) -> Void)? = nil,
+        onSampleCopied: (@Sendable (AVMediaType) -> Void)? = nil
+    ) {
+        self.restoreDolbyVision = restoreDolbyVision
+        self.hasDolbyVisionBox = hasDolbyVisionBox
+        self.appendSample = appendSample
+        self.onNote = onNote
+        self.onSampleCopied = onSampleCopied
+    }
 
     public func merge(
         _ request: MuxRequest,
@@ -59,8 +92,13 @@ public struct AVFoundationMuxer: Muxer, Sendable {
                 onProgress: onProgress
             )
 
-            if let dv = sourceDV, !DolbyVisionPatcher.hasDolbyVisionBox(in: request.outputURL) {
-                try DolbyVisionPatcher.restore(dv, into: request.outputURL)
+            if let dv = sourceDV, !hasDolbyVisionBox(request.outputURL) {
+                do {
+                    try restoreDolbyVision(dv, request.outputURL)
+                } catch {
+                    Self.logger.warning("Dolby Vision restore degraded to standard HDR: \(error.localizedDescription, privacy: .public)")
+                    onNote?(Self.dolbyVisionFallbackNote)
+                }
             }
 
             onProgress(1.0)
@@ -117,8 +155,13 @@ public struct AVFoundationMuxer: Muxer, Sendable {
                 onProgress: onProgress
             )
 
-            if let dv = sourceDV, !DolbyVisionPatcher.hasDolbyVisionBox(in: outputURL) {
-                try DolbyVisionPatcher.restore(dv, into: outputURL)
+            if let dv = sourceDV, !hasDolbyVisionBox(outputURL) {
+                do {
+                    try restoreDolbyVision(dv, outputURL)
+                } catch {
+                    Self.logger.warning("Dolby Vision restore degraded to standard HDR: \(error.localizedDescription, privacy: .public)")
+                    onNote?(Self.dolbyVisionFallbackNote)
+                }
             }
 
             onProgress(1.0)
@@ -253,6 +296,7 @@ public struct AVFoundationMuxer: Muxer, Sendable {
         let output: AVAssetReaderTrackOutput
         let input: AVAssetWriterInput
         let queue: DispatchQueue
+        let mediaType: AVMediaType
         let drivesProgress: Bool
     }
 
@@ -288,7 +332,12 @@ public struct AVFoundationMuxer: Muxer, Sendable {
 
         func shouldReportProgress(_ value: Double, now: CFAbsoluteTime) -> Bool {
             lock.withLock { state in
-                if state.lastProgress < 0 || (value - state.lastProgress) >= 0.01 || (now - state.lastReportTime) >= 0.1 {
+                if state.lastProgress < 0 {
+                    state.lastProgress = value
+                    state.lastReportTime = now
+                    return true
+                }
+                if (now - state.lastReportTime) >= 0.25 && (value - state.lastProgress) >= 0.005 {
                     state.lastProgress = value
                     state.lastReportTime = now
                     return true
@@ -372,6 +421,7 @@ public struct AVFoundationMuxer: Muxer, Sendable {
                     output: output,
                     input: input,
                     queue: queue,
+                    mediaType: spec.mediaType,
                     drivesProgress: spec.drivesProgress
                 ))
             }
@@ -391,15 +441,25 @@ public struct AVFoundationMuxer: Muxer, Sendable {
 
             let state = MuxPumpState()
             let group = DispatchGroup()
+
+            final class TrackCompletionBox: @unchecked Sendable {
+                var finished = false
+            }
+
+            struct ScheduledTrack: @unchecked Sendable {
+                let pipeline: TrackPipeline
+                let box: TrackCompletionBox
+                let finishOnTrackQueue: @Sendable () -> Void
+            }
+
+            var scheduledTracks: [ScheduledTrack] = []
+            scheduledTracks.reserveCapacity(pipelines.count)
             var finishClosures: [@Sendable () -> Void] = []
+            finishClosures.reserveCapacity(pipelines.count)
 
             for pipeline in pipelines {
                 group.enter()
-                final class TrackCompletionBox: @unchecked Sendable {
-                    var finished = false
-                }
                 let box = TrackCompletionBox()
-
                 let finishOnTrackQueue: @Sendable () -> Void = {
                     guard !box.finished else { return }
                     box.finished = true
@@ -412,42 +472,68 @@ public struct AVFoundationMuxer: Muxer, Sendable {
                 finishClosures.append {
                     pipeline.queue.async(execute: finishOnTrackQueue)
                 }
+                scheduledTracks.append(ScheduledTrack(
+                    pipeline: pipeline,
+                    box: box,
+                    finishOnTrackQueue: finishOnTrackQueue
+                ))
+            }
+
+            let cancelHooks = finishClosures
+            let abortAllTracks: @Sendable () -> Void = {
+                for hook in cancelHooks {
+                    hook()
+                }
+            }
+
+            for track in scheduledTracks {
+                let pipeline = track.pipeline
+                let box = track.box
+                let finishOnTrackQueue = track.finishOnTrackQueue
 
                 pipeline.input.requestMediaDataWhenReady(on: pipeline.queue) {
                     while pipeline.input.isReadyForMoreMediaData && !box.finished {
-                        if state.isCancelled {
-                            finishOnTrackQueue()
-                            return
-                        }
-                        if let sample = pipeline.output.copyNextSampleBuffer() {
-                            if pipeline.drivesProgress && expectedDuration > 0 {
-                                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                                if pts.isValid && pts.isNumeric {
-                                    let fraction = min(0.99, max(0.0, pts.seconds / expectedDuration))
-                                    let now = CFAbsoluteTimeGetCurrent()
-                                    if state.shouldReportProgress(fraction, now: now) {
-                                        onProgress(fraction)
+                        let shouldStop: Bool = autoreleasepool {
+                            if state.isCancelled || state.firstError != nil {
+                                finishOnTrackQueue()
+                                return true
+                            }
+                            if let sample = pipeline.output.copyNextSampleBuffer() {
+                                onSampleCopied?(pipeline.mediaType)
+                                if pipeline.drivesProgress && expectedDuration > 0 {
+                                    let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                                    if pts.isValid && pts.isNumeric {
+                                        let fraction = min(0.99, max(0.0, pts.seconds / expectedDuration))
+                                        let now = CFAbsoluteTimeGetCurrent()
+                                        if state.shouldReportProgress(fraction, now: now) {
+                                            onProgress(fraction)
+                                        }
                                     }
                                 }
-                            }
-                            if !pipeline.input.append(sample) {
-                                state.recordError(MediaKitError.writerFailed("写入样本失败"))
+                                if !appendSample(pipeline.mediaType, pipeline.input, sample) {
+                                    state.recordError(MediaKitError.writerFailed("写入样本失败"))
+                                    finishOnTrackQueue()
+                                    abortAllTracks()
+                                    return true
+                                }
+                                return false
+                            } else {
+                                if pipeline.reader.status == .failed {
+                                    let err = pipeline.reader.error ?? MediaKitError.unreadableInput("读取媒体样本失败")
+                                    state.recordError(err)
+                                    finishOnTrackQueue()
+                                    abortAllTracks()
+                                    return true
+                                }
                                 finishOnTrackQueue()
-                                return
+                                return true
                             }
-                        } else {
-                            if pipeline.reader.status == .failed {
-                                let err = pipeline.reader.error ?? MediaKitError.unreadableInput("读取媒体样本失败")
-                                state.recordError(err)
-                            }
-                            finishOnTrackQueue()
-                            return
                         }
+                        if shouldStop { return }
                     }
                 }
             }
 
-            let cancelHooks = finishClosures
             await withTaskCancellationHandler {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     group.notify(queue: DispatchQueue.global(qos: .utility)) {
@@ -456,9 +542,7 @@ public struct AVFoundationMuxer: Muxer, Sendable {
                 }
             } onCancel: {
                 state.markCancelled()
-                for hook in cancelHooks {
-                    hook()
-                }
+                abortAllTracks()
             }
 
             if state.isCancelled || Task.isCancelled {

@@ -206,4 +206,108 @@ final class AVFoundationMuxerTests: XCTestCase {
         let missingURL = workDir.appendingPathComponent("does_not_exist.ts")
         XCTAssertFalse(muxer.isMPEGTS(at: missingURL))
     }
+
+    func testMergeAbortsHealthyTrackEarlyWhenOtherTrackFails() async throws {
+        let videoURL = workDir.appendingPathComponent("v_fail.mp4")
+        let audioURL = workDir.appendingPathComponent("a_long.m4a")
+        let outputURL = workDir.appendingPathComponent("aborted_out.mp4")
+
+        // 2s video + 15s AAC audio (~646 AAC packets). Fail video on sample #2 and verify
+        // the healthy audio track aborts early via shared `finishClosures` instead of spinning
+        // through all ~646 frames.
+        try await SyntheticMediaFactory.makeVideoMP4(at: videoURL, codec: .h264, width: 320, height: 180, fps: 24, durationSeconds: 2.0)
+        try await SyntheticMediaFactory.makeAudioM4A(at: audioURL, durationSeconds: 15.0)
+
+        let videoCount = OSAllocatedUnfairLock(initialState: 0)
+        let audioSamplesCopied = OSAllocatedUnfairLock(initialState: 0)
+        let muxer = AVFoundationMuxer(
+            appendSample: { mediaType, input, sample in
+                if mediaType == .video {
+                    let count = videoCount.withLock { c -> Int in
+                        c += 1
+                        return c
+                    }
+                    if count == 2 {
+                        return false
+                    }
+                } else if mediaType == .audio {
+                    // Slight per-sample pacing makes early cross-track abort deterministic even on fast CPUs.
+                    Thread.sleep(forTimeInterval: 0.002)
+                }
+                return input.append(sample)
+            },
+            onSampleCopied: { mediaType in
+                if mediaType == .audio {
+                    audioSamplesCopied.withLock { $0 += 1 }
+                }
+            }
+        )
+
+        let started = CFAbsoluteTimeGetCurrent()
+        do {
+            _ = try await muxer.merge(
+                MuxRequest(videoURL: videoURL, audioURL: audioURL, outputURL: outputURL),
+                onProgress: { _ in }
+            )
+            XCTFail("Expected merge to fail when video track append returns false")
+        } catch let error as MediaKitError {
+            XCTAssertNotEqual(error, .cancelled)
+        } catch {
+            XCTFail("Expected MediaKitError from failed track, got \(type(of: error)): \(error)")
+        }
+        let elapsed = CFAbsoluteTimeGetCurrent() - started
+
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: outputURL.path),
+            "Partial output must be removed when a track fails"
+        )
+        let copiedAudioFrames = audioSamplesCopied.withLock { $0 }
+        XCTAssertLessThan(
+            copiedAudioFrames,
+            100,
+            "Healthy audio track must stop early when video track fails instead of reading all ~646 frames (copied=\(copiedAudioFrames))"
+        )
+        XCTAssertLessThan(elapsed, 2.0, "Cross-track early abort should finish rapidly")
+    }
+
+    func testMergeDegradesGracefullyWhenDolbyVisionRestoreFails() async throws {
+        let videoURL = workDir.appendingPathComponent("v_dv_degrade.mp4")
+        let audioURL = workDir.appendingPathComponent("a_dv_degrade.m4a")
+        let outputURL = workDir.appendingPathComponent("merged_dv_degrade.mp4")
+
+        try await SyntheticMediaFactory.makeVideoMP4(at: videoURL, codec: .hevc, width: 320, height: 180, fps: 24, durationSeconds: 1.2)
+        try await SyntheticMediaFactory.makeAudioM4A(at: audioURL, durationSeconds: 1.2)
+
+        let dvBox = SyntheticMediaFactory.makeDolbyVisionBox(boxType: "dvcC", profile: 8, level: 6, blSignalCompatibilityID: 1)
+        let sourceConfig = DolbyVisionConfiguration(entryType: "hvc1", boxType: "dvcC", boxData: dvBox)
+        try DolbyVisionPatcher.restore(sourceConfig, into: videoURL)
+        XCTAssertTrue(DolbyVisionPatcher.hasDolbyVisionBox(in: videoURL))
+
+        let recordedNotes = OSAllocatedUnfairLock(initialState: [String]())
+        let muxer = AVFoundationMuxer(
+            restoreDolbyVision: { _, _ in
+                throw MediaKitError.writerFailed("模拟 moov 超限导致补写失败")
+            },
+            hasDolbyVisionBox: { _ in false },
+            onNote: { note in
+                recordedNotes.withLock { $0.append(note) }
+            }
+        )
+
+        let resultURL = try await muxer.merge(
+            MuxRequest(videoURL: videoURL, audioURL: audioURL, outputURL: outputURL, preserveDolbyVision: true),
+            onProgress: { _ in }
+        )
+
+        XCTAssertEqual(resultURL, outputURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outputURL.path), "Playable HDR output must be kept when DV restore fails")
+
+        let notes = recordedNotes.withLock { $0 }
+        XCTAssertEqual(notes, [AVFoundationMuxer.dolbyVisionFallbackNote])
+
+        let info = try await muxer.inspectMedia(at: outputURL)
+        XCTAssertTrue(info.isPlayable)
+        XCTAssertEqual(info.audioCodecFourCC, "aac")
+        XCTAssertGreaterThan(info.fileSizeBytes, 0)
+    }
 }

@@ -312,7 +312,7 @@ struct TaskRowView: View {
         return palette.brand
     }
 
-    private var primaryStatusLine: String {
+    var primaryStatusLine: String {
         if row.isCompleted {
             if let whereSaved = row.savedWhere, !whereSaved.isEmpty {
                 return "已完成 · 已保存到 \(whereSaved)"
@@ -323,14 +323,18 @@ struct TaskRowView: View {
             return row.heldByNetwork ? "已暂停 · 等连上 Wi-Fi" : "已暂停"
         }
         if row.isActive && !row.isIndeterminate {
-            let pct = Int((row.fractionCompleted * 100).rounded(.down))
+            let clamped = min(max(row.fractionCompleted, 0), 1)
+            let pct = Int((clamped * 100 + 1e-9).rounded(.down))
             let stage = row.stageLabel.isEmpty ? row.statusLabel : row.stageLabel
-            return pct > 0 ? "\(stage) \(pct)%" : stage
+            if pct > 0 || row.downloadStatus == .merging {
+                return "\(stage) \(pct)%"
+            }
+            return stage
         }
         return row.stageLabel.isEmpty ? row.statusLabel : row.stageLabel
     }
 
-    private var metricsLine: String {
+    var metricsLine: String {
         var parts: [String] = []
         if let total = row.totalBytes, total > 0 {
             if row.isCompleted {

@@ -628,6 +628,77 @@ final class HomeAndTasksTests: XCTestCase {
         XCTAssertEqual(remaining.first?.status, .finishing)
     }
 
+    func testMergingRowShowsDeterminateProgressPercentageAndPreservesDownloadedBytes() async {
+        let totalBytes: Int64 = 2_760_000_000
+        let runningRecord = DownloadTaskRecord(
+            id: "v-merge",
+            title: "2小时 4K B站视频",
+            platform: "B站",
+            optionLabel: "4K HDR",
+            status: .running,
+            downloadedBytes: totalBytes,
+            totalBytes: totalBytes
+        )
+        let mergingRecord = runningRecord.updating(
+            status: .merging,
+            downloadedBytes: totalBytes,
+            totalBytes: totalBytes
+        )
+
+        let row = TaskRowModel(record: runningRecord)
+        row.update(from: mergingRecord)
+
+        XCTAssertFalse(row.isIndeterminate, ".merging row must use determinate linear progress bar")
+        XCTAssertEqual(row.fractionCompleted, 0, accuracy: 0.0001)
+        XCTAssertEqual(row.downloadedBytes, totalBytes)
+        XCTAssertEqual(row.totalBytes, totalBytes)
+
+        row.apply(progress: TaskProgress(
+            taskID: "video:v-merge",
+            fractionCompleted: 0.42,
+            downloadedBytes: totalBytes,
+            totalBytes: totalBytes,
+            speedBytesPerSecond: 0,
+            stageLabel: "合并音视频"
+        ))
+
+        let view = TaskRowView(
+            row: row,
+            onPause: {},
+            onResume: {},
+            onCancel: {},
+            onRetry: {},
+            onRemove: {},
+            onOpen: {}
+        )
+        XCTAssertEqual(view.primaryStatusLine, "合并音视频 42%")
+        XCTAssertEqual(view.metricsLine, "\(HomeFormatting.bytes(totalBytes)) / \(HomeFormatting.bytes(totalBytes))")
+        XCTAssertFalse(view.metricsLine.contains("0 B"), "Merge metrics must keep downloaded bytes instead of showing 0 B")
+
+        // Even if a stray progress update reports 0 downloadedBytes, never regress back to 0 B.
+        row.apply(progress: TaskProgress(
+            taskID: "video:v-merge",
+            fractionCompleted: 0.65,
+            downloadedBytes: 0,
+            totalBytes: nil,
+            speedBytesPerSecond: 0,
+            stageLabel: "合并音视频"
+        ))
+        XCTAssertEqual(row.downloadedBytes, totalBytes)
+        XCTAssertEqual(view.primaryStatusLine, "合并音视频 65%")
+        XCTAssertFalse(view.metricsLine.contains("0 B"))
+
+        // Subsequent record reload during `.merging` must not clobber merge fraction back to 100%.
+        row.update(from: mergingRecord)
+        XCTAssertEqual(row.fractionCompleted, 0.65, accuracy: 0.0001)
+
+        // `.saving` and `.finishing` remain indeterminate.
+        let savingRow = TaskRowModel(record: mergingRecord.updating(status: .saving))
+        let finishingRow = TaskRowModel(record: mergingRecord.updating(status: .finishing))
+        XCTAssertTrue(savingRow.isIndeterminate)
+        XCTAssertTrue(finishingRow.isIndeterminate)
+    }
+
     func testProgressTickerAppliesDirtySnapshotsAtThrottledRateAndStopsCleanly() async {
         let video1 = DownloadTaskRecord(id: "v1", title: "任务1", platform: "B站", optionLabel: "1080P", status: .running)
         let video2 = DownloadTaskRecord(id: "v2", title: "任务2", platform: "B站", optionLabel: "720P", status: .running)

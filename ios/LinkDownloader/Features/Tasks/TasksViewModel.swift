@@ -65,10 +65,14 @@ final class TaskRowModel: Identifiable {
         self.heldByNetwork = record.heldByNetwork
         self.downloadedBytes = record.downloadedBytes
         self.totalBytes = record.totalBytes
-        if let total = record.totalBytes, total > 0 {
+        if record.status == .done {
+            self.fractionCompleted = 1
+        } else if record.status == .merging || record.status == .converting || record.status == .burning {
+            self.fractionCompleted = 0
+        } else if let total = record.totalBytes, total > 0 {
             self.fractionCompleted = min(max(Double(record.downloadedBytes) / Double(total), 0), 1)
         } else {
-            self.fractionCompleted = record.status == .done ? 1 : 0
+            self.fractionCompleted = 0
         }
         self.speedBytesPerSecond = 0
         self.stageLabel = record.status.localizedLabel
@@ -116,7 +120,7 @@ final class TaskRowModel: Identifiable {
     var isIndeterminate: Bool {
         guard let downloadStatus else { return false }
         switch downloadStatus {
-        case .merging, .converting, .saving, .finishing:
+        case .converting, .saving, .finishing:
             return true
         default:
             return false
@@ -143,11 +147,17 @@ final class TaskRowModel: Identifiable {
     func update(from record: DownloadTaskRecord) {
         let nextDetail = Self.buildVideoDetailLabel(record)
         let nextStatusLabel = Self.videoStatusLabel(for: record)
+        let statusChanged = downloadStatus != record.status
+        let isPostProcessProgressStage = record.status == .merging
+            || record.status == .converting
+            || record.status == .burning
         let nextFraction: Double
-        if let total = record.totalBytes, total > 0 {
-            nextFraction = min(max(Double(record.downloadedBytes) / Double(total), 0), 1)
-        } else if record.status == .done {
+        if record.status == .done {
             nextFraction = 1
+        } else if isPostProcessProgressStage {
+            nextFraction = statusChanged ? 0 : fractionCompleted
+        } else if let total = record.totalBytes, total > 0 {
+            nextFraction = min(max(Double(record.downloadedBytes) / Double(total), 0), 1)
         } else {
             nextFraction = fractionCompleted
         }
@@ -156,7 +166,7 @@ final class TaskRowModel: Identifiable {
         if platform != record.platform { platform = record.platform }
         if detailLabel != nextDetail { detailLabel = nextDetail }
         if statusLabel != nextStatusLabel { statusLabel = nextStatusLabel }
-        if downloadStatus != record.status { downloadStatus = record.status }
+        if statusChanged { downloadStatus = record.status }
         if isActive != record.status.isActive { isActive = record.status.isActive }
         if isPaused != (record.status == .paused) { isPaused = (record.status == .paused) }
         if isFailed != (record.status == .failed) { isFailed = (record.status == .failed) }
@@ -166,8 +176,10 @@ final class TaskRowModel: Identifiable {
         if downloadedBytes != record.downloadedBytes && record.downloadedBytes > 0 { downloadedBytes = record.downloadedBytes }
         if totalBytes != record.totalBytes, record.totalBytes != nil { totalBytes = record.totalBytes }
         if abs(fractionCompleted - nextFraction) > 0.0001 { fractionCompleted = nextFraction }
-        if !record.status.isActive && speedBytesPerSecond != 0 { speedBytesPerSecond = 0 }
-        if stageLabel != record.status.localizedLabel && !record.status.isActive {
+        if (!record.status.isActive || (statusChanged && isPostProcessProgressStage)) && speedBytesPerSecond != 0 {
+            speedBytesPerSecond = 0
+        }
+        if stageLabel != record.status.localizedLabel && (!record.status.isActive || statusChanged) {
             stageLabel = record.status.localizedLabel
         }
         if savedURI != record.savedURI { savedURI = record.savedURI }
@@ -212,7 +224,7 @@ final class TaskRowModel: Identifiable {
         if abs(fractionCompleted - clamped) > 0.0001 {
             fractionCompleted = clamped
         }
-        if downloadedBytes != progress.downloadedBytes {
+        if progress.downloadedBytes > 0, downloadedBytes != progress.downloadedBytes {
             downloadedBytes = progress.downloadedBytes
         }
         if let total = progress.totalBytes, total > 0, totalBytes != total {
