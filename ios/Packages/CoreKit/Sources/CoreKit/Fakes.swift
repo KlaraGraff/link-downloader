@@ -267,6 +267,35 @@ public actor FakeDownloadStore: DownloadStore {
         }
     }
 
+    public func replaceChunks(
+        taskID: String,
+        with chunks: [BackgroundChunkRecord]
+    ) async throws -> [BackgroundChunkRecord] {
+        chunksByID = chunksByID.filter { $0.value.taskID != taskID }
+        var inserted: [BackgroundChunkRecord] = []
+        inserted.reserveCapacity(chunks.count)
+        for chunk in chunks {
+            let id = nextChunkID
+            nextChunkID += 1
+            let stored = BackgroundChunkRecord(
+                id: id,
+                taskID: taskID,
+                streamIndex: chunk.streamIndex,
+                partFilePath: chunk.partFilePath,
+                startOffset: chunk.startOffset,
+                endOffset: chunk.endOffset,
+                state: chunk.state,
+                localFilePath: chunk.localFilePath,
+                sessionTaskIdentifier: chunk.sessionTaskIdentifier,
+                retryCount: chunk.retryCount,
+                updatedAt: chunk.updatedAt
+            )
+            chunksByID[id] = stored
+            inserted.append(stored)
+        }
+        return inserted
+    }
+
     public func markChunkDownloading(chunkID: Int64, sessionTaskIdentifier: Int) async throws {
         guard let old = chunksByID[chunkID] else { return }
         chunksByID[chunkID] = BackgroundChunkRecord(
@@ -284,6 +313,17 @@ public actor FakeDownloadStore: DownloadStore {
         )
     }
 
+    public func markChunksDownloading(
+        _ updates: [(chunkID: Int64, sessionTaskIdentifier: Int)]
+    ) async throws {
+        for update in updates {
+            try await markChunkDownloading(
+                chunkID: update.chunkID,
+                sessionTaskIdentifier: update.sessionTaskIdentifier
+            )
+        }
+    }
+
     public func markChunkCompleted(chunkID: Int64, localFilePath: String) async throws {
         guard let old = chunksByID[chunkID] else { return }
         chunksByID[chunkID] = BackgroundChunkRecord(
@@ -295,6 +335,23 @@ public actor FakeDownloadStore: DownloadStore {
             endOffset: old.endOffset,
             state: .completed,
             localFilePath: localFilePath,
+            sessionTaskIdentifier: old.sessionTaskIdentifier,
+            retryCount: old.retryCount,
+            updatedAt: Date()
+        )
+    }
+
+    public func markChunkFlushedToPart(chunkID: Int64) async throws {
+        guard let old = chunksByID[chunkID] else { return }
+        chunksByID[chunkID] = BackgroundChunkRecord(
+            id: old.id,
+            taskID: old.taskID,
+            streamIndex: old.streamIndex,
+            partFilePath: old.partFilePath,
+            startOffset: old.startOffset,
+            endOffset: old.endOffset,
+            state: .completed,
+            localFilePath: nil,
             sessionTaskIdentifier: old.sessionTaskIdentifier,
             retryCount: old.retryCount,
             updatedAt: Date()
@@ -322,6 +379,11 @@ public actor FakeDownloadStore: DownloadStore {
         chunksByID.values
             .filter { $0.taskID == taskID && (states == nil || states!.contains($0.state)) }
             .sorted { $0.startOffset < $1.startOffset }
+    }
+
+    public func fetchTaskIDsWithChunks(states: Set<BackgroundChunkState>) async throws -> [String] {
+        guard !states.isEmpty else { return [] }
+        return Set(chunksByID.values.filter { states.contains($0.state) }.map(\.taskID)).sorted()
     }
 
     public func markChunksReconciled(chunkIDs: [Int64]) async throws {
@@ -451,6 +513,8 @@ public actor FakeDownloadQueue: DownloadQueue {
         }
     }
 
+    public func reclaimFromBackground(taskIDs: [String]) async {}
+
     public func events() async -> AsyncStream<DownloadQueueEvent> {
         let id = UUID()
         let currentItems = items
@@ -545,6 +609,24 @@ public actor FakeBackgroundTransfer: BackgroundTransfer {
 
     public func reconcilePendingChunks(forTaskID taskID: String) async throws -> Int {
         0
+    }
+
+    public func handleAppDidEnterBackground(
+        activeTaskIDs: [String],
+        isExpired: (@Sendable () -> Bool)?,
+        onPauseTask: @escaping @Sendable (String) async -> Void
+    ) async {}
+
+    public func cancelAndReclaim(taskID: String, flushCompleted: Bool) async -> Bool {
+        false
+    }
+
+    public func reclaimAllToForeground() async -> [String] {
+        []
+    }
+
+    public func isContinuedProcessingActive(for taskID: String) async -> Bool {
+        false
     }
 }
 

@@ -9,8 +9,13 @@ public protocol NotificationDelivering: Sendable {
     func notifyDownloadCompleted(taskID: String, title: String, tag: String, savedWhere: String) async
     func notifyDownloadFailed(taskID: String, title: String, error: String) async
     func notifyBackgroundPaused(pausedCount: Int) async
+    func notifyBackgroundReadyToMerge(taskID: String, title: String) async
     func notifyMeteredPaused(pausedCount: Int, remainingBytes: Int64) async
     func cancelMeteredNotification() async
+}
+
+public extension NotificationDelivering {
+    func notifyBackgroundReadyToMerge(taskID: String, title: String) async {}
 }
 
 /// No-op notifier for previews and unit tests.
@@ -20,6 +25,7 @@ public struct NoopNotifier: NotificationDelivering {
     public func notifyDownloadCompleted(taskID: String, title: String, tag: String, savedWhere: String) async {}
     public func notifyDownloadFailed(taskID: String, title: String, error: String) async {}
     public func notifyBackgroundPaused(pausedCount: Int) async {}
+    public func notifyBackgroundReadyToMerge(taskID: String, title: String) async {}
     public func notifyMeteredPaused(pausedCount: Int, remainingBytes: Int64) async {}
     public func cancelMeteredNotification() async {}
 }
@@ -71,6 +77,14 @@ public actor LocalNotifier: NotificationDelivering {
             identifier: Self.backgroundPausedNotificationID,
             title: "回到 App 继续下载",
             body: "\(countText)已下载的数据已保留，打开应用后可断点续传。"
+        )
+    }
+
+    public func notifyBackgroundReadyToMerge(taskID: String, title: String) async {
+        await deliver(
+            identifier: "io.github.klaragraff.linkdownloader.ready_merge.\(taskID)",
+            title: "下载完成，打开 App 即可合并保存",
+            body: title
         )
     }
 

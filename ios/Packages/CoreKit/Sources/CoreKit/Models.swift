@@ -555,6 +555,7 @@ public struct CommentFetchResult: Sendable, Equatable, Codable {
 public enum DownloadStatus: String, Sendable, Equatable, CaseIterable, Codable {
     case queued
     case running
+    case backgroundDownloading
     case merging
     case converting
     case burning
@@ -567,7 +568,7 @@ public enum DownloadStatus: String, Sendable, Equatable, CaseIterable, Codable {
 
     public var isActive: Bool {
         switch self {
-        case .queued, .running, .merging, .converting, .burning, .saving, .finishing:
+        case .queued, .running, .backgroundDownloading, .merging, .converting, .burning, .saving, .finishing:
             return true
         case .done, .paused, .failed, .cancelled:
             return false
@@ -579,7 +580,7 @@ public enum DownloadStatus: String, Sendable, Equatable, CaseIterable, Codable {
         switch self {
         case .merging, .converting, .burning, .saving:
             return true
-        case .queued, .running, .finishing, .done, .paused, .failed, .cancelled:
+        case .queued, .running, .backgroundDownloading, .finishing, .done, .paused, .failed, .cancelled:
             return false
         }
     }
@@ -605,6 +606,7 @@ public enum DownloadStatus: String, Sendable, Equatable, CaseIterable, Codable {
         switch self {
         case .queued: return "排队中"
         case .running: return "下载中"
+        case .backgroundDownloading: return "后台下载中"
         case .merging: return "合并音视频"
         case .converting: return "转换格式"
         case .burning: return "生成弹幕版"
@@ -624,10 +626,15 @@ public enum DownloadStateMachine {
         if current == next { return true }
         switch current {
         case .queued:
-            return next == .running || next == .paused || next == .cancelled
+            return next == .running || next == .backgroundDownloading || next == .paused || next == .cancelled
         case .running:
-            return next == .merging || next == .converting || next == .burning || next == .saving
+            return next == .backgroundDownloading
+                || next == .merging || next == .converting || next == .burning || next == .saving
                 || next == .paused || next == .failed || next == .cancelled
+        case .backgroundDownloading:
+            return next == .queued || next == .paused
+                || next == .merging || next == .converting || next == .burning || next == .saving
+                || next == .failed || next == .cancelled
         case .merging:
             return next == .converting || next == .burning || next == .saving
                 || next == .paused || next == .failed || next == .cancelled
@@ -653,7 +660,7 @@ public enum DownloadStateMachine {
     /// Maps persisted statuses when the app relaunches after process termination (PLAN.md §7).
     public static func statusAfterAppRestart(from persisted: DownloadStatus, hasSavedURI: Bool) -> DownloadStatus {
         switch persisted {
-        case .queued, .running, .merging, .converting, .burning, .saving:
+        case .queued, .running, .backgroundDownloading, .merging, .converting, .burning, .saving:
             return .paused
         case .finishing:
             return hasSavedURI ? .done : .paused
@@ -663,11 +670,11 @@ public enum DownloadStateMachine {
     }
 
     /// Whether `Application Support/work/<taskId>` must be preserved when stopping.
-    /// Both `.paused` and `.failed` preserve `work/<taskId>/` so retries reuse already-downloaded
-    /// streams (or a verified merged output) without re-downloading.
+    /// `.paused`, `.failed`, and `.backgroundDownloading` preserve `work/<taskId>/` so retries
+    /// or background transfers reuse already-downloaded streams without re-downloading.
     public static func preservesWorkDirectory(on status: DownloadStatus, failedDuringDownload: Bool) -> Bool {
         switch status {
-        case .paused, .failed:
+        case .paused, .failed, .backgroundDownloading:
             return true
         default:
             return false
@@ -890,6 +897,7 @@ public struct BackgroundChunkRange: Sendable, Equatable, Codable {
     }
 
     public var length: Int64 { max(0, endOffset - startOffset) }
+    public var isWholeFile: Bool { endOffset < 0 }
 }
 
 public struct HandoffStreamPlan: Sendable, Equatable, Codable {
@@ -1001,6 +1009,8 @@ public struct BackgroundChunkRecord: Identifiable, Sendable, Equatable, Codable 
         self.retryCount = retryCount
         self.updatedAt = updatedAt
     }
+
+    public var isWholeFile: Bool { endOffset < 0 }
 }
 
 // MARK: - Storage Locations & Preferences (PLAN.md §9 / §15.3)
