@@ -565,6 +565,432 @@ final class LiveDownloadQueueTests: XCTestCase {
         )
     }
 
+    func testStateMachinePreservesWorkDirectoryOnAllFailures() {
+        XCTAssertTrue(DownloadStateMachine.preservesWorkDirectory(on: .failed, failedDuringDownload: true))
+        XCTAssertTrue(DownloadStateMachine.preservesWorkDirectory(on: .failed, failedDuringDownload: false))
+        XCTAssertTrue(DownloadStateMachine.preservesWorkDirectory(on: .paused, failedDuringDownload: false))
+        XCTAssertFalse(DownloadStateMachine.preservesWorkDirectory(on: .done, failedDuringDownload: false))
+        XCTAssertFalse(DownloadStateMachine.preservesWorkDirectory(on: .cancelled, failedDuringDownload: false))
+
+        XCTAssertTrue(DownloadStatus.merging.isPostProcessing)
+        XCTAssertTrue(DownloadStatus.converting.isPostProcessing)
+        XCTAssertTrue(DownloadStatus.burning.isPostProcessing)
+        XCTAssertTrue(DownloadStatus.saving.isPostProcessing)
+        XCTAssertFalse(DownloadStatus.running.isPostProcessing)
+        XCTAssertFalse(DownloadStatus.finishing.isPostProcessing)
+        XCTAssertFalse(DownloadStatus.paused.isPostProcessing)
+    }
+
+    func testMergeFailurePreservesSourceStreamsClearsPartialMergedAndRetrySkipsRedownload() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Queue-MergeFail-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let runtime = SkipExistingDualStreamRuntime()
+        let mergeAttempts = ActorBox<Int>(0)
+
+        let postProcessor = MediaPostProcessor(
+            merge: { videoURL, audioURL, outputURL, onProgress in
+                await mergeAttempts.mutate { $0 += 1 }
+                let attempt = await mergeAttempts.value
+                XCTAssertTrue(FileManager.default.fileExists(atPath: videoURL.path))
+                XCTAssertTrue(FileManager.default.fileExists(atPath: audioURL.path))
+                if attempt == 1 {
+                    try Data("partial-corrupt-merged".utf8).write(to: outputURL)
+                    throw NSError(domain: "MergeTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "模拟合并写入失败"])
+                }
+                try Data("valid-merged-mp4-bytes".utf8).write(to: outputURL)
+                onProgress(1.0)
+                return outputURL
+            }
+        )
+
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: LiveProgressStore(),
+            pythonRuntime: runtime,
+            mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()),
+            library: FakeLibrary(),
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: postProcessor,
+            notifier: NoopNotifier()
+        )
+
+        let media = ParsedMedia(
+            id: "merge-fail-1",
+            key: "BiliBili:BVMergeFail",
+            title: "合并失败保留源流测试",
+            platform: "B站",
+            sourceURL: "https://www.bilibili.com/video/BVMergeFail",
+            options: [MediaOption(id: 0, label: "4K", container: "mp4", tag: "4K", streamCount: 2)]
+        )
+        let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+        let workDir = paths.workDirectory(forTaskID: task.id)
+
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == task.id })?.status == .failed
+        }
+
+        // Source streams MUST remain intact; partial merged.mp4 MUST be cleaned up.
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("video.mp4").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("audio.m4a").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("merged.mp4").path))
+
+        // Retry skips re-downloading existing streams and merges cleanly.
+        await queue.retry(taskID: task.id)
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == task.id })?.status == .done
+        }
+
+        let freshDownloads = await runtime.freshDownloadCount
+        let skippedDownloads = await runtime.skippedExistingCount
+        let totalMerges = await mergeAttempts.value
+        XCTAssertEqual(freshDownloads, 1, "Should download streams only once")
+        XCTAssertEqual(skippedDownloads, 1, "Retry should skip re-downloading preserved streams")
+        XCTAssertEqual(totalMerges, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.path))
+    }
+
+    func testMergeCancellationWhenPausingTransitionsToPausedAndPreservesWorkDir() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Queue-MergePause-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let notifier = RecordingNotifier()
+        let runtime = SkipExistingDualStreamRuntime()
+        let mergeStarted = ActorBox<Bool>(false)
+
+        let postProcessor = MediaPostProcessor(
+            merge: { _, _, outputURL, _ in
+                try Data("half-written".utf8).write(to: outputURL)
+                await mergeStarted.mutate { $0 = true }
+                // Wait until cancelled (simulating MediaKitError.cancelled mapped to CancellationError).
+                for _ in 0..<250 {
+                    if Task.isCancelled {
+                        throw CancellationError()
+                    }
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+                return outputURL
+            }
+        )
+
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: LiveProgressStore(),
+            pythonRuntime: runtime,
+            mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()),
+            library: FakeLibrary(),
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: postProcessor,
+            notifier: notifier
+        )
+
+        let media = ParsedMedia(
+            id: "merge-pause-1",
+            key: "BiliBili:BVMergePause",
+            title: "合并暂停测试",
+            platform: "B站",
+            sourceURL: "https://www.bilibili.com/video/BVMergePause",
+            options: [MediaOption(id: 0, label: "4K", container: "mp4", tag: "4K", streamCount: 2)]
+        )
+        let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+        let workDir = paths.workDirectory(forTaskID: task.id)
+
+        try await waitUntil(timeout: 5.0) {
+            let started = await mergeStarted.value
+            let status = await queue.tasks().first(where: { $0.id == task.id })?.status
+            return started && status == .merging
+        }
+
+        await queue.pause(taskID: task.id, reason: .backgroundSuspended)
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == task.id })?.status == .paused
+        }
+
+        let paused = await queue.tasks().first(where: { $0.id == task.id })
+        XCTAssertEqual(paused?.status, .paused, "Cancelled merge during pause must become .paused, never .failed")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("video.mp4").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("audio.m4a").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("merged.mp4").path))
+        let failedNotifs = await notifier.failedTaskIDs
+        XCTAssertTrue(failedNotifs.isEmpty)
+    }
+
+    func testSuspendForBackgroundHandoffReturnsFalseDuringMergingWithoutCancelling() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Queue-HandoffMerge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let runtime = SkipExistingDualStreamRuntime()
+        let mergeStarted = ActorBox<Bool>(false)
+        let allowMergeFinish = ActorBox<Bool>(false)
+        let mergeCancelled = ActorBox<Bool>(false)
+
+        let postProcessor = MediaPostProcessor(
+            merge: { _, _, outputURL, onProgress in
+                await mergeStarted.mutate { $0 = true }
+                for _ in 0..<250 {
+                    if Task.isCancelled {
+                        await mergeCancelled.mutate { $0 = true }
+                        throw CancellationError()
+                    }
+                    if await allowMergeFinish.value {
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+                try Data("completed-merged-mp4".utf8).write(to: outputURL)
+                onProgress(1.0)
+                return outputURL
+            }
+        )
+
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: LiveProgressStore(),
+            pythonRuntime: runtime,
+            mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()),
+            library: FakeLibrary(),
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: postProcessor,
+            notifier: NoopNotifier()
+        )
+
+        let media = ParsedMedia(
+            id: "handoff-merge-1",
+            key: "BiliBili:BVHandoffMerge",
+            title: "后台交接不误杀合并",
+            platform: "B站",
+            sourceURL: "https://www.bilibili.com/video/BVHandoffMerge",
+            options: [MediaOption(id: 0, label: "4K", container: "mp4", tag: "4K", streamCount: 2)]
+        )
+        let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+
+        try await waitUntil(timeout: 5.0) {
+            let started = await mergeStarted.value
+            let status = await queue.tasks().first(where: { $0.id == task.id })?.status
+            return started && status == .merging
+        }
+
+        let eligible = await queue.suspendForBackgroundHandoff(taskID: task.id)
+        XCTAssertFalse(eligible, "suspendForBackgroundHandoff must return false during .merging")
+
+        let wasCancelled = await mergeCancelled.value
+        XCTAssertFalse(wasCancelled, "suspendForBackgroundHandoff must not cancel active merge")
+        let statusDuringMerge = await queue.tasks().first(where: { $0.id == task.id })?.status
+        XCTAssertEqual(statusDuringMerge, .merging)
+
+        await allowMergeFinish.mutate { $0 = true }
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == task.id })?.status == .done
+        }
+    }
+
+    func testMergeDiskSpacePreflightFailsWithClearErrorAndPreservesSourceStreams() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Queue-DiskCheck-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
+        let runtime = SkipExistingDualStreamRuntime(videoSize: 1_000, audioSize: 500)
+        let mergeCalls = ActorBox<Int>(0)
+
+        final class SpaceBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Int64
+            init(_ value: Int64) { self.value = value }
+            func get() -> Int64 { lock.withLock { value } }
+            func set(_ next: Int64) { lock.withLock { value = next } }
+        }
+        // Combined stream size = 1,500 B -> required = ceil(1500 * 1.15) = 1,725 B.
+        XCTAssertEqual(LiveDownloadQueue.requiredMergeBytes(videoSize: 1_000, audioSize: 500), 1_725)
+        let availableSpace = SpaceBox(1_700)
+
+        let postProcessor = MediaPostProcessor(
+            merge: { _, _, outputURL, onProgress in
+                await mergeCalls.mutate { $0 += 1 }
+                try Data("merged-after-freeing-space".utf8).write(to: outputURL)
+                onProgress(1.0)
+                return outputURL
+            }
+        )
+
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: LiveProgressStore(),
+            pythonRuntime: runtime,
+            mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()),
+            library: FakeLibrary(),
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: postProcessor,
+            notifier: NoopNotifier(),
+            availableDiskSpace: { _ in availableSpace.get() }
+        )
+
+        let media = ParsedMedia(
+            id: "disk-preflight-1",
+            key: "BiliBili:BVDisk",
+            title: "磁盘预检测试",
+            platform: "B站",
+            sourceURL: "https://www.bilibili.com/video/BVDisk",
+            options: [MediaOption(id: 0, label: "4K", container: "mp4", tag: "4K", streamCount: 2)]
+        )
+        let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+        let workDir = paths.workDirectory(forTaskID: task.id)
+
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == task.id })?.status == .failed
+        }
+
+        let failedRecord = await queue.tasks().first(where: { $0.id == task.id })
+        XCTAssertTrue(failedRecord?.errorMessage?.contains("存储空间不足") == true)
+        let callsBeforeRetry = await mergeCalls.value
+        XCTAssertEqual(callsBeforeRetry, 0, "Merge must not run when disk space preflight fails")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("video.mp4").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("audio.m4a").path))
+
+        // After freeing space, retry skips re-downloading and completes merge.
+        availableSpace.set(10_000)
+        await queue.retry(taskID: task.id)
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == task.id })?.status == .done
+        }
+        let freshDownloads = await runtime.freshDownloadCount
+        let skippedDownloads = await runtime.skippedExistingCount
+        let callsAfterRetry = await mergeCalls.value
+        XCTAssertEqual(freshDownloads, 1)
+        XCTAssertEqual(skippedDownloads, 1)
+        XCTAssertEqual(callsAfterRetry, 1)
+    }
+
+    func testSaveFailureDeletesConsumedSourcesPreservesMergedAndRetrySkipsDownloadAndMerge() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Queue-SaveRetry-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .photos))
+        let runtime = SkipExistingDualStreamRuntime()
+        let mergeCalls = ActorBox<Int>(0)
+
+        let baseSaver = NativeMediaSaver(
+            paths: paths,
+            photoLibrary: StubPhotoBackend(),
+            playabilityChecker: { _ in true }
+        )
+        let spySaver = FailOnceMediaSaver(inner: baseSaver)
+
+        let postProcessor = MediaPostProcessor(
+            merge: { _, _, outputURL, onProgress in
+                await mergeCalls.mutate { $0 += 1 }
+                try Data("complete-merged-video-data".utf8).write(to: outputURL)
+                onProgress(1.0)
+                return outputURL
+            }
+        )
+
+        let queue = LiveDownloadQueue(
+            store: store,
+            progressStore: LiveProgressStore(),
+            pythonRuntime: runtime,
+            mediaSaver: spySaver,
+            library: FakeLibrary(),
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard,
+            preferencesStore: prefsStore,
+            paths: paths,
+            postProcessor: postProcessor,
+            notifier: NoopNotifier()
+        )
+
+        let media = ParsedMedia(
+            id: "save-retry-1",
+            key: "BiliBili:BVSaveRetry",
+            title: "保存失败保留成品重试测试",
+            platform: "B站",
+            sourceURL: "https://www.bilibili.com/video/BVSaveRetry",
+            options: [MediaOption(id: 0, label: "4K", container: "mp4", tag: "4K", streamCount: 2)]
+        )
+        let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+        let workDir = paths.workDirectory(forTaskID: task.id)
+
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == task.id })?.status == .failed
+        }
+
+        // Consumed source streams MUST have been deleted BEFORE `saveVideo` was called (3x -> 2x peak disk),
+        // while `merged.mp4` MUST remain on disk after `.photos` save failure for zero-remerge retry.
+        let sawSourcesDeleted = await spySaver.sawSourceStreamsDeletedBeforeFirstSave
+        XCTAssertTrue(sawSourcesDeleted, "Original video/audio streams must be deleted before mediaSaver.saveVideo")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("video.mp4").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("audio.m4a").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("merged.mp4").path))
+
+        // Retry jumps straight to `.saving` without re-downloading or re-merging.
+        await queue.retry(taskID: task.id)
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first(where: { $0.id == task.id })?.status == .done
+        }
+
+        let totalDownloads = await runtime.totalDownloadCalls
+        let totalMerges = await mergeCalls.value
+        let totalSaves = await spySaver.saveVideoCalls
+        XCTAssertEqual(totalDownloads, 1, "Retry with verified merged.mp4 must not re-invoke Python download")
+        XCTAssertEqual(totalMerges, 1, "Retry with verified merged.mp4 must not re-run merge")
+        XCTAssertEqual(totalSaves, 2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.path))
+    }
+
     private func waitUntil(timeout: TimeInterval, condition: @escaping () async -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
@@ -876,5 +1302,112 @@ private actor ColdRestartMockRuntime: PythonRuntime {
         default:
             return "{\"ok\":true,\"data\":{}}"
         }
+    }
+}
+
+private actor SkipExistingDualStreamRuntime: PythonRuntime {
+    let videoSize: Int
+    let audioSize: Int
+    private(set) var totalDownloadCalls = 0
+    private(set) var freshDownloadCount = 0
+    private(set) var skippedExistingCount = 0
+
+    init(videoSize: Int = 64, audioSize: Int = 32) {
+        self.videoSize = videoSize
+        self.audioSize = audioSize
+    }
+
+    func start() async throws {}
+    func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
+    func diagnostics() async -> RuntimeDiagnostics {
+        RuntimeDiagnostics(pythonVersion: "3.13", ytdlpVersion: "test", extractorCount: 1, preloadDurationMs: 1, isReady: true)
+    }
+
+    func call(function: String, argsJSON: String) async throws -> String {
+        guard function == PythonBridgeFunction.download else {
+            return "{\"ok\":true,\"data\":{}}"
+        }
+        totalDownloadCalls += 1
+        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
+        let outDir = (args["out_dir"] as? String) ?? NSTemporaryDirectory()
+        try FileManager.default.createDirectory(atPath: outDir, withIntermediateDirectories: true)
+
+        let vURL = URL(fileURLWithPath: outDir).appendingPathComponent("video.mp4", isDirectory: false)
+        let aURL = URL(fileURLWithPath: outDir).appendingPathComponent("audio.m4a", isDirectory: false)
+
+        // Mirror `android_bridge.py:1193`: skip downloading if final stream files already exist.
+        if FileManager.default.fileExists(atPath: vURL.path),
+           FileManager.default.fileExists(atPath: aURL.path) {
+            skippedExistingCount += 1
+        } else {
+            freshDownloadCount += 1
+            try Data(repeating: 0x11, count: videoSize).write(to: vURL)
+            try Data(repeating: 0x22, count: audioSize).write(to: aURL)
+        }
+
+        let payload: [String: Any] = [
+            "ok": true,
+            "data": [
+                "files": [vURL.path, aURL.path],
+                "subs": [],
+                "title": "双流测试视频",
+                "tag": "4K",
+                "index": 0,
+                "ext": "mp4"
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return String(data: data, encoding: .utf8)!
+    }
+}
+
+private actor FailOnceMediaSaver: MediaSaver {
+    private let inner: NativeMediaSaver
+    private(set) var saveVideoCalls = 0
+    private(set) var sawSourceStreamsDeletedBeforeFirstSave = false
+
+    init(inner: NativeMediaSaver) {
+        self.inner = inner
+    }
+
+    nonisolated func safeFilename(_ rawTitle: String, maxLength: Int) -> String {
+        inner.safeFilename(rawTitle, maxLength: maxLength)
+    }
+
+    func saveVideo(
+        fileURL: URL,
+        suggestedFilename: String,
+        destination: SaveDestination
+    ) async throws -> SavedMediaResult {
+        saveVideoCalls += 1
+        let workDir = fileURL.deletingLastPathComponent()
+        if saveVideoCalls == 1 {
+            let videoGone = !FileManager.default.fileExists(atPath: workDir.appendingPathComponent("video.mp4").path)
+            let audioGone = !FileManager.default.fileExists(atPath: workDir.appendingPathComponent("audio.m4a").path)
+            let mergedPresent = FileManager.default.fileExists(atPath: fileURL.path)
+            sawSourceStreamsDeletedBeforeFirstSave = videoGone && audioGone && mergedPresent
+            throw MediaSaverError.photoLibraryPermissionDenied
+        }
+        return try await inner.saveVideo(
+            fileURL: fileURL,
+            suggestedFilename: suggestedFilename,
+            destination: destination
+        )
+    }
+
+    func saveGallery(
+        files: [URL],
+        livePhotoPairs: [LivePhotoPairPath],
+        albumTitle: String?
+    ) async throws -> SavedMediaResult {
+        try await inner.saveGallery(files: files, livePhotoPairs: livePhotoPairs, albumTitle: albumTitle)
+    }
+
+    func saveExtra(fileURL: URL, category: ExtraFileCategory, filename: String) async throws -> URL {
+        try await inner.saveExtra(fileURL: fileURL, category: category, filename: filename)
+    }
+
+    func resolveAsset(savedURI: String) async -> ResolvedMediaAsset {
+        await inner.resolveAsset(savedURI: savedURI)
     }
 }

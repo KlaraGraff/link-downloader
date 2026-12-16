@@ -96,7 +96,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     /// Optional hook wired by `LiveDownloadQueue` so Tier 2 handoff suspends the active worker
     /// cleanly (preserving `work/<taskID>/` and `bg_chunks`) BEFORE cancelling Python.
     /// Returns `true` if the task is eligible and suspended for handoff, or `false` if the task
-    /// cannot be handed off (for example, already in `.saving` or `.finishing`).
+    /// cannot be handed off (for example, already in `.merging`, `.converting`, `.burning`,
+    /// `.saving`, or `.finishing`).
     public func setHandoffSuspendHandler(_ handler: @escaping @Sendable (String) async -> Bool) {
         stateLock.lock()
         onSuspendForHandoff = handler
@@ -293,6 +294,11 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 if eligible && !handedOff {
                     await pauseHandler?(taskID)
                     await self.notifier.notifyBackgroundPaused(pausedCount: 1)
+                } else if !eligible {
+                    // Post-processing stages (`.merging`/`.converting`/`.burning`) are ineligible for
+                    // Tier 2 URLSession handoff; gracefully pause on Tier 1 expiration to preserve `work/`.
+                    // Non-pausable stages (`.saving`/`.finishing`) safely ignore `pause`.
+                    await pauseHandler?(taskID)
                 }
                 task.setTaskCompleted(success: false)
             }

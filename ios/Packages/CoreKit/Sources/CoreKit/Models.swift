@@ -574,6 +574,16 @@ public enum DownloadStatus: String, Sendable, Equatable, CaseIterable, Codable {
         }
     }
 
+    /// Local post-processing and saving stages where streams are already downloaded on disk.
+    public var isPostProcessing: Bool {
+        switch self {
+        case .merging, .converting, .burning, .saving:
+            return true
+        case .queued, .running, .finishing, .done, .paused, .failed, .cancelled:
+            return false
+        }
+    }
+
     /// Once in `.finishing`, the main video is already saved; cancellation is disallowed.
     public var isCancellable: Bool {
         isActive && self != .finishing
@@ -653,12 +663,12 @@ public enum DownloadStateMachine {
     }
 
     /// Whether `Application Support/work/<taskId>` must be preserved when stopping.
+    /// Both `.paused` and `.failed` preserve `work/<taskId>/` so retries reuse already-downloaded
+    /// streams (or a verified merged output) without re-downloading.
     public static func preservesWorkDirectory(on status: DownloadStatus, failedDuringDownload: Bool) -> Bool {
         switch status {
-        case .paused:
+        case .paused, .failed:
             return true
-        case .failed:
-            return failedDuringDownload
         default:
             return false
         }

@@ -148,6 +148,10 @@ public struct MediaPostProcessor: Sendable {
 /// restart recovery, NetGuard pausing/resuming, media post-processing, saving, history logging,
 /// work-directory cleanup (`isExcludedFromBackup = true`), and local notifications (PLAN.md §7 / §15.2).
 public actor LiveDownloadQueue: DownloadQueue {
+    public typealias AvailableDiskSpaceProvider = @Sendable (URL) -> Int64?
+
+    private static let readyArtifactManifestName = ".merged_ready.json"
+
     private let store: any DownloadStore
     private let progressStore: any ProgressStore
     private let pythonRuntime: any PythonRuntime
@@ -159,6 +163,7 @@ public actor LiveDownloadQueue: DownloadQueue {
     private let paths: StoragePaths
     private let postProcessor: MediaPostProcessor
     private let notifier: any NotificationDelivering
+    private let availableDiskSpace: AvailableDiskSpaceProvider
     private let maxConcurrencyOverride: Int?
 
     private var tasksByID: [String: DownloadTaskRecord] = [:]
@@ -183,7 +188,8 @@ public actor LiveDownloadQueue: DownloadQueue {
         paths: StoragePaths = .live(),
         postProcessor: MediaPostProcessor = .passthrough,
         notifier: any NotificationDelivering = LocalNotifier(),
-        maxConcurrentDownloads: Int? = nil
+        maxConcurrentDownloads: Int? = nil,
+        availableDiskSpace: @escaping AvailableDiskSpaceProvider = { LiveDownloadQueue.defaultAvailableDiskSpace(at: $0) }
     ) {
         self.store = store
         self.progressStore = progressStore
@@ -196,6 +202,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         self.paths = paths
         self.postProcessor = postProcessor
         self.notifier = notifier
+        self.availableDiskSpace = availableDiskSpace
         if let maxConcurrentDownloads {
             self.maxConcurrencyOverride = min(max(maxConcurrentDownloads, 1), 3)
         } else {
@@ -451,11 +458,15 @@ public actor LiveDownloadQueue: DownloadQueue {
     /// Suspends an active/queued task for Tier 2 `URLSession` background handoff without
     /// cancelling it or deleting `work/<taskID>/` or `bg_chunks`.
     /// Returns `true` if the task is eligible and suspended (or already paused), or `false`
-    /// if the task is in a non-pausable stage (`.saving`, `.finishing`, `.done`, `.cancelled`, `.failed`).
+    /// if the task is in a post-processing/non-pausable stage (`.merging`, `.converting`,
+    /// `.burning`, `.saving`, `.finishing`, `.done`, `.cancelled`, `.failed`).
     public func suspendForBackgroundHandoff(taskID: String) async -> Bool {
         guard let current = tasksByID[taskID] else { return true }
         if current.status == .paused {
             return true
+        }
+        if current.status.isPostProcessing {
+            return false
         }
         guard DownloadStateMachine.canTransition(from: current.status, to: .paused) else {
             return false
@@ -675,6 +686,36 @@ public actor LiveDownloadQueue: DownloadQueue {
                 throw QueueControlError.interrupted
             }
 
+            // Fast-path retry: if a verified merged/post-processed artifact already exists in `workDir`
+            // (e.g. a previous `.saving` to Photos failed), skip download & merge and jump straight to `.saving`.
+            if let readyArtifact = Self.loadVerifiedReadyArtifact(in: workDir) {
+                failedDuringDownload = false
+                let readyURL = workDir.appendingPathComponent(readyArtifact.filename, isDirectory: false)
+                let danmakuURL: URL? = readyArtifact.danmakuXMLPath.flatMap { path in
+                    FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
+                }
+                try await completeVideoPipeline(
+                    taskID: taskID,
+                    record: activeRecord,
+                    workDir: workDir,
+                    outputURL: readyURL,
+                    title: readyArtifact.title,
+                    tag: readyArtifact.tag,
+                    usedIndex: readyArtifact.usedIndex,
+                    fileExtension: readyArtifact.fileExtension,
+                    subs: readyArtifact.subs,
+                    danmakuXML: danmakuURL,
+                    burnedDanmaku: readyArtifact.burnedDanmaku,
+                    notes: readyArtifact.notes
+                )
+                finalStatus = .done
+                await progressStore.remove(taskID: taskID)
+                pausingIDs.remove(taskID)
+                cancellingIDs.remove(taskID)
+                backgroundHandingOffIDs.remove(taskID)
+                return false
+            }
+
             // 1. Download (or Clip extraction if clipRange + postProcessor.exportClip is configured).
             if let clipRange = activeRecord.clipRange,
                let clipHandler = postProcessor.exportClip {
@@ -792,6 +833,10 @@ public actor LiveDownloadQueue: DownloadQueue {
                     imageCount: response.images ?? response.count ?? max(files.count, response.live_pairs?.count ?? 0)
                 )
                 finalStatus = .done
+                await progressStore.remove(taskID: taskID)
+                pausingIDs.remove(taskID)
+                cancellingIDs.remove(taskID)
+                backgroundHandingOffIDs.remove(taskID)
                 return false
             }
 
@@ -809,31 +854,74 @@ public actor LiveDownloadQueue: DownloadQueue {
                 notes.append(responseNote)
             }
 
+            var consumedSourceFiles: [URL] = []
+            var intermediateMergedURL: URL?
+
             // 3. Merge dual streams (video + audio) via MediaPostProcessor.merge.
             if files.count >= 2 {
                 await persistTransition(taskID: taskID, to: .merging)
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "合并音视频")
                 let mergedURL = workDir.appendingPathComponent("merged.mp4", isDirectory: false)
-                outputURL = try await postProcessor.merge(files[0], files[1], mergedURL) { [weak self] fraction in
-                    guard let self else { return }
-                    Task.detached(priority: .utility) {
-                        await self.reportPostProcessProgress(taskID: taskID, fraction: fraction, stage: "合并音视频")
+                Self.removeFileIfExists(mergedURL)
+                Self.removeFileIfExists(Self.readyArtifactManifestURL(in: workDir))
+
+                let requiredBytes = Self.requiredMergeBytes(
+                    videoSize: Self.fileSize(at: files[0]),
+                    audioSize: Self.fileSize(at: files[1])
+                )
+                if requiredBytes > 0,
+                   let availableBytes = availableDiskSpace(workDir),
+                   availableBytes < requiredBytes {
+                    throw QueueControlError.insufficientDiskSpace(
+                        requiredBytes: requiredBytes,
+                        availableBytes: availableBytes
+                    )
+                }
+
+                do {
+                    outputURL = try await postProcessor.merge(files[0], files[1], mergedURL) { [weak self] fraction in
+                        guard let self else { return }
+                        Task.detached(priority: .utility) {
+                            await self.reportPostProcessProgress(taskID: taskID, fraction: fraction, stage: "合并音视频")
+                        }
                     }
+                } catch {
+                    Self.removeFileIfExists(mergedURL)
+                    Self.removeFileIfExists(Self.readyArtifactManifestURL(in: workDir))
+                    throw error
+                }
+                guard Self.fileSize(at: outputURL) > 0 else {
+                    Self.removeFileIfExists(outputURL)
+                    throw QueueControlError.downloadFailed("合并后的视频文件为空")
                 }
                 ext = "mp4"
-                if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+                if isStopping(taskID: taskID) {
+                    if outputURL.standardizedFileURL != files[0].standardizedFileURL,
+                       outputURL.standardizedFileURL != files[1].standardizedFileURL {
+                        Self.removeFileIfExists(outputURL)
+                    }
+                    throw QueueControlError.interrupted
+                }
+                consumedSourceFiles = [files[0], files[1]]
+                intermediateMergedURL = outputURL
             } else if postProcessor.isMPEGTS(outputURL) {
                 // 4. HLS MPEG-TS -> MP4 remux.
                 await persistTransition(taskID: taskID, to: .converting)
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "转封装 MP4")
                 let remuxURL = workDir.appendingPathComponent("remux.mp4", isDirectory: false)
+                Self.removeFileIfExists(remuxURL)
                 do {
                     outputURL = try await postProcessor.remuxTS(outputURL, remuxURL)
                     ext = "mp4"
+                    if Self.fileSize(at: outputURL) > 0,
+                       outputURL.standardizedFileURL != files[0].standardizedFileURL {
+                        consumedSourceFiles = [files[0]]
+                    }
                 } catch is CancellationError {
+                    Self.removeFileIfExists(remuxURL)
                     throw QueueControlError.interrupted
                 } catch {
-                    try? FileManager.default.removeItem(at: remuxURL)
+                    Self.removeFileIfExists(remuxURL)
                     ext = "ts"
                 }
                 if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
@@ -916,6 +1004,37 @@ public actor LiveDownloadQueue: DownloadQueue {
                 if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
             }
 
+            // Persist ready-to-save manifest and drop consumed source streams BEFORE `saveVideo`
+            // so peak disk drops from 3x (sources + merged + Photos copy) to 2x (merged + Photos copy).
+            // If saving fails (e.g. `.photos` permission/storage error), `merged.mp4` + manifest remain for instant retry.
+            if !consumedSourceFiles.isEmpty {
+                let finalSize = Self.fileSize(at: outputURL)
+                if finalSize > 0,
+                   outputURL.deletingLastPathComponent().standardizedFileURL == workDir.standardizedFileURL {
+                    let readyArtifact = ReadyMergedArtifact(
+                        filename: outputURL.lastPathComponent,
+                        fileSizeBytes: finalSize,
+                        title: resolvedTitle,
+                        tag: resolvedTag,
+                        usedIndex: usedIndex,
+                        fileExtension: ext,
+                        subs: response.subs ?? [],
+                        danmakuXMLPath: danmakuXML?.path,
+                        burnedDanmaku: burnedDanmaku,
+                        notes: notes
+                    )
+                    Self.saveReadyArtifact(readyArtifact, in: workDir)
+                    var candidates = consumedSourceFiles
+                    if let intermediateMergedURL {
+                        candidates.append(intermediateMergedURL)
+                    }
+                    let outputStandardized = outputURL.standardizedFileURL
+                    for candidate in candidates where candidate.standardizedFileURL != outputStandardized {
+                        Self.removeFileIfExists(candidate)
+                    }
+                }
+            }
+
             // 7. Save -> Finishing (non-cancellable!) -> History -> Done.
             try await completeVideoPipeline(
                 taskID: taskID,
@@ -933,50 +1052,21 @@ public actor LiveDownloadQueue: DownloadQueue {
             )
             finalStatus = .done
         } catch QueueControlError.interrupted {
-            if backgroundHandingOffIDs.contains(taskID) {
-                wasBackgroundHandoff = true
-                finalStatus = .paused
-                await persistTransition(taskID: taskID, to: .paused)
-            } else if pausingIDs.contains(taskID) {
-                finalStatus = .paused
-                await persistTransition(taskID: taskID, to: .paused)
-            } else {
-                finalStatus = .cancelled
-                await persistTransition(taskID: taskID, to: .cancelled, heldByNetwork: false, errorMessage: "已取消")
-            }
-            await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
+            (finalStatus, wasBackgroundHandoff) = await handlePipelineInterruption(taskID: taskID)
         } catch PythonBridgeError.cancelled {
-            if backgroundHandingOffIDs.contains(taskID) {
-                wasBackgroundHandoff = true
-                finalStatus = .paused
-                await persistTransition(taskID: taskID, to: .paused)
-            } else if pausingIDs.contains(taskID) {
-                finalStatus = .paused
-                await persistTransition(taskID: taskID, to: .paused)
-            } else {
-                finalStatus = .cancelled
-                await persistTransition(taskID: taskID, to: .cancelled, heldByNetwork: false, errorMessage: "已取消")
-            }
-            await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
+            (finalStatus, wasBackgroundHandoff) = await handlePipelineInterruption(taskID: taskID)
         } catch is CancellationError {
-            if backgroundHandingOffIDs.contains(taskID) {
-                wasBackgroundHandoff = true
-                finalStatus = .paused
-                await persistTransition(taskID: taskID, to: .paused)
-            } else if pausingIDs.contains(taskID) {
-                finalStatus = .paused
-                await persistTransition(taskID: taskID, to: .paused)
-            } else {
-                finalStatus = .cancelled
-                await persistTransition(taskID: taskID, to: .cancelled, heldByNetwork: false, errorMessage: "已取消")
-            }
-            await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
+            (finalStatus, wasBackgroundHandoff) = await handlePipelineInterruption(taskID: taskID)
         } catch {
-            finalStatus = .failed
-            let message = error.localizedDescription
-            await persistTransition(taskID: taskID, to: .failed, errorMessage: message)
-            await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
-            await notifier.notifyDownloadFailed(taskID: taskID, title: initialRecord.title, error: message)
+            if isStopping(taskID: taskID) {
+                (finalStatus, wasBackgroundHandoff) = await handlePipelineInterruption(taskID: taskID)
+            } else {
+                finalStatus = .failed
+                let message = error.localizedDescription
+                await persistTransition(taskID: taskID, to: .failed, errorMessage: message)
+                await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
+                await notifier.notifyDownloadFailed(taskID: taskID, title: initialRecord.title, error: message)
+            }
         }
 
         if cancellingIDs.contains(taskID), finalStatus == .paused {
@@ -1382,6 +1472,100 @@ public actor LiveDownloadQueue: DownloadQueue {
             || backgroundHandingOffIDs.contains(taskID)
     }
 
+    private func handlePipelineInterruption(taskID: String) async -> (finalStatus: DownloadStatus, wasBackgroundHandoff: Bool) {
+        let finalStatus: DownloadStatus
+        let wasBackgroundHandoff: Bool
+        if backgroundHandingOffIDs.contains(taskID) {
+            wasBackgroundHandoff = true
+            finalStatus = .paused
+            await persistTransition(taskID: taskID, to: .paused)
+        } else if pausingIDs.contains(taskID) {
+            wasBackgroundHandoff = false
+            finalStatus = .paused
+            await persistTransition(taskID: taskID, to: .paused)
+        } else {
+            wasBackgroundHandoff = false
+            finalStatus = .cancelled
+            await persistTransition(taskID: taskID, to: .cancelled, heldByNetwork: false, errorMessage: "已取消")
+        }
+        await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
+        return (finalStatus, wasBackgroundHandoff)
+    }
+
+    // MARK: - Disk Space Preflight & Ready Artifact Helpers
+
+    /// Minimum free bytes required before merging two downloaded streams (`1.15 * (video + audio)`).
+    public static func requiredMergeBytes(videoSize: Int64, audioSize: Int64) -> Int64 {
+        let combined = max(0, videoSize) + max(0, audioSize)
+        guard combined > 0 else { return 0 }
+        return Int64(ceil(Double(combined) * 1.15))
+    }
+
+    /// Queries available volume capacity using `volumeAvailableCapacityForImportantUsageKey`
+    /// (falling back to `volumeAvailableCapacityKey` if unavailable).
+    public static func defaultAvailableDiskSpace(at directory: URL) -> Int64? {
+        var probe = directory
+        let fm = FileManager.default
+        while !fm.fileExists(atPath: probe.path) {
+            let parent = probe.deletingLastPathComponent()
+            if parent.path == probe.path { break }
+            probe = parent
+        }
+        if let values = try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let important = values.volumeAvailableCapacityForImportantUsage,
+           important >= 0 {
+            return important
+        }
+        if let values = try? probe.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+           let available = values.volumeAvailableCapacity,
+           available >= 0 {
+            return Int64(available)
+        }
+        return nil
+    }
+
+    private static func fileSize(at url: URL) -> Int64 {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let number = attrs[.size] as? NSNumber else {
+            return 0
+        }
+        return number.int64Value
+    }
+
+    private static func removeFileIfExists(_ url: URL) {
+        if FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private static func readyArtifactManifestURL(in workDir: URL) -> URL {
+        workDir.appendingPathComponent(readyArtifactManifestName, isDirectory: false)
+    }
+
+    private static func saveReadyArtifact(_ artifact: ReadyMergedArtifact, in workDir: URL) {
+        let manifestURL = readyArtifactManifestURL(in: workDir)
+        if let data = try? JSONEncoder().encode(artifact) {
+            try? data.write(to: manifestURL, options: .atomic)
+        }
+    }
+
+    private static func loadVerifiedReadyArtifact(in workDir: URL) -> ReadyMergedArtifact? {
+        let manifestURL = readyArtifactManifestURL(in: workDir)
+        guard let data = try? Data(contentsOf: manifestURL),
+              let artifact = try? JSONDecoder().decode(ReadyMergedArtifact.self, from: data),
+              artifact.fileSizeBytes > 0,
+              !artifact.filename.isEmpty else {
+            return nil
+        }
+        let targetURL = workDir.appendingPathComponent(artifact.filename, isDirectory: false)
+        guard FileManager.default.fileExists(atPath: targetURL.path),
+              fileSize(at: targetURL) == artifact.fileSizeBytes else {
+            removeFileIfExists(manifestURL)
+            return nil
+        }
+        return artifact
+    }
+
     private func updateStageProgress(taskID: String, fraction: Double, stage: String) {
         let key = LiveProgressStore.videoKey(for: taskID)
         let downloaded = tasksByID[taskID]?.downloadedBytes ?? 0
@@ -1508,6 +1692,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 private enum QueueControlError: Error, LocalizedError {
     case interrupted
     case downloadFailed(String)
+    case insufficientDiskSpace(requiredBytes: Int64, availableBytes: Int64)
 
     var errorDescription: String? {
         switch self {
@@ -1515,8 +1700,27 @@ private enum QueueControlError: Error, LocalizedError {
             return "已中断"
         case .downloadFailed(let message):
             return message
+        case .insufficientDiskSpace(let requiredBytes, let availableBytes):
+            let formatter = ByteCountFormatter()
+            formatter.countStyle = .file
+            let requiredText = formatter.string(fromByteCount: requiredBytes)
+            let availableText = formatter.string(fromByteCount: max(0, availableBytes))
+            return "存储空间不足，合并音视频至少需要 \(requiredText)（当前可用 \(availableText)）。已保留下载好的音视频文件，清理空间后点重试即可直接合并"
         }
     }
+}
+
+private struct ReadyMergedArtifact: Codable, Sendable {
+    let filename: String
+    let fileSizeBytes: Int64
+    let title: String
+    let tag: String
+    let usedIndex: Int
+    let fileExtension: String
+    let subs: [RawSubtitleItem]
+    let danmakuXMLPath: String?
+    let burnedDanmaku: Bool
+    let notes: [String]
 }
 
 private struct RawDownloadResult: Decodable {
@@ -1537,7 +1741,7 @@ private struct RawDownloadResult: Decodable {
     let cancelled: Bool?
 }
 
-private struct RawSubtitleItem: Decodable {
+private struct RawSubtitleItem: Codable, Sendable {
     let path: String
     let lang: String
     let ext: String?
