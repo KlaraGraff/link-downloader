@@ -3,16 +3,25 @@ import XCTest
 @testable import CoreKit
 
 final class LiveBackgroundTransferTests: XCTestCase {
-    func testRangeSlicingRespectsMaxChunkAndEightMegabyteCap() {
+    func testRangeSlicingHonorsMacroChunksAndPositiveCap() {
         let tenMB: Int64 = 10 * 1024 * 1024
-        let eightMB: Int64 = 8 * 1024 * 1024
-        let ranges = [BackgroundChunkRange(streamIndex: 0, startOffset: 0, endOffset: tenMB)]
+        let sixtyFourMB = BackgroundChunkSlicer.defaultMacroChunkBytes
 
-        // Cap at 8 MB even if stream reports 10 MB `http_chunk_size`.
-        let capped = LiveBackgroundTransfer.sliceRanges(ranges, maxChunkBytes: tenMB)
-        XCTAssertEqual(capped.count, 2)
-        XCTAssertEqual(capped[0], BackgroundChunkRange(streamIndex: 0, startOffset: 0, endOffset: eightMB))
-        XCTAssertEqual(capped[1], BackgroundChunkRange(streamIndex: 0, startOffset: eightMB, endOffset: tenMB))
+        // Positive `maxChunkBytes` (e.g. YouTube 10 MB) is respected directly without clamping to 8 MB.
+        let tenMBRanges = [BackgroundChunkRange(streamIndex: 0, startOffset: 0, endOffset: tenMB)]
+        let honored = LiveBackgroundTransfer.sliceRanges(tenMBRanges, maxChunkBytes: tenMB)
+        XCTAssertEqual(honored.count, 1)
+        XCTAssertEqual(honored[0], BackgroundChunkRange(streamIndex: 0, startOffset: 0, endOffset: tenMB))
+
+        // `maxChunkBytes == 0` uses 64 MB macro-chunks (2.76 GiB = 2,963,527,434 bytes -> 45 slices, each <= 64 MB).
+        let twoPointSevenSixGiB: Int64 = 2_963_527_434
+        let macroSlices = LiveBackgroundTransfer.sliceRanges(
+            [BackgroundChunkRange(streamIndex: 0, startOffset: 0, endOffset: twoPointSevenSixGiB)],
+            maxChunkBytes: 0
+        )
+        XCTAssertEqual(macroSlices.count, 45)
+        XCTAssertTrue(macroSlices.allSatisfy { $0.length > 0 && $0.length <= sixtyFourMB })
+        XCTAssertEqual(macroSlices.reduce(Int64(0)) { $0 + $1.length }, twoPointSevenSixGiB)
 
         // Respect smaller chunk sizes (e.g. 256 KB).
         let quarterMB: Int64 = 256 * 1024
@@ -126,26 +135,38 @@ final class LiveBackgroundTransferTests: XCTestCase {
         let cancelledIDs = await pythonRuntime.cancelledTaskIDs
         XCTAssertTrue(cancelledIDs.contains(taskID))
 
-        // Wait for URLSessionDownloadDelegate to finish all 5 chunks and write them into `work/<id>/bg/` + `bg_chunks`.
+        // Wait for URLSessionDownloadDelegate to finish all 5 chunks, stream them into `.part`, and delete `.bin`.
         let deadline = Date().addingTimeInterval(10.0)
-        var completedCount = 0
+        var completedRecords: [BackgroundChunkRecord] = []
         while Date() < deadline {
-            let completed = try await store.fetchChunks(taskID: taskID, states: [.completed])
-            completedCount = completed.count
-            if completedCount == 5 { break }
+            completedRecords = try await store.fetchChunks(taskID: taskID, states: [.completed])
+            if completedRecords.count == 5 && completedRecords.allSatisfy({ $0.localFilePath == nil }) {
+                break
+            }
             try await Task.sleep(nanoseconds: 25_000_000)
         }
-        XCTAssertEqual(completedCount, 5, "All 5 background chunks should complete via URLSessionDownloadDelegate")
+        XCTAssertEqual(completedRecords.count, 5, "All 5 background chunks should complete via URLSessionDownloadDelegate")
 
-        // Verify chunk files were synchronously moved into `work/<id>/bg/`.
-        let completedRecords = try await store.fetchChunks(taskID: taskID, states: [.completed])
+        // Verify each chunk was immediately streamed to `.part` (`localFilePath == nil`) and `.bin` deleted.
         for rec in completedRecords {
-            let localPath = try XCTUnwrap(rec.localFilePath)
-            XCTAssertTrue(localPath.contains("/bg/"))
-            XCTAssertTrue(FileManager.default.fileExists(atPath: localPath))
+            XCTAssertNil(rec.localFilePath, "Completed chunk should be flushed immediately to .part with local_file cleared")
         }
+        let bgDir = paths.backgroundChunksDirectory(forTaskID: taskID)
+        let leftoverBins = ((try? FileManager.default.contentsOfDirectory(at: bgDir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "bin" }
+        XCTAssertTrue(leftoverBins.isEmpty, "Temp .bin chunk files must be deleted immediately after streaming flush")
 
-        // 6. Reconcile chunks back into `.part` and invoke `handoff_import`.
+        // Verify cumulative progress includes pre-handoff bytes (450_000) + all 5 background chunks (750_000).
+        let progressSnapshot = await progressStore.snapshot()
+        let taskProgress = try XCTUnwrap(progressSnapshot[LiveProgressStore.videoKey(for: taskID)])
+        XCTAssertEqual(taskProgress.downloadedBytes, Int64(totalSize))
+        XCTAssertEqual(taskProgress.totalBytes, Int64(totalSize))
+        XCTAssertEqual(taskProgress.fractionCompleted, 1.0, accuracy: 0.0001)
+
+        // `.part` already contains the complete reassembled payload before `reconcilePendingChunks` runs.
+        XCTAssertEqual(Self.sha256Hex(of: try Data(contentsOf: partURL)), expectedSHA256)
+
+        // 6. Reconcile flushed chunks via batched `handoff_import` to update `.part.vdstate`.
         let reconciled = try await transfer.reconcilePendingChunks(forTaskID: taskID)
         XCTAssertEqual(reconciled, 5)
 
@@ -160,14 +181,12 @@ final class LiveBackgroundTransferTests: XCTestCase {
         XCTAssertTrue(updatedState.isComplete)
         XCTAssertTrue(updatedState.segments.isEmpty)
 
-        // Verify GRDB `bg_chunks` are marked `.reconciled` and temp chunk files are cleaned up.
+        // Verify GRDB `bg_chunks` are marked `.reconciled` and `handoff_plan.json` is cleaned up.
         let reconciledRows = try await store.fetchChunks(taskID: taskID, states: [.reconciled])
         XCTAssertEqual(reconciledRows.count, 5)
-        for rec in completedRecords {
-            if let path = rec.localFilePath {
-                XCTAssertFalse(FileManager.default.fileExists(atPath: path))
-            }
-        }
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: BackgroundHandoffPlanStore.planURL(paths: paths, taskID: taskID).path)
+        )
     }
 
     func testTier3FallbackPausesAndNotifiesWhenHandoffUnsupported() async throws {
@@ -545,6 +564,581 @@ final class LiveBackgroundTransferTests: XCTestCase {
         XCTAssertEqual(completedIDs, [taskID])
     }
 
+    func testBoundedFourSlotSlidingWindowStreamsToPartAndMatchesSHA256() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-SlidingWindow-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let notifier = RecordingNotifier()
+
+        let taskID = "bg-sliding-window-20"
+        let workDir = paths.workDirectory(forTaskID: taskID)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        let chunkSize = 64_000
+        let preDownloaded = 128_000
+        let remainingSlices = 20
+        let totalSize = preDownloaded + remainingSlices * chunkSize
+        let originalBytes = Self.deterministicBytes(count: totalSize, seed: 0xCAFE_BEEF_0020)
+        let expectedSHA256 = Self.sha256Hex(of: originalBytes)
+
+        let partURL = workDir.appendingPathComponent("big.mp4.part", isDirectory: false)
+        let stateURL = workDir.appendingPathComponent("big.mp4.part.vdstate", isDirectory: false)
+        var partialData = Data(count: totalSize)
+        partialData.replaceSubrange(0..<preDownloaded, with: originalBytes.subdata(in: 0..<preDownloaded))
+        try partialData.write(to: partURL)
+        try VDStateFile.write(
+            VDStateFile.Snapshot(
+                total: Int64(totalSize),
+                segments: [VDStateFile.Segment(start: 0, end: Int64(totalSize), done: Int64(preDownloaded))]
+            ),
+            to: stateURL
+        )
+
+        try await store.upsertTask(DownloadTaskRecord(
+            id: taskID,
+            title: "20 切片有界滑窗压测",
+            platform: "B站",
+            optionLabel: "4K",
+            status: .running,
+            workDirectory: workDir.path,
+            totalBytes: Int64(totalSize)
+        ))
+
+        let mockURL = URL(string: "https://cdn.example.test/sliding-window-\(UUID().uuidString).mp4")!
+        RangeMockURLProtocol.register(url: mockURL, data: originalBytes, delayMs: 20)
+        defer { RangeMockURLProtocol.unregister(url: mockURL) }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [RangeMockURLProtocol.self]
+
+        let runtime = HandoffMockPythonRuntime(
+            taskID: taskID,
+            partURL: partURL,
+            stateURL: stateURL,
+            streamURL: mockURL,
+            maxChunkBytes: Int64(chunkSize)
+        )
+        let transfer = LiveBackgroundTransfer(
+            store: store,
+            pythonRuntime: runtime,
+            progressStore: progressStore,
+            netGuard: netGuard,
+            notifier: notifier,
+            paths: paths,
+            sessionConfiguration: sessionConfig
+        )
+
+        let ranges = try await transfer.prepareHandoff(taskID: taskID)
+        XCTAssertEqual(ranges.count, remainingSlices)
+
+        let deadline = Date().addingTimeInterval(15.0)
+        var completedRows: [BackgroundChunkRecord] = []
+        while Date() < deadline {
+            completedRows = try await store.fetchChunks(taskID: taskID, states: [.completed])
+            if completedRows.count == remainingSlices && completedRows.allSatisfy({ $0.localFilePath == nil }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(completedRows.count, remainingSlices)
+        XCTAssertTrue(completedRows.allSatisfy { $0.localFilePath == nil })
+
+        let metrics = RangeMockURLProtocol.metrics(for: mockURL)
+        XCTAssertEqual(metrics.totalRequests, remainingSlices)
+        XCTAssertLessThanOrEqual(metrics.peakInFlight, LiveBackgroundTransfer.defaultMaxConcurrentTasks)
+        XCTAssertGreaterThanOrEqual(metrics.peakInFlight, 2, "Sliding window should utilize concurrent slots up to 4")
+
+        let bgDir = paths.backgroundChunksDirectory(forTaskID: taskID)
+        let leftoverBins = ((try? FileManager.default.contentsOfDirectory(at: bgDir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "bin" }
+        XCTAssertTrue(leftoverBins.isEmpty, "Every chunk .bin must disappear immediately after flush")
+
+        let reconciled = try await transfer.reconcilePendingChunks(forTaskID: taskID)
+        XCTAssertEqual(reconciled, remainingSlices)
+        XCTAssertEqual(Self.sha256Hex(of: try Data(contentsOf: partURL)), expectedSHA256)
+        XCTAssertTrue(try VDStateFile.read(at: stateURL).isComplete)
+    }
+
+    func testLargeStreamHandoffUsesTwoSQLiteTransactionsAndCapsInFlightAtFour() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-LargeTx-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let backingStore = try GRDBDownloadStore(paths: paths)
+        let countingStore = CountingDownloadStore(wrapping: backingStore)
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let notifier = RecordingNotifier()
+
+        let taskID = "bg-276gb-tx-check"
+        let workDir = paths.workDirectory(forTaskID: taskID)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        let totalSize: Int64 = 2_963_527_434 // 2.76 GiB -> 45 x 64 MiB macro-chunks (44 full + 1 remainder)
+        let partURL = workDir.appendingPathComponent("huge.mp4.part", isDirectory: false)
+        let stateURL = workDir.appendingPathComponent("huge.mp4.part.vdstate", isDirectory: false)
+        try VDStateFile.write(
+            VDStateFile.Snapshot(
+                total: totalSize,
+                segments: [VDStateFile.Segment(start: 0, end: totalSize, done: 0)]
+            ),
+            to: stateURL
+        )
+
+        try await backingStore.upsertTask(DownloadTaskRecord(
+            id: taskID,
+            title: "2.76 GB 事务数验证",
+            platform: "B站",
+            optionLabel: "4K",
+            status: .running,
+            workDirectory: workDir.path,
+            totalBytes: totalSize
+        ))
+
+        let mockURL = URL(string: "https://cdn.example.test/huge-\(UUID().uuidString).mp4")!
+        RangeMockURLProtocol.register(url: mockURL, data: Data(count: 1024), holdFromRequestIndex: 0)
+        defer { RangeMockURLProtocol.unregister(url: mockURL) }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [RangeMockURLProtocol.self]
+
+        let runtime = HandoffMockPythonRuntime(
+            taskID: taskID,
+            partURL: partURL,
+            stateURL: stateURL,
+            streamURL: mockURL,
+            maxChunkBytes: 0
+        )
+        let transfer = LiveBackgroundTransfer(
+            store: countingStore,
+            pythonRuntime: runtime,
+            progressStore: progressStore,
+            netGuard: netGuard,
+            notifier: notifier,
+            paths: paths,
+            sessionConfiguration: sessionConfig
+        )
+
+        let ranges = try await transfer.prepareHandoff(taskID: taskID)
+        XCTAssertEqual(ranges.count, 45)
+
+        let counts = await countingStore.counts()
+        XCTAssertEqual(counts.replaceChunks, 1, "Single atomic replaceChunks transaction expected")
+        XCTAssertEqual(counts.insertChunks, 0, "Should not use non-atomic insertChunks")
+        XCTAssertEqual(counts.markChunksDownloading, 1, "Single batched markChunksDownloading transaction expected")
+        XCTAssertEqual(counts.markChunkDownloading, 0, "Should not issue per-chunk markChunkDownloading transactions")
+
+        let downloadingRows = try await backingStore.fetchChunks(taskID: taskID, states: [.downloading])
+        let pendingRows = try await backingStore.fetchChunks(taskID: taskID, states: [.pending])
+        XCTAssertEqual(downloadingRows.count, 4)
+        XCTAssertEqual(pendingRows.count, 41)
+
+        let reclaimed = await transfer.cancelAndReclaim(taskID: taskID, flushCompleted: false)
+        XCTAssertTrue(reclaimed)
+        let afterRows = try await backingStore.fetchChunks(taskID: taskID, states: nil)
+        XCTAssertTrue(afterRows.isEmpty)
+    }
+
+    func testColdWakePumpsPendingChunksFromHandoffPlanWithoutMemoryCache() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-ColdWake-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let notifier = RecordingNotifier()
+
+        let taskID = "bg-cold-wake-task"
+        let workDir = paths.workDirectory(forTaskID: taskID)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        let chunkSize = 64_000
+        let totalChunks = 10
+        let totalSize = chunkSize * totalChunks
+        let originalBytes = Self.deterministicBytes(count: totalSize, seed: 0xC01D_A4AE_0010)
+        let expectedSHA256 = Self.sha256Hex(of: originalBytes)
+
+        let partURL = workDir.appendingPathComponent("cold.mp4.part", isDirectory: false)
+        let stateURL = workDir.appendingPathComponent("cold.mp4.part.vdstate", isDirectory: false)
+        try Data(count: totalSize).write(to: partURL)
+        try VDStateFile.write(
+            VDStateFile.Snapshot(
+                total: Int64(totalSize),
+                segments: [VDStateFile.Segment(start: 0, end: Int64(totalSize), done: 0)]
+            ),
+            to: stateURL
+        )
+
+        try await store.upsertTask(DownloadTaskRecord(
+            id: taskID,
+            title: "冷唤醒续派测试",
+            platform: "B站",
+            optionLabel: "1080P",
+            status: .running,
+            workDirectory: workDir.path,
+            totalBytes: Int64(totalSize)
+        ))
+
+        let mockURL = URL(string: "https://cdn.example.test/coldwake-\(UUID().uuidString).mp4")!
+        let customHeaders = [
+            "Referer": "https://www.bilibili.com/video/BV1ColdWake",
+            "X-Wake-Token": "persisted-header-token"
+        ]
+        RangeMockURLProtocol.register(url: mockURL, data: originalBytes, holdFromRequestIndex: 0)
+        defer { RangeMockURLProtocol.unregister(url: mockURL) }
+
+        let runtime = HandoffMockPythonRuntime(
+            taskID: taskID,
+            partURL: partURL,
+            stateURL: stateURL,
+            streamURL: mockURL,
+            maxChunkBytes: Int64(chunkSize),
+            headers: customHeaders
+        )
+
+        // Process 1: prepare handoff (persists `handoff_plan.json` and 4 downloading + 6 pending chunks), then terminate.
+        do {
+            let config1 = URLSessionConfiguration.ephemeral
+            config1.protocolClasses = [RangeMockURLProtocol.self]
+            let transfer1 = LiveBackgroundTransfer(
+                store: store,
+                pythonRuntime: runtime,
+                progressStore: progressStore,
+                netGuard: netGuard,
+                notifier: notifier,
+                paths: paths,
+                sessionConfiguration: config1
+            )
+            let scheduled = try await transfer1.prepareHandoff(taskID: taskID)
+            XCTAssertEqual(scheduled.count, totalChunks)
+        }
+
+        let planPath = BackgroundHandoffPlanStore.planURL(paths: paths, taskID: taskID).path
+        XCTAssertTrue(FileManager.default.fileExists(atPath: planPath))
+
+        let initialDownloading = try await store.fetchChunks(taskID: taskID, states: [.downloading])
+        let initialPending = try await store.fetchChunks(taskID: taskID, states: [.pending])
+        XCTAssertEqual(initialDownloading.count, 4)
+        XCTAssertEqual(initialPending.count, 6)
+
+        // Simulate the first 4 chunks having finished & flushed before cold wake pumps the remaining 6.
+        let writer = BackgroundChunkStreamWriter()
+        let bgDir = paths.backgroundChunksDirectory(forTaskID: taskID)
+        for chunk in initialDownloading {
+            let tmpBin = bgDir.appendingPathComponent("simulated_\(chunk.id).bin", isDirectory: false)
+            let slice = originalBytes.subdata(in: Int(chunk.startOffset)..<Int(chunk.endOffset))
+            try slice.write(to: tmpBin)
+            try await writer.writeChunkAndDeleteTemp(
+                localFileURL: tmpBin,
+                toPartPath: chunk.partFilePath,
+                startOffset: chunk.startOffset,
+                endOffset: chunk.endOffset
+            )
+            try await store.markChunkFlushedToPart(chunkID: chunk.id)
+        }
+
+        // Re-register mock server cleanly (no hold) to serve remaining 6 chunks to brand-new Process 2 instance.
+        RangeMockURLProtocol.register(url: mockURL, data: originalBytes, delayMs: 10)
+
+        let config2 = URLSessionConfiguration.ephemeral
+        config2.protocolClasses = [RangeMockURLProtocol.self]
+        let transfer2 = LiveBackgroundTransfer(
+            store: store,
+            pythonRuntime: runtime,
+            progressStore: progressStore,
+            netGuard: netGuard,
+            notifier: notifier,
+            paths: paths,
+            sessionConfiguration: config2
+        )
+
+        // Process 2 has ZERO in-memory cache; pumping must recover URL candidates & headers from `handoff_plan.json`.
+        let pumped = try await transfer2.pumpPendingChunks(forTaskID: taskID)
+        XCTAssertEqual(pumped, 4)
+
+        let deadline = Date().addingTimeInterval(10.0)
+        var completedRows: [BackgroundChunkRecord] = []
+        while Date() < deadline {
+            completedRows = try await store.fetchChunks(taskID: taskID, states: [.completed])
+            if completedRows.count == totalChunks && completedRows.allSatisfy({ $0.localFilePath == nil }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(completedRows.count, totalChunks)
+
+        let metrics = RangeMockURLProtocol.metrics(for: mockURL)
+        XCTAssertEqual(metrics.totalRequests, 6)
+        XCTAssertLessThanOrEqual(metrics.peakInFlight, 4)
+        XCTAssertEqual(metrics.capturedHeaders.count, 6)
+        for headers in metrics.capturedHeaders {
+            XCTAssertEqual(headers["Referer"], customHeaders["Referer"])
+            XCTAssertEqual(headers["X-Wake-Token"], customHeaders["X-Wake-Token"])
+        }
+
+        let reconciled = try await transfer2.reconcilePendingChunks(forTaskID: taskID)
+        XCTAssertEqual(reconciled, totalChunks)
+        XCTAssertEqual(Self.sha256Hex(of: try Data(contentsOf: partURL)), expectedSHA256)
+        XCTAssertTrue(try VDStateFile.read(at: stateURL).isComplete)
+    }
+
+    func testCancelAndReclaimAndReclaimAllToForegroundRoundTrip() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Reclaim-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let notifier = RecordingNotifier()
+
+        let taskID = "bg-reclaim-roundtrip"
+        let workDir = paths.workDirectory(forTaskID: taskID)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        let chunkSize = 64_000
+        let totalChunks = 10
+        let totalSize = chunkSize * totalChunks
+        let originalBytes = Self.deterministicBytes(count: totalSize, seed: 0xABCD_EF01_2345)
+        let expectedSHA256 = Self.sha256Hex(of: originalBytes)
+
+        let partURL = workDir.appendingPathComponent("reclaim.mp4.part", isDirectory: false)
+        let stateURL = workDir.appendingPathComponent("reclaim.mp4.part.vdstate", isDirectory: false)
+        try Data(count: totalSize).write(to: partURL)
+        try VDStateFile.write(
+            VDStateFile.Snapshot(
+                total: Int64(totalSize),
+                segments: [VDStateFile.Segment(start: 0, end: Int64(totalSize), done: 0)]
+            ),
+            to: stateURL
+        )
+
+        try await store.upsertTask(DownloadTaskRecord(
+            id: taskID,
+            title: "前后台交还往返测试",
+            platform: "B站",
+            optionLabel: "1080P",
+            status: .running,
+            workDirectory: workDir.path,
+            totalBytes: Int64(totalSize)
+        ))
+
+        let mockURL = URL(string: "https://cdn.example.test/reclaim-\(UUID().uuidString).mp4")!
+        // First 2 chunks complete immediately; chunks 3..6 are held in flight until cancelled by reclaim.
+        RangeMockURLProtocol.register(url: mockURL, data: originalBytes, holdFromRequestIndex: 2)
+        defer { RangeMockURLProtocol.unregister(url: mockURL) }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [RangeMockURLProtocol.self]
+
+        let runtime = HandoffMockPythonRuntime(
+            taskID: taskID,
+            partURL: partURL,
+            stateURL: stateURL,
+            streamURL: mockURL,
+            maxChunkBytes: Int64(chunkSize)
+        )
+        let transfer = LiveBackgroundTransfer(
+            store: store,
+            pythonRuntime: runtime,
+            progressStore: progressStore,
+            netGuard: netGuard,
+            notifier: notifier,
+            paths: paths,
+            sessionConfiguration: sessionConfig
+        )
+
+        let firstRanges = try await transfer.prepareHandoff(taskID: taskID)
+        XCTAssertEqual(firstRanges.count, totalChunks)
+
+        // Wait until the first 2 chunks are flushed to `.part` and at least 1 subsequent request is held in flight.
+        let waitDeadline = Date().addingTimeInterval(10.0)
+        while Date() < waitDeadline {
+            let done = try await store.fetchChunks(taskID: taskID, states: [.completed])
+            let metrics = RangeMockURLProtocol.metrics(for: mockURL)
+            if done.count == 2 && done.allSatisfy({ $0.localFilePath == nil }) && metrics.currentInFlight >= 1 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        // Reclaim all to foreground: cancels held tasks, flushes 2 completed chunks to `.vdstate`, clears `bg_chunks` & plan.
+        let reclaimedIDs = await transfer.reclaimAllToForeground()
+        XCTAssertEqual(reclaimedIDs, [taskID])
+
+        // Wait briefly for URLSession to deliver stopLoading on cancelled held tasks.
+        let cancelDeadline = Date().addingTimeInterval(3.0)
+        while Date() < cancelDeadline {
+            if RangeMockURLProtocol.metrics(for: mockURL).currentInFlight == 0 {
+                break
+            }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        let afterReclaimMetrics = RangeMockURLProtocol.metrics(for: mockURL)
+        XCTAssertEqual(afterReclaimMetrics.currentInFlight, 0, "All in-flight URLSession tasks must be cancelled")
+        XCTAssertGreaterThanOrEqual(afterReclaimMetrics.cancelledRequests, 1)
+
+        // Completed 2 chunks must be preserved in `.part.vdstate` (8 * 64_000 bytes remaining).
+        let midState = try VDStateFile.read(at: stateURL)
+        let remainingBytes = midState.segments.reduce(Int64(0)) { $0 + $1.remainingLength }
+        XCTAssertEqual(remainingBytes, Int64(8 * chunkSize))
+
+        // `bg_chunks`, `handoff_plan.json`, and `work/<id>/bg/` must be clean.
+        let remainingChunkRows = try await store.fetchChunks(taskID: taskID, states: nil)
+        XCTAssertTrue(remainingChunkRows.isEmpty)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: BackgroundHandoffPlanStore.planURL(paths: paths, taskID: taskID).path)
+        )
+        let bgDir = paths.backgroundChunksDirectory(forTaskID: taskID)
+        let residualFiles = (try? FileManager.default.contentsOfDirectory(at: bgDir, includingPropertiesForKeys: nil)) ?? []
+        XCTAssertTrue(residualFiles.isEmpty)
+
+        // Unknown task reclaim returns false cleanly.
+        let unknownReclaimed = await transfer.cancelAndReclaim(taskID: "no-such-task", flushCompleted: true)
+        XCTAssertFalse(unknownReclaimed)
+
+        // Round-trip #2: re-handoff schedules ONLY the 8 remaining chunks with zero duplicate/orphan rows.
+        RangeMockURLProtocol.register(url: mockURL, data: originalBytes, delayMs: 5)
+        let secondRanges = try await transfer.prepareHandoff(taskID: taskID)
+        XCTAssertEqual(secondRanges.count, 8)
+
+        let secondDeadline = Date().addingTimeInterval(10.0)
+        while Date() < secondDeadline {
+            let done = try await store.fetchChunks(taskID: taskID, states: [.completed])
+            if done.count == 8 && done.allSatisfy({ $0.localFilePath == nil }) {
+                break
+            }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+
+        let reconciled = try await transfer.reconcilePendingChunks(forTaskID: taskID)
+        XCTAssertEqual(reconciled, 8)
+        XCTAssertEqual(Self.sha256Hex(of: try Data(contentsOf: partURL)), expectedSHA256)
+        XCTAssertTrue(try VDStateFile.read(at: stateURL).isComplete)
+    }
+
+    func testHandleAppDidEnterBackgroundStopsEarlyWhenExpired() async throws {
+        let store = try GRDBDownloadStore.inMemory()
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let notifier = RecordingNotifier()
+        let runtime = UnsupportedHandoffRuntime()
+
+        let transfer = LiveBackgroundTransfer(
+            store: store,
+            pythonRuntime: runtime,
+            progressStore: progressStore,
+            netGuard: netGuard,
+            notifier: notifier
+        )
+
+        // Case 1: Already expired before entering loop -> zero tasks processed, zero notifications.
+        let immediatePaused = ActorBox<[String]>([])
+        await transfer.handleAppDidEnterBackground(
+            activeTaskIDs: ["task-a", "task-b"],
+            isExpired: { true }
+        ) { id in
+            await immediatePaused.mutate { $0.append(id) }
+        }
+        let immediatePausedIDs = await immediatePaused.value
+        XCTAssertEqual(immediatePausedIDs, [])
+        let initialNotifCount = await notifier.backgroundPausedCount
+        XCTAssertEqual(initialNotifCount, 0)
+
+        // Case 2: Expires after first task -> loop breaks before second task.
+        final class AtomicBool: @unchecked Sendable {
+            private let lock = NSLock()
+            private var flag = false
+            var value: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return flag
+            }
+            func set(_ next: Bool) {
+                lock.lock()
+                flag = next
+                lock.unlock()
+            }
+        }
+        let expiredFlag = AtomicBool()
+        let partialPaused = ActorBox<[String]>([])
+        await transfer.handleAppDidEnterBackground(
+            activeTaskIDs: ["task-1", "task-2"],
+            isExpired: { expiredFlag.value }
+        ) { id in
+            await partialPaused.mutate { $0.append(id) }
+            expiredFlag.set(true)
+        }
+        let partialPausedIDs = await partialPaused.value
+        XCTAssertEqual(partialPausedIDs, ["task-1"])
+        let afterNotifCount = await notifier.backgroundPausedCount
+        XCTAssertEqual(afterNotifCount, 0, "Expired background cycle should skip post-loop notification")
+    }
+
+    func testDynamicBundleIdentifierDerivation() {
+        let expectedBase: String = {
+            let trimmed = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return trimmed.isEmpty ? "io.github.klaragraff.linkdownloader" : trimmed
+        }()
+        XCTAssertEqual(LiveBackgroundTransfer.defaultSessionIdentifier, "\(expectedBase).bgtransfer")
+        XCTAssertEqual(LiveBackgroundTransfer.defaultContinuedIdentifierPrefix, "\(expectedBase).download")
+
+        XCTAssertEqual(
+            LiveBackgroundTransfer.makeSessionIdentifier(bundleIdentifier: "com.example.custom.app"),
+            "com.example.custom.app.bgtransfer"
+        )
+        XCTAssertEqual(
+            LiveBackgroundTransfer.makeContinuedIdentifierPrefix(bundleIdentifier: "com.example.custom.app"),
+            "com.example.custom.app.download"
+        )
+        XCTAssertEqual(
+            LiveBackgroundTransfer.makeSessionIdentifier(bundleIdentifier: nil),
+            "io.github.klaragraff.linkdownloader.bgtransfer"
+        )
+        XCTAssertEqual(
+            LiveBackgroundTransfer.makeContinuedIdentifierPrefix(bundleIdentifier: "   "),
+            "io.github.klaragraff.linkdownloader.download"
+        )
+    }
+
+    private static func deterministicBytes(count: Int, seed: UInt64) -> Data {
+        var bytes = Data(count: count)
+        bytes.withUnsafeMutableBytes { rawBuffer in
+            let ptr = rawBuffer.bindMemory(to: UInt8.self)
+            var state = seed
+            for i in 0..<count {
+                state = state &* 6364136223846793005 &+ 1442695040888963407
+                ptr[i] = UInt8((state >> 56) & 0xFF)
+            }
+        }
+        return bytes
+    }
+
     private static func sha256Hex(of data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
@@ -552,26 +1146,59 @@ final class LiveBackgroundTransferTests: XCTestCase {
 
 // MARK: - Test Support Doubles
 
-private final class RangeMockURLProtocol: URLProtocol {
-    private static let lock = NSLock()
-    private static var payloads: [URL: Data] = [:]
+private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
+    struct Entry {
+        let data: Data
+        let delayMs: Int
+        let holdFromRequestIndex: Int?
+    }
 
-    static func register(url: URL, data: Data) {
+    struct Metrics: Sendable {
+        var currentInFlight: Int = 0
+        var peakInFlight: Int = 0
+        var totalRequests: Int = 0
+        var cancelledRequests: Int = 0
+        var capturedHeaders: [[String: String]] = []
+    }
+
+    private static let lock = NSLock()
+    private static var entries: [URL: Entry] = [:]
+    private static var metricsByURL: [URL: Metrics] = [:]
+    private static let responseQueue = DispatchQueue(label: "RangeMockURLProtocol.response", attributes: .concurrent)
+
+    private let instanceLock = NSLock()
+    private var finished = false
+    private var activeURL: URL?
+
+    static func register(
+        url: URL,
+        data: Data,
+        delayMs: Int = 0,
+        holdFromRequestIndex: Int? = nil
+    ) {
         lock.lock()
-        payloads[url] = data
+        entries[url] = Entry(data: data, delayMs: delayMs, holdFromRequestIndex: holdFromRequestIndex)
+        metricsByURL[url] = Metrics()
         lock.unlock()
     }
 
     static func unregister(url: URL) {
         lock.lock()
-        payloads.removeValue(forKey: url)
+        entries.removeValue(forKey: url)
+        metricsByURL.removeValue(forKey: url)
         lock.unlock()
+    }
+
+    static func metrics(for url: URL) -> Metrics {
+        lock.lock()
+        defer { lock.unlock() }
+        return metricsByURL[url] ?? Metrics()
     }
 
     override class func canInit(with request: URLRequest) -> Bool {
         guard let url = request.url else { return false }
         lock.lock()
-        let exists = payloads[url] != nil
+        let exists = entries[url] != nil
         lock.unlock()
         return exists
     }
@@ -582,65 +1209,207 @@ private final class RangeMockURLProtocol: URLProtocol {
 
     override func startLoading() {
         guard let url = request.url else { return }
+
         Self.lock.lock()
-        let fullData = Self.payloads[url]
+        let entry = Self.entries[url]
+        var m = Self.metricsByURL[url] ?? Metrics()
+        let requestIndex = m.totalRequests
+        m.totalRequests += 1
+        m.currentInFlight += 1
+        if m.currentInFlight > m.peakInFlight {
+            m.peakInFlight = m.currentInFlight
+        }
+        m.capturedHeaders.append(request.allHTTPHeaderFields ?? [:])
+        Self.metricsByURL[url] = m
         Self.lock.unlock()
-        guard let fullData else {
+
+        instanceLock.lock()
+        activeURL = url
+        instanceLock.unlock()
+
+        guard let entry else {
+            markFinished(cancelled: false)
             client?.urlProtocol(self, didFailWithError: URLError(.fileDoesNotExist))
             return
         }
 
-        if let rangeHeader = request.value(forHTTPHeaderField: "Range"),
-           rangeHeader.hasPrefix("bytes=") {
-            let parts = rangeHeader.dropFirst("bytes=".count).split(separator: "-")
-            if parts.count == 2,
-               let start = Int(parts[0]),
-               let endInclusive = Int(parts[1]),
-               start >= 0, endInclusive < fullData.count, start <= endInclusive {
-                let slice = fullData.subdata(in: start..<(endInclusive + 1))
-                let response = HTTPURLResponse(
-                    url: url,
-                    statusCode: 206,
-                    httpVersion: "HTTP/1.1",
-                    headerFields: [
-                        "Content-Length": "\(slice.count)",
-                        "Content-Range": "bytes \(start)-\(endInclusive)/\(fullData.count)"
-                    ]
-                )!
-                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-                client?.urlProtocol(self, didLoad: slice)
-                client?.urlProtocolDidFinishLoading(self)
-                return
-            }
+        if let holdIndex = entry.holdFromRequestIndex, requestIndex >= holdIndex {
+            // Keep request in flight until URLSession cancels it (`stopLoading()`).
+            return
         }
 
-        let response = HTTPURLResponse(
-            url: url,
-            statusCode: 200,
-            httpVersion: "HTTP/1.1",
-            headerFields: ["Content-Length": "\(fullData.count)"]
-        )!
-        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: fullData)
-        client?.urlProtocolDidFinishLoading(self)
+        let deliver: @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            guard self.markFinished(cancelled: false) else { return }
+            let fullData = entry.data
+            if let rangeHeader = self.request.value(forHTTPHeaderField: "Range"),
+               rangeHeader.hasPrefix("bytes=") {
+                let parts = rangeHeader.dropFirst("bytes=".count).split(separator: "-")
+                if parts.count == 2,
+                   let start = Int(parts[0]),
+                   let endInclusive = Int(parts[1]),
+                   start >= 0, endInclusive < fullData.count, start <= endInclusive {
+                    let slice = fullData.subdata(in: start..<(endInclusive + 1))
+                    let response = HTTPURLResponse(
+                        url: url,
+                        statusCode: 206,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: [
+                            "Content-Length": "\(slice.count)",
+                            "Content-Range": "bytes \(start)-\(endInclusive)/\(fullData.count)"
+                        ]
+                    )!
+                    self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                    self.client?.urlProtocol(self, didLoad: slice)
+                    self.client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+            }
+
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "\(fullData.count)"]
+            )!
+            self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: fullData)
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+
+        if entry.delayMs > 0 {
+            Self.responseQueue.asyncAfter(deadline: .now() + .milliseconds(entry.delayMs), execute: deliver)
+        } else {
+            deliver()
+        }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        _ = markFinished(cancelled: true)
+    }
+
+    @discardableResult
+    private func markFinished(cancelled: Bool) -> Bool {
+        instanceLock.lock()
+        if finished {
+            instanceLock.unlock()
+            return false
+        }
+        finished = true
+        let url = activeURL
+        instanceLock.unlock()
+
+        if let url {
+            Self.lock.lock()
+            if var m = Self.metricsByURL[url] {
+                m.currentInFlight = max(0, m.currentInFlight - 1)
+                if cancelled {
+                    m.cancelledRequests += 1
+                }
+                Self.metricsByURL[url] = m
+            }
+            Self.lock.unlock()
+        }
+        return true
+    }
+}
+
+private actor CountingDownloadStore: DownloadStore {
+    struct Counts: Sendable {
+        var replaceChunks: Int = 0
+        var insertChunks: Int = 0
+        var markChunksDownloading: Int = 0
+        var markChunkDownloading: Int = 0
+    }
+
+    private let base: any DownloadStore
+    private var recorded = Counts()
+
+    init(wrapping base: any DownloadStore) {
+        self.base = base
+    }
+
+    func counts() -> Counts { recorded }
+
+    func fetchAllTasks() async throws -> [DownloadTaskRecord] { try await base.fetchAllTasks() }
+    func fetchTask(id: String) async throws -> DownloadTaskRecord? { try await base.fetchTask(id: id) }
+    func upsertTask(_ record: DownloadTaskRecord) async throws { try await base.upsertTask(record) }
+    func deleteTask(id: String) async throws { try await base.deleteTask(id: id) }
+    func resetInterruptedTasksToPaused() async throws -> [DownloadTaskRecord] { try await base.resetInterruptedTasksToPaused() }
+
+    func insertChunks(_ chunks: [BackgroundChunkRecord]) async throws {
+        recorded.insertChunks += 1
+        try await base.insertChunks(chunks)
+    }
+
+    func replaceChunks(taskID: String, with chunks: [BackgroundChunkRecord]) async throws -> [BackgroundChunkRecord] {
+        recorded.replaceChunks += 1
+        return try await base.replaceChunks(taskID: taskID, with: chunks)
+    }
+
+    func markChunkDownloading(chunkID: Int64, sessionTaskIdentifier: Int) async throws {
+        recorded.markChunkDownloading += 1
+        try await base.markChunkDownloading(chunkID: chunkID, sessionTaskIdentifier: sessionTaskIdentifier)
+    }
+
+    func markChunksDownloading(_ updates: [(chunkID: Int64, sessionTaskIdentifier: Int)]) async throws {
+        recorded.markChunksDownloading += 1
+        try await base.markChunksDownloading(updates)
+    }
+
+    func markChunkCompleted(chunkID: Int64, localFilePath: String) async throws {
+        try await base.markChunkCompleted(chunkID: chunkID, localFilePath: localFilePath)
+    }
+
+    func markChunkFlushedToPart(chunkID: Int64) async throws {
+        try await base.markChunkFlushedToPart(chunkID: chunkID)
+    }
+
+    func markChunkFailed(chunkID: Int64) async throws {
+        try await base.markChunkFailed(chunkID: chunkID)
+    }
+
+    func fetchChunks(taskID: String, states: Set<BackgroundChunkState>?) async throws -> [BackgroundChunkRecord] {
+        try await base.fetchChunks(taskID: taskID, states: states)
+    }
+
+    func fetchTaskIDsWithChunks(states: Set<BackgroundChunkState>) async throws -> [String] {
+        try await base.fetchTaskIDsWithChunks(states: states)
+    }
+
+    func markChunksReconciled(chunkIDs: [Int64]) async throws {
+        try await base.markChunksReconciled(chunkIDs: chunkIDs)
+    }
+
+    func deleteChunks(taskID: String) async throws {
+        try await base.deleteChunks(taskID: taskID)
+    }
 }
 
 private actor HandoffMockPythonRuntime: PythonRuntime {
+    let taskID: String
     let partURL: URL
     let stateURL: URL
     let streamURL: URL
     let maxChunkBytes: Int64
+    let headers: [String: String]
     private(set) var cancelledTaskIDs: [String] = []
     private(set) var importedRangesCount: Int = 0
 
-    init(partURL: URL, stateURL: URL, streamURL: URL, maxChunkBytes: Int64) {
+    init(
+        taskID: String = "bg-sha256-task",
+        partURL: URL,
+        stateURL: URL,
+        streamURL: URL,
+        maxChunkBytes: Int64,
+        headers: [String: String] = ["User-Agent": "CoreKitTest"]
+    ) {
+        self.taskID = taskID
         self.partURL = partURL
         self.stateURL = stateURL
         self.streamURL = streamURL
         self.maxChunkBytes = maxChunkBytes
+        self.headers = headers
     }
 
     func start() async throws {}
@@ -663,13 +1432,13 @@ private actor HandoffMockPythonRuntime: PythonRuntime {
                 return BackgroundChunkRange(streamIndex: 0, startOffset: start, endOffset: seg.end)
             }
             let payload = HandoffExportPayload(
-                taskID: "bg-sha256-task",
+                taskID: taskID,
                 supportsBackgroundHandoff: true,
                 streams: [
                     HandoffStreamPlan(
                         streamIndex: 0,
                         urlCandidates: [streamURL.absoluteString],
-                        headers: ["User-Agent": "CoreKitTest"],
+                        headers: headers,
                         partFilePath: partURL.path,
                         stateFilePath: stateURL.path,
                         totalBytes: snapshot.total,
