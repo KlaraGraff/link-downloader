@@ -53,6 +53,9 @@ final class AppEnvironment {
 
     private let onboardingDefaults: UserDefaults
     private let keychainStore: KeychainStore
+    private let notifier: any NotificationDelivering
+    private let panContinuedTracker: PanContinuedProgressTracker
+    private let continuedProcessingDispatcher = SerialUtilityDispatcher()
     private let suppressOnboarding: Bool
     private let setIdleTimerDisabled: IdleTimerSetter
     private let beginBackgroundTask: BackgroundTaskStarter
@@ -61,6 +64,7 @@ final class AppEnvironment {
     private let isStillInBackgroundFlag = AtomicBoolFlag(false)
     private var currentBackgroundCycleFlag: AtomicBoolFlag?
     private var didBeginBackgroundHandoffThisCycle = false
+    private var backgroundCycleEpoch: Int = 0
     private var isInBackground: Bool {
         get { isStillInBackgroundFlag.current }
         set { isStillInBackgroundFlag.set(newValue) }
@@ -109,8 +113,10 @@ final class AppEnvironment {
         isPanEngineLive: Bool = false,
         initiallyReady: Bool = true,
         keychainStore: KeychainStore = KeychainStore(inMemoryKeyData: nil),
+        notifier: any NotificationDelivering = NoopNotifier(),
         onboardingDefaults: UserDefaults = .standard,
         suppressOnboarding: Bool = false,
+        panContinuedProgressMinInterval: Duration = .seconds(1),
         setIdleTimerDisabled: @escaping IdleTimerSetter = { disabled in
             UIApplication.shared.isIdleTimerDisabled = disabled
         },
@@ -137,11 +143,35 @@ final class AppEnvironment {
         self.isPanEngineLive = isPanEngineLive
         self.isEngineReady = initiallyReady
         self.keychainStore = keychainStore
+        self.notifier = notifier
+        self.panContinuedTracker = PanContinuedProgressTracker(minInterval: panContinuedProgressMinInterval)
         self.onboardingDefaults = onboardingDefaults
         self.suppressOnboarding = suppressOnboarding
         self.setIdleTimerDisabled = setIdleTimerDisabled
         self.beginBackgroundTask = beginBackgroundTask
         self.endBackgroundTask = endBackgroundTask
+        wireLiveContinuedProcessingHooks()
+    }
+
+    private func wireLiveContinuedProcessingHooks() {
+        let transfer = core.backgroundTransfer
+        let dispatcher = continuedProcessingDispatcher
+        if let liveHostServices = core.hostServices as? HostServicesImpl {
+            liveHostServices.setDownloadProgressObserver(minInterval: .seconds(1)) { taskID, completedBytes, totalBytes in
+                dispatcher.enqueue {
+                    await transfer.updateContinuedProgress(
+                        taskID: taskID,
+                        completedBytes: completedBytes,
+                        totalBytes: totalBytes
+                    )
+                }
+            }
+        }
+        if let liveTransfer = transfer as? LiveBackgroundTransfer {
+            liveTransfer.setExternalContinuedExpirationHandler(prefix: "pan:") { [weak self] taskID in
+                await self?.handlePanContinuedProcessingExpired(taskID: taskID)
+            }
+        }
     }
 
     func checkShouldPresentOnboarding() -> Bool {
@@ -297,6 +327,7 @@ final class AppEnvironment {
             isPanEngineLive: panAssembly.isLive,
             initiallyReady: false,
             keychainStore: keychainStore,
+            notifier: notifier,
             onboardingDefaults: onboardingDefaults
         )
     }
@@ -367,7 +398,7 @@ final class AppEnvironment {
                 let recent = await coreServices.library.recentDownloads(limit: 12)
                 let secs = await coreServices.library.sections().filter { !$0.isHidden }
                 let active = tasks.filter(\.status.isActive).count + panTasks.filter(\.isActive).count
-                return (diag, active, recent, secs, startError, tasks)
+                return (diag, active, recent, secs, startError, tasks, panTasks)
             }.value
 
             guard let self else { return }
@@ -377,6 +408,7 @@ final class AppEnvironment {
             self.sections = startupOutcome.3
             self.startupErrorMessage = startupOutcome.4
             self.applyQueueSnapshot(startupOutcome.5)
+            self.syncPanContinuedProcessing(for: startupOutcome.6)
             self.isEngineReady = true
             self.startBackgroundEventObservers()
             await self.checkPendingCaptchas()
@@ -471,6 +503,7 @@ final class AppEnvironment {
 
         let coreServices = core
         let pan = panEngine
+        let notifier = self.notifier
         Task { [weak self] in
             defer { handoffAssertion.end() }
             let (hasPostProcessing, didPausePan) = await Task.detached(priority: .utility) {
@@ -500,10 +533,30 @@ final class AppEnvironment {
                 var pausedPan = false
                 if !isExpired() {
                     let panTasks = (try? await pan.listTasks()) ?? []
-                    let hasActivePan = panTasks.contains(where: \.isActive)
-                    if hasActivePan && !isExpired() {
-                        try? await pan.pauseAll()
-                        pausedPan = true
+                    let activePanTasks = panTasks.filter(\.isActive)
+                    if !activePanTasks.isEmpty && !isExpired() {
+                        let runningPanTasks = activePanTasks.filter { $0.status == .running }
+                        let tasksRequiringTier1 = runningPanTasks.isEmpty ? activePanTasks : runningPanTasks
+                        var allHostedByTier1 = true
+                        for panTask in tasksRequiringTier1 {
+                            if isExpired() {
+                                allHostedByTier1 = false
+                                break
+                            }
+                            let key = LiveProgressStore.panKey(for: panTask.id)
+                            let isActive = await coreServices.backgroundTransfer.isContinuedProcessingActive(for: key)
+                            if !isActive {
+                                allHostedByTier1 = false
+                                break
+                            }
+                        }
+                        if !allHostedByTier1 && !isExpired() {
+                            try? await pan.pauseAll()
+                            pausedPan = true
+                            if !isExpired() {
+                                await notifier.notifyBackgroundPaused(pausedCount: activePanTasks.count)
+                            }
+                        }
                     }
                 }
                 return (hasPostProcessing, pausedPan)
@@ -527,6 +580,7 @@ final class AppEnvironment {
     func handleDidBecomeActive() {
         isStillInBackgroundFlag.set(false)
         didBeginBackgroundHandoffThisCycle = false
+        backgroundCycleEpoch += 1
         currentBackgroundCycleFlag?.set(false)
         currentBackgroundCycleFlag = nil
         endPostProcessingBackgroundTask()
@@ -793,10 +847,19 @@ final class AppEnvironment {
         }
 
         if panEventsTask == nil {
+            let transfer = core.backgroundTransfer
+            let tracker = panContinuedTracker
+            let dispatcher = continuedProcessingDispatcher
             panEventsTask = PanEngineSeam.startEventRelay(
                 panEngine: panEngine,
                 progressStore: core.progressStore,
                 onTasksChanged: { [weak self] tasks in
+                    Self.dispatchPanContinuedLifecycleUpdates(
+                        tasks: tasks,
+                        tracker: tracker,
+                        backgroundTransfer: transfer,
+                        dispatcher: dispatcher
+                    )
                     let includesCompletion = tasks.contains { $0.status == .done }
                     Task { @MainActor [weak self] in
                         self?.scheduleSidebarMetadataRefresh(includeLibrary: includesCompletion)
@@ -806,8 +869,99 @@ final class AppEnvironment {
                     Task { @MainActor [weak self] in
                         await self?.checkPendingCaptchas()
                     }
+                },
+                onProgressBatch: { items in
+                    let throttled = tracker.filterProgressBatch(items)
+                    guard !throttled.isEmpty else { return }
+                    dispatcher.enqueue {
+                        for item in throttled {
+                            await transfer.updateContinuedProgress(
+                                taskID: LiveProgressStore.panKey(for: item.taskID),
+                                completedBytes: item.downloadedBytes,
+                                totalBytes: item.totalBytes
+                            )
+                        }
+                    }
+                },
+                onTasksRemoved: { removedIDs in
+                    let toEnd = tracker.removeTasks(removedIDs)
+                    guard !toEnd.isEmpty else { return }
+                    dispatcher.enqueue {
+                        for panID in toEnd {
+                            await transfer.endContinuedProcessing(
+                                taskID: LiveProgressStore.panKey(for: panID),
+                                success: false
+                            )
+                        }
+                    }
                 }
             )
+        }
+    }
+
+    // MARK: - Pan Tier 1 (BGContinuedProcessingTask) Coordination
+
+    private func syncPanContinuedProcessing(for tasks: [PanTask]) {
+        Self.dispatchPanContinuedLifecycleUpdates(
+            tasks: tasks,
+            tracker: panContinuedTracker,
+            backgroundTransfer: core.backgroundTransfer,
+            dispatcher: continuedProcessingDispatcher
+        )
+    }
+
+    private nonisolated static func dispatchPanContinuedLifecycleUpdates(
+        tasks: [PanTask],
+        tracker: PanContinuedProgressTracker,
+        backgroundTransfer: any BackgroundTransfer,
+        dispatcher: SerialUtilityDispatcher
+    ) {
+        let delta = tracker.reconcileTasks(tasks)
+        guard !delta.toBegin.isEmpty || !delta.toEnd.isEmpty else { return }
+        dispatcher.enqueue {
+            for item in delta.toBegin {
+                await backgroundTransfer.beginContinuedProcessing(
+                    taskID: LiveProgressStore.panKey(for: item.panID),
+                    title: item.title
+                )
+            }
+            for item in delta.toEnd {
+                await backgroundTransfer.endContinuedProcessing(
+                    taskID: LiveProgressStore.panKey(for: item.panID),
+                    success: item.success
+                )
+            }
+        }
+    }
+
+    /// Graceful fallback invoked when an iOS 26 `BGContinuedProcessingTask` for a `"pan:<id>"` task expires.
+    nonisolated func handlePanContinuedProcessingExpired(taskID: String) async {
+        let panID = taskID.hasPrefix("pan:") ? String(taskID.dropFirst(4)) : taskID
+        let (tracker, pan, notifier) = await MainActor.run {
+            (self.panContinuedTracker, self.panEngine, self.notifier)
+        }
+        tracker.markEnded(panID: panID)
+
+        let pauseEpoch: Int? = await MainActor.run {
+            if self.pausedPanForBackground {
+                return nil
+            }
+            self.pausedPanForBackground = true
+            return self.backgroundCycleEpoch
+        }
+        guard let pauseEpoch else { return }
+
+        let panTasks = (try? await pan.listTasks()) ?? []
+        let activeCount = max(1, panTasks.filter(\.isActive).count)
+        try? await pan.pauseAll()
+        await notifier.notifyBackgroundPaused(pausedCount: activeCount)
+
+        // If the app returned to foreground while `pan.pauseAll()` was in flight, resume immediately.
+        let returnedDuringPause = await MainActor.run {
+            self.backgroundCycleEpoch != pauseEpoch
+        }
+        if returnedDuringPause {
+            try? await pan.resumeAll()
         }
     }
 
@@ -952,5 +1106,121 @@ private final class AtomicBoolFlag: @unchecked Sendable {
         lock.lock()
         value = newValue
         lock.unlock()
+    }
+}
+
+private final class PanContinuedProgressTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minInterval: Duration
+    private let clock = ContinuousClock()
+    private var activePanIDs: Set<String> = []
+    private var lastEmitByPanID: [String: ContinuousClock.Instant] = [:]
+
+    init(minInterval: Duration = .seconds(1)) {
+        self.minInterval = max(.zero, minInterval)
+    }
+
+    func reconcileTasks(_ tasks: [PanTask]) -> (toBegin: [(panID: String, title: String)], toEnd: [(panID: String, success: Bool)]) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var toBegin: [(panID: String, title: String)] = []
+        var toEnd: [(panID: String, success: Bool)] = []
+        for task in tasks {
+            switch task.status {
+            case .running:
+                if activePanIDs.insert(task.id).inserted {
+                    toBegin.append((panID: task.id, title: task.name))
+                }
+            case .completed, .paused, .failed:
+                if activePanIDs.remove(task.id) != nil {
+                    lastEmitByPanID.removeValue(forKey: task.id)
+                    toEnd.append((panID: task.id, success: task.status == .completed))
+                }
+            case .queued:
+                break
+            }
+        }
+        return (toBegin, toEnd)
+    }
+
+    func removeTasks(_ panIDs: [String]) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        var removedActive: [String] = []
+        for panID in panIDs {
+            lastEmitByPanID.removeValue(forKey: panID)
+            if activePanIDs.remove(panID) != nil {
+                removedActive.append(panID)
+            }
+        }
+        return removedActive
+    }
+
+    func markEnded(panID: String) {
+        lock.lock()
+        activePanIDs.remove(panID)
+        lastEmitByPanID.removeValue(forKey: panID)
+        lock.unlock()
+    }
+
+    func filterProgressBatch(_ items: [PanProgressUpdate]) -> [PanProgressUpdate] {
+        guard !items.isEmpty else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let now = clock.now
+        var forward: [PanProgressUpdate] = []
+        for item in items where !item.taskID.isEmpty {
+            let isComplete = item.totalBytes > 0 && item.downloadedBytes >= item.totalBytes
+            if isComplete {
+                lastEmitByPanID.removeValue(forKey: item.taskID)
+                forward.append(item)
+                continue
+            }
+            let canEmit: Bool
+            if minInterval <= .zero {
+                canEmit = true
+            } else if let last = lastEmitByPanID[item.taskID] {
+                canEmit = (now - last) >= minInterval
+            } else {
+                canEmit = true
+            }
+            if canEmit {
+                lastEmitByPanID[item.taskID] = now
+                forward.append(item)
+            }
+        }
+        if lastEmitByPanID.count > 64 {
+            let staleCutoff = max(minInterval * 60, .seconds(300))
+            lastEmitByPanID = lastEmitByPanID.filter { (now - $0.value) < staleCutoff }
+        }
+        return forward
+    }
+}
+
+private final class SerialUtilityDispatcher: @unchecked Sendable {
+    private let continuation: AsyncStream<@Sendable () async -> Void>.Continuation
+    private let worker: Task<Void, Never>
+
+    init() {
+        var captured: AsyncStream<@Sendable () async -> Void>.Continuation!
+        let stream = AsyncStream<@Sendable () async -> Void> { captured = $0 }
+        self.continuation = captured
+        self.worker = Task.detached(priority: .utility) {
+            for await operation in stream {
+                await operation()
+            }
+        }
+    }
+
+    func enqueue(_ operation: @escaping @Sendable () async -> Void) {
+        continuation.yield(operation)
+    }
+
+    deinit {
+        continuation.finish()
+        worker.cancel()
     }
 }

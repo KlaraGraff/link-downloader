@@ -55,6 +55,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private let stateLock = NSLock()
     private var backgroundCompletionHandlers: [String: @Sendable () -> Void] = [:]
     private var continuedTaskTitles: [String: String] = [:]
+    private var taskIDByContinuedIdentifier: [String: String] = [:]
     private var customRegisteredContinuedIdentifiers: Set<String> = []
     private var handoffPlansByTaskID: [String: BackgroundHandoffPlan] = [:]
     private var reclaimingTaskIDs: Set<String> = []
@@ -62,6 +63,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     #if canImport(BackgroundTasks) && os(iOS)
     private var activeContinuedTasks: [String: AnyObject] = [:] // holds BGContinuedProcessingTask on iOS 26+
     #endif
+    private var externalContinuedExpirationHandlers: [String: @Sendable (String) async -> Void] = [:]
     private var onTier3PauseTask: (@Sendable (String) async -> Void)?
     private var onSuspendForHandoff: (@Sendable (String) async -> Bool)?
     private var onChunksReconciled: (@Sendable (_ taskIDs: [String], _ waitForCompletion: Bool) async -> Void)?
@@ -116,6 +118,18 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         stateLock.unlock()
     }
 
+    /// Registers a prefix-scoped Tier 1 (`BGContinuedProcessingTask`) expiration handler for non-Python engines
+    /// (e.g. `"pan:"` for Go Pan downloads) so expiration runs their own pause/notification path without invoking Python.
+    public func setExternalContinuedExpirationHandler(
+        prefix: String,
+        _ handler: @escaping @Sendable (String) async -> Void
+    ) {
+        guard !prefix.isEmpty else { return }
+        stateLock.lock()
+        externalContinuedExpirationHandlers[prefix] = handler
+        stateLock.unlock()
+    }
+
     /// Optional hook wired by `LiveDownloadQueue` so Tier 2 handoff suspends the active worker
     /// cleanly (preserving `work/<taskID>/` and `bg_chunks`) BEFORE cancelling Python.
     /// Returns `true` if the task is eligible and suspended for handoff, or `false` if the task
@@ -149,11 +163,12 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
 
     public func beginContinuedProcessing(taskID: String, title: String) async {
+        let identifier = continuedIdentifier(for: taskID)
         stateLock.withLock {
             continuedTaskTitles[taskID] = title
+            taskIDByContinuedIdentifier[identifier] = taskID
         }
 
-        let identifier = continuedIdentifier(for: taskID)
         let subtitle = "正在下载"
 
         if let registrar = customContinuedTaskRegistrar {
@@ -251,26 +266,30 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
 
     public func endContinuedProcessing(taskID: String, success: Bool) async {
+        let identifier = continuedIdentifier(for: taskID)
         #if canImport(BackgroundTasks) && os(iOS)
         if #available(iOS 26.0, *) {
             let task: BGContinuedProcessingTask? = stateLock.withLock {
                 let removed = activeContinuedTasks.removeValue(forKey: taskID) as? BGContinuedProcessingTask
                 continuedTaskTitles.removeValue(forKey: taskID)
+                taskIDByContinuedIdentifier.removeValue(forKey: identifier)
                 return removed
             }
             if let task {
                 task.setTaskCompleted(success: success)
             } else {
-                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: continuedIdentifier(for: taskID))
+                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: identifier)
             }
         } else {
-            _ = stateLock.withLock {
+            stateLock.withLock {
                 continuedTaskTitles.removeValue(forKey: taskID)
+                taskIDByContinuedIdentifier.removeValue(forKey: identifier)
             }
         }
         #else
-        _ = stateLock.withLock {
+        stateLock.withLock {
             continuedTaskTitles.removeValue(forKey: taskID)
+            taskIDByContinuedIdentifier.removeValue(forKey: identifier)
         }
         #endif
     }
@@ -278,13 +297,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     #if canImport(BackgroundTasks) && os(iOS)
     @available(iOS 26.0, *)
     private func attachContinuedTask(_ task: BGContinuedProcessingTask) {
-        let prefixWithDot = "\(continuedIdentifierPrefix)."
-        let taskID: String
-        if task.identifier.hasPrefix(prefixWithDot) {
-            taskID = String(task.identifier.dropFirst(prefixWithDot.count))
-        } else {
-            taskID = task.identifier
-        }
+        let taskID = resolveTaskID(forContinuedIdentifier: task.identifier)
 
         stateLock.lock()
         activeContinuedTasks[taskID] = task
@@ -296,38 +309,69 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 return
             }
             Task.detached(priority: .utility) {
-                let pauseHandler: (@Sendable (String) async -> Void)? = self.stateLock.withLock {
-                    self.activeContinuedTasks.removeValue(forKey: taskID)
-                    return self.onTier3PauseTask
-                }
-
-                // Escalate from Tier 1 -> Tier 2 (URLSession background chunks).
-                let eligible: Bool
-                let handedOff: Bool
-                do {
-                    let outcome = try await self.prepareHandoffDetailed(taskID: taskID)
-                    eligible = outcome.eligible
-                    handedOff = !outcome.ranges.isEmpty
-                } catch {
-                    eligible = true
-                    handedOff = false
-                }
-
-                // If Tier 2 cannot handle this stream (e.g. HLS/DASH), escalate to Tier 3.
-                if eligible && !handedOff {
-                    await pauseHandler?(taskID)
-                    await self.notifier.notifyBackgroundPaused(pausedCount: 1)
-                } else if !eligible {
-                    // Post-processing stages (`.merging`/`.converting`/`.burning`) are ineligible for
-                    // Tier 2 URLSession handoff; gracefully pause on Tier 1 expiration to preserve `work/`.
-                    // Non-pausable stages (`.saving`/`.finishing`) safely ignore `pause`.
-                    await pauseHandler?(taskID)
-                }
+                await self.handleContinuedTaskExpiration(taskID: taskID)
                 task.setTaskCompleted(success: false)
             }
         }
     }
     #endif
+
+    internal func handleContinuedTaskExpiration(taskID: String) async {
+        let identifier = continuedIdentifier(for: taskID)
+        let (externalHandler, pauseHandler): ((@Sendable (String) async -> Void)?, (@Sendable (String) async -> Void)?) = stateLock.withLock {
+            #if canImport(BackgroundTasks) && os(iOS)
+            activeContinuedTasks.removeValue(forKey: taskID)
+            #endif
+            continuedTaskTitles.removeValue(forKey: taskID)
+            taskIDByContinuedIdentifier.removeValue(forKey: identifier)
+            let matchedExternal = externalContinuedExpirationHandlers
+                .filter { taskID.hasPrefix($0.key) }
+                .max { $0.key.count < $1.key.count }?
+                .value
+            return (matchedExternal, onTier3PauseTask)
+        }
+
+        if let externalHandler {
+            await externalHandler(taskID)
+            return
+        }
+
+        // Escalate from Tier 1 -> Tier 2 (URLSession background chunks).
+        let eligible: Bool
+        let handedOff: Bool
+        do {
+            let outcome = try await prepareHandoffDetailed(taskID: taskID)
+            eligible = outcome.eligible
+            handedOff = !outcome.ranges.isEmpty
+        } catch {
+            eligible = true
+            handedOff = false
+        }
+
+        // If Tier 2 cannot handle this stream (e.g. HLS/DASH), escalate to Tier 3.
+        if eligible && !handedOff {
+            await pauseHandler?(taskID)
+            await notifier.notifyBackgroundPaused(pausedCount: 1)
+        } else if !eligible {
+            // Post-processing stages (`.merging`/`.converting`/`.burning`) are ineligible for
+            // Tier 2 URLSession handoff; gracefully pause on Tier 1 expiration to preserve `work/`.
+            // Non-pausable stages (`.saving`/`.finishing`) safely ignore `pause`.
+            await pauseHandler?(taskID)
+        }
+    }
+
+    internal func resolveTaskID(forContinuedIdentifier identifier: String) -> String {
+        stateLock.withLock {
+            if let mapped = taskIDByContinuedIdentifier[identifier] {
+                return mapped
+            }
+            let prefixWithDot = "\(continuedIdentifierPrefix)."
+            if identifier.hasPrefix(prefixWithDot) {
+                return String(identifier.dropFirst(prefixWithDot.count))
+            }
+            return identifier
+        }
+    }
 
     public func isContinuedProcessingActive(for taskID: String) async -> Bool {
         #if canImport(BackgroundTasks) && os(iOS)
@@ -337,7 +381,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         #endif
     }
 
-    private func continuedIdentifier(for taskID: String) -> String {
+    internal func continuedIdentifier(for taskID: String) -> String {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
         let sanitized = taskID.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
         return "\(continuedIdentifierPrefix).\(String(sanitized))"

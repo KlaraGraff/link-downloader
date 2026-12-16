@@ -1,18 +1,12 @@
-import BackgroundTasks
 import CoreKit
 import Darwin
 import UIKit
 import os
 
-/// Application delegate wiring BGTaskScheduler registration, background URLSession wakeups,
+/// Application delegate wiring background URLSession wakeups, synchronous background handoff assertions,
 /// and Debug responsiveness diagnostics (PLAN.md §4 / §6 / §8 / WO-08).
 final class AppDelegate: NSObject, UIApplicationDelegate {
     nonisolated static let backgroundHandoffTaskName = "LinkDownloader.BackgroundHandoff"
-
-    static let processingTaskIdentifier: String = {
-        let bundleID = Bundle.main.bundleIdentifier ?? "io.github.klaragraff.linkdownloader"
-        return "\(bundleID).processing"
-    }()
 
     private nonisolated static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Lifecycle")
 
@@ -68,16 +62,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         backgroundTransfer = activeTransfer
         registerDidEnterBackgroundObserver()
 
-        // Note: Per iOS 26+ BGTaskScheduler rules, `io.github.klaragraff.linkdownloader.download.*`
-        // stays in Info.plist `BGTaskSchedulerPermittedIdentifiers` while each concrete task ID is
-        // registered on demand right before `BGContinuedProcessingTaskRequest` submission.
-        // Standard BGProcessingTask registration for background chunk reconciliation:
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: Self.processingTaskIdentifier,
-            using: nil
-        ) { [weak self] task in
-            self?.handleBackgroundProcessingTask(task)
-        }
+        // Note: Per iOS 26+ BGTaskScheduler rules, `$(APP_BUNDLE_IDENTIFIER).download.*`
+        // stays in Info.plist `BGTaskSchedulerPermittedIdentifiers` while each concrete per-task
+        // identifier is registered on demand right before `BGContinuedProcessingTaskRequest` submission
+        // inside `LiveBackgroundTransfer.beginContinuedProcessing`.
 
         #if DEBUG
         MainThreadWatchdog.shared.start()
@@ -135,23 +123,6 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             await transfer.handleBackgroundSessionEvents(identifier: identifier) {
                 box.call()
             }
-        }
-    }
-
-    private func handleBackgroundProcessingTask(_ task: BGTask) {
-        let transfer = backgroundTransfer ?? AppEnvironment.sharedLive.core.backgroundTransfer
-        let work = Task.detached(priority: .utility) {
-            do {
-                _ = try await transfer.reconcilePendingChunks()
-                task.setTaskCompleted(success: true)
-            } catch {
-                Self.logger.warning("Background processing reconciliation failed: \(error.localizedDescription, privacy: .public)")
-                task.setTaskCompleted(success: false)
-            }
-        }
-        task.expirationHandler = {
-            work.cancel()
-            task.setTaskCompleted(success: false)
         }
     }
 }
