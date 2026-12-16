@@ -36,6 +36,7 @@ enum PanEngineSeam {
     struct Assembly: Sendable {
         let engine: any PanEngine
         let tsRemuxer: any TSRemuxer
+        let mp4Merger: GomobileMP4Merger?
         let isLive: Bool
     }
 
@@ -50,6 +51,18 @@ enum PanEngineSeam {
         func onLine(_ line: String?) {
             guard let line else { return }
             onLineHandler(line)
+        }
+    }
+
+    private final class MergeProgressHandlerBridge: NSObject, RemuxMergeProgressHandlerProtocol, @unchecked Sendable {
+        private let handler: GomobileMP4Merger.ProgressPredicate
+
+        init(handler: @escaping GomobileMP4Merger.ProgressPredicate) {
+            self.handler = handler
+        }
+
+        func onProgress(_ fraction: Double) -> Bool {
+            handler(fraction)
         }
     }
 
@@ -138,12 +151,46 @@ enum PanEngineSeam {
             }
         )
 
-        logger.notice("Wired live PanEngine (GomobilePanTransport) and GomobileTSRemuxer.")
-        return Assembly(engine: engine, tsRemuxer: PanTSRemuxerAdapter(remuxer), isLive: true)
+        let mp4Merger = makeMP4Merger()
+        logger.notice("Wired live PanEngine (GomobilePanTransport), GomobileTSRemuxer, and GomobileMP4Merger.")
+        return Assembly(
+            engine: engine,
+            tsRemuxer: PanTSRemuxerAdapter(remuxer),
+            mp4Merger: mp4Merger,
+            isLive: true
+        )
         #else
         _ = (paths, keychainStore, muxer, appVersion)
         logger.info("Pan.xcframework not linked; running with PanEngine seam fallback.")
-        return Assembly(engine: FakePanEngine(), tsRemuxer: FakeTSRemuxer(), isLive: false)
+        return Assembly(
+            engine: FakePanEngine(),
+            tsRemuxer: FakeTSRemuxer(),
+            mp4Merger: nil,
+            isLive: false
+        )
+        #endif
+    }
+
+    /// Creates a `GomobileMP4Merger` backed by `RemuxMergeMP4` when `Pan.xcframework` is linked,
+    /// or `nil` when building without `Pan.xcframework` (allowing fallback to `AVFoundationMuxer`).
+    static func makeMP4Merger() -> GomobileMP4Merger? {
+        #if canImport(Pan)
+        return GomobileMP4Merger { videoPath, audioPath, outputPath, onProgress in
+            let bridge = MergeProgressHandlerBridge(handler: onProgress)
+            var err: NSError?
+            let ok = withExtendedLifetime(bridge) {
+                RemuxMergeMP4(videoPath, audioPath, outputPath, bridge, &err)
+            }
+            if !ok {
+                let message = err?.localizedDescription ?? "RemuxMergeMP4 failed"
+                if message.localizedCaseInsensitiveContains("cancelled") {
+                    throw CancellationError()
+                }
+                throw PanEngineError.transportError(message)
+            }
+        }
+        #else
+        return nil
         #endif
     }
 
