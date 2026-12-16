@@ -1,6 +1,7 @@
 """macOS 移植部分的测试（只在 macOS 上跑）：.venv/bin/python apple/macos/tests/test_mac.py
 数据目录指到临时文件夹，钥匙串里用的也是另一把密钥，跑完删掉，不碰正式的数据。"""
 import os
+import shutil
 import ssl
 import subprocess
 import sys
@@ -43,13 +44,69 @@ def wait_for(cond, timeout):
     return cond()
 
 
+class _FakeSecurity:
+    """In-memory Security.framework stand-in so test_encrypt never touches the real login Keychain."""
+
+    kSecClass = 'class'
+    kSecClassGenericPassword = 'genp'
+    kSecAttrService = 'svce'
+    kSecAttrAccount = 'acct'
+    kSecAttrLabel = 'labl'
+    kSecReturnData = 'r_Data'
+    kSecValueData = 'v_Data'
+
+    def __init__(self):
+        self.items = {}
+
+    def _id(self, query):
+        return (query[self.kSecClass], query[self.kSecAttrService], query[self.kSecAttrAccount])
+
+    def SecItemCopyMatching(self, query, _out):
+        key = self._id(query)
+        if key not in self.items:
+            return mac._NOT_FOUND, None
+        return 0, self.items[key]
+
+    def SecItemAdd(self, query, _out):
+        key = self._id(query)
+        if key in self.items:
+            return -25299, None     # errSecDuplicateItem
+        self.items[key] = bytes(query[self.kSecValueData])
+        return 0, None
+
+    def SecItemDelete(self, query):
+        key = self._id(query)
+        if key not in self.items:
+            return mac._NOT_FOUND
+        del self.items[key]
+        return 0
+
+
+class _FakeTrashFileManager:
+    """Temp-dir NSFileManager stand-in so test_trash never moves files into real ~/.Trash."""
+
+    def __init__(self, trash_dir):
+        self.trash_dir = trash_dir
+        self.trashed = []
+
+    def trashItemAtURL_resultingItemURL_error_(self, url, _out_url, _out_err):
+        from Foundation import NSURL
+        src = url.path()
+        if not os.path.exists(src):
+            return False, None, OSError('missing')
+        os.makedirs(self.trash_dir, exist_ok=True)
+        dst = os.path.join(self.trash_dir, os.path.basename(src))
+        shutil.move(src, dst)
+        self.trashed.append((src, dst))
+        return True, NSURL.fileURLWithPath_(dst), None
+
+
 class Mac(unittest.TestCase):
     def setUp(self):
         assert_runtime_isolated()
 
     @classmethod
     def tearDownClass(cls):
-        mac.forget_key()
         _tmp.cleanup()
 
     def test_ssl_certs(self):
@@ -73,17 +130,28 @@ class Mac(unittest.TestCase):
 
     def test_encrypt(self):
         self.assertNotEqual(mac._SERVICE, 'LinkDownloader')         # 测试不能用正式的密钥
-        blob = secure_store.protect('登录信息'.encode())
-        self.assertTrue(blob.startswith(secure_store.MAGIC))
-        self.assertNotIn('登录'.encode(), blob)
-        self.assertEqual(secure_store.unprotect(blob).decode(), '登录信息')
-        with self.assertRaises(ValueError):
-            secure_store.unprotect(blob[:-1] + bytes([blob[-1] ^ 1]))
-        key = mac.master_key()
-        mac._key = None                 # 重新从钥匙串读，还是同一把
-        self.assertEqual(mac.master_key(), key)
-        self.assertEqual(len(mac.engine_key()), 64)
-        self.assertNotEqual(mac.engine_key(), key.hex())
+        fake_sec = _FakeSecurity()
+        prev_api, prev_key = mac._keychain_api, mac._key
+        mac._keychain_api = fake_sec
+        mac._key = None
+        try:
+            blob = secure_store.protect('登录信息'.encode())
+            self.assertTrue(blob.startswith(secure_store.MAGIC))
+            self.assertNotIn('登录'.encode(), blob)
+            self.assertEqual(secure_store.unprotect(blob).decode(), '登录信息')
+            with self.assertRaises(ValueError):
+                secure_store.unprotect(blob[:-1] + bytes([blob[-1] ^ 1]))
+            key = mac.master_key()
+            self.assertEqual(len(fake_sec.items), 1)
+            mac._key = None                 # 重新从假钥匙串读，还是同一把
+            self.assertEqual(mac.master_key(), key)
+            self.assertEqual(len(mac.engine_key()), 64)
+            self.assertNotEqual(mac.engine_key(), key.hex())
+            self.assertEqual(mac.forget_key(), 0)
+            self.assertEqual(fake_sec.items, {})
+        finally:
+            mac._keychain_api = prev_api
+            mac._key = prev_key
 
     def test_hotkey(self):
         self.assertEqual(mac.parse_hotkey('Ctrl+Alt+D'), (2, 0x1800))
@@ -155,11 +223,21 @@ class Mac(unittest.TestCase):
         self.assertNotIn('someone', logsafe.redact('open /Users/someone/Downloads/a.mp4: failed'))
 
     def test_trash(self):
-        path = os.path.join(DATA, '链接解析下载器-测试文件.txt')       # 会留在废纸篓里（空文件）
-        os.makedirs(DATA, exist_ok=True)
-        open(path, 'w').close()
-        self.assertTrue(gdrive.to_recycle_bin(path))
-        self.assertFalse(os.path.exists(path))
+        fake_trash_dir = os.path.join(_tmp.name, 'fake-trash')
+        fake_fm = _FakeTrashFileManager(fake_trash_dir)
+        prev_fm = mac._trash_file_manager
+        mac._trash_file_manager = fake_fm
+        try:
+            path = os.path.join(DATA, '链接解析下载器-测试文件.txt')
+            os.makedirs(DATA, exist_ok=True)
+            open(path, 'w').close()
+            self.assertTrue(gdrive.to_recycle_bin(path))
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(len(fake_fm.trashed), 1)
+            self.assertTrue(os.path.isfile(os.path.join(fake_trash_dir, os.path.basename(path))))
+            self.assertFalse(gdrive.to_recycle_bin(path))
+        finally:
+            mac._trash_file_manager = prev_fm
 
     @unittest.skipUnless(ffmpeg_dir(), '没有 ffmpeg')
     def test_danmaku(self):

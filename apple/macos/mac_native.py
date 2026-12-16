@@ -27,10 +27,18 @@ _ACCOUNT = 'login-encryption-key'
 _NOT_FOUND = -25300         # errSecItemNotFound
 _key = None
 _key_lock = threading.Lock()
+_keychain_api = None        # None = macOS Security.framework; tests may inject an in-memory fake
+
+
+def _security():
+    if _keychain_api is not None:
+        return _keychain_api
+    import Security as S
+    return S
 
 
 def _keychain_query():
-    import Security as S
+    S = _security()
     return {S.kSecClass: S.kSecClassGenericPassword, S.kSecAttrService: _SERVICE, S.kSecAttrAccount: _ACCOUNT}
 
 
@@ -41,7 +49,7 @@ def master_key():
     with _key_lock:
         if _key is not None:
             return _key
-        import Security as S
+        S = _security()
         status, data = S.SecItemCopyMatching({**_keychain_query(), S.kSecReturnData: True}, None)
         if status == _NOT_FOUND:
             data = os.urandom(32)
@@ -59,7 +67,7 @@ def master_key():
 def forget_key():
     """从钥匙串里删掉密钥（测试用）"""
     global _key
-    import Security as S
+    S = _security()
     with _key_lock:
         _key = None
         return S.SecItemDelete(_keychain_query())
@@ -308,11 +316,21 @@ def ensure_ssl_certs():
     return None
 
 
+_trash_file_manager = None  # None = NSFileManager.defaultManager(); tests may inject a temp-dir fake
+
+
+def _file_manager():
+    if _trash_file_manager is not None:
+        return _trash_file_manager
+    from Foundation import NSFileManager
+    return NSFileManager.defaultManager()
+
+
 def trash(path):
     """移到废纸篓；失败返回 False"""
-    from Foundation import NSURL, NSFileManager
+    from Foundation import NSURL
     path = os.path.abspath(path)
-    ok, _url, _err = NSFileManager.defaultManager().trashItemAtURL_resultingItemURL_error_(
+    ok, _url, _err = _file_manager().trashItemAtURL_resultingItemURL_error_(
         NSURL.fileURLWithPath_(path), None, None)
     return bool(ok) and not os.path.exists(path)
 
