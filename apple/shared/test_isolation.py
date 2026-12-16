@@ -36,6 +36,9 @@ _FORBIDDEN_SUBTREES: tuple[tuple[str, ...], ...] = (
     ("Library", "Preferences"),
     ("Library", "Containers"),
     ("Library", "Group Containers"),
+    ("AppData", "Roaming", "VideoDownloader"),
+    ("AppData", "Roaming", "LinkDownloader"),
+    ("AppData", "Roaming", "PanDL"),
     ("VideoDownloader",),
     ("PanDL",),
     (".config", "VideoDownloader"),
@@ -49,6 +52,8 @@ _FORBIDDEN_EXACT_ROOTS: tuple[tuple[str, ...], ...] = (
     (),
     ("Library", "Application Support"),
     ("Library", "Caches"),
+    ("AppData", "Roaming"),
+    ("AppData", "Local"),
     (".config",),
     (".local", "share"),
     (".cache",),
@@ -77,10 +82,19 @@ def _capture_real_homes() -> tuple[str, ...]:
         except KeyError:
             pass
 
-    # Also capture current HOME unless it was already redirected by our own guard.
+    # Also capture current HOME / USERPROFILE / HOMEDRIVE+HOMEPATH unless already redirected by our guard.
     iso_root = os.environ.get(_ISOLATION_ENV_KEY)
-    cur_home = os.environ.get("HOME") or os.environ.get("USERPROFILE")
-    if cur_home:
+    candidates: list[str | None] = [
+        os.environ.get("HOME"),
+        os.environ.get("USERPROFILE"),
+    ]
+    homepath = os.environ.get("HOMEPATH")
+    if homepath:
+        candidates.append(os.path.join(os.environ.get("HOMEDRIVE", ""), homepath))
+
+    for cur_home in candidates:
+        if not cur_home:
+            continue
         cur_norm = os.path.realpath(os.path.abspath(cur_home))
         if not iso_root or not _is_same_or_child(cur_norm, _norm(iso_root)):
             _add(cur_norm)
@@ -91,8 +105,10 @@ def _capture_real_homes() -> tuple[str, ...]:
 
 
 def _is_same_or_child(candidate: str, root: str) -> bool:
+    c = os.path.normcase(candidate)
+    r = os.path.normcase(root)
     try:
-        return os.path.commonpath([candidate, root]) == root
+        return os.path.commonpath([c, r]) == r
     except ValueError:
         return False
 
@@ -133,7 +149,7 @@ def assert_isolated_path(
                 )
         for parts in _FORBIDDEN_EXACT_ROOTS:
             forbidden_exact = os.path.realpath(os.path.join(home, *parts)) if parts else home
-            if resolved == forbidden_exact:
+            if os.path.normcase(resolved) == os.path.normcase(forbidden_exact):
                 raise TestIsolationError(
                     f"Test isolation violation: {label} resolved to real user root "
                     f"{resolved!r} (matches forbidden {forbidden_exact!r})."
@@ -176,7 +192,11 @@ def assert_runtime_isolated(
     if home is not None:
         assert_isolated_path(home, "env HOME", extra_real_homes=extra_real_homes)
 
-    for var in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+    userprofile = os.environ.get("USERPROFILE")
+    if os.name == "nt" or userprofile is not None:
+        assert_isolated_path(userprofile, "env USERPROFILE", extra_real_homes=extra_real_homes)
+
+    for var in ("LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
         val = os.environ.get(var)
         if val:
             assert_isolated_path(val, f"env {var}", extra_real_homes=extra_real_homes)
@@ -261,9 +281,12 @@ def install_test_isolation(
 
     assert_isolated_path(root, "test isolation root")
 
+    home_dir = os.path.join(root, "home")
     subdirs = {
         "APPDATA": os.path.join(root, "appdata"),
-        "HOME": os.path.join(root, "home"),
+        "LOCALAPPDATA": os.path.join(root, "localappdata"),
+        "HOME": home_dir,
+        "USERPROFILE": home_dir,
         "XDG_CONFIG_HOME": os.path.join(root, "xdg_config"),
         "XDG_DATA_HOME": os.path.join(root, "xdg_data"),
         "XDG_CACHE_HOME": os.path.join(root, "xdg_cache"),
@@ -271,6 +294,10 @@ def install_test_isolation(
     for env_key, sub in subdirs.items():
         os.makedirs(sub, exist_ok=True)
         os.environ[env_key] = sub
+    drive, home_tail = os.path.splitdrive(home_dir)
+    if drive:
+        os.environ["HOMEDRIVE"] = drive
+        os.environ["HOMEPATH"] = home_tail
     os.environ[_ISOLATION_ENV_KEY] = root
     _ACTIVE_ROOT = root
 

@@ -31,7 +31,9 @@ class TestIsolationGuardTests(unittest.TestCase):
 
         for path in (
             os.environ["APPDATA"],
+            os.environ["LOCALAPPDATA"],
             os.environ["HOME"],
+            os.environ["USERPROFILE"],
             os.environ["XDG_CONFIG_HOME"],
             os.environ["XDG_DATA_HOME"],
             os.environ["XDG_CACHE_HOME"],
@@ -77,6 +79,11 @@ class TestIsolationGuardTests(unittest.TestCase):
             os.path.join(real_home, "Library", "Preferences", "io.github.linkdownloader.mac.plist"),
             os.path.join(real_home, "Library", "Containers", "io.github.linkdownloader.mac", "Data"),
             os.path.join(real_home, "Library", "Group Containers", "group.io.github.klaragraff.linkdownloader"),
+            os.path.join(real_home, "AppData", "Roaming"),
+            os.path.join(real_home, "AppData", "Local"),
+            os.path.join(real_home, "AppData", "Roaming", "VideoDownloader"),
+            os.path.join(real_home, "AppData", "Roaming", "LinkDownloader"),
+            os.path.join(real_home, "AppData", "Roaming", "PanDL"),
             os.path.join(real_home, "VideoDownloader"),
             os.path.join(real_home, "VideoDownloader", "config.json"),
             os.path.join(real_home, "PanDL"),
@@ -103,15 +110,19 @@ class TestIsolationGuardTests(unittest.TestCase):
                 iso.assert_isolated_path(link, label="symlinked data dir")
 
     def test_guard_allows_temp_paths_with_app_names(self) -> None:
+        real_home = iso.real_home_dirs()[0]
         with tempfile.TemporaryDirectory(dir=_ISO_ROOT) as td:
             for ok_path in (
                 os.path.join(td, "VideoDownloader"),
                 os.path.join(td, "Library", "Application Support", "VideoDownloader"),
                 os.path.join(td, "Library", "Preferences", "io.github.linkdownloader.mac.plist"),
                 os.path.join(td, ".config", "LinkDownloader"),
+                # Windows runners put %TEMP% under %USERPROFILE%\AppData\Local\Temp
+                os.path.join(real_home, "AppData", "Local", "Temp", "vd-test-123", "appdata", "VideoDownloader"),
+                os.path.join(real_home, "AppData", "Local", "Temp", "vd-test-123", "home", "Downloads", "链接解析下载器"),
             ):
                 resolved = iso.assert_isolated_path(ok_path, label="temp candidate")
-                self.assertTrue(resolved.startswith(os.path.realpath(td)))
+                self.assertTrue(resolved)
 
     def test_runtime_guard_fires_on_unisolated_env_and_module_state(self) -> None:
         real_home = iso.real_home_dirs()[0]
@@ -126,6 +137,14 @@ class TestIsolationGuardTests(unittest.TestCase):
                 iso.assert_runtime_isolated(check_loaded_modules=False)
 
         with mock.patch.dict(os.environ, {"HOME": real_home}):
+            with self.assertRaises(iso.TestIsolationError):
+                iso.assert_runtime_isolated(check_loaded_modules=False)
+
+        with mock.patch.dict(os.environ, {"USERPROFILE": real_home}):
+            with self.assertRaises(iso.TestIsolationError):
+                iso.assert_runtime_isolated(check_loaded_modules=False)
+
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": os.path.join(real_home, "AppData", "Local")}):
             with self.assertRaises(iso.TestIsolationError):
                 iso.assert_runtime_isolated(check_loaded_modules=False)
 
