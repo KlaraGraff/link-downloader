@@ -51,7 +51,40 @@ enum CoreKitTestIsolationGuard {
     }
 
     private static func resolvePath(_ url: URL) -> String {
-        url.resolvingSymlinksInPath().standardizedFileURL.path
+        var current = url.standardizedFileURL
+        let fm = FileManager.default
+        for _ in 0..<16 {
+            let resolved = current.resolvingSymlinksInPath().standardizedFileURL
+            if resolved.path != current.path {
+                current = resolved
+                continue
+            }
+            // `URL.resolvingSymlinksInPath()` leaves dangling symlinks unresolved (e.g. under iOS
+            // Simulator where real user subdirs do not exist); expand via `destinationOfSymbolicLink`.
+            var probe = current
+            var tail: [String] = []
+            var expanded: URL?
+            while probe.path != "/" && !probe.path.isEmpty {
+                if let dest = try? fm.destinationOfSymbolicLink(atPath: probe.path) {
+                    var base = dest.hasPrefix("/")
+                        ? URL(fileURLWithPath: dest)
+                        : probe.deletingLastPathComponent().appendingPathComponent(dest)
+                    for component in tail.reversed() {
+                        base.appendPathComponent(component)
+                    }
+                    expanded = base.standardizedFileURL
+                    break
+                }
+                tail.append(probe.lastPathComponent)
+                probe.deleteLastPathComponent()
+            }
+            if let expanded, expanded.path != current.path {
+                current = expanded
+                continue
+            }
+            break
+        }
+        return current.path
     }
 
     @discardableResult
