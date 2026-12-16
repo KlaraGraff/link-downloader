@@ -148,6 +148,9 @@ class IosBridgeUnitTests(unittest.TestCase):
             self.assertEqual(len(payload["streams"]), 1)
             stream = payload["streams"][0]
             self.assertEqual(stream["totalBytes"], 1000)
+            self.assertEqual(stream["maxChunkBytes"], 0)
+            self.assertFalse(stream["wholeFile"])
+            self.assertEqual(stream["finalFilePath"], final_path)
             self.assertEqual(
                 stream["remainingRanges"],
                 [
@@ -213,6 +216,263 @@ class IosBridgeUnitTests(unittest.TestCase):
                 self.assertFalse(res["supportsBackgroundHandoff"])
                 self.assertEqual(res["streams"], [])
         finally:
+            with ab._lock:
+                ab._infos.pop(key, None)
+
+    def test_handoff_export_dual_stream_whole_file_audio_and_max_chunk_bytes(self) -> None:
+        ab = ios_bridge._ensure_bridge()
+        key = "TestBili:BV1dual"
+        video_fmt = {
+            "format_id": "80",
+            "ext": "m4s",
+            "url": "https://upos-cdn.example/video.m4s",
+            "protocol": "https",
+            "filesize_approx": 10000,
+        }
+        audio_fmt = {
+            "format_id": "30280",
+            "ext": "m4s",
+            "url": "https://upos-cdn.example/audio.m4s",
+            "protocol": "https",
+            "filesize_approx": 2500,
+        }
+        yt_fmt = {
+            "format_id": "137",
+            "ext": "mp4",
+            "url": "https://rr1.googlevideo.example/video.mp4",
+            "protocol": "https",
+            "filesize": 12_000_000,
+            "downloader_options": {"http_chunk_size": 10 * 1024 * 1024},
+        }
+        unknown_fmt = {
+            "format_id": "30216",
+            "ext": "m4s",
+            "url": "https://upos-cdn.example/audio_unknown.m4s",
+            "protocol": "https",
+        }
+        opt = SimpleNamespace(
+            kind="video",
+            streams=[("80", 10000), ("30280", 2500), ("137", 12_000_000), ("30216", 0)],
+        )
+        info = {"id": "BV1dual", "formats": [video_fmt, audio_fmt, yt_fmt, unknown_fmt]}
+        with ab._lock:
+            ab._infos[key] = (info, [opt])
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                # Stream 0 (video): 10% downloaded in .part + .part.vdstate
+                video_final = ab._fast_path(info, video_fmt, "80", tmp)
+                video_part = video_final + ".part"
+                video_state = video_part + ".vdstate"
+                with open(video_part, "wb") as fh:
+                    fh.truncate(10000)
+                with open(video_state, "w", encoding="utf-8") as fh:
+                    json.dump({"total": 10000, "segments": [[0, 10000, 1000]]}, fh)
+
+                res = ios_bridge.handoff_export("t-bili-dual", work_dir=tmp, key=key, index=0)
+                self.assertTrue(res["supportsBackgroundHandoff"])
+                self.assertEqual(len(res["streams"]), 4)
+
+                # Stream 0: ranged video with .vdstate -> wholeFile=False, maxChunkBytes=0
+                s0 = res["streams"][0]
+                self.assertEqual(s0["streamIndex"], 0)
+                self.assertFalse(s0["wholeFile"])
+                self.assertEqual(s0["maxChunkBytes"], 0)
+                self.assertEqual(s0["finalFilePath"], video_final)
+                self.assertEqual(
+                    s0["remainingRanges"],
+                    [{"streamIndex": 0, "startOffset": 1000, "endOffset": 10000}],
+                )
+
+                # Stream 1: unstarted audio with only filesize_approx -> wholeFile=True, endOffset=-1, maxChunkBytes=0
+                audio_final = ab._fast_path(info, audio_fmt, "30280", tmp)
+                s1 = res["streams"][1]
+                self.assertEqual(s1["streamIndex"], 1)
+                self.assertTrue(s1["wholeFile"])
+                self.assertEqual(s1["maxChunkBytes"], 0)
+                self.assertEqual(s1["finalFilePath"], audio_final)
+                self.assertEqual(s1["totalBytes"], 2500)
+                self.assertEqual(
+                    s1["remainingRanges"],
+                    [{"streamIndex": 1, "startOffset": 0, "endOffset": -1}],
+                )
+
+                # Stream 2: exact filesize + 10 MB http_chunk_size -> wholeFile=False, preserves 10 MB cap
+                yt_final = ab._fast_path(info, yt_fmt, "137", tmp)
+                s2 = res["streams"][2]
+                self.assertEqual(s2["streamIndex"], 2)
+                self.assertFalse(s2["wholeFile"])
+                self.assertEqual(s2["maxChunkBytes"], 10 * 1024 * 1024)
+                self.assertEqual(s2["finalFilePath"], yt_final)
+                self.assertEqual(
+                    s2["remainingRanges"],
+                    [{"streamIndex": 2, "startOffset": 0, "endOffset": 12_000_000}],
+                )
+                self.assertTrue(os.path.exists(yt_final + ".part.vdstate"))
+
+                # Stream 3: no filesize and no filesize_approx -> wholeFile=True, endOffset=-1, totalBytes=0
+                s3 = res["streams"][3]
+                self.assertTrue(s3["wholeFile"])
+                self.assertEqual(s3["totalBytes"], 0)
+                self.assertEqual(
+                    s3["remainingRanges"],
+                    [{"streamIndex": 3, "startOffset": 0, "endOffset": -1}],
+                )
+        finally:
+            with ab._lock:
+                ab._infos.pop(key, None)
+
+    def test_handoff_import_completed_whole_files_and_backwards_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            video_final = os.path.join(tmp, "BV1x.80.m4s")
+            video_part = video_final + ".part"
+            video_state = video_part + ".vdstate"
+            with open(video_part, "wb") as fh:
+                fh.write(b"v" * 2048)
+            with open(video_state, "w", encoding="utf-8") as fh:
+                json.dump({"total": 2048, "segments": [[0, 2048, 0]]}, fh)
+
+            audio_final = os.path.join(tmp, "BV1x.30280.m4s")
+            audio_part = audio_final + ".part"
+            audio_state = audio_part + ".vdstate"
+            audio_tmp = audio_state + ".tmp"
+            with open(audio_final, "wb") as fh:
+                fh.write(b"a" * 512)
+            for leftover in (audio_part, audio_state, audio_tmp):
+                with open(leftover, "wb") as fh:
+                    fh.write(b"stale")
+
+            empty_final = os.path.join(tmp, "empty.m4s")
+            with open(empty_final, "wb") as fh:
+                pass
+            empty_part = empty_final + ".part"
+            with open(empty_part, "wb") as fh:
+                fh.write(b"keep")
+            missing_final = os.path.join(tmp, "missing.m4s")
+
+            env = json.loads(
+                ios_bridge.dispatch(
+                    "handoff_import",
+                    json.dumps(
+                        {
+                            "task_id": "t-whole-import",
+                            "done_ranges": [
+                                {"partFilePath": video_part, "startOffset": 0, "endOffset": 2048}
+                            ],
+                            "completed_whole_files": [audio_final, empty_final, missing_final],
+                        }
+                    ),
+                )
+            )
+            self.assertTrue(env["ok"])
+            data = env["data"]
+            self.assertEqual(data["remainingBytes"], 0)
+            self.assertEqual(data["updatedFiles"], 2)
+            self.assertEqual(data["completedFiles"], [video_final, audio_final])
+            self.assertTrue(os.path.exists(video_final))
+            self.assertFalse(os.path.exists(video_part))
+            self.assertFalse(os.path.exists(video_state))
+            self.assertTrue(os.path.exists(audio_final))
+            self.assertFalse(os.path.exists(audio_part))
+            self.assertFalse(os.path.exists(audio_state))
+            self.assertFalse(os.path.exists(audio_tmp))
+            # Invalid 0-byte file must NOT be credited or have its .part deleted.
+            self.assertTrue(os.path.exists(empty_part))
+
+            # Backwards-compatible direct 2-argument call without completed_whole_files.
+            compat = ios_bridge.handoff_import("t-whole-import", [])
+            self.assertEqual(compat["completedFiles"], [])
+            self.assertEqual(compat["updatedFiles"], 0)
+
+    def test_rank_urls_cache_orders_fastest_cdn_in_handoff_export(self) -> None:
+        from app import fastdl
+
+        ab = ios_bridge._ensure_bridge()
+        ios_bridge._install_rank_urls_patch()
+        task_id = "t-rank-cdn"
+        key = "TestBili:BV1rank"
+        pcdn_v = "https://pcdn.slow.example/video.m4s"
+        official_v = "https://upos-official.fast.example/video.m4s"
+        dead_v = "https://dead.fail.example/video.m4s"
+        pcdn_a = "https://pcdn.slow.example/audio.m4s"
+        official_a = "https://upos-official.fast.example/audio.m4s"
+        dead_a = "https://dead.fail.example/audio.m4s"
+
+        video_fmt = {
+            "format_id": "80",
+            "ext": "m4s",
+            "url": pcdn_v,
+            "url_candidates": [pcdn_v, official_v, dead_v],
+            "protocol": "https",
+            "filesize": 4096,
+        }
+        audio_fmt = {
+            "format_id": "30280",
+            "ext": "m4s",
+            "url": pcdn_a,
+            "url_candidates": [pcdn_a, dead_a, official_a],
+            "protocol": "https",
+            "filesize_approx": 1024,
+        }
+        opt = SimpleNamespace(kind="video", streams=[("80", 4096), ("30280", 1024)])
+        info = {"id": "BV1rank", "formats": [video_fmt, audio_fmt]}
+
+        class _FakeResp:
+            def __init__(self, payload: bytes, delay: float) -> None:
+                self._buf = payload
+                self._pos = 0
+                self._delay = delay
+
+            def read(self, n: int = -1) -> bytes:
+                if self._delay:
+                    time.sleep(self._delay)
+                    self._delay = 0.0
+                if self._pos >= len(self._buf):
+                    return b""
+                chunk = self._buf[self._pos : self._pos + (len(self._buf) if n < 0 else n)]
+                self._pos += len(chunk)
+                return chunk
+
+            def close(self) -> None:
+                pass
+
+        def fake_urlopen(url: str, _headers: dict) -> _FakeResp:
+            if "dead.fail.example" in url:
+                raise OSError("connection refused")
+            if "upos-official.fast.example" in url:
+                return _FakeResp(b"x" * 65536, delay=0.0)
+            return _FakeResp(b"x" * 1024, delay=0.08)
+
+        with ab._lock:
+            ab._infos[key] = (info, [opt])
+        try:
+            ios_bridge._tls.download_task_id = task_id
+            known: dict[str, float] = {}
+            ranked_video = fastdl.rank_urls(
+                [pcdn_v, official_v, dead_v],
+                {},
+                fake_urlopen,
+                probe_bytes=65536,
+                timeout=1.0,
+                known=known,
+            )
+            ios_bridge._tls.download_task_id = ""
+            self.assertEqual(ranked_video[0], official_v)
+            self.assertEqual(ranked_video[-1], dead_v)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                res = ios_bridge.handoff_export(task_id, work_dir=tmp, key=key, index=0)
+                self.assertTrue(res["supportsBackgroundHandoff"])
+                # Stream 0 uses exact cached ranking for video URLs.
+                self.assertEqual(res["streams"][0]["urlCandidates"], [official_v, pcdn_v, dead_v])
+                # Stream 1 (unstarted audio) reuses task's host speed ranking -> fastest official CDN first, dead last.
+                self.assertEqual(res["streams"][1]["urlCandidates"], [official_a, pcdn_a, dead_a])
+
+                # Different task_id must not receive t-rank-cdn's cached order.
+                other = ios_bridge.handoff_export("t-other-task", work_dir=tmp, key=key, index=0)
+                self.assertEqual(other["streams"][0]["urlCandidates"], [pcdn_v, official_v, dead_v])
+        finally:
+            ios_bridge._tls.download_task_id = ""
+            ios_bridge._clear_ranked_urls(task_id)
             with ab._lock:
                 ab._infos.pop(key, None)
 

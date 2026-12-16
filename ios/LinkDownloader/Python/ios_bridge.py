@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 try:
     import _ldhost  # type: ignore[import-not-found]
@@ -37,13 +38,21 @@ _extractor_count: int = 0
 _jsc_registered: bool = False
 _motion_patched: bool = False
 _proxy_settings_patched: bool = False
+_rank_urls_patched: bool = False
 _current_proxy: str = ""
 _tls = threading.local()
+
+_ranked_urls_cache: dict[tuple[str, frozenset[str]], list[str]] = {}
+_ranked_host_speeds: dict[str, dict[str, float]] = {}
+_ranked_host_order: dict[str, list[str]] = {}
+_ranked_task_order: list[str] = []
+_MAX_RANKED_TASKS = 64
 
 # Optional test hook replacing `_ldhost.call(kind, payload_json)` on host Python 3.
 _host_call_override: Callable[[str, str], str] | None = None
 
-DEFAULT_MAX_CHUNK_BYTES = 8 * 1024 * 1024
+# 0 defers chunk sizing to Swift's 64 MB macro-chunk default; positive site caps (e.g. YouTube 10 MB) are passed through.
+DEFAULT_MAX_CHUNK_BYTES = 0
 
 
 def _set_host_call_for_test(fn: Callable[[str, str], str] | None) -> None:
@@ -356,6 +365,144 @@ def _install_motion_patch() -> None:
     _motion_patched = True
 
 
+def _record_ranked_urls(
+    task_id: str,
+    input_urls: list[str],
+    ranked_urls: list[str],
+    known: dict[str, float] | None = None,
+    was_cancelled: bool = False,
+) -> None:
+    if not task_id or not ranked_urls:
+        return
+    if was_cancelled and known:
+        positive_known = {h: float(v) for h, v in known.items() if h and float(v) > 0}
+        if not positive_known:
+            return
+        known = positive_known
+    elif was_cancelled:
+        return
+
+    hosts = list(dict.fromkeys(h for h in (urlsplit(u).hostname for u in ranked_urls) if h))
+    with _state_lock:
+        if task_id in _ranked_task_order:
+            _ranked_task_order.remove(task_id)
+        _ranked_task_order.append(task_id)
+        while len(_ranked_task_order) > _MAX_RANKED_TASKS:
+            evicted = _ranked_task_order.pop(0)
+            for cache_key in [k for k in _ranked_urls_cache if k[0] == evicted]:
+                _ranked_urls_cache.pop(cache_key, None)
+            _ranked_host_speeds.pop(evicted, None)
+            _ranked_host_order.pop(evicted, None)
+
+        if input_urls:
+            _ranked_urls_cache[(task_id, frozenset(input_urls))] = list(ranked_urls)
+        if known:
+            bucket = _ranked_host_speeds.setdefault(task_id, {})
+            for host, speed in known.items():
+                if host:
+                    bucket[host] = float(speed)
+        if hosts:
+            _ranked_host_order[task_id] = hosts
+
+
+def _clear_ranked_urls(task_id: str) -> None:
+    if not task_id:
+        return
+    with _state_lock:
+        for cache_key in [k for k in _ranked_urls_cache if k[0] == task_id]:
+            _ranked_urls_cache.pop(cache_key, None)
+        _ranked_host_speeds.pop(task_id, None)
+        _ranked_host_order.pop(task_id, None)
+        if task_id in _ranked_task_order:
+            _ranked_task_order.remove(task_id)
+
+
+def _apply_ranked_urls(task_id: str, urls: list[str]) -> list[str]:
+    clean = list(dict.fromkeys(u for u in urls if u))
+    if len(clean) <= 1 or not task_id:
+        return clean
+
+    with _state_lock:
+        exact = _ranked_urls_cache.get((task_id, frozenset(clean)))
+        host_speeds = dict(_ranked_host_speeds.get(task_id) or {})
+        host_order = list(_ranked_host_order.get(task_id) or [])
+
+    if exact:
+        clean_set = set(clean)
+        ordered = [u for u in exact if u in clean_set]
+        seen = set(ordered)
+        ordered.extend(u for u in clean if u not in seen)
+        return ordered
+
+    if host_speeds:
+        hosts = [urlsplit(u).hostname or "" for u in clean]
+        if any(h in host_speeds for h in hosts):
+            def _speed_key(item: tuple[int, str]) -> tuple[int, float, int]:
+                idx, url = item
+                host = urlsplit(url).hostname or ""
+                if host not in host_speeds:
+                    return (1, 0.0, idx)
+                speed = host_speeds[host]
+                return (0, -speed, idx) if speed > 0 else (2, -speed, idx)
+
+            return [u for _, u in sorted(enumerate(clean), key=_speed_key)]
+
+    if host_order:
+        pos_map = {h: i for i, h in enumerate(host_order)}
+        hosts = [urlsplit(u).hostname or "" for u in clean]
+        if any(h in pos_map for h in hosts):
+            return [
+                u
+                for _, u in sorted(
+                    enumerate(clean),
+                    key=lambda item: (
+                        0 if (urlsplit(item[1]).hostname or "") in pos_map else 1,
+                        pos_map.get(urlsplit(item[1]).hostname or "", 0),
+                        item[0],
+                    ),
+                )
+            ]
+
+    return clean
+
+
+def _install_rank_urls_patch() -> None:
+    global _rank_urls_patched
+    if _rank_urls_patched:
+        return
+    try:
+        from app import fastdl  # type: ignore[import-not-found]
+    except Exception:  # noqa: BLE001
+        return
+
+    orig_rank_urls = fastdl.rank_urls
+
+    def _ios_rank_urls(urls, *args, **kwargs):
+        clean_in = list(dict.fromkeys(u for u in (urls or []) if u))
+        ranked = orig_rank_urls(urls, *args, **kwargs)
+        task_id = getattr(_tls, "download_task_id", "") or ""
+        if task_id and ranked:
+            known = kwargs.get("known")
+            if known is None and len(args) >= 6:
+                known = args[5]
+            is_cancelled = kwargs.get("is_cancelled")
+            if is_cancelled is None and len(args) >= 5:
+                is_cancelled = args[4]
+            was_cancelled = bool(is_cancelled()) if callable(is_cancelled) else False
+            clean_out = list(dict.fromkeys(u for u in ranked if u))
+            _record_ranked_urls(
+                task_id,
+                clean_in,
+                clean_out,
+                known if isinstance(known, dict) else None,
+                was_cancelled=was_cancelled,
+            )
+        return ranked
+
+    fastdl.rank_urls = _ios_rank_urls
+    _rank_urls_patched = True
+
+
 # ---------------------------------------------------------------------------
 # Background Handoff over fastdl.py `.part.vdstate` (PLAN.md §8 / §15.1)
 # ---------------------------------------------------------------------------
@@ -426,6 +573,25 @@ def _cookie_header_for_url(ydl: Any, url: str) -> str:
         return ""
 
 
+def _ensure_vdstate_for_exact_stream(part_path: str, state_path: str, exact_size: int, part_size: int) -> None:
+    """Initializes `.part.vdstate` for an exact-filesize stream so `handoff_import` can reconcile/finalize on cold wake."""
+    if os.path.exists(state_path) or exact_size <= 0:
+        return
+    parent = os.path.dirname(state_path)
+    if not parent or not os.path.isdir(parent):
+        return
+    try:
+        if part_size > 0 and os.path.exists(part_path) and os.path.getsize(part_path) < exact_size:
+            with open(part_path, "r+b") as fh:
+                fh.truncate(exact_size)
+        tmp_path = state_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump({"total": exact_size, "segments": [[0, exact_size, part_size]]}, fh)
+        os.replace(tmp_path, state_path)
+    except OSError:
+        pass
+
+
 def handoff_export(
     task_id: str,
     work_dir: str | None = None,
@@ -488,27 +654,37 @@ def handoff_export(
 
                 total = 0
                 remaining: list[dict[str, Any]] = []
+                whole_file = False
+                exact_size = int(f.get("filesize") or 0)
+                approx_size = int(f.get("filesize_approx") or 0)
+
                 if os.path.exists(state_path):
                     try:
                         total, remaining = _read_vdstate_remaining(state_path, stream_idx)
+                        if not remaining:
+                            continue
                     except (OSError, ValueError, TypeError):
                         total, remaining = 0, []
-                elif os.path.exists(part_path):
-                    hint = int(f.get("filesize") or f.get("filesize_approx") or 0)
-                    part_size = os.path.getsize(part_path)
-                    if hint > part_size:
-                        total = hint
-                        remaining = [{"streamIndex": stream_idx, "startOffset": part_size, "endOffset": hint}]
-                else:
-                    hint = int(f.get("filesize") or f.get("filesize_approx") or 0)
-                    if hint > 0:
-                        total = hint
-                        remaining = [{"streamIndex": stream_idx, "startOffset": 0, "endOffset": hint}]
 
                 if not remaining:
-                    continue
+                    if exact_size > 0:
+                        part_size = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+                        if part_size < exact_size:
+                            total = exact_size
+                            remaining = [{"streamIndex": stream_idx, "startOffset": part_size, "endOffset": exact_size}]
+                            whole_file = False
+                            _ensure_vdstate_for_exact_stream(part_path, state_path, exact_size, part_size)
+                        else:
+                            total = exact_size
+                            remaining = [{"streamIndex": stream_idx, "startOffset": 0, "endOffset": -1}]
+                            whole_file = True
+                    else:
+                        total = approx_size
+                        remaining = [{"streamIndex": stream_idx, "startOffset": 0, "endOffset": -1}]
+                        whole_file = True
 
-                urls = list(dict.fromkeys(u for u in (f.get("url_candidates") or [f.get("url")]) if u))
+                raw_urls = list(dict.fromkeys(u for u in (f.get("url_candidates") or [f.get("url")]) if u))
+                urls = _apply_ranked_urls(task_id, raw_urls)
                 if not urls:
                     continue
                 headers = dict(_bridge._headers(info, f))
@@ -519,9 +695,7 @@ def handoff_export(
                         headers["Cookie"] = cookie_val
 
                 http_chunk = int((f.get("downloader_options") or {}).get("http_chunk_size") or 0)
-                max_chunk = http_chunk if 0 < http_chunk <= DEFAULT_MAX_CHUNK_BYTES else (
-                    http_chunk if http_chunk > 0 else DEFAULT_MAX_CHUNK_BYTES
-                )
+                max_chunk = http_chunk if http_chunk > 0 else DEFAULT_MAX_CHUNK_BYTES
 
                 stream_plans.append(
                     {
@@ -530,8 +704,10 @@ def handoff_export(
                         "headers": headers,
                         "partFilePath": part_path,
                         "stateFilePath": state_path,
+                        "finalFilePath": final_path,
                         "totalBytes": total,
                         "maxChunkBytes": max_chunk,
+                        "wholeFile": whole_file,
                         "remainingRanges": remaining,
                     }
                 )
@@ -576,6 +752,7 @@ def handoff_export(
             continue
         if not remaining:
             continue
+        final_path = part_path[: -len(".part")] if part_path.endswith(".part") else part_path
         stream_plans.append(
             {
                 "streamIndex": stream_idx,
@@ -583,8 +760,10 @@ def handoff_export(
                 "headers": {"Accept-Encoding": "identity"},
                 "partFilePath": part_path,
                 "stateFilePath": state_path,
+                "finalFilePath": final_path,
                 "totalBytes": total,
-                "maxChunkBytes": DEFAULT_MAX_CHUNK_BYTES,
+                "maxChunkBytes": 0,
+                "wholeFile": False,
                 "remainingRanges": remaining,
             }
         )
@@ -597,8 +776,12 @@ def handoff_export(
     }
 
 
-def handoff_import(task_id: str, done_ranges: list[dict[str, Any]]) -> dict[str, Any]:
-    """Atomically deducts completed byte ranges from `.part.vdstate`, finalizing `.part` when complete."""
+def handoff_import(
+    task_id: str,
+    done_ranges: list[dict[str, Any]],
+    completed_whole_files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Atomically deducts completed byte ranges from `.part.vdstate` and accounts for completed whole-file streams."""
     by_part: dict[str, list[tuple[int, int]]] = {}
     for item in done_ranges or []:
         part_path = item.get("partFilePath") or item.get("part_file_path") or ""
@@ -642,12 +825,37 @@ def handoff_import(task_id: str, done_ranges: list[dict[str, Any]]) -> dict[str,
             else:
                 completed_files.append(part_path)
         else:
+            if total > 0 and os.path.exists(part_path):
+                try:
+                    if os.path.getsize(part_path) < total:
+                        with open(part_path, "r+b") as fh:
+                            fh.truncate(total)
+                except OSError:
+                    pass
             new_segments = [[s, e, 0] for s, e in new_remaining]
             remaining_bytes += sum(e - s for s, e in new_remaining)
             tmp_path = state_path + ".tmp"
             with open(tmp_path, "w", encoding="utf-8") as fh:
                 json.dump({"total": total, "segments": new_segments}, fh)
             os.replace(tmp_path, state_path)
+
+    for raw_path in completed_whole_files or []:
+        final_path = str(raw_path or "")
+        if not final_path:
+            continue
+        try:
+            if not os.path.isfile(final_path) or os.path.getsize(final_path) <= 0:
+                continue
+        except OSError:
+            continue
+        for leftover in (final_path + ".part", final_path + ".part.vdstate", final_path + ".part.vdstate.tmp"):
+            try:
+                os.remove(leftover)
+            except OSError:
+                pass
+        if final_path not in completed_files:
+            completed_files.append(final_path)
+            updated_files += 1
 
     return {
         "taskID": task_id,
@@ -711,6 +919,7 @@ def _fn_init(args: dict[str, Any]) -> Any:
     ab.init(files_dir, cache_dir, _Crypto())
     _install_motion_patch()
     _install_proxy_settings_patch()
+    _install_rank_urls_patch()
     ab.set_media_caps(_Caps())
     ab.set_page_fetcher(_Pages())
     ab._js_engine = _Js()
@@ -883,6 +1092,7 @@ def _fn_bili_favorites(_args: dict[str, Any]) -> Any:
 def _fn_download(args: dict[str, Any]) -> Any:
     ab = _ensure_bridge()
     _install_motion_patch()
+    _install_rank_urls_patch()
     _ensure_jsc_registered()
     task_id = str(args.get("task_id") or "")
     key = str(args.get("key") or "")
@@ -900,15 +1110,25 @@ def _fn_download(args: dict[str, Any]) -> Any:
     cb = _Progress(task_id, cancel_ev)
     _tls.live_pairs = None
     _tls.standalone_files = None
+    _tls.download_task_id = task_id
     try:
         res = _parse_json_str(ab.download(key, index, out_dir, cb, want_subs, pick))
         if isinstance(res, dict) and _tls.live_pairs:
             res["live_pairs"] = _tls.live_pairs
             res["files"] = list(_tls.standalone_files or [])
+        if (
+            task_id
+            and not cancel_ev.is_set()
+            and isinstance(res, dict)
+            and not res.get("error")
+            and not res.get("cancelled")
+        ):
+            _clear_ranked_urls(task_id)
         return res
     finally:
         _tls.live_pairs = None
         _tls.standalone_files = None
+        _tls.download_task_id = ""
         if task_id:
             with _state_lock:
                 if _task_cancels.get(task_id) is cancel_ev:
@@ -937,6 +1157,7 @@ def _fn_handoff_import(args: dict[str, Any]) -> Any:
     return handoff_import(
         task_id=str(args.get("task_id") or args.get("taskID") or ""),
         done_ranges=args.get("done_ranges") or args.get("doneRanges") or [],
+        completed_whole_files=args.get("completed_whole_files") or args.get("completedWholeFiles"),
     )
 
 
