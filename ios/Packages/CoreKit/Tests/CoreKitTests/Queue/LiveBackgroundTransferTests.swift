@@ -380,9 +380,9 @@ final class LiveBackgroundTransferTests: XCTestCase {
         }
 
         // CRITICAL #41 assertions right after handoff:
-        // 1. Task MUST be `.paused` (never `.cancelled`).
+        // 1. Task MUST remain active as `.backgroundDownloading` (never `.paused` or `.cancelled`).
         let afterHandoff = await queue.tasks().first(where: { $0.id == task.id })
-        XCTAssertEqual(afterHandoff?.status, .paused, "Tier 2 handoff must suspend task to .paused, not .cancelled")
+        XCTAssertEqual(afterHandoff?.status, .backgroundDownloading, "Tier 2 handoff must keep task active as .backgroundDownloading, not .paused or .cancelled")
         // 2. Work directory & partial files MUST be preserved.
         XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.path), "work/<taskID>/ must not be deleted on handoff")
         XCTAssertTrue(
