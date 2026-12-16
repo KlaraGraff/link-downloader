@@ -9,6 +9,7 @@
   ],
   "apple_owned_files": [
     ".github/workflows/mac-build.yml",
+    ".github/workflows/mac-ui-tests.yml",
     ".github/workflows/ios-release.yml",
     "conftest.py",
     "pan/internal/account/testmain_test.go",

@@ -1,0 +1,238 @@
+# 手动触发 macOS XCUITest 套件（GitHub 托管 macOS runner；仅 workflow_dispatch，不绑定 push/tag/schedule）
+name: macOS UI Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git ref (branch, tag, or SHA) to check out and test'
+        required: false
+        default: 'apple'
+        type: string
+      dmg_url:
+        description: 'Optional HTTPS URL to a prebuilt macOS DMG (skips building the app)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  xcuitest:
+    name: macOS XCUITest (LinkDownloaderMacUITests)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'apple' }}
+
+      - name: Inspect runner environment and supported browsers
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          echo "ARCH=${ARCH}" >> "$GITHUB_ENV"
+          echo "RESULT_BUNDLE=${RUNNER_TEMP}/LinkDownloaderMacUITests.xcresult" >> "$GITHUB_ENV"
+          echo "RESULT_ZIP=${RUNNER_TEMP}/LinkDownloaderMacUITests.xcresult.zip" >> "$GITHUB_ENV"
+          echo "macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion)), arch=${ARCH}"
+          echo "Launchd session: $(launchctl managername || true)"
+          xcodebuild -version
+
+          FOUND_BROWSERS=()
+          for app_name in "Microsoft Edge" "Google Chrome" "Brave Browser"; do
+            for root in "/Applications" "$HOME/Applications"; do
+              if [ -x "${root}/${app_name}.app/Contents/MacOS/${app_name}" ]; then
+                FOUND_BROWSERS+=("${root}/${app_name}.app")
+              fi
+            done
+          done
+          if [ "${#FOUND_BROWSERS[@]}" -gt 0 ]; then
+            echo "HAS_SUPPORTED_BROWSER=1" >> "$GITHUB_ENV"
+            printf 'Supported browser(s) detected:\n'
+            printf '  - %s\n' "${FOUND_BROWSERS[@]}"
+          else
+            echo "HAS_SUPPORTED_BROWSER=0" >> "$GITHUB_ENV"
+            echo "::warning::No supported Chromium browser (Edge/Chrome/Brave) found in /Applications or ~/Applications; testCookieLoginWindow may XCTSkip."
+          fi
+
+      - name: Set up Python
+        if: inputs.dmg_url == ''
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            apple/macos/requirements-mac.txt
+
+      - name: Set up Go
+        if: inputs.dmg_url == ''
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: pan/go.mod
+          cache-dependency-path: pan/go.sum
+
+      - name: Create venv and install Python dependencies
+        if: inputs.dmg_url == ''
+        run: |
+          set -euo pipefail
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt -r apple/macos/requirements-mac.txt pyinstaller
+
+      - name: Download static ffmpeg and ffprobe
+        if: inputs.dmg_url == ''
+        run: |
+          set -euo pipefail
+          FFMPEG_ARCH="arm64"
+          if [ "${ARCH}" = "x86_64" ]; then
+            FFMPEG_ARCH="amd64"
+          fi
+          mkdir -p ffmpeg
+          curl -fsSL "https://ffmpeg.martin-riedl.de/redirect/latest/macos/${FFMPEG_ARCH}/release/ffmpeg.zip" -o ffmpeg.zip
+          curl -fsSL "https://ffmpeg.martin-riedl.de/redirect/latest/macos/${FFMPEG_ARCH}/release/ffprobe.zip" -o ffprobe.zip
+          unzip -o ffmpeg.zip -d ffmpeg
+          unzip -o ffprobe.zip -d ffmpeg
+          rm -f ffmpeg.zip ffprobe.zip
+          chmod +x ffmpeg/ffmpeg ffmpeg/ffprobe
+          ./ffmpeg/ffmpeg -version
+
+      - name: Build unsigned app and install into /Applications
+        if: inputs.dmg_url == ''
+        run: |
+          set -euo pipefail
+          bash apple/macos/package.sh
+          rm -rf "/Applications/链接解析下载器.app"
+          ditto "dist/链接解析下载器.app" "/Applications/链接解析下载器.app"
+          # Remove workspace copy so LaunchServices resolves io.github.linkdownloader.mac solely to /Applications.
+          rm -rf dist
+          xattr -dr com.apple.quarantine "/Applications/链接解析下载器.app" 2>/dev/null || true
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/链接解析下载器.app"
+
+      - name: Download prebuilt DMG and install into /Applications
+        if: inputs.dmg_url != ''
+        env:
+          DMG_URL: ${{ inputs.dmg_url }}
+        run: |
+          set -euo pipefail
+          DMG_PATH="${RUNNER_TEMP}/LinkDownloader.dmg"
+          MOUNT_DIR="${RUNNER_TEMP}/dmg-mount"
+          mkdir -p "$MOUNT_DIR"
+          cleanup() {
+            hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
+            rm -f "$DMG_PATH"
+          }
+          trap cleanup EXIT
+          curl -fsSL --proto '=https' --tlsv1.2 "$DMG_URL" -o "$DMG_PATH"
+          hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_DIR"
+          APP_SRC="$MOUNT_DIR/链接解析下载器.app"
+          if [ ! -d "$APP_SRC" ]; then
+            APP_SRC="$(find "$MOUNT_DIR" -maxdepth 1 -name '*.app' -print -quit)"
+          fi
+          if [ -z "$APP_SRC" ] || [ ! -d "$APP_SRC" ]; then
+            echo "::error::No .app bundle found inside DMG"
+            exit 1
+          fi
+          rm -rf "/Applications/链接解析下载器.app"
+          ditto "$APP_SRC" "/Applications/链接解析下载器.app"
+          xattr -dr com.apple.quarantine "/Applications/链接解析下载器.app" 2>/dev/null || true
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/链接解析下载器.app"
+
+      - name: Verify installed app bundle and reset app state
+        run: |
+          set -euo pipefail
+          BUNDLE_ID="$(plutil -extract CFBundleIdentifier raw "/Applications/链接解析下载器.app/Contents/Info.plist")"
+          echo "Installed bundle identifier: ${BUNDLE_ID}"
+          test "${BUNDLE_ID}" = "io.github.linkdownloader.mac"
+          codesign --verify --deep --strict "/Applications/链接解析下载器.app"
+          # Ensure default close_to_tray=true and a clean browser profile directory before testing.
+          rm -rf "$HOME/Library/Application Support/VideoDownloader"
+
+      - name: Install XcodeGen if missing
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Generate and build XCUITest bundle
+        run: |
+          set -euo pipefail
+          xcodegen generate --spec apple/macos/uitests/project.yml --project apple/macos/uitests
+          xcodebuild build-for-testing \
+            -project apple/macos/uitests/LinkDownloaderMacUITests.xcodeproj \
+            -scheme LinkDownloaderMacUITests \
+            -configuration Debug \
+            -destination "platform=macOS,arch=${ARCH}" \
+            -derivedDataPath apple/macos/uitests/DerivedData.noindex
+
+      # GitHub-hosted macOS runners keep SIP enabled, so /Library/Application Support/com.apple.TCC/TCC.db
+      # cannot be modified directly. Enabling passwordless Automation Mode via `automationmodetool`
+      # (plus `DevToolsSecurity -enable`) is the Apple-supported way for xcodebuild/XCUITest to drive
+      # Accessibility UI automation without interactive admin prompts.
+      # Runner limitations to keep in mind:
+      #   - System TCC entries (Accessibility / Screen Recording / Automation) cannot be pre-seeded in TCC.db.
+      #   - Launching Edge/Chrome for the first time with a new profile may still trigger macOS Keychain
+      #     (e.g. Safe Storage) or notification dialogs that cannot be pre-approved under SIP.
+      - name: Enable macOS UI automation mode
+        run: |
+          set -euo pipefail
+          sudo DevToolsSecurity -enable || true
+          sudo automationmodetool enable-automationmode-without-authentication
+          automationmodetool || true
+
+      - name: Run LinkDownloaderMacUITests (test-without-building)
+        id: run_tests
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          rm -rf "$RESULT_BUNDLE" "$RESULT_ZIP"
+          XCTESTRUN="$(find apple/macos/uitests/DerivedData.noindex/Build/Products -maxdepth 1 -name '*.xctestrun' -print -quit)"
+          if [ -z "$XCTESTRUN" ]; then
+            echo "::error::No .xctestrun file found in DerivedData.noindex/Build/Products"
+            exit 1
+          fi
+          echo "Using xctestrun: ${XCTESTRUN}"
+          xcodebuild test-without-building \
+            -xctestrun "$XCTESTRUN" \
+            -destination "platform=macOS,arch=${ARCH}" \
+            -only-testing:LinkDownloaderMacUITests \
+            -resultBundlePath "$RESULT_BUNDLE"
+
+      - name: Archive xcresult bundle
+        if: always() && steps.run_tests.outcome != 'skipped'
+        run: |
+          set -euo pipefail
+          if [ -d "$RESULT_BUNDLE" ]; then
+            (cd "$(dirname "$RESULT_BUNDLE")" && zip -ryq "$(basename "$RESULT_ZIP")" "$(basename "$RESULT_BUNDLE")")
+            ls -lh "$RESULT_ZIP"
+          else
+            echo "::warning::Result bundle not found at ${RESULT_BUNDLE}"
+          fi
+
+      - name: Upload xcresult artifact
+        if: always() && steps.run_tests.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinkDownloaderMacUITests-xcresult
+          path: ${{ runner.temp }}/LinkDownloaderMacUITests.xcresult.zip
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Summarize test results and enforce pass / no-skip gate
+        if: always() && steps.run_tests.outcome != 'skipped'
+        env:
+          XCODEBUILD_OUTCOME: ${{ steps.run_tests.outcome }}
+        run: |
+          set -euo pipefail
+          ARGS=(
+            --xcresult "$RESULT_BUNDLE"
+            --xcodebuild-outcome "$XCODEBUILD_OUTCOME"
+            --summary-file "$GITHUB_STEP_SUMMARY"
+          )
+          if [ "${HAS_SUPPORTED_BROWSER:-0}" = "1" ]; then
+            ARGS+=(--fail-on-skip)
+          fi
+          python3 apple/macos/uitests/summarize_xcresult.py "${ARGS[@]}"
