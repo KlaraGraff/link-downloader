@@ -16,9 +16,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation  # noqa: E402
+
+install_test_isolation(prefix="ld-mac-update-test-")
+
 from app import app_update  # noqa: E402
 from apple.release import update_altstore_source  # noqa: E402
 from apple.shared import app_update_apple, core_policy  # noqa: E402
+
+assert_runtime_isolated()
 
 
 def combined_release(ver="2.8.1", rel=3, **extra):

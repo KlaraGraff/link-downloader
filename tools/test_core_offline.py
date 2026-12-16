@@ -32,8 +32,11 @@ _TMP = tempfile.mkdtemp(prefix='vd-test-')
 atexit.register(shutil.rmtree, _TMP, True)      # 跑完自己删掉（每次十几 MB）
 os.environ['APPDATA'] = _TMP          # 数据目录放到临时文件夹：不动本机的设置和历史
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation  # noqa: E402
+install_test_isolation(base_dir=_TMP)
 
 from app import comments, core, fastdl, ffdl, fragfix, gdrive, help_guide, page_sniff, task_store  # noqa: E402
+assert_runtime_isolated()
 
 _EXE = '' if sys.platform == 'darwin' else '.exe'        # macOS 移植版：自带程序没有 .exe 后缀
 

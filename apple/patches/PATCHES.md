@@ -17,6 +17,7 @@ Any modification to files that exist on `upstream/main` **must** be registered h
 | **P07** | `c_local_only` | `app/gui.py` | 65 | high | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P08** | `c_local_only` | `app/titlebar.py` | 42 | low | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P09** | `c_local_only` | `app/settings_dialog.py` | 22 | medium | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
+| **P11** | `c_local_only` | `tools/test_app_update.py` | 6 | low | none (test isolation guard) | Upstream adopts equivalent isolation |
 
 ### Optional Stability Refactor (Not Applied Locally)
 

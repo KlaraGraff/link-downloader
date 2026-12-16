@@ -25,12 +25,20 @@ sys.path.insert(0, str(REPO_ROOT / "ios" / "LinkDownloader" / "Python"))
 sys.path.insert(0, str(REPO_ROOT / "android" / "app" / "src" / "main" / "python"))
 sys.path.insert(0, str(REPO_ROOT))
 
+from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation  # noqa: E402
+
+install_test_isolation(prefix="ld-ios-bridge-test-")
+
 import ios_bridge  # noqa: E402
 
 
 class IosBridgeUnitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        assert_runtime_isolated()
+
     def tearDown(self) -> None:
         ios_bridge._set_host_call_for_test(None)
+        assert_runtime_isolated()
 
     def test_dispatch_rejects_unknown_function(self) -> None:
         raw = ios_bridge.dispatch("not_in_whitelist", "{}")
