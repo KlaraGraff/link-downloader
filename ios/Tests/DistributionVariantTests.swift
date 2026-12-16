@@ -20,7 +20,7 @@ final class DistributionVariantTests: XCTestCase {
 
         let env = AppEnvironment.live(
             paths: paths,
-            keychainStore: KeychainStore(inMemoryKeyData: nil),
+            keychainStore: KeychainStore.inMemory(),
             preferencesStore: preferencesStore,
             onboardingDefaults: defaults
         )

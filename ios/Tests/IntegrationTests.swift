@@ -33,7 +33,7 @@ final class IntegrationTests: XCTestCase {
         let (suiteName, defaults) = try AppTestIsolationGuard.makeIsolatedUserDefaults(prefix: "env-live")
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let preferencesStore = try XCTUnwrap(UserDefaultsPreferencesStore(suiteName: suiteName))
-        let keychain = KeychainStore(inMemoryKeyData: nil)
+        let keychain = KeychainStore.inMemory()
 
         do {
             let start = CFAbsoluteTimeGetCurrent()
@@ -283,7 +283,7 @@ final class IntegrationTests: XCTestCase {
             documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
             caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
         )
-        let keychain = KeychainStore(inMemoryKeyData: nil)
+        let keychain = KeychainStore.inMemory()
         let assembly = PanEngineSeam.make(
             paths: paths,
             keychainStore: keychain,
@@ -348,7 +348,7 @@ final class IntegrationTests: XCTestCase {
                 documents: tempRoot,
                 caches: tempRoot
             ),
-            keychainStore: KeychainStore(inMemoryKeyData: nil),
+            keychainStore: KeychainStore.inMemory(),
             muxer: muxer,
             appVersion: "0.1.0"
         ).tsRemuxer

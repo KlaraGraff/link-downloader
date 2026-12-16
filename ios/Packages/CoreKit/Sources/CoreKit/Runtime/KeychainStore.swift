@@ -191,13 +191,22 @@ public final class KeychainStore: @unchecked Sendable {
         self.backing = backing
     }
 
-    /// Convenience initializer for isolated unit tests.
-    public convenience init(inMemoryKeyData: Data? = nil, service: String = StoragePaths.Keychain.service) {
+    /// Creates an isolated in-memory store for unit tests and previews (never touches the system Keychain).
+    public static func inMemory(
+        keyData: Data? = nil,
+        service: String = StoragePaths.Keychain.service,
+        cryptoKeyAccount: String = StoragePaths.Keychain.pythonCryptoKeyAccount
+    ) -> KeychainStore {
         let mem = InMemoryKeychainBacking()
-        if let keyData = inMemoryKeyData {
-            try? mem.writeData(keyData, service: service, account: StoragePaths.Keychain.pythonCryptoKeyAccount)
+        if let keyData {
+            try? mem.writeData(keyData, service: service, account: cryptoKeyAccount)
         }
-        self.init(service: service, cryptoKeyAccount: StoragePaths.Keychain.pythonCryptoKeyAccount, backing: mem)
+        return KeychainStore(service: service, cryptoKeyAccount: cryptoKeyAccount, backing: mem)
+    }
+
+    /// Returns `true` when backed by `SystemKeychainBacking` (persists keys in the system Keychain).
+    public var usesSystemKeychainBacking: Bool {
+        backing is SystemKeychainBacking
     }
 
     /// Returns `true` when backed by `InMemoryKeychainBacking` (never touches the system Keychain).

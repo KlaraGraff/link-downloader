@@ -82,6 +82,7 @@ final class AppEnvironment {
     private var pendingLibraryMetadataRefresh = false
     private var netGuardEventsTask: Task<Void, Never>?
 
+    var usesSystemKeychain: Bool { keychainStore.usesSystemKeychainBacking }
     var usesInMemoryKeychain: Bool { keychainStore.usesInMemoryBacking }
     var usesStandardOnboardingDefaults: Bool { onboardingDefaults === UserDefaults.standard }
 
@@ -99,7 +100,7 @@ final class AppEnvironment {
                 ?? UserDefaultsPreferencesStore.inMemory()
             return AppEnvironment.live(
                 paths: .temporary(root: tempRoot),
-                keychainStore: KeychainStore(inMemoryKeyData: nil),
+                keychainStore: KeychainStore.inMemory(),
                 preferencesStore: prefsStore,
                 onboardingDefaults: isolatedDefaults
             )
@@ -113,7 +114,7 @@ final class AppEnvironment {
         media: MediaServices = .preview,
         isPanEngineLive: Bool = false,
         initiallyReady: Bool = true,
-        keychainStore: KeychainStore = KeychainStore(inMemoryKeyData: nil),
+        keychainStore: KeychainStore = KeychainStore.inMemory(),
         notifier: any NotificationDelivering = NoopNotifier(),
         onboardingDefaults: UserDefaults = .standard,
         suppressOnboarding: Bool = false,

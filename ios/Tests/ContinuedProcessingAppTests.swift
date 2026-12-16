@@ -136,7 +136,7 @@ final class ContinuedProcessingAppTests: XCTestCase {
         let pan = ContinuedTestPanEngine(tasks: [])
         let transfer = ContinuedTestBackgroundTransfer(activeContinuedTaskIDs: [])
         let hostServices = HostServicesImpl(
-            keychainStore: KeychainStore(inMemoryKeyData: nil),
+            keychainStore: KeychainStore.inMemory(),
             progressStore: LiveProgressStore()
         )
         let env = makeEnvironment(

@@ -279,6 +279,12 @@ final class TestIsolationGuardTests: XCTestCase {
         ) { err in
             XCTAssertEqual(err as? TestIsolationViolation, .systemKeychain(label: "KeychainStore"))
         }
+
+        XCTAssertThrowsError(
+            try CoreKitTestIsolationGuard.assertIsolatedKeychainStore(KeychainStore())
+        ) { err in
+            XCTAssertEqual(err as? TestIsolationViolation, .systemKeychain(label: "KeychainStore"))
+        }
     }
 
     func testIsolatedTempPathsPreviewPresetsInMemoryStoresPassAndWriteNoPreferencesPlist() async throws {
@@ -287,7 +293,7 @@ final class TestIsolationGuardTests: XCTestCase {
         try CoreKitTestIsolationGuard.assertIsolatedStoragePaths(.temporary(root: tempRoot))
         try CoreKitTestIsolationGuard.assertIsolatedStoragePaths(CoreServices.emptyPreview.paths)
         try CoreKitTestIsolationGuard.assertIsolatedStoragePaths(CoreServices.populatedPreview.paths)
-        try CoreKitTestIsolationGuard.assertIsolatedKeychainStore(KeychainStore(inMemoryKeyData: nil))
+        try CoreKitTestIsolationGuard.assertIsolatedKeychainStore(KeychainStore.inMemory())
 
         let prefsDir = URL(fileURLWithPath: try XCTUnwrap(CoreKitTestIsolationGuard.realHomeDirectories().first))
             .appendingPathComponent("Library/Preferences", isDirectory: true)

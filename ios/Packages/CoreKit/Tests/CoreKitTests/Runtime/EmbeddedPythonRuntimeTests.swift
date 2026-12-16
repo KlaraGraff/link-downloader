@@ -302,7 +302,7 @@ final class EmbeddedPythonRuntimeTests: XCTestCase {
     }
 
     func testHostServicesCallbacksCryptoCapsProgressAndNotes() async throws {
-        let keychain = KeychainStore(inMemoryKeyData: nil)
+        let keychain = KeychainStore.inMemory()
         let progressStore = FakeProgressStore()
         let host = HostServicesImpl(keychainStore: keychain, progressStore: progressStore)
         let callback = host.makePyHostCallback()
