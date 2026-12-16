@@ -10,6 +10,7 @@
 - **[iOS 后台下载修复]** 切到后台或锁屏后，下载会交由系统在后台持续进行，回到应用后自动无缝接管续传；iOS 26 及以上支持在系统层显示后台下载进度；大体积下载在后台完成并准备好合并时会发送通知提醒；合并阶段显示明确进度。
 - **[iOS 合并提速]** 新增基于 `mp4ff`（MIT 协议）的线性流式 MP4/fMP4 合并器，显著加快 B站等大体积视频的合并速度；遇到不兼容流时自动回退到原生 AVFoundation 合并。
 - **[iOS 失败保留已下载文件]** 合并或保存到相册失败时不再删除已下载的音视频分片，点击重试会直接复用本地已下载文件，无需重新下载。
+- **[iOS 流量提醒修复]** 仅在纯蜂窝移动网络下触发流量确认弹窗，不再误将 Wi-Fi 识别为蜂窝流量，并记住「等连上 Wi-Fi」选择不再反复弹窗。
 - **[隐私政策]** 新增 [Apple 版隐私政策](https://github.com/KlaraGraff/link-downloader/blob/apple/apple/PRIVACY.md)（不收集任何用户数据）。
 - **[测试隔离]** 自动化测试（Python / Swift / Go / macOS）不再触碰真实用户数据目录、系统钥匙串或废纸篓。
 
@@ -48,6 +49,7 @@
 - **[iOS Background Download Fix]** Downloads now continue in the background via the system and resume seamlessly when you return to the app; iOS 26+ displays system download progress; a notification alerts you when a large download is ready to merge; and determinate progress is shown while merging.
 - **[iOS Faster Video Merging]** Added a new linear streaming MP4/fMP4 merger powered by `mp4ff` (MIT license), making large Bilibili and other segmented video merges much faster, with automatic fallback to AVFoundation.
 - **[iOS Keep Downloads on Failure]** Downloaded media streams are now preserved if merging or saving fails, so retrying reuses the already-downloaded files instead of downloading them again.
+- **[iOS Cellular Prompt Fix]** Only prompts for mobile-data confirmation on active cellular-only connections (no false prompts on Wi-Fi) and remembers choosing "Wait for Wi-Fi" without re-prompting.
 - **[Privacy Policy]** Added the [Apple Builds Privacy Policy](https://github.com/KlaraGraff/link-downloader/blob/apple/apple/PRIVACY.md) (zero data collection).
 - **[Test Isolation]** Automated test suites (Python, Swift, Go, macOS) no longer touch real user data directories, Keychain items, or Trash.
 
