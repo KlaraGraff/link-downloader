@@ -1579,20 +1579,150 @@ public struct CoreUpdateResult: Sendable, Equatable, Codable {
     }
 }
 
+public struct AppReleaseNoteSection: Sendable, Equatable, Codable {
+    public let title: String
+    public let items: [String]
+
+    public init(title: String = "", items: [String]) {
+        self.title = title
+        self.items = items
+    }
+}
+
+public enum AppVersionFormatter {
+    /// Formats a running app's short version and optional `CFBundleVersion` into the canonical
+    /// Apple version string (e.g. `"2.8.1"` + `"4"` → `"2.8.1-apple.4"`).
+    /// Returns the trimmed short version unchanged when `buildVersion` is missing or non-numeric
+    /// so the bridge can fall back to `apple/version.json`.
+    public static func canonicalVersion(shortVersion: String, buildVersion: String?) -> String {
+        let trimmedShort = stripLeadingV(shortVersion)
+        guard !trimmedShort.isEmpty else { return "" }
+        if trimmedShort.range(of: #"-(?:apple|ios|mac)\.\d+\b"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return trimmedShort
+        }
+        if let rawBuild = buildVersion?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawBuild.isEmpty,
+           let buildNumber = Int(rawBuild),
+           buildNumber > 0 {
+            return "\(trimmedShort)-apple.\(buildNumber)"
+        }
+        return trimmedShort
+    }
+
+    /// Formats a running app's version for UI display with a leading `"v"` (e.g. `"v2.8.1-apple.4"`).
+    public static func displayVersion(shortVersion: String, buildVersion: String?) -> String {
+        let canonical = canonicalVersion(shortVersion: shortVersion, buildVersion: buildVersion)
+        return canonical.isEmpty ? "" : "v\(canonical)"
+    }
+
+    /// Formats any release version string for UI display with a single leading `"v"`.
+    public static func displayVersion(_ version: String) -> String {
+        let trimmed = stripLeadingV(version)
+        return trimmed.isEmpty ? "" : "v\(trimmed)"
+    }
+
+    private static func stripLeadingV(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
+            return String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed
+    }
+}
+
 public struct AppReleaseInfo: Sendable, Equatable, Codable {
+    public static let defaultReleasesURL = URL(
+        string: "https://github.com/KlaraGraff/link-downloader/releases/latest"
+    )!
+
     public let version: String
     public let pageURL: URL?
     public let notes: String
+    public let sections: [AppReleaseNoteSection]
     public let publishedAt: String
 
-    public init(version: String, pageURL: URL? = nil, notes: String = "", publishedAt: String = "") {
+    public init(
+        version: String,
+        pageURL: URL? = nil,
+        notes: String = "",
+        sections: [AppReleaseNoteSection] = [],
+        publishedAt: String = ""
+    ) {
         self.version = version
         self.pageURL = pageURL
         self.notes = notes
+        self.sections = sections
         self.publishedAt = publishedAt
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case pageURL
+        case notes
+        case sections
+        case publishedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(String.self, forKey: .version)
+        pageURL = try container.decodeIfPresent(URL.self, forKey: .pageURL)
+        notes = try container.decodeIfPresent(String.self, forKey: .notes) ?? ""
+        sections = try container.decodeIfPresent([AppReleaseNoteSection].self, forKey: .sections) ?? []
+        publishedAt = try container.decodeIfPresent(String.self, forKey: .publishedAt) ?? ""
+    }
+
     public var hasNewVersion: Bool { !version.isEmpty }
+
+    public var publishedDate: Date? {
+        Self.parsePublishedDate(publishedAt, timeZone: .autoupdatingCurrent)
+    }
+
+    public func formattedPublishedDate(
+        locale: Locale = .autoupdatingCurrent,
+        timeZone: TimeZone = .autoupdatingCurrent
+    ) -> String? {
+        let trimmed = publishedAt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard let date = Self.parsePublishedDate(trimmed, timeZone: timeZone) else { return trimmed }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.locale = locale
+        calendar.timeZone = timeZone
+        let style = Date.FormatStyle(
+            date: .abbreviated,
+            time: .omitted,
+            locale: locale,
+            calendar: calendar,
+            timeZone: timeZone
+        )
+        return date.formatted(style)
+    }
+
+    private static func parsePublishedDate(_ raw: String, timeZone: TimeZone) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(trimmed) {
+            return date
+        }
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: false).parse(trimmed) {
+            return date
+        }
+        let parts = trimmed.split(separator: "-", omittingEmptySubsequences: false)
+        if parts.count == 3,
+           parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+           let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]),
+           (1...12).contains(month), (1...31).contains(day) {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = timeZone
+            var components = DateComponents()
+            components.year = year
+            components.month = month
+            components.day = day
+            components.hour = 12
+            return calendar.date(from: components)
+        }
+        return nil
+    }
 }
 
 public struct HelpGuideEntry: Identifiable, Sendable, Equatable, Codable {

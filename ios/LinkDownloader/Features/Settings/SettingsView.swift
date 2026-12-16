@@ -374,7 +374,11 @@ struct SettingsView: View {
 
         Section(sectionTitle) {
             NavigationLink {
-                RuntimeSelfCheckView(viewModel: vm, appShortVersion: appShortVersion)
+                RuntimeSelfCheckView(
+                    viewModel: vm,
+                    appShortVersion: appShortVersion,
+                    appBuildVersion: appBuildVersion
+                )
             } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(linkTitle)
@@ -389,7 +393,10 @@ struct SettingsView: View {
                 Button {
                     feedbackTrigger += 1
                     Task {
-                        await vm.checkAppUpdate(currentVersion: appShortVersion)
+                        await vm.checkAppUpdate(
+                            currentVersion: appShortVersion,
+                            buildVersion: appBuildVersion
+                        )
                         if let message = vm.statusMessage {
                             router.showToast(message)
                         }
@@ -402,7 +409,7 @@ struct SettingsView: View {
                         if vm.isCheckingAppUpdate {
                             ProgressView()
                         } else if let release = vm.latestAppRelease, release.hasNewVersion {
-                            Text("v\(release.version)")
+                            Text(AppVersionFormatter.displayVersion(release.version))
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(palette.onAccent)
                                 .padding(.horizontal, 7)
@@ -414,10 +421,12 @@ struct SettingsView: View {
                 .disabled(vm.isCheckingAppUpdate)
 
                 if let release = vm.latestAppRelease, release.hasNewVersion {
-                    Link(destination: release.pageURL ?? URL(string: "https://github.com/KlaraGraff/link-downloader/releases")!) {
-                        Label("前往发布页 / AltStore 源更新至 v\(release.version)", systemImage: "arrow.up.right.square")
-                            .font(.footnote.weight(.medium))
-                    }
+                    AppReleaseNotesView(
+                        release: release,
+                        linkTitle: "前往发布页 / AltStore 源更新至 \(AppVersionFormatter.displayVersion(release.version))",
+                        linkFont: .footnote.weight(.medium),
+                        fallbackURL: AppReleaseInfo.defaultReleasesURL
+                    )
                 }
             }
         }
@@ -427,7 +436,7 @@ struct SettingsView: View {
 
     private var aboutAndLicensesSection: some View {
         Section("关于与开源许可") {
-            LabeledContent("版本", value: appVersionString)
+            LabeledContent("版本", value: appDisplayVersion)
             LabeledContent("分发版本", value: AppEnvironment.distribution.displayName)
             LabeledContent("协议", value: "GPL-3.0")
 
@@ -524,9 +533,14 @@ struct SettingsView: View {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.8.1"
     }
 
-    private var appVersionString: String {
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
-        return "\(appShortVersion) (\(build))"
+    private var appBuildVersion: String? {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    private var appDisplayVersion: String {
+        AppVersionFormatter.displayVersion(shortVersion: appShortVersion, buildVersion: appBuildVersion)
     }
 }
 

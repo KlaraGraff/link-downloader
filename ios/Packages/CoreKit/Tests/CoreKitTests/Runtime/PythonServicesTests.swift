@@ -403,4 +403,112 @@ final class PythonServicesTests: XCTestCase {
         XCTAssertTrue(capturedComments.contains { $0.stage == "抓取楼中楼" && $0.fetchedSub == 5 })
         XCTAssertEqual(capturedComments.last?.fetchedSub, 12)
     }
+
+    func testCheckAppUpdateDecodesSectionsAndPassesBuildVersion() async throws {
+        final class ArgsRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [String] = []
+            func append(_ value: String) {
+                lock.withLock { values.append(value) }
+            }
+            func snapshot() -> [String] {
+                lock.withLock { values }
+            }
+        }
+
+        let recorder = ArgsRecorder()
+        let runtime = StubPythonRuntime(
+            responses: [
+                PythonBridgeFunction.appCheck: """
+                {"ok":true,"data":{"ok":true,"version":"2.8.1-apple.5","page":"https://github.com/KlaraGraff/link-downloader/releases/tag/v2.8.1-apple.5","notes":"raw fallback","sections":[{"title":"新功能","items":["合并发布","  ","iOS 专属更新"]},{"title":"空分组","items":["   "]},{"title":"修复","items":["修复状态提示"]}],"published":"2026-12-16T08:15:00Z"}}
+                """
+            ],
+            onCall: { fn, args in
+                guard fn == PythonBridgeFunction.appCheck else { return }
+                recorder.append(args)
+            }
+        )
+
+        let service = PythonCoreUpdateService(runtime: runtime)
+        let release = try await service.checkAppUpdate(currentVersion: "2.8.1", buildVersion: "4")
+
+        XCTAssertEqual(release.version, "2.8.1-apple.5")
+        XCTAssertEqual(
+            release.pageURL,
+            URL(string: "https://github.com/KlaraGraff/link-downloader/releases/tag/v2.8.1-apple.5")
+        )
+        XCTAssertEqual(release.sections, [
+            AppReleaseNoteSection(title: "新功能", items: ["合并发布", "iOS 专属更新"]),
+            AppReleaseNoteSection(title: "修复", items: ["修复状态提示"])
+        ])
+
+        // Also verify nil/blank build omits "build" key so Python falls back to apple/version.json.
+        _ = try await service.checkAppUpdate(currentVersion: "2.8.1", buildVersion: nil)
+        _ = try await service.checkAppUpdate(currentVersion: "2.8.1", buildVersion: "   ")
+
+        let argsCopy = recorder.snapshot()
+
+        XCTAssertEqual(argsCopy.count, 3)
+        let firstPayload = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(argsCopy[0].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(firstPayload["current"] as? String, "2.8.1")
+        XCTAssertEqual(firstPayload["build"] as? String, "4")
+
+        let secondPayload = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(argsCopy[1].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(secondPayload["current"] as? String, "2.8.1")
+        XCTAssertNil(secondPayload["build"])
+
+        let thirdPayload = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: Data(argsCopy[2].utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(thirdPayload["current"] as? String, "2.8.1")
+        XCTAssertNil(thirdPayload["build"])
+    }
+
+    func testAppVersionFormatterAndReleaseDateFormatting() throws {
+        XCTAssertEqual(AppVersionFormatter.canonicalVersion(shortVersion: "2.8.1", buildVersion: "4"), "2.8.1-apple.4")
+        XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "2.8.1", buildVersion: "4"), "v2.8.1-apple.4")
+        XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "v2.8.1", buildVersion: "4"), "v2.8.1-apple.4")
+        XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "2.8.1-apple.4", buildVersion: "4"), "v2.8.1-apple.4")
+        XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "2.8.1", buildVersion: nil), "v2.8.1")
+        XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "2.8.1", buildVersion: ""), "v2.8.1")
+        XCTAssertEqual(AppVersionFormatter.displayVersion("2.8.1-apple.5"), "v2.8.1-apple.5")
+        XCTAssertEqual(AppVersionFormatter.displayVersion("v2.8.1-apple.5"), "v2.8.1-apple.5")
+
+        XCTAssertEqual(
+            AppReleaseInfo.defaultReleasesURL.absoluteString,
+            "https://github.com/KlaraGraff/link-downloader/releases/latest"
+        )
+
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let isoRelease = AppReleaseInfo(version: "2.8.1-apple.5", publishedAt: "2026-12-16T08:15:00Z")
+        let enFormatted = try XCTUnwrap(isoRelease.formattedPublishedDate(locale: Locale(identifier: "en_US"), timeZone: utc))
+        XCTAssertTrue(enFormatted.contains("2026"), "Expected year in formatted date: \(enFormatted)")
+        XCTAssertTrue(enFormatted.contains("16"), "Expected day in formatted date: \(enFormatted)")
+        XCTAssertFalse(enFormatted.contains("T08:15"), "ISO timestamp must be formatted cleanly: \(enFormatted)")
+
+        let zhFormatted = try XCTUnwrap(isoRelease.formattedPublishedDate(locale: Locale(identifier: "zh_Hans_CN"), timeZone: utc))
+        XCTAssertTrue(zhFormatted.contains("2026"), "Expected year in zh-Hans formatted date: \(zhFormatted)")
+        XCTAssertTrue(zhFormatted.contains("12") && zhFormatted.contains("16"), "Expected month/day in zh-Hans date: \(zhFormatted)")
+
+        let fractionalRelease = AppReleaseInfo(version: "2.8.1-apple.5", publishedAt: "2026-12-16T08:15:00.500Z")
+        XCTAssertNotNil(fractionalRelease.publishedDate)
+
+        let dateOnlyRelease = AppReleaseInfo(version: "2.8.1-apple.5", publishedAt: "2026-12-15")
+        let dateOnlyFormatted = try XCTUnwrap(
+            dateOnlyRelease.formattedPublishedDate(locale: Locale(identifier: "en_US"), timeZone: TimeZone(secondsFromGMT: -5 * 3600)!)
+        )
+        XCTAssertTrue(dateOnlyFormatted.contains("15"), "Date-only string must not shift days across timezones: \(dateOnlyFormatted)")
+
+        let emptyDateRelease = AppReleaseInfo(version: "2.8.1-apple.5", publishedAt: "   ")
+        XCTAssertNil(emptyDateRelease.formattedPublishedDate())
+
+        let legacyJSON = #"{"version":"2.8.1-apple.5","notes":"fallback notes","publishedAt":"2026-12-16"}"#
+        let decodedLegacy = try JSONDecoder().decode(AppReleaseInfo.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.sections, [])
+        XCTAssertEqual(decodedLegacy.notes, "fallback notes")
+    }
 }

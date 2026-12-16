@@ -1488,17 +1488,52 @@ def _fn_core_reset(_args: dict[str, Any]) -> Any:
     return _parse_json_str(_ensure_bridge().core_reset())
 
 
+def _resolve_ios_current_version(current: str, build: str, app_update_apple: Any) -> str:
+    cur = current.strip()
+    if cur.lower().startswith("v"):
+        cur = cur[1:].strip()
+    bld = build.strip()
+    if bld.isdigit() and int(bld) > 0:
+        base = cur or app_update_apple.APP_VERSION
+        if not app_update_apple._APPLE_SUFFIX.search(base):
+            return f"{base}-apple.{int(bld)}"
+        return base
+    if not cur or cur == app_update_apple.APP_VERSION:
+        return app_update_apple.current_version("ios")
+    return cur
+
+
+def _normalize_release_sections(raw_sections: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_sections, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for entry in raw_sections:
+        if not isinstance(entry, dict):
+            continue
+        title = str(entry.get("title") or "").strip()
+        raw_items = entry.get("items") or []
+        if not isinstance(raw_items, list):
+            continue
+        items = [str(item).strip() for item in raw_items if str(item).strip()]
+        if items:
+            result.append({"title": title, "items": items})
+    return result
+
+
 def _fn_app_check(args: dict[str, Any]) -> Any:
     if _is_app_update_check_disabled():
         return {"ok": False, "error": "当前分发版本已禁用应用内更新检查"}
     current = str(args.get("current") or "").strip()
+    build = str(args.get("build") or "").strip()
     try:
         from apple.shared import app_update_apple  # type: ignore[import-not-found]
 
-        if not current or current == app_update_apple.APP_VERSION:
-            current = app_update_apple.current_version("ios")
-        rel = app_update_apple.check("ios", current=current)
-        return {"ok": True, **(rel or {"version": ""})}
+        resolved_current = _resolve_ios_current_version(current, build, app_update_apple)
+        rel = app_update_apple.check("ios", current=resolved_current)
+        if not rel:
+            return {"ok": True, "version": "", "sections": []}
+        sections = _normalize_release_sections(rel.get("sections"))
+        return {"ok": True, **rel, "sections": sections}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc) or type(exc).__name__}
 

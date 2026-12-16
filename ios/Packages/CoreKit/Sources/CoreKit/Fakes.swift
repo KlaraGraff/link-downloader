@@ -1080,7 +1080,7 @@ public actor FakeCoreUpdateService: CoreUpdateService {
 
     public func resetOverride() async throws {}
 
-    public func checkAppUpdate(currentVersion: String) async throws -> AppReleaseInfo {
+    public func checkAppUpdate(currentVersion: String, buildVersion: String? = nil) async throws -> AppReleaseInfo {
         AppReleaseInfo(version: "")
     }
 }

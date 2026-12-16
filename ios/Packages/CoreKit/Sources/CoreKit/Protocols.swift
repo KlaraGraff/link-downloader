@@ -332,7 +332,13 @@ public protocol CoreUpdateService: Sendable {
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> CoreUpdateResult
     func resetOverride() async throws
-    func checkAppUpdate(currentVersion: String) async throws -> AppReleaseInfo
+    func checkAppUpdate(currentVersion: String, buildVersion: String?) async throws -> AppReleaseInfo
+}
+
+public extension CoreUpdateService {
+    func checkAppUpdate(currentVersion: String) async throws -> AppReleaseInfo {
+        try await checkAppUpdate(currentVersion: currentVersion, buildVersion: nil)
+    }
 }
 
 public protocol HelpService: Sendable {
