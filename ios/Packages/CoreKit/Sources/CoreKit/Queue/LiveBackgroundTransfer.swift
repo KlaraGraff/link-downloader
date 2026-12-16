@@ -416,11 +416,12 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             let sliced = stream.urlCandidates.isEmpty
                 ? []
                 : Self.sliceRanges(stream.remainingRanges, maxChunkBytes: stream.maxChunkBytes)
-            let streamRemainingBytes = sliced.reduce(Int64(0)) { partial, range in
-                partial + (range.isWholeFile ? 0 : range.length)
-            }
+            let isWholeFileStream = sliced.contains { $0.isWholeFile }
+            let streamRemainingBytes = isWholeFileStream
+                ? max(0, stream.totalBytes)
+                : sliced.reduce(Int64(0)) { partial, range in partial + range.length }
             let streamTotalBytes = max(stream.totalBytes, streamRemainingBytes)
-            let streamPreHandoffBytes = max(0, streamTotalBytes - streamRemainingBytes)
+            let streamPreHandoffBytes = isWholeFileStream ? 0 : max(0, streamTotalBytes - streamRemainingBytes)
             totalPlanBytes += streamTotalBytes
             totalRemainingBytes += streamRemainingBytes
 
@@ -685,11 +686,24 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         guard !completedChunks.isEmpty else { return 0 }
 
         var doneRanges: [HandoffDoneRange] = []
+        var completedWholeFiles: [String] = []
+        var seenWholeFiles: Set<String> = []
         var reconciledIDs: [Int64] = []
         doneRanges.reserveCapacity(completedChunks.count)
         reconciledIDs.reserveCapacity(completedChunks.count)
 
         for chunk in completedChunks {
+            if chunk.isWholeFile {
+                guard let finalPath = Self.ensureWholeFileReady(chunk: chunk) else { continue }
+                if chunk.localFilePath != nil {
+                    try? await store.markChunkFlushedToPart(chunkID: chunk.id)
+                }
+                if seenWholeFiles.insert(finalPath).inserted {
+                    completedWholeFiles.append(finalPath)
+                }
+                reconciledIDs.append(chunk.id)
+                continue
+            }
             let flushed = (try? await chunkWriter.ensureFlushedToPart(chunk: chunk)) ?? false
             guard flushed else { continue }
             if chunk.localFilePath != nil {
@@ -708,7 +722,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         // Ensure embedded Python is initialized on cold background wakes before calling `handoff_import`.
         try? await pythonRuntime.start()
 
-        // Notify Python `handoff_import` in one batch to atomically update `.part.vdstate` (and rename `.part` if complete).
+        // Notify Python `handoff_import` in one batch to atomically update `.part.vdstate` and account for whole files.
         let rangePayload: [[String: Any]] = doneRanges.map { range in
             [
                 "part_file_path": range.partFilePath,
@@ -716,10 +730,14 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 "end_offset": range.endOffset
             ]
         }
-        let importArgs = try BridgeJSONCodec.encodeObject([
+        var importPayload: [String: Any] = [
             "task_id": taskID,
             "done_ranges": rangePayload
-        ])
+        ]
+        if !completedWholeFiles.isEmpty {
+            importPayload["completed_whole_files"] = completedWholeFiles
+        }
+        let importArgs = try BridgeJSONCodec.encodeObject(importPayload)
         let importResp = try await pythonRuntime.call(function: PythonBridgeFunction.handoffImport, argsJSON: importArgs)
         try BridgeJSONCodec.verifySuccess(from: importResp)
 
@@ -889,7 +907,9 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         if request.value(forHTTPHeaderField: "Accept-Encoding") == nil {
             request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         }
-        request.setValue("bytes=\(chunk.startOffset)-\(chunk.endOffset - 1)", forHTTPHeaderField: "Range")
+        if !chunk.isWholeFile {
+            request.setValue("bytes=\(chunk.startOffset)-\(chunk.endOffset - 1)", forHTTPHeaderField: "Range")
+        }
 
         let task = urlSession.downloadTask(with: request)
         let meta = ChunkTaskMetadata(
@@ -920,10 +940,15 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
         guard !isDiscarding(meta.taskID) else { return }
 
-        let expectedBytes = meta.endOffset - meta.startOffset
+        let isWholeFile = meta.endOffset < 0
         if let httpResponse = downloadTask.response as? HTTPURLResponse {
-            let validStatus = httpResponse.statusCode == 206
-                || (httpResponse.statusCode == 200 && meta.startOffset == 0)
+            let validStatus: Bool
+            if isWholeFile {
+                validStatus = httpResponse.statusCode == 200
+            } else {
+                validStatus = httpResponse.statusCode == 206
+                    || (httpResponse.statusCode == 200 && meta.startOffset == 0)
+            }
             guard validStatus else {
                 recordChunkFailureAsync(meta: meta)
                 return
@@ -946,6 +971,27 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
             let attrs = try fm.attributesOfItem(atPath: destURL.path)
             let actualBytes = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+
+            if isWholeFile {
+                guard actualBytes > 0, !Self.looksLikeErrorPage(at: destURL) else {
+                    try? fm.removeItem(at: destURL)
+                    recordChunkFailureAsync(meta: meta)
+                    return
+                }
+                _ = try Self.moveWholeFileToFinal(from: destURL, partFilePath: meta.partFilePath)
+
+                pendingDelegateWrites.enter()
+                Task.detached(priority: .utility) { [weak self] in
+                    defer { self?.pendingDelegateWrites.leave() }
+                    guard let self, !self.isDiscarding(meta.taskID) else { return }
+                    try? await self.store.markChunkFlushedToPart(chunkID: meta.chunkID)
+                    await self.reportCumulativeProgress(forTaskID: meta.taskID)
+                    _ = try? await self.pumpPendingChunks(forTaskID: meta.taskID, fallbackMeta: meta)
+                }
+                return
+            }
+
+            let expectedBytes = meta.endOffset - meta.startOffset
             guard expectedBytes > 0, actualBytes == expectedBytes else {
                 try? fm.removeItem(at: destURL)
                 recordChunkFailureAsync(meta: meta)
@@ -1089,18 +1135,30 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
     private func reportCumulativeProgress(forTaskID taskID: String) async {
         let allChunks = (try? await store.fetchChunks(taskID: taskID, states: nil)) ?? []
+        let plan = loadOrCacheHandoffPlan(forTaskID: taskID)
+        let planStreamsByIndex = Dictionary(uniqueKeysWithValues: (plan?.streams ?? []).map { ($0.streamIndex, $0) })
+
         let completedChunkBytes = allChunks
             .filter { $0.state == .completed || $0.state == .reconciled }
-            .reduce(Int64(0)) { $0 + ($1.isWholeFile ? 0 : max(0, $1.endOffset - $1.startOffset)) }
+            .reduce(Int64(0)) { partial, chunk in
+                if chunk.isWholeFile {
+                    let finalPath = Self.finalFilePath(forPartPath: chunk.partFilePath)
+                    let diskSize = (try? FileManager.default.attributesOfItem(atPath: finalPath)[.size] as? NSNumber)?.int64Value ?? 0
+                    return partial + (diskSize > 0 ? diskSize : (planStreamsByIndex[chunk.streamIndex]?.totalBytes ?? 0))
+                }
+                return partial + max(0, chunk.endOffset - chunk.startOffset)
+            }
 
-        let plan = loadOrCacheHandoffPlan(forTaskID: taskID)
         let totalBytes: Int64
         let cumulativeDoneBytes: Int64
         if let plan, plan.totalBytes > 0 {
-            totalBytes = plan.totalBytes
-            cumulativeDoneBytes = min(plan.totalBytes, plan.preHandoffDownloadedBytes + completedChunkBytes)
+            totalBytes = max(plan.totalBytes, plan.preHandoffDownloadedBytes + completedChunkBytes)
+            cumulativeDoneBytes = min(totalBytes, plan.preHandoffDownloadedBytes + completedChunkBytes)
         } else {
-            totalBytes = allChunks.reduce(Int64(0)) { $0 + ($1.isWholeFile ? 0 : max(0, $1.endOffset - $1.startOffset)) }
+            totalBytes = max(
+                completedChunkBytes,
+                allChunks.reduce(Int64(0)) { $0 + ($1.isWholeFile ? 0 : max(0, $1.endOffset - $1.startOffset)) }
+            )
             cumulativeDoneBytes = completedChunkBytes
         }
 
@@ -1176,6 +1234,77 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 continuation.resume()
             }
         }
+    }
+
+    internal static func finalFilePath(forPartPath partPath: String) -> String {
+        if partPath.hasSuffix(".part") {
+            return String(partPath.dropLast(".part".count))
+        }
+        return partPath
+    }
+
+    internal static func looksLikeErrorPage(at fileURL: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return false }
+        defer { try? handle.close() }
+        guard let head = try? handle.read(upToCount: 512), !head.isEmpty else { return false }
+        return looksLikeErrorPage(head: head)
+    }
+
+    internal static func looksLikeErrorPage(head: Data) -> Bool {
+        var slice = head[...]
+        if slice.count >= 3,
+           slice[slice.startIndex] == 0xEF,
+           slice[slice.index(slice.startIndex, offsetBy: 1)] == 0xBB,
+           slice[slice.index(slice.startIndex, offsetBy: 2)] == 0xBF {
+            slice = slice.dropFirst(3)
+        }
+        let trimmed = slice.drop { byte in
+            byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x0B || byte == 0x0C
+        }
+        let prefix = String(decoding: trimmed.prefix(16), as: UTF8.self).lowercased()
+        return prefix.hasPrefix("<!doctype")
+            || prefix.hasPrefix("<html")
+            || prefix.hasPrefix("<?xml")
+    }
+
+    private static func moveWholeFileToFinal(from sourceURL: URL, partFilePath: String) throws -> String {
+        let fm = FileManager.default
+        let finalPath = finalFilePath(forPartPath: partFilePath)
+        let finalURL = URL(fileURLWithPath: finalPath)
+        try fm.createDirectory(at: finalURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        excludeFromBackup(finalURL.deletingLastPathComponent())
+        if fm.fileExists(atPath: finalPath) {
+            _ = try fm.replaceItemAt(finalURL, withItemAt: sourceURL)
+        } else {
+            try fm.moveItem(at: sourceURL, to: finalURL)
+        }
+        excludeFromBackup(finalURL)
+        if partFilePath != finalPath {
+            try? fm.removeItem(atPath: partFilePath)
+            try? fm.removeItem(atPath: partFilePath + ".vdstate")
+            try? fm.removeItem(atPath: partFilePath + ".vdstate.tmp")
+        }
+        return finalPath
+    }
+
+    private static func ensureWholeFileReady(chunk: BackgroundChunkRecord) -> String? {
+        let fm = FileManager.default
+        let finalPath = finalFilePath(forPartPath: chunk.partFilePath)
+        if fm.fileExists(atPath: finalPath),
+           let size = (try? fm.attributesOfItem(atPath: finalPath)[.size] as? NSNumber)?.int64Value,
+           size > 0 {
+            return finalPath
+        }
+        guard let localPath = chunk.localFilePath, !localPath.isEmpty, fm.fileExists(atPath: localPath) else {
+            return nil
+        }
+        let localURL = URL(fileURLWithPath: localPath)
+        guard let size = (try? fm.attributesOfItem(atPath: localPath)[.size] as? NSNumber)?.int64Value,
+              size > 0,
+              !looksLikeErrorPage(at: localURL) else {
+            return nil
+        }
+        return try? moveWholeFileToFinal(from: localURL, partFilePath: chunk.partFilePath)
     }
 
     private static func excludeFromBackup(_ url: URL) {
