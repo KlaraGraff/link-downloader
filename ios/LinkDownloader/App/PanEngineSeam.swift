@@ -207,12 +207,14 @@ enum PanEngineSeam {
     }
 
     /// Relays `PanEngineEvent` progress & task updates into `ProgressStore` (`pan:<id>` namespace)
-    /// and notifies the caller whenever the active pan task count changes.
+    /// and notifies the caller whenever the active pan task count or progress batch updates.
     static func startEventRelay(
         panEngine: any PanEngine,
         progressStore: any ProgressStore,
         onTasksChanged: @escaping @Sendable ([PanTask]) -> Void,
-        onCaptchaAsked: (@Sendable () -> Void)? = nil
+        onCaptchaAsked: (@Sendable () -> Void)? = nil,
+        onProgressBatch: (@Sendable ([PanProgressUpdate]) -> Void)? = nil,
+        onTasksRemoved: (@Sendable ([String]) -> Void)? = nil
     ) -> Task<Void, Never> {
         Task.detached(priority: .utility) {
             let stream = await panEngine.events()
@@ -237,10 +239,16 @@ enum PanEngineSeam {
                         )
                     }
                     await progressStore.updateBatch(mapped)
+                    if !items.isEmpty {
+                        onProgressBatch?(items)
+                    }
 
                 case .tasksUpdated(let tasks, let removedIDs):
                     for removedID in removedIDs {
                         await progressStore.remove(taskID: LiveProgressStore.panKey(for: removedID))
+                    }
+                    if !removedIDs.isEmpty {
+                        onTasksRemoved?(removedIDs)
                     }
                     onTasksChanged(tasks)
 

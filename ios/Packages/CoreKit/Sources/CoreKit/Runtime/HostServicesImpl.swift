@@ -39,6 +39,9 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
     private var lastCoreUpdateEmit: ContinuousClock.Instant?
     private var pendingCoreUpdateFraction: Double?
     private var coreUpdateFlushTask: Task<Void, Never>?
+    private var downloadProgressObserver: (@Sendable (_ taskID: String, _ completedBytes: Int64, _ totalBytes: Int64) -> Void)?
+    private var downloadProgressMinInterval: Duration = .seconds(1)
+    private var downloadProgressLastEmit: [String: ContinuousClock.Instant] = [:]
 
     public init(
         keychainStore: KeychainStore = KeychainStore(),
@@ -63,6 +66,8 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
         for state in commentThrottleStates.values {
             state.flushTask?.cancel()
         }
+        downloadProgressLastEmit.removeAll()
+        downloadProgressObserver = nil
     }
 
     // MARK: - Dynamic Callback Registration (used by Parse/CoreUpdate/Clip services)
@@ -125,6 +130,25 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
         registryLock.lock()
         clipRetryHandlers.removeValue(forKey: taskID)
         registryLock.unlock()
+    }
+
+    /// Registers a synchronously throttled observer for Python `progress.download` callbacks
+    /// (used to drive iOS 26 `BGContinuedProcessingTask` progress at ~1 Hz with zero hot-path `Task` allocations).
+    public func setDownloadProgressObserver(
+        minInterval: Duration = .seconds(1),
+        _ handler: (@Sendable (_ taskID: String, _ completedBytes: Int64, _ totalBytes: Int64) -> Void)?
+    ) {
+        registryLock.lock()
+        downloadProgressObserver = handler
+        downloadProgressMinInterval = max(.zero, minInterval)
+        downloadProgressLastEmit.removeAll()
+        registryLock.unlock()
+    }
+
+    internal var downloadProgressThrottleEntryCount: Int {
+        registryLock.lock()
+        defer { registryLock.unlock() }
+        return downloadProgressLastEmit.count
     }
 
     // MARK: - HostServices Protocol
@@ -205,6 +229,47 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
         registryLock.lock()
         defer { registryLock.unlock() }
         return clipRetryHandlers[taskID]
+    }
+
+    private func notifyDownloadProgressObserverIfNeeded(
+        taskID: String,
+        completedBytes: Int64,
+        totalBytes: Int64,
+        fraction: Double
+    ) {
+        guard !taskID.isEmpty else { return }
+        var observerToCall: (@Sendable (_ taskID: String, _ completedBytes: Int64, _ totalBytes: Int64) -> Void)?
+
+        registryLock.lock()
+        if let observer = downloadProgressObserver {
+            let isComplete = fraction >= 1.0
+            if isComplete {
+                downloadProgressLastEmit.removeValue(forKey: taskID)
+                observerToCall = observer
+            } else {
+                let now = clock.now
+                let interval = downloadProgressMinInterval
+                let canEmitNow: Bool
+                if interval <= .zero {
+                    canEmitNow = true
+                } else if let lastEmit = downloadProgressLastEmit[taskID] {
+                    canEmitNow = (now - lastEmit) >= interval
+                } else {
+                    canEmitNow = true
+                }
+                if canEmitNow {
+                    downloadProgressLastEmit[taskID] = now
+                    if downloadProgressLastEmit.count > 64 {
+                        let staleCutoff = max(interval * 60, .seconds(300))
+                        downloadProgressLastEmit = downloadProgressLastEmit.filter { (now - $0.value) < staleCutoff }
+                    }
+                    observerToCall = observer
+                }
+            }
+        }
+        registryLock.unlock()
+
+        observerToCall?(taskID, completedBytes, totalBytes)
     }
 
     private func dispatchThrottledCoreUpdateProgress(_ fraction: Double) {
@@ -454,6 +519,12 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
                     await self?.handleDownloadProgress(progress)
                 }
             }
+            notifyDownloadProgressObserverIfNeeded(
+                taskID: taskID,
+                completedBytes: max(0, done),
+                totalBytes: max(0, totalRaw),
+                fraction: fraction
+            )
             return "{\"ok\":true}"
 
         case HostCallbackKind.progressCoreUpdate:
