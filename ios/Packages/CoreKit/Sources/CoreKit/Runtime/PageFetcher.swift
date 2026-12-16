@@ -9,13 +9,60 @@ import WebKit
 public final class PageFetcher: @unchecked Sendable {
     private static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "PageFetcher")
 
-    private static let desktopUserAgent =
+    fileprivate static let desktopUserAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
+    /// Default watch budget matching desktop `page_sniff.sniff_dynamic(max_wait=40)`.
+    public static let defaultWatchTimeoutSeconds: TimeInterval = 40
+    /// Quiet window after the last strong candidate arrives before exiting early.
+    public static let defaultWatchQuietSeconds: TimeInterval = 4
+    /// Minimum media file size considered a strong candidate (aligned with Python `sniffer.SMALL`).
+    public static let defaultMinStrongMediaBytes: Int64 = 1_500_000
+
+    private static let adPathRegex = try! NSRegularExpression(
+        pattern: #"(?:^|[/._-])(?:ads?|advert|promo|preroll|pre-roll|trailer)(?:[/._-]|$)"#,
+        options: [.caseInsensitive]
+    )
+    private static let placeholderStemRegex = try! NSRegularExpression(
+        pattern: #"^(?:empty|blank|placeholder|dummy|noop|spacer)(?:[_-]?\d+)?$"#,
+        options: [.caseInsensitive]
+    )
 
     private let fetchGate = AsyncSerialGate()
     private let watchGate = AsyncSerialGate()
 
     public init() {}
+
+    /// Returns true if the URL path looks like an ad or pre-roll clip.
+    public static func isAdURL(_ urlString: String) -> Bool {
+        let path = URL(string: urlString)?.path ?? urlString
+        let range = NSRange(path.startIndex..<path.endIndex, in: path)
+        return adPathRegex.firstMatch(in: path, range: range) != nil
+    }
+
+    /// Returns true if the URL path/filename looks like a placeholder or ad clip (e.g. `empty2.mp4`, `blank.mp4`, `/ads/...`).
+    public static func isPlaceholderURL(_ urlString: String) -> Bool {
+        if isAdURL(urlString) {
+            return true
+        }
+        let path = URL(string: urlString)?.path ?? urlString
+        let filename = path.split(separator: "/").last.map(String.init) ?? ""
+        let stem: String
+        if let dot = filename.lastIndex(of: ".") {
+            stem = String(filename[..<dot])
+        } else {
+            stem = filename
+        }
+        guard !stem.isEmpty else { return false }
+        let range = NSRange(stem.startIndex..<stem.endIndex, in: stem)
+        return placeholderStemRegex.firstMatch(in: stem, range: range) != nil
+    }
+
+    /// Returns true if the URL points to an HLS (`.m3u8`) or DASH (`.mpd`) manifest.
+    public static func isManifestURL(_ urlString: String) -> Bool {
+        let ext = (URL(string: urlString)?.pathExtension ?? "").lowercased()
+        return ext == "m3u8" || ext == "mpd"
+    }
 
     /// Opens `url` in an offscreen `WKWebView` with desktop UA and polls until all `marks` appear in `outerHTML`.
     public func fetch(url: String, marks: [String], timeoutSeconds: TimeInterval = 12) async throws -> String? {
@@ -39,7 +86,15 @@ public final class PageFetcher: @unchecked Sendable {
 
     /// Opens `url` in a muted offscreen `WKWebView`, injects JS hooks on `fetch` / `XMLHttpRequest` / `<video>`,
     /// runs `autoplayScript`, and returns `{title, url, html, ua, drm, hits: [{url, referer}]}` JSON.
-    public func watch(url: String, autoplayScript: String, timeoutSeconds: TimeInterval = 25) async throws -> String {
+    /// Early-exits only after a strong candidate (non-placeholder manifest or media >= `minStrongMediaBytes`)
+    /// has been quiet for `quietSeconds`; otherwise waits up to `timeoutSeconds` and returns candidates ranked best-first.
+    public func watch(
+        url: String,
+        autoplayScript: String,
+        timeoutSeconds: TimeInterval = PageFetcher.defaultWatchTimeoutSeconds,
+        quietSeconds: TimeInterval = PageFetcher.defaultWatchQuietSeconds,
+        minStrongMediaBytes: Int64 = PageFetcher.defaultMinStrongMediaBytes
+    ) async throws -> String {
         guard let targetURL = URL(string: url),
               let scheme = targetURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
@@ -47,9 +102,18 @@ public final class PageFetcher: @unchecked Sendable {
         }
 
         return try await watchGate.withLock {
+            if Task.isCancelled {
+                return Self.emptyWatchJSON(url: url)
+            }
             #if canImport(WebKit)
             let session = await MainActor.run {
-                PageWatchSession(url: targetURL, autoplayScript: autoplayScript, timeoutSeconds: timeoutSeconds)
+                PageWatchSession(
+                    url: targetURL,
+                    autoplayScript: autoplayScript,
+                    timeoutSeconds: timeoutSeconds,
+                    quietSeconds: quietSeconds,
+                    minStrongMediaBytes: minStrongMediaBytes
+                )
             }
             return await session.run()
             #else
@@ -110,7 +174,9 @@ public final class PageFetcher: @unchecked Sendable {
       if (typeof origFetch === 'function') {
         window.fetch = function(input, init) {
           try {
-            const u = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+            const u = typeof input === 'string'
+              ? input
+              : (input && (input.url || input.href) ? String(input.url || input.href) : '');
             if (u) {
               if (DRM_RE.test(u)) report('drm', u);
               else if (MEDIA_RE.test(u)) report('fetch', u);
@@ -123,9 +189,10 @@ public final class PageFetcher: @unchecked Sendable {
       const origOpen = XMLHttpRequest.prototype.open;
       XMLHttpRequest.prototype.open = function(method, url) {
         try {
-          if (typeof url === 'string') {
-            if (DRM_RE.test(url)) report('drm', url);
-            else if (MEDIA_RE.test(url)) report('xhr', url);
+          const u = typeof url === 'string' ? url : (url && url.href ? String(url.href) : '');
+          if (u) {
+            if (DRM_RE.test(u)) report('drm', u);
+            else if (MEDIA_RE.test(u)) report('xhr', u);
           }
         } catch (_) {}
         return origOpen.apply(this, arguments);
@@ -178,6 +245,131 @@ public final class PageFetcher: @unchecked Sendable {
       setInterval(scanMedia, 1500);
     })();
     """#
+
+    /// Probes `Content-Length` (or `Content-Range` total) off the main thread without downloading the body.
+    static func probeContentLength(url urlString: String, referer: String, session: URLSession) async -> Int64? {
+        guard let url = URL(string: urlString),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return nil
+        }
+
+        func parseTotalBytes(_ response: HTTPURLResponse) -> Int64? {
+            if let range = response.value(forHTTPHeaderField: "Content-Range"),
+               let slash = range.lastIndex(of: "/") {
+                let totalPart = range[range.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+                if let total = Int64(totalPart), total > 0 {
+                    return total
+                }
+            }
+            if let cl = response.value(forHTTPHeaderField: "Content-Length"),
+               let len = Int64(cl.trimmingCharacters(in: .whitespaces)), len > 0 {
+                return len
+            }
+            if response.expectedContentLength > 0 {
+                return response.expectedContentLength
+            }
+            return nil
+        }
+
+        var headReq = URLRequest(url: url, timeoutInterval: 4)
+        headReq.httpMethod = "HEAD"
+        if !referer.isEmpty {
+            headReq.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        if let (_, resp) = try? await session.data(for: headReq),
+           let http = resp as? HTTPURLResponse,
+           http.statusCode < 400,
+           let bytes = parseTotalBytes(http) {
+            return bytes
+        }
+
+        var rangeReq = URLRequest(url: url, timeoutInterval: 4)
+        rangeReq.httpMethod = "GET"
+        rangeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        if !referer.isEmpty {
+            rangeReq.setValue(referer, forHTTPHeaderField: "Referer")
+        }
+        if let (_, resp) = try? await session.bytes(for: rangeReq),
+           let http = resp as? HTTPURLResponse,
+           http.statusCode < 400 {
+            return parseTotalBytes(http)
+        }
+        return nil
+    }
+}
+
+/// Candidate captured during `PageFetcher.watch`, scored so manifests and large media outrank tiny/placeholder files.
+public struct MediaSniffCandidate: Sendable, Equatable {
+    public let key: String
+    public let url: String
+    public let referer: String
+    public let order: Int
+    public let isManifest: Bool
+    public let isPlaceholder: Bool
+    public var contentLength: Int64?
+
+    public init(
+        key: String,
+        url: String,
+        referer: String,
+        order: Int,
+        isManifest: Bool? = nil,
+        isPlaceholder: Bool? = nil,
+        contentLength: Int64? = nil
+    ) {
+        self.key = key
+        self.url = url
+        self.referer = referer
+        self.order = order
+        self.isManifest = isManifest ?? PageFetcher.isManifestURL(url)
+        self.isPlaceholder = isPlaceholder ?? PageFetcher.isPlaceholderURL(url)
+        self.contentLength = contentLength
+    }
+
+    public func isStrong(minStrongBytes: Int64 = PageFetcher.defaultMinStrongMediaBytes) -> Bool {
+        guard !isPlaceholder else { return false }
+        if isManifest { return true }
+        if let len = contentLength, len >= minStrongBytes {
+            return true
+        }
+        return false
+    }
+
+    public func isSmall(minStrongBytes: Int64 = PageFetcher.defaultMinStrongMediaBytes) -> Bool {
+        if isPlaceholder { return true }
+        if isManifest { return false }
+        if let len = contentLength, len > 0 && len < minStrongBytes {
+            return true
+        }
+        return false
+    }
+
+    private func kindRank(minStrongBytes: Int64) -> Int {
+        if isManifest { return 0 }
+        if let len = contentLength, len >= minStrongBytes { return 1 }
+        if (contentLength ?? 0) == 0 { return 2 }
+        return 3
+    }
+
+    public static func ranked(
+        _ candidates: [MediaSniffCandidate],
+        minStrongBytes: Int64 = PageFetcher.defaultMinStrongMediaBytes
+    ) -> [MediaSniffCandidate] {
+        candidates.sorted { lhs, rhs in
+            if lhs.isPlaceholder != rhs.isPlaceholder { return !lhs.isPlaceholder }
+            let lhsSmall = lhs.isSmall(minStrongBytes: minStrongBytes)
+            let rhsSmall = rhs.isSmall(minStrongBytes: minStrongBytes)
+            if lhsSmall != rhsSmall { return !lhsSmall }
+            let lhsKind = lhs.kindRank(minStrongBytes: minStrongBytes)
+            let rhsKind = rhs.kindRank(minStrongBytes: minStrongBytes)
+            if lhsKind != rhsKind { return lhsKind < rhsKind }
+            let lhsLen = lhs.contentLength ?? 0
+            let rhsLen = rhs.contentLength ?? 0
+            if lhsLen != rhsLen { return lhsLen > rhsLen }
+            return lhs.order < rhs.order
+        }
+    }
 }
 
 private actor AsyncSerialGate {
@@ -234,8 +426,7 @@ private final class PageFetchSession: NSObject, WKNavigationDelegate {
         #endif
 
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 800), configuration: config)
-        wv.customUserAgent =
-            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+        wv.customUserAgent = PageFetcher.desktopUserAgent
         wv.navigationDelegate = self
         self.webView = wv
         defer {
@@ -300,16 +491,34 @@ private final class PageWatchSession: NSObject, WKNavigationDelegate, WKScriptMe
     private let url: URL
     private let autoplayScript: String
     private let timeoutSeconds: TimeInterval
+    private let quietSeconds: TimeInterval
+    private let minStrongMediaBytes: Int64
 
-    private var hitsOrder: [String] = []
-    private var hitsByKey: [String: [String: String]] = [:]
-    private var lastHitAt: Date?
+    private var candidatesByKey: [String: MediaSniffCandidate] = [:]
+    private var nextOrder = 0
+    private var lastStrongHitAt: Date?
     private var detectedDRM = false
+    private var isFinished = false
+    private var probeTasks: [String: Task<Void, Never>] = [:]
+    private let probeSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 4
+        config.timeoutIntervalForResource = 5
+        return URLSession(configuration: config)
+    }()
 
-    init(url: URL, autoplayScript: String, timeoutSeconds: TimeInterval) {
+    init(
+        url: URL,
+        autoplayScript: String,
+        timeoutSeconds: TimeInterval,
+        quietSeconds: TimeInterval,
+        minStrongMediaBytes: Int64
+    ) {
         self.url = url
         self.autoplayScript = autoplayScript
-        self.timeoutSeconds = max(3, timeoutSeconds)
+        self.timeoutSeconds = max(1, timeoutSeconds)
+        self.quietSeconds = max(0.5, quietSeconds)
+        self.minStrongMediaBytes = max(1, minStrongMediaBytes)
     }
 
     func run() async -> String {
@@ -347,8 +556,15 @@ private final class PageWatchSession: NSObject, WKNavigationDelegate, WKScriptMe
         #endif
 
         let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 800), configuration: config)
+        wv.customUserAgent = PageFetcher.desktopUserAgent
         wv.navigationDelegate = self
         defer {
+            isFinished = true
+            for task in probeTasks.values {
+                task.cancel()
+            }
+            probeTasks.removeAll()
+            probeSession.invalidateAndCancel()
             wv.stopLoading()
             wv.navigationDelegate = nil
             controller.removeScriptMessageHandler(forName: "ldMediaWatch")
@@ -357,16 +573,23 @@ private final class PageWatchSession: NSObject, WKNavigationDelegate, WKScriptMe
         wv.load(URLRequest(url: url, timeoutInterval: timeoutSeconds))
 
         let start = Date()
-        try? await Task.sleep(nanoseconds: 2_500_000_000)
+        let initialSleep = min(2.5, max(0.25, timeoutSeconds / 5.0))
+        let pollInterval = min(1.5, max(0.2, quietSeconds / 2.0))
+        try? await Task.sleep(nanoseconds: UInt64(initialSleep * 1_000_000_000))
 
         while Date().timeIntervalSince(start) < timeoutSeconds && !Task.isCancelled {
-            if let lastHitAt, !hitsOrder.isEmpty, Date().timeIntervalSince(lastHitAt) > 4.0 {
+            let hasStrong = candidatesByKey.values.contains { $0.isStrong(minStrongBytes: minStrongMediaBytes) }
+            if hasStrong, let lastStrongHitAt, Date().timeIntervalSince(lastStrongHitAt) >= quietSeconds {
                 break
             }
             if !autoplayScript.isEmpty {
                 _ = try? await wv.evaluateJavaScript(autoplayScript)
             }
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(pollInterval * 1_000_000_000))
+        }
+
+        if Task.isCancelled {
+            return PageFetcher.emptyWatchJSON(url: url.absoluteString)
         }
 
         let snapshotJS = """
@@ -380,7 +603,10 @@ private final class PageWatchSession: NSObject, WKNavigationDelegate, WKScriptMe
         let rawSnap = (try? await wv.evaluateJavaScript(snapshotJS) as? String) ?? "{}"
         let fallbackURL = url.absoluteString
         let isDRM = detectedDRM
-        let hits = hitsOrder.compactMap { hitsByKey[$0] }
+        let minBytes = minStrongMediaBytes
+        let rankedHits = MediaSniffCandidate
+            .ranked(Array(candidatesByKey.values), minStrongBytes: minBytes)
+            .map { ["url": $0.url, "referer": $0.referer] }
 
         return await Task.detached(priority: .utility) {
             var dict = (try? JSONSerialization.jsonObject(with: Data(rawSnap.utf8)) as? [String: Any]) ?? [:]
@@ -388,7 +614,7 @@ private final class PageWatchSession: NSObject, WKNavigationDelegate, WKScriptMe
                 dict["url"] = fallbackURL
             }
             dict["drm"] = isDRM
-            dict["hits"] = hits
+            dict["hits"] = rankedHits
 
             guard let data = try? JSONSerialization.data(withJSONObject: dict),
                   let json = String(data: data, encoding: .utf8) else {
@@ -399,7 +625,8 @@ private final class PageWatchSession: NSObject, WKNavigationDelegate, WKScriptMe
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any],
+        guard !isFinished,
+              let body = message.body as? [String: Any],
               let type = body["type"] as? String else {
             return
         }
@@ -415,10 +642,34 @@ private final class PageWatchSession: NSObject, WKNavigationDelegate, WKScriptMe
             } else {
                 key = hitURL
             }
-            if hitsByKey[key] == nil && hitsOrder.count < 60 {
-                hitsOrder.append(key)
-                hitsByKey[key] = ["url": hitURL, "referer": referer]
-                lastHitAt = Date()
+            guard candidatesByKey[key] == nil, candidatesByKey.count < 60 else {
+                return
+            }
+            let candidate = MediaSniffCandidate(
+                key: key,
+                url: hitURL,
+                referer: referer,
+                order: nextOrder
+            )
+            nextOrder += 1
+            candidatesByKey[key] = candidate
+            if candidate.isStrong(minStrongBytes: minStrongMediaBytes) {
+                lastStrongHitAt = Date()
+            } else if !candidate.isManifest && !candidate.isPlaceholder {
+                let session = probeSession
+                let minBytes = minStrongMediaBytes
+                probeTasks[key] = Task.detached(priority: .utility) { [weak self] in
+                    let bytes = await PageFetcher.probeContentLength(url: hitURL, referer: referer, session: session)
+                    guard let bytes, !Task.isCancelled else { return }
+                    await MainActor.run {
+                        guard let self, !self.isFinished, var existing = self.candidatesByKey[key] else { return }
+                        existing.contentLength = bytes
+                        self.candidatesByKey[key] = existing
+                        if existing.isStrong(minStrongBytes: minBytes) {
+                            self.lastStrongHitAt = Date()
+                        }
+                    }
+                }
             }
         }
     }

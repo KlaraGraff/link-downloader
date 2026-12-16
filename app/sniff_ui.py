@@ -284,10 +284,13 @@ class SniffMixin:
             else:
                 err = ''
             card.sn = _Found(title, found)
-            if found or card.cancelled:
+            if card.cancelled or any(page_sniff.is_strong(r) for r in found):
                 emit(lambda: card.set_state('stopped'))
                 return
             if not browser.available():
+                if found:
+                    emit(lambda: card.set_state('stopped'))
+                    return
                 if not err:
                     nothing(title=title)
                 emit(lambda: card.set_state('failed', err or '网页源码里没有找到视频地址；电脑上没有 Edge、Chrome 或 Brave，'
@@ -298,6 +301,9 @@ class SniffMixin:
                 sn, cookies = page_sniff.sniff_dynamic(url, on_change=lambda: emit(card.refresh),
                                                        stopped=lambda: card.cancelled, log=log,
                                                        _attach=lambda s: setattr(card, 'sn', s))
+                if not sn.resources and found:
+                    sn.resources = list(found)
+                    sn.title = sn.title or title
                 card.cookies = cookies
                 if not [r for r in sn.resources if not r.protected]:
                     nothing(drm=bool(sn.drm or sn.resources), title=sn.title)
