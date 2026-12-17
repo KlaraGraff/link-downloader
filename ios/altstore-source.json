@@ -22,6 +22,15 @@
       "versions": [
         {
           "version": "2.8.1",
+          "buildVersion": "5",
+          "date": "2026-12-17",
+          "localizedDescription": "Apple 合并发布 v2.8.1-apple.5（与 macOS 同步发布，未签名侧载 IPA）。",
+          "downloadURL": "https://github.com/KlaraGraff/link-downloader/releases/download/v2.8.1-apple.5/LinkDownloader-2.8.1-ios.5-unsigned.ipa",
+          "size": 46049829,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "2.8.1",
           "buildVersion": "1",
           "date": "2026-12-15",
           "localizedDescription": "与上游 2.8.1 对齐的 15 项关键功能（后台下载交接不丢进度、强退后续传、全局验证码和流量提醒、分区图标、混合粘贴分流、分享菜单和 magnet/thunder 直接解析、打开本地 .torrent、手动代理、二维码存相册、iOS 专属帮助和首次引导等）；界面按 iOS 原生组件和系统动效调整；关于页内置使用条款与免责声明。",
