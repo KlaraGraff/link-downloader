@@ -83,6 +83,23 @@ enum AppDestination: Hashable, Identifiable, Sendable {
     }
 }
 
+/// Typed routes pushed onto the single main `NavigationStack(path:)` (Home is always the root).
+enum AppRoute: Hashable, Sendable {
+    case tasks
+    case library(sectionID: Int64? = nil)
+    case pan
+    case telegram
+    case telegramChannel(url: String, title: String)
+    case help
+}
+
+/// Typed sub-routes pushed inside the Settings sheet's own `NavigationStack(path:)`.
+enum SettingsRoute: Hashable, Sendable {
+    case runtimeSelfCheck
+    case licenses
+    case termsDisclaimer
+}
+
 enum AppSheet: Identifiable, Hashable, Sendable {
     case login
     case qrScanner
@@ -96,10 +113,80 @@ enum AppSheet: Identifiable, Hashable, Sendable {
 final class AppRouter {
     nonisolated static let persistedDestinationKey = "io.github.klaragraff.linkdownloader.router.destination.v1"
 
-    var destination: AppDestination = .home {
+    /// Single source of truth for the main `NavigationStack(path:)`. Home is always the implicit root when empty.
+    var path: [AppRoute] = [] {
         didSet {
-            persistDestinationIfConfigured()
-            promoteQueuedInputForDestination()
+            guard oldValue != path else { return }
+            syncAfterNavigationChange()
+        }
+    }
+
+    /// Settings opens as a native `.sheet` with its own `NavigationStack(path:)`, never via swipe or main stack push.
+    var isSettingsSheetPresented: Bool = false {
+        didSet {
+            guard oldValue != isSettingsSheetPresented else { return }
+            if !isSettingsSheetPresented && !settingsPath.isEmpty {
+                settingsPath.removeAll()
+            }
+            syncAfterNavigationChange()
+        }
+    }
+
+    /// Navigation stack path inside the Settings sheet (`RuntimeSelfCheckView`, `LicensesView`, `TermsDisclaimerView`).
+    var settingsPath: [SettingsRoute] = []
+
+    /// Monotonic counter incremented each time sidebar search is tapped so `LibraryView` re-focuses search repeatedly.
+    var searchFocusNonce: UInt64 = 0
+
+    /// Transient flag indicating whether the active library route requested immediate search focus.
+    private(set) var shouldFocusLibrarySearch: Bool = false
+
+    /// Compact sidebar left-edge drag is enabled strictly at the Home root (`path.isEmpty` and Settings sheet closed).
+    var isSidebarEdgeDragEnabled: Bool {
+        path.isEmpty && !isSettingsSheetPresented
+    }
+
+    /// Underlying sidebar selection (ignoring transient `focusSearch` and the Settings modal sheet).
+    var sidebarDestination: AppDestination {
+        switch path.last {
+        case nil:
+            return .home
+        case .tasks:
+            return .tasks
+        case .library(let sectionID):
+            return .library(sectionID: sectionID, focusSearch: false)
+        case .pan:
+            return .pan
+        case .telegram, .telegramChannel:
+            return .telegram
+        case .help:
+            return .help
+        }
+    }
+
+    /// Compatibility top-level destination derived from `isSettingsSheetPresented` and `path`.
+    var destination: AppDestination {
+        get {
+            if isSettingsSheetPresented {
+                return .settings
+            }
+            switch path.last {
+            case nil:
+                return .home
+            case .tasks:
+                return .tasks
+            case .library(let sectionID):
+                return .library(sectionID: sectionID, focusSearch: shouldFocusLibrarySearch)
+            case .pan:
+                return .pan
+            case .telegram, .telegramChannel:
+                return .telegram
+            case .help:
+                return .help
+            }
+        }
+        set {
+            navigate(to: newValue)
         }
     }
     var isSidebarOpen: Bool = false
@@ -141,18 +228,103 @@ final class AppRouter {
            let defaults = userDefaults,
            let data = defaults.data(forKey: persistenceKey),
            let saved = try? JSONDecoder().decode(AppDestination.PersistedState.self, from: data) {
-            self.destination = AppDestination(persisted: saved)
+            applyRestoredDestination(AppDestination(persisted: saved))
         }
     }
 
-    func navigate(to target: AppDestination) {
-        destination = target
+    func push(_ route: AppRoute) {
+        isSidebarOpen = false
+        if isSettingsSheetPresented {
+            settingsPath.removeAll()
+            isSettingsSheetPresented = false
+        }
+        shouldFocusLibrarySearch = false
+        if path.last != route {
+            path.append(route)
+        }
+    }
+
+    func openSettings(route: SettingsRoute? = nil) {
+        isSidebarOpen = false
+        settingsPath = route.map { [$0] } ?? []
+        isSettingsSheetPresented = true
+    }
+
+    func pushSettings(_ route: SettingsRoute) {
+        isSidebarOpen = false
+        if !isSettingsSheetPresented {
+            isSettingsSheetPresented = true
+        }
+        if settingsPath.last != route {
+            settingsPath.append(route)
+        }
+    }
+
+    func dismissSettings() {
+        settingsPath.removeAll()
+        isSettingsSheetPresented = false
+    }
+
+    @discardableResult
+    func pop() -> Bool {
+        if isSettingsSheetPresented {
+            if !settingsPath.isEmpty {
+                settingsPath.removeLast()
+                return true
+            }
+            isSettingsSheetPresented = false
+            return true
+        }
+        guard !path.isEmpty else { return false }
+        path.removeLast()
+        return true
+    }
+
+    func popToRoot() {
+        settingsPath.removeAll()
+        isSettingsSheetPresented = false
+        shouldFocusLibrarySearch = false
+        if !path.isEmpty {
+            path.removeAll()
+        }
         isSidebarOpen = false
     }
 
-    func startNewLinkSession() {
-        destination = .home
+    func navigate(to target: AppDestination) {
         isSidebarOpen = false
+        switch target {
+        case .home:
+            popToRoot()
+        case .settings:
+            openSettings()
+        case .tasks:
+            isSettingsSheetPresented = false
+            shouldFocusLibrarySearch = false
+            path = [.tasks]
+        case .library(let sectionID, let focusSearch):
+            isSettingsSheetPresented = false
+            shouldFocusLibrarySearch = focusSearch
+            if focusSearch {
+                searchFocusNonce &+= 1
+            }
+            path = [.library(sectionID: sectionID)]
+        case .pan:
+            isSettingsSheetPresented = false
+            shouldFocusLibrarySearch = false
+            path = [.pan]
+        case .telegram:
+            isSettingsSheetPresented = false
+            shouldFocusLibrarySearch = false
+            path = [.telegram]
+        case .help:
+            isSettingsSheetPresented = false
+            shouldFocusLibrarySearch = false
+            path = [.help]
+        }
+    }
+
+    func startNewLinkSession() {
+        popToRoot()
     }
 
     /// Stages detected Pan / BT links (preserving full `PanLink` including `pwd`) for `PanView`.
@@ -189,15 +361,50 @@ final class AppRouter {
         pendingInputText = trimmed
         shouldAutoSubmitPendingInput = autoSubmit
         pendingInputNonce &+= 1
-        destination = .home
-        isSidebarOpen = false
+        popToRoot()
         if let toast, !toast.isEmpty {
             showToast(toast)
         }
     }
 
+    private func applyRestoredDestination(_ restored: AppDestination) {
+        switch restored {
+        case .home:
+            path = []
+            isSettingsSheetPresented = false
+        case .settings:
+            path = []
+            isSettingsSheetPresented = true
+        case .tasks:
+            path = [.tasks]
+            isSettingsSheetPresented = false
+        case .library(let sectionID, _):
+            path = [.library(sectionID: sectionID)]
+            isSettingsSheetPresented = false
+        case .pan:
+            path = [.pan]
+            isSettingsSheetPresented = false
+        case .telegram:
+            path = [.telegram]
+            isSettingsSheetPresented = false
+        case .help:
+            path = [.help]
+            isSettingsSheetPresented = false
+        }
+    }
+
+    private func syncAfterNavigationChange() {
+        if case .library = path.last {
+            // Preserve transient `shouldFocusLibrarySearch` while staying on Library.
+        } else {
+            shouldFocusLibrarySearch = false
+        }
+        persistDestinationIfConfigured()
+        promoteQueuedInputForDestination()
+    }
+
     private func promoteQueuedInputForDestination() {
-        switch destination {
+        switch path.last {
         case .pan where !queuedPanPayload.isEmpty:
             let payload = queuedPanPayload
             queuedPanPayload = ""

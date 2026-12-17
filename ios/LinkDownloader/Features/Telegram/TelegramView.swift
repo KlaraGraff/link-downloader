@@ -4,90 +4,87 @@ import SwiftUI
 /// Telegram channel & dialog browser with API credentials / QR / phone login onboarding.
 struct TelegramView: View {
     let showsMenuButton: Bool
+    var externalViewModel: TelegramViewModel? = nil
 
     @Environment(AppRouter.self) private var router
     @Environment(AppEnvironment.self) private var env
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var viewModel: TelegramViewModel?
+    @State private var localViewModel: TelegramViewModel?
     @State private var isLoginSheetPresented: Bool = false
     @State private var requestedLoginTab: TelegramLoginSheet.LoginTab?
-    @State private var isChannelPresented: Bool = false
     @State private var isLogoutConfirmPresented: Bool = false
     @State private var feedbackTrigger: Int = 0
 
+    private var viewModel: TelegramViewModel? {
+        externalViewModel ?? localViewModel
+    }
+
     var body: some View {
-        NavigationStack {
-            Group {
-                if let vm = viewModel {
-                    if vm.status.loggedIn {
-                        loggedInContent(vm)
-                    } else {
-                        loggedOutOnboarding(vm)
-                    }
+        Group {
+            if let vm = viewModel {
+                if vm.status.loggedIn {
+                    loggedInContent(vm)
                 } else {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(palette.background.ignoresSafeArea())
+                    loggedOutOnboarding(vm)
+                }
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.background.ignoresSafeArea())
+            }
+        }
+        .navigationTitle("Telegram")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            if showsMenuButton {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
+                            router.isSidebarOpen = true
+                        }
+                    } label: {
+                        Image(systemName: "line.3.horizontal")
+                            .foregroundStyle(palette.text)
+                    }
+                    .accessibilityLabel("打开侧边栏")
                 }
             }
-            .navigationTitle("Telegram")
-            .navigationBarTitleDisplayMode(.large)
-            .navigationDestination(isPresented: $isChannelPresented) {
-                if let vm = viewModel, let channel = vm.activeChannel {
-                    TelegramChannelView(channel: channel, viewModel: vm)
-                }
-            }
-            .toolbar {
-                if showsMenuButton {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button {
-                            withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
-                                router.isSidebarOpen = true
+
+            if let vm = viewModel {
+                ToolbarItem(placement: .topBarTrailing) {
+                    if vm.status.loggedIn {
+                        Menu {
+                            Button {
+                                Task { try? await vm.loadDialogs() }
+                            } label: {
+                                Label("刷新我的对话", systemImage: "arrow.clockwise")
+                            }
+
+                            Button {
+                                requestedLoginTab = .api
+                                isLoginSheetPresented = true
+                            } label: {
+                                Label("API 凭据设置", systemImage: "key")
+                            }
+
+                            Divider()
+
+                            Button(role: .destructive) {
+                                isLogoutConfirmPresented = true
+                            } label: {
+                                Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
                             }
                         } label: {
-                            Image(systemName: "line.3.horizontal")
-                                .foregroundStyle(palette.text)
+                            Image(systemName: "person.crop.circle.badge.checkmark")
+                                .foregroundStyle(palette.accent)
                         }
-                        .accessibilityLabel("打开侧边栏")
-                    }
-                }
-
-                if let vm = viewModel {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        if vm.status.loggedIn {
-                            Menu {
-                                Button {
-                                    Task { try? await vm.loadDialogs() }
-                                } label: {
-                                    Label("刷新我的对话", systemImage: "arrow.clockwise")
-                                }
-
-                                Button {
-                                    requestedLoginTab = .api
-                                    isLoginSheetPresented = true
-                                } label: {
-                                    Label("API 凭据设置", systemImage: "key")
-                                }
-
-                                Divider()
-
-                                Button(role: .destructive) {
-                                    isLogoutConfirmPresented = true
-                                } label: {
-                                    Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
-                                }
-                            } label: {
-                                Image(systemName: "person.crop.circle.badge.checkmark")
-                                    .foregroundStyle(palette.accent)
-                            }
-                            .accessibilityLabel("Telegram 账号选项")
-                        } else {
-                            Button("登录") {
-                                requestedLoginTab = vm.status.hasAPI ? .qr : .api
-                                isLoginSheetPresented = true
-                            }
+                        .accessibilityLabel("Telegram 账号选项")
+                    } else {
+                        Button("登录") {
+                            requestedLoginTab = vm.status.hasAPI ? .qr : .api
+                            isLoginSheetPresented = true
                         }
                     }
                 }
@@ -113,7 +110,6 @@ struct TelegramView: View {
                 Task {
                     do {
                         try await vm.logout()
-                        isChannelPresented = false
                         router.showToast("已退出 Telegram 登录")
                     } catch {
                         router.showToast("退出失败：\(error.localizedDescription)")
@@ -124,18 +120,25 @@ struct TelegramView: View {
         }
         .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
         .task {
-            if viewModel == nil {
-                let vm = TelegramViewModel(panEngine: env.panEngine)
-                viewModel = vm
-                vm.startEventListener()
-                await vm.refreshStatus()
-                if vm.status.loggedIn {
-                    _ = try? await vm.loadDialogs()
-                }
+            let vm: TelegramViewModel
+            if let existing = viewModel {
+                vm = existing
+            } else {
+                let created = TelegramViewModel(panEngine: env.panEngine)
+                localViewModel = created
+                vm = created
+            }
+            vm.startEventListener()
+            await vm.refreshStatus()
+            if vm.status.loggedIn && vm.dialogs.isEmpty {
+                _ = try? await vm.loadDialogs()
             }
             await consumePendingLinkIfNeeded()
         }
         .onDisappear {
+            if case .telegramChannel = router.path.last {
+                return
+            }
             viewModel?.stopEventListener()
         }
         .onChange(of: router.pendingInputText) { _, _ in
@@ -336,9 +339,7 @@ struct TelegramView: View {
                     }
                 } else {
                     ForEach(vm.filteredDialogs) { dialog in
-                        NavigationLink {
-                            TelegramDialogDestinationView(dialog: dialog, viewModel: vm)
-                        } label: {
+                        NavigationLink(value: AppRoute.telegramChannel(url: dialog.url, title: dialog.title)) {
                             dialogRow(dialog)
                         }
                         .listRowBackground(palette.surface)
@@ -421,8 +422,8 @@ struct TelegramView: View {
         Task {
             do {
                 try await vm.submitLinkInput()
-                if vm.activeChannel != nil {
-                    isChannelPresented = true
+                if let channel = vm.activeChannel {
+                    router.push(.telegramChannel(url: channel.url, title: channel.title))
                 }
             } catch {
                 router.showToast("打开频道失败：\(error.localizedDescription)")
@@ -445,8 +446,8 @@ struct TelegramView: View {
         if vm.status.loggedIn {
             do {
                 try await vm.submitLinkInput(pending)
-                if vm.activeChannel != nil {
-                    isChannelPresented = true
+                if let channel = vm.activeChannel {
+                    router.push(.telegramChannel(url: channel.url, title: channel.title))
                 }
             } catch {
                 router.showToast("打开 Telegram 链接失败：\(error.localizedDescription)")
@@ -480,8 +481,9 @@ struct TelegramView: View {
 }
 
 /// Native push destination that opens a Telegram dialog asynchronously on appear so tapping a row pushes immediately.
-private struct TelegramDialogDestinationView: View {
-    let dialog: TelegramDialog
+struct TelegramDialogDestinationView: View {
+    let url: String
+    let title: String
     @Bindable var viewModel: TelegramViewModel
 
     @Environment(\.palette) private var palette
@@ -489,7 +491,7 @@ private struct TelegramDialogDestinationView: View {
 
     var body: some View {
         Group {
-            if let channel = viewModel.activeChannel, channel.url == dialog.url {
+            if let channel = viewModel.activeChannel, channel.url == url {
                 TelegramChannelView(channel: channel, viewModel: viewModel)
             } else if let loadError {
                 ContentUnavailableView {
@@ -509,17 +511,19 @@ private struct TelegramDialogDestinationView: View {
                     .background(palette.background.ignoresSafeArea())
             }
         }
-        .navigationTitle(dialog.title.isEmpty ? "频道媒体" : dialog.title)
+        .navigationTitle(title.isEmpty ? "频道媒体" : title)
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: dialog.url) {
-            await loadDialog()
+        .task(id: url) {
+            if viewModel.activeChannel?.url != url {
+                await loadDialog()
+            }
         }
     }
 
     private func loadDialog() async {
         loadError = nil
         do {
-            try await viewModel.openChannel(url: dialog.url)
+            try await viewModel.openChannel(url: url)
         } catch {
             loadError = error.localizedDescription
         }
@@ -527,7 +531,9 @@ private struct TelegramDialogDestinationView: View {
 }
 
 #Preview {
-    TelegramView(showsMenuButton: true)
-        .environment(AppRouter())
-        .environment(AppEnvironment.preview)
+    NavigationStack {
+        TelegramView(showsMenuButton: false)
+    }
+    .environment(AppRouter())
+    .environment(AppEnvironment.preview)
 }
