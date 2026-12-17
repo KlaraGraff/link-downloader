@@ -22,11 +22,11 @@
       "versions": [
         {
           "version": "2.8.1",
-          "buildVersion": "4",
-          "date": "2026-12-16",
-          "localizedDescription": "Apple 合并发布 v2.8.1-apple.4（与 macOS 同步发布，未签名侧载 IPA）。",
-          "downloadURL": "https://github.com/KlaraGraff/link-downloader/releases/download/v2.8.1-apple.4/LinkDownloader-2.8.1-ios.4-unsigned.ipa",
-          "size": 46056942,
+          "buildVersion": "5",
+          "date": "2026-12-17",
+          "localizedDescription": "Apple 合并发布 v2.8.1-apple.5（与 macOS 同步发布，未签名侧载 IPA）。",
+          "downloadURL": "https://github.com/KlaraGraff/link-downloader/releases/download/v2.8.1-apple.5/LinkDownloader-2.8.1-ios.5-unsigned.ipa",
+          "size": 46049829,
           "minOSVersion": "17.0"
         },
         {
