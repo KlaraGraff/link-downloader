@@ -32,7 +32,7 @@ struct TaskRowView: View {
         .padding(.vertical, 4)
         .sensoryFeedback(Motion.Feedback.buttonTap, trigger: actionFeedbackCount)
         .sensoryFeedback(Motion.Feedback.warning, trigger: warningFeedbackCount)
-        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
             if row.isPausable {
                 Button {
                     actionFeedbackCount += 1

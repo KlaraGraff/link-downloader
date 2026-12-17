@@ -5,6 +5,97 @@ import SwiftUI
 import UIKit
 import os
 
+/// Explicit compact-drawer row background resolution for `SidebarMenuView`.
+/// Every row in the compact drawer (including the modal `设置` button) must set an explicit
+/// `.listRowBackground` so `.listStyle(.sidebar)` never falls back to an opaque white cell fill.
+enum SidebarCompactRowBackground: Equatable {
+    case selected
+    case clear
+    case systemDefault
+
+    static func resolve(
+        destination: AppDestination,
+        selectedDestination: AppDestination,
+        isCompactDrawer: Bool
+    ) -> Self {
+        guard isCompactDrawer else { return .systemDefault }
+        // Settings opens as a modal sheet rather than a persistent sidebar selection.
+        if destination == .settings {
+            return .clear
+        }
+        return selectedDestination == destination ? .selected : .clear
+    }
+}
+
+/// Root-level presentation state for recent downloads opened from the sidebar (N9).
+/// Owned by `RootView` above `SidebarContainer` so closing the drawer — including under
+/// Reduce Motion — never drops a pending full-screen player or QuickLook presentation.
+@Observable
+@MainActor
+final class RootMediaPresenter {
+    static let playableExtensions: Set<String> = ["mp4", "mov", "m4v", "m4a", "mp3", "aac", "wav"]
+
+    var playerTarget: MediaPlayerTarget?
+    var quickLookURL: URL?
+    private var resolutionTask: Task<Void, Never>?
+
+    @discardableResult
+    func openRecentDownload(
+        _ item: HistoryItem,
+        isCompactDrawer: Bool,
+        reduceMotion: Bool,
+        router: AppRouter,
+        resolveAsset: @escaping @Sendable (String) async -> ResolvedMediaAsset
+    ) -> Task<Void, Never>? {
+        if isCompactDrawer {
+            withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
+                router.isSidebarOpen = false
+            }
+        }
+        guard !item.savedURI.isEmpty else {
+            router.navigate(to: .library(sectionID: item.sectionID))
+            return nil
+        }
+        resolutionTask?.cancel()
+        let task = Task { [weak self] in
+            let asset = await resolveAsset(item.savedURI)
+            guard !Task.isCancelled, let self else { return }
+            self.applyResolvedAsset(asset, for: item, router: router)
+        }
+        resolutionTask = task
+        return task
+    }
+
+    func applyResolvedAsset(
+        _ asset: ResolvedMediaAsset,
+        for item: HistoryItem,
+        router: AppRouter
+    ) {
+        switch asset {
+        case .photoLibrary(let localID):
+            quickLookURL = nil
+            playerTarget = MediaPlayerTarget(
+                title: item.title,
+                source: .photoLibrary(localIdentifier: localID)
+            )
+        case .localFile(let url):
+            if Self.playableExtensions.contains(url.pathExtension.lowercased()) {
+                quickLookURL = nil
+                playerTarget = MediaPlayerTarget(
+                    title: item.title,
+                    source: .localFile(url)
+                )
+            } else {
+                playerTarget = nil
+                quickLookURL = url
+            }
+        case .missing:
+            router.navigate(to: .library(sectionID: item.sectionID))
+            router.showToast("原文件不存在或已被移动，已定位到历史记录")
+        }
+    }
+}
+
 /// Adaptive root navigation shell:
 /// - Regular width (iPad): native `NavigationSplitView`.
 /// - Compact width (iPhone): Claude-style thin `SidebarContainer` wrapping native `NavigationStack` screens.
@@ -21,6 +112,7 @@ struct RootView: View {
     @State private var panViewModel: PanViewModel?
     @State private var telegramViewModel: TelegramViewModel?
     @State private var isOnboardingPresented = false
+    @State private var mediaPresenter = RootMediaPresenter()
 
     private static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Startup")
 
@@ -35,7 +127,9 @@ struct RootView: View {
         Group {
             if horizontalSizeClass == .regular {
                 NavigationSplitView(columnVisibility: $splitVisibility) {
-                    SidebarMenuView(isCompactDrawer: false)
+                    SidebarMenuView(isCompactDrawer: false) { item in
+                        openRecentDownload(item, isCompactDrawer: false)
+                    }
                 } detail: {
                     mainNavigationStack(showsMenuButton: false)
                 }
@@ -44,7 +138,9 @@ struct RootView: View {
                     isOpen: $bindableRouter.isSidebarOpen,
                     edgeDragEnabled: router.isSidebarEdgeDragEnabled
                 ) {
-                    SidebarMenuView(isCompactDrawer: true)
+                    SidebarMenuView(isCompactDrawer: true) { item in
+                        openRecentDownload(item, isCompactDrawer: true)
+                    }
                 } content: {
                     mainNavigationStack(showsMenuButton: true)
                 }
@@ -123,6 +219,13 @@ struct RootView: View {
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
         }
+        .fullScreenCover(item: $mediaPresenter.playerTarget) { target in
+            MediaPlayerSheet(target: target)
+                .environment(\.palette, activePalette)
+                .preferredColorScheme(env.themeMode.colorScheme)
+                .tint(activePalette.accent)
+        }
+        .quickLookPreview($mediaPresenter.quickLookURL)
         .environment(\.palette, activePalette)
         .preferredColorScheme(env.themeMode.colorScheme)
         .tint(activePalette.accent)
@@ -147,6 +250,18 @@ struct RootView: View {
                 from: nil,
                 for: nil
             )
+        }
+    }
+
+    private func openRecentDownload(_ item: HistoryItem, isCompactDrawer: Bool) {
+        let mediaSaver = env.core.mediaSaver
+        mediaPresenter.openRecentDownload(
+            item,
+            isCompactDrawer: isCompactDrawer,
+            reduceMotion: reduceMotion,
+            router: router
+        ) { savedURI in
+            await mediaSaver.resolveAsset(savedURI: savedURI)
         }
     }
 
@@ -299,6 +414,7 @@ private struct SettingsSheetContainer: View {
 /// Claude-inspired sidebar menu using native SwiftUI `List` and `Section`s mirroring Android `Drawer`.
 private struct SidebarMenuView: View {
     let isCompactDrawer: Bool
+    let onOpenRecentDownload: (HistoryItem) -> Void
 
     @Environment(AppRouter.self) private var router
     @Environment(AppEnvironment.self) private var env
@@ -308,10 +424,6 @@ private struct SidebarMenuView: View {
     @State private var sectionEditorVM: LibraryViewModel?
     @State private var isSectionEditorPresented: Bool = false
     @State private var pendingDeleteSection: LibrarySection?
-    @State private var quickLookURL: URL?
-    @State private var playerTarget: MediaPlayerTarget?
-
-    private static let playableExtensions: Set<String> = ["mp4", "mov", "m4v", "m4a", "mp3", "aac", "wav"]
 
     var body: some View {
         VStack(spacing: 0) {
@@ -328,14 +440,8 @@ private struct SidebarMenuView: View {
                 SectionEditorSheet(viewModel: vm) {
                     env.refreshSidebarMetadata()
                 }
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
             }
         }
-        .sheet(item: $playerTarget) { target in
-            MediaPlayerSheet(target: target)
-        }
-        .quickLookPreview($quickLookURL)
         .confirmationDialog(
             "删除分区「\(pendingDeleteSection?.name ?? "")」？",
             isPresented: Binding(
@@ -549,6 +655,7 @@ private struct SidebarMenuView: View {
                     .foregroundStyle(palette.text)
             }
         }
+        .listRowBackground(compactRowBackgroundView(for: .settings))
     }
 
     @ViewBuilder
@@ -576,11 +683,7 @@ private struct SidebarMenuView: View {
                 Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
                 value: badgeCount
             )
-            .listRowBackground(
-                isSelected
-                    ? RoundedRectangle(cornerRadius: 10).fill(palette.selected)
-                    : RoundedRectangle(cornerRadius: 10).fill(.clear)
-            )
+            .listRowBackground(compactRowBackgroundView(for: destination))
         } else {
             rowLabel
                 .tag(destination)
@@ -591,6 +694,21 @@ private struct SidebarMenuView: View {
                     Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
                     value: badgeCount
                 )
+        }
+    }
+
+    private func compactRowBackgroundView(for destination: AppDestination) -> AnyView? {
+        switch SidebarCompactRowBackground.resolve(
+            destination: destination,
+            selectedDestination: router.sidebarDestination,
+            isCompactDrawer: isCompactDrawer
+        ) {
+        case .selected:
+            return AnyView(RoundedRectangle(cornerRadius: 10).fill(palette.selected))
+        case .clear:
+            return AnyView(RoundedRectangle(cornerRadius: 10).fill(.clear))
+        case .systemDefault:
+            return nil
         }
     }
 
@@ -729,37 +847,7 @@ private struct SidebarMenuView: View {
     }
 
     private func openRecentDownload(_ item: HistoryItem) {
-        if isCompactDrawer {
-            withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
-                router.isSidebarOpen = false
-            }
-        }
-        guard !item.savedURI.isEmpty else {
-            router.navigate(to: .library(sectionID: item.sectionID))
-            return
-        }
-        Task {
-            let asset = await env.core.mediaSaver.resolveAsset(savedURI: item.savedURI)
-            switch asset {
-            case .photoLibrary(let localID):
-                playerTarget = MediaPlayerTarget(
-                    title: item.title,
-                    source: .photoLibrary(localIdentifier: localID)
-                )
-            case .localFile(let url):
-                if Self.playableExtensions.contains(url.pathExtension.lowercased()) {
-                    playerTarget = MediaPlayerTarget(
-                        title: item.title,
-                        source: .localFile(url)
-                    )
-                } else {
-                    quickLookURL = url
-                }
-            case .missing:
-                router.navigate(to: .library(sectionID: item.sectionID))
-                router.showToast("原文件不存在或已被移动，已定位到历史记录")
-            }
-        }
+        onOpenRecentDownload(item)
     }
 
     private func openSettings() {
