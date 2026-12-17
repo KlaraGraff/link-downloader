@@ -373,6 +373,7 @@ struct RootView: View {
                 showsMenuButton: showsMenuButton,
                 viewModel: homeViewModel
             )
+            .background(NavigationStackAccessibilityHider(isHidden: router.isSidebarOpen))
             .navigationDestination(for: AppRoute.self) { route in
                 routeDestinationView(for: route)
             }
@@ -491,6 +492,26 @@ private struct SettingsSheetContainer: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return (raw?.isEmpty == false) ? raw : nil
     }
+}
+
+private struct NavigationStackAccessibilityHider: UIViewRepresentable {
+    let isHidden: Bool
+    final class ProbeView: UIView {
+        var hidesHostedView = false { didSet { apply() } }
+        override func didMoveToWindow() { super.didMoveToWindow(); apply() }
+        func apply() {
+            var r: UIResponder? = self
+            while let next = r?.next {
+                if let vc = next as? UIViewController {
+                    vc.view.accessibilityElementsHidden = hidesHostedView
+                    return
+                }
+                r = next
+            }
+        }
+    }
+    func makeUIView(context: Context) -> ProbeView { let v = ProbeView(); v.isUserInteractionEnabled = false; return v }
+    func updateUIView(_ uiView: ProbeView, context: Context) { uiView.hidesHostedView = isHidden }
 }
 
 /// Claude-inspired sidebar menu using native SwiftUI `List` and `Section`s mirroring Android `Drawer`.
