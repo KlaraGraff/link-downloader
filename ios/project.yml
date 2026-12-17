@@ -153,6 +153,26 @@ targets:
       - package: PanKit
       - package: MediaKit
 
+  LinkDownloaderUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    configFiles:
+      Debug: Config/Base.xcconfig
+      Release: Config/Base.xcconfig
+      DebugTestFlight: Config/TestFlight.xcconfig
+      ReleaseTestFlight: Config/TestFlight.xcconfig
+    sources:
+      - path: UITests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: "$(APP_BUNDLE_IDENTIFIER).uitests"
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: LinkDownloader
+        CODE_SIGN_STYLE: Automatic
+    dependencies:
+      - target: LinkDownloader
+
 schemes:
   LinkDownloader:
     build:
@@ -160,12 +180,14 @@ schemes:
         LinkDownloader: all
         ShareExtension: all
         LinkDownloaderTests: [test]
+        LinkDownloaderUITests: [test]
     run:
       config: Debug
     test:
       config: Debug
       targets:
         - LinkDownloaderTests
+        - LinkDownloaderUITests
     archive:
       config: Release
   LinkDownloader-TestFlight:

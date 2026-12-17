@@ -91,6 +91,9 @@ final class AppEnvironment {
     /// Under XCTest, boots into a fresh temporary directory with an isolated UserDefaults suite
     /// and in-memory Keychain so the test host never reads or writes persistent app state.
     static let sharedLive: AppEnvironment = {
+        if LinkDownloaderApp.isUITestIsolated {
+            return LinkDownloaderApp.makeUITestIsolatedEnvironment()
+        }
         if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             let tempRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("ld-testhost-\(UUID().uuidString)", isDirectory: true)

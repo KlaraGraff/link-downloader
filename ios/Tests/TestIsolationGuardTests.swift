@@ -272,4 +272,25 @@ final class AppTestIsolationGuardTests: XCTestCase {
         XCTAssertTrue(AppEnvironment.sharedLive.usesInMemoryKeychain)
         XCTAssertFalse(AppEnvironment.sharedLive.usesSystemKeychain)
     }
+
+    @MainActor
+    func testUITestIsolatedEnvironmentRejectsNonTempDirAndUsesIsolatedFakes() async throws {
+        let realHome = URL(fileURLWithPath: try XCTUnwrap(AppTestIsolationGuard.realHomeDirectories().first))
+        let badDir = realHome.appendingPathComponent("Library/Application Support/VideoDownloader").path
+        XCTAssertNil(LinkDownloaderApp.resolveUITestDataDirectory(overridePath: badDir))
+
+        let traversalDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("../../Library/Application Support/VideoDownloader").path
+        XCTAssertNil(LinkDownloaderApp.resolveUITestDataDirectory(overridePath: traversalDir))
+
+        let env = LinkDownloaderApp.makeUITestIsolatedEnvironment(overridePath: nil)
+        defer { try? FileManager.default.removeItem(at: env.core.paths.applicationSupport.deletingLastPathComponent()) }
+        try AppTestIsolationGuard.assertIsolatedEnvironment(env, label: "uiTestIsolated")
+        XCTAssertFalse(env.checkShouldPresentOnboarding())
+        let seeded = await env.core.downloadQueue.tasks()
+        XCTAssertEqual(seeded.first?.id, "uitest-task-1")
+        let seededPan = try await env.panEngine.listTasks()
+        XCTAssertEqual(seededPan.first?.id, "uitest-pan-1")
+        XCTAssertEqual(seededPan.first?.status, .running)
+    }
 }
