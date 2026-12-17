@@ -25,7 +25,7 @@ struct HomeView: View {
     @State private var deferredAutoSubmitText: String?
     @FocusState private var isInputFocused: Bool
 
-    init(showsMenuButton: Bool, viewModel: HomeViewModel = HomeViewModel()) {
+    init(showsMenuButton: Bool, viewModel: HomeViewModel) {
         self.showsMenuButton = showsMenuButton
         self.viewModel = viewModel
     }
@@ -898,7 +898,7 @@ struct HomeView: View {
 
 #Preview {
     NavigationStack {
-        HomeView(showsMenuButton: true)
+        HomeView(showsMenuButton: true, viewModel: HomeViewModel())
     }
     .environment(AppRouter())
     .environment(AppEnvironment.preview)
