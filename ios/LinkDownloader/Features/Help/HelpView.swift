@@ -4,18 +4,23 @@ import SwiftUI
 /// Dynamic help screen backed by `HelpService.loadHelpGuide()` (`app/help_guide.py`) with `.searchable` & tour cards (PLAN.md §10 / M11 / WO-07).
 struct HelpView: View {
     let showsMenuButton: Bool
+    var externalViewModel: HelpViewModel? = nil
 
     @Environment(AppRouter.self) private var router
     @Environment(AppEnvironment.self) private var env
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var viewModel: HelpViewModel?
+    @State private var localViewModel: HelpViewModel?
     @State private var feedbackTrigger = 0
+
+    private var activeViewModel: HelpViewModel? {
+        externalViewModel ?? localViewModel
+    }
 
     var body: some View {
         Group {
-            if let vm = viewModel {
+            if let vm = activeViewModel {
                 helpContent(vm: vm)
             } else {
                 ProgressView("正在加载帮助…")
@@ -42,9 +47,9 @@ struct HelpView: View {
         }
         .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
         .task {
-            if viewModel == nil {
+            if activeViewModel == nil {
                 let vm = HelpViewModel(helpService: env.core.helpService)
-                viewModel = vm
+                localViewModel = vm
                 await vm.load()
             }
         }
@@ -126,7 +131,8 @@ struct HelpView: View {
         }
         .sheet(isPresented: $bindableVM.isTourSheetPresented) {
             HelpTourSheet(viewModel: vm)
-                .presentationDetents([.medium, .large])
+                .presentationDetents(RootModalPresentation.presentationDetents(for: RootModalPresentation.helpTourDetents))
+                .presentationContentInteraction(.scrolls)
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(24)
         }
