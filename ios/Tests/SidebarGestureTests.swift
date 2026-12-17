@@ -415,4 +415,76 @@ final class SidebarGestureTests: XCTestCase {
         XCTAssertEqual(router.path, [.library(sectionID: 9)])
         XCTAssertNotNil(router.toastMessage)
     }
+
+    func testCompactSettingsRowUsesClearBackgroundInsteadOfWhiteDefaultHighlight() throws {
+        let tempRoot = try AppTestIsolationGuard.makeIsolatedTempRoot(prefix: "sidebar-settings-row-bg")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let router = AppRouter(torrentCachesDirectory: tempRoot)
+        XCTAssertEqual(router.sidebarDestination, .home)
+
+        // Compact drawer on Home: only Home is selected; Settings explicitly uses `.clear` (never `.systemDefault`).
+        XCTAssertEqual(
+            SidebarCompactRowBackground.resolve(
+                destination: .home,
+                selectedDestination: router.sidebarDestination,
+                isCompactDrawer: true
+            ),
+            .selected
+        )
+        XCTAssertEqual(
+            SidebarCompactRowBackground.resolve(
+                destination: .settings,
+                selectedDestination: router.sidebarDestination,
+                isCompactDrawer: true
+            ),
+            .clear
+        )
+        XCTAssertEqual(
+            SidebarCompactRowBackground.resolve(
+                destination: .tasks,
+                selectedDestination: router.sidebarDestination,
+                isCompactDrawer: true
+            ),
+            .clear
+        )
+
+        // Opening and dismissing the Settings sheet leaves Settings clear and Home selected.
+        router.openSettings()
+        XCTAssertEqual(
+            SidebarCompactRowBackground.resolve(
+                destination: .settings,
+                selectedDestination: router.sidebarDestination,
+                isCompactDrawer: true
+            ),
+            .clear
+        )
+        router.dismissSettings()
+        XCTAssertEqual(
+            SidebarCompactRowBackground.resolve(
+                destination: .home,
+                selectedDestination: router.sidebarDestination,
+                isCompactDrawer: true
+            ),
+            .selected
+        )
+        XCTAssertEqual(
+            SidebarCompactRowBackground.resolve(
+                destination: .settings,
+                selectedDestination: router.sidebarDestination,
+                isCompactDrawer: true
+            ),
+            .clear
+        )
+
+        // Regular-width iPad split view defers row backgrounds to native `List(selection:)`.
+        XCTAssertEqual(
+            SidebarCompactRowBackground.resolve(
+                destination: .settings,
+                selectedDestination: router.sidebarDestination,
+                isCompactDrawer: false
+            ),
+            .systemDefault
+        )
+    }
 }

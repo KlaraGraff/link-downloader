@@ -5,6 +5,28 @@ import SwiftUI
 import UIKit
 import os
 
+/// Explicit compact-drawer row background resolution for `SidebarMenuView`.
+/// Every row in the compact drawer (including the modal `设置` button) must set an explicit
+/// `.listRowBackground` so `.listStyle(.sidebar)` never falls back to an opaque white cell fill.
+enum SidebarCompactRowBackground: Equatable {
+    case selected
+    case clear
+    case systemDefault
+
+    static func resolve(
+        destination: AppDestination,
+        selectedDestination: AppDestination,
+        isCompactDrawer: Bool
+    ) -> Self {
+        guard isCompactDrawer else { return .systemDefault }
+        // Settings opens as a modal sheet rather than a persistent sidebar selection.
+        if destination == .settings {
+            return .clear
+        }
+        return selectedDestination == destination ? .selected : .clear
+    }
+}
+
 /// Root-level presentation state for recent downloads opened from the sidebar (N9).
 /// Owned by `RootView` above `SidebarContainer` so closing the drawer — including under
 /// Reduce Motion — never drops a pending full-screen player or QuickLook presentation.
@@ -633,6 +655,7 @@ private struct SidebarMenuView: View {
                     .foregroundStyle(palette.text)
             }
         }
+        .listRowBackground(compactRowBackgroundView(for: .settings))
     }
 
     @ViewBuilder
@@ -660,11 +683,7 @@ private struct SidebarMenuView: View {
                 Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
                 value: badgeCount
             )
-            .listRowBackground(
-                isSelected
-                    ? RoundedRectangle(cornerRadius: 10).fill(palette.selected)
-                    : RoundedRectangle(cornerRadius: 10).fill(.clear)
-            )
+            .listRowBackground(compactRowBackgroundView(for: destination))
         } else {
             rowLabel
                 .tag(destination)
@@ -675,6 +694,21 @@ private struct SidebarMenuView: View {
                     Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
                     value: badgeCount
                 )
+        }
+    }
+
+    private func compactRowBackgroundView(for destination: AppDestination) -> AnyView? {
+        switch SidebarCompactRowBackground.resolve(
+            destination: destination,
+            selectedDestination: router.sidebarDestination,
+            isCompactDrawer: isCompactDrawer
+        ) {
+        case .selected:
+            return AnyView(RoundedRectangle(cornerRadius: 10).fill(palette.selected))
+        case .clear:
+            return AnyView(RoundedRectangle(cornerRadius: 10).fill(.clear))
+        case .systemDefault:
+            return nil
         }
     }
 
