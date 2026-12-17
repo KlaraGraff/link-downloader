@@ -5,22 +5,28 @@ import UniformTypeIdentifiers
 
 /// Native website & Bilibili login / cookie management screen (PLAN.md §10 / M8 / WO-07).
 struct LoginView: View {
+    var externalViewModel: LoginViewModel? = nil
+
     @Environment(AppEnvironment.self) private var env
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var viewModel: LoginViewModel?
+    @State private var localViewModel: LoginViewModel?
     @State private var isFileImporterPresented = false
     @State private var isClearAllConfirmPresented = false
     @State private var isBiliLogoutConfirmPresented = false
     @State private var feedbackTrigger = 0
     @State private var warningFeedbackTrigger = 0
 
+    private var activeViewModel: LoginViewModel? {
+        externalViewModel ?? localViewModel
+    }
+
     var body: some View {
         NavigationStack {
             Group {
-                if let vm = viewModel {
+                if let vm = activeViewModel {
                     contentList(vm: vm)
                 } else {
                     ProgressView("正在加载登录状态…")
@@ -34,7 +40,7 @@ struct LoginView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
                 }
-                if let vm = viewModel {
+                if let vm = activeViewModel {
                     ToolbarItem(placement: .primaryAction) {
                         Button {
                             Task { await vm.reload() }
@@ -49,9 +55,9 @@ struct LoginView: View {
             .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
             .sensoryFeedback(Motion.Feedback.warning, trigger: warningFeedbackTrigger)
             .task {
-                if viewModel == nil {
+                if activeViewModel == nil {
                     let vm = LoginViewModel(authService: env.core.authService)
-                    viewModel = vm
+                    localViewModel = vm
                     await vm.reload()
                 }
             }
@@ -111,6 +117,7 @@ struct LoginView: View {
                 clearExistingCookies: vm.clearExistingWebCookiesOnOpen,
                 viewModel: vm
             )
+            .presentationDetents([.large])
             .presentationContentInteraction(.scrolls)
             .presentationCornerRadius(24)
         }
@@ -359,14 +366,6 @@ struct LoginView: View {
             } else {
                 ForEach(vm.cookieSites) { site in
                     savedSiteRow(site: site, vm: vm)
-                }
-                .onDelete { offsets in
-                    let targets = offsets.map { vm.cookieSites[$0].site }
-                    Task {
-                        for siteKey in targets {
-                            await vm.clearCookiesAndUpdateStatus(site: siteKey)
-                        }
-                    }
                 }
 
                 Button(role: .destructive) {

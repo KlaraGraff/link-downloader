@@ -27,6 +27,60 @@ enum SidebarCompactRowBackground: Equatable {
     }
 }
 
+/// Presentation style contract for root-level modals and scrollable sheets (N11, N12, N13).
+enum RootModalDetent: Hashable, Sendable {
+    case medium
+    case large
+
+    var presentationDetent: PresentationDetent {
+        switch self {
+        case .medium: return .medium
+        case .large: return .large
+        }
+    }
+}
+
+enum RootModalPresentationStyle: Equatable, Sendable {
+    case fullScreenCover
+    case sheet(detents: Set<RootModalDetent>, scrollsContent: Bool)
+}
+
+enum RootModalPresentation {
+    static let loginDetents: Set<RootModalDetent> = [.large]
+    static let helpTourDetents: Set<RootModalDetent> = [.medium, .large]
+
+    static func presentationDetents(for detents: Set<RootModalDetent>) -> Set<PresentationDetent> {
+        Set(detents.map(\.presentationDetent))
+    }
+
+    static func style(for sheet: AppSheet) -> RootModalPresentationStyle {
+        switch sheet {
+        case .login:
+            return .sheet(detents: loginDetents, scrollsContent: false)
+        case .qrScanner:
+            return .fullScreenCover
+        }
+    }
+
+    static var mediaPlayerStyle: RootModalPresentationStyle {
+        .fullScreenCover
+    }
+
+    static var helpTourStyle: RootModalPresentationStyle {
+        .sheet(detents: helpTourDetents, scrollsContent: true)
+    }
+
+    @MainActor
+    static func isLoginSheetPresented(for router: AppRouter) -> Bool {
+        router.activeSheet == .login
+    }
+
+    @MainActor
+    static func isQRScannerPresented(for router: AppRouter) -> Bool {
+        router.activeSheet == .qrScanner
+    }
+}
+
 /// Root-level presentation state for recent downloads opened from the sidebar (N9).
 /// Owned by `RootView` above `SidebarContainer` so closing the drawer — including under
 /// Reduce Motion — never drops a pending full-screen player or QuickLook presentation.
@@ -160,17 +214,23 @@ struct RootView: View {
                 .preferredColorScheme(env.themeMode.colorScheme)
                 .tint(activePalette.accent)
         }
-        .sheet(item: $bindableRouter.activeSheet) { sheet in
-            switch sheet {
-            case .login:
-                LoginView()
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-            case .qrScanner:
-                QRScannerView()
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-            }
+        .sheet(isPresented: loginSheetBinding) {
+            LoginView()
+                .environment(router)
+                .environment(env)
+                .environment(\.palette, activePalette)
+                .preferredColorScheme(env.themeMode.colorScheme)
+                .tint(activePalette.accent)
+                .presentationDetents(RootModalPresentation.presentationDetents(for: RootModalPresentation.loginDetents))
+                .presentationDragIndicator(.visible)
+        }
+        .fullScreenCover(isPresented: qrScannerCoverBinding) {
+            QRScannerView()
+                .environment(router)
+                .environment(env)
+                .environment(\.palette, activePalette)
+                .preferredColorScheme(env.themeMode.colorScheme)
+                .tint(activePalette.accent)
         }
         .sheet(item: Binding(
             get: { env.activeCaptcha },
@@ -251,6 +311,28 @@ struct RootView: View {
                 for: nil
             )
         }
+    }
+
+    private var loginSheetBinding: Binding<Bool> {
+        Binding(
+            get: { RootModalPresentation.isLoginSheetPresented(for: router) },
+            set: { isPresented in
+                if !isPresented, router.activeSheet == .login {
+                    router.activeSheet = nil
+                }
+            }
+        )
+    }
+
+    private var qrScannerCoverBinding: Binding<Bool> {
+        Binding(
+            get: { RootModalPresentation.isQRScannerPresented(for: router) },
+            set: { isPresented in
+                if !isPresented, router.activeSheet == .qrScanner {
+                    router.activeSheet = nil
+                }
+            }
+        )
     }
 
     private func openRecentDownload(_ item: HistoryItem, isCompactDrawer: Bool) {

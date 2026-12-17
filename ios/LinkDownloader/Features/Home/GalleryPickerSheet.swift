@@ -1,5 +1,9 @@
 import CoreKit
+#if canImport(Nuke)
+import Nuke
+#endif
 import SwiftUI
+import UIKit
 
 /// Native `LazyVGrid` multi-select gallery picker with Live Photo save-mode switcher (PLAN.md §10 / WO-05).
 struct GalleryPickerSheet: View {
@@ -321,7 +325,7 @@ struct GalleryPickerSheet: View {
     }
 }
 
-private struct GalleryImagePreviewSheet: View {
+struct GalleryImagePreviewSheet: View {
     let images: [GalleryImageItem]
     @Binding var chosenIndices: Set<Int>
 
@@ -352,8 +356,12 @@ private struct GalleryImagePreviewSheet: View {
         NavigationStack {
             TabView(selection: $selectedItemIndex) {
                 ForEach(images) { item in
-                    ZoomableGalleryPageView(item: item)
-                        .tag(item.index)
+                    ZoomableGalleryPageView(
+                        item: item,
+                        isCurrentPage: selectedItemIndex == item.index
+                    )
+                    .clipped()
+                    .tag(item.index)
                 }
             }
             .tabViewStyle(.page(indexDisplayMode: .automatic))
@@ -421,54 +429,358 @@ private struct GalleryImagePreviewSheet: View {
     }
 }
 
-private struct ZoomableGalleryPageView: View {
+// MARK: - Photos-style UIScrollView Zoom Container (N10 / D4=A)
+
+enum GalleryZoomPolicy {
+    static let minimumScale: CGFloat = 1.0
+    static let maximumScale: CGFloat = 4.0
+    static let doubleTapZoomScale: CGFloat = 2.5
+    static let zoomedThreshold: CGFloat = 1.01
+    static let snapToMinimumThreshold: CGFloat = 1.05
+    static let maxDecodedDimensionPoints: CGFloat = 1600
+
+    static func clampedScale(_ scale: CGFloat) -> CGFloat {
+        guard scale.isFinite else { return minimumScale }
+        return min(max(scale, minimumScale), maximumScale)
+    }
+
+    static func settledScale(afterZooming scale: CGFloat) -> CGFloat {
+        let clamped = clampedScale(scale)
+        return clamped < snapToMinimumThreshold ? minimumScale : clamped
+    }
+
+    static func isZoomed(_ scale: CGFloat) -> Bool {
+        scale > zoomedThreshold
+    }
+
+    static func aspectFitSize(for contentSize: CGSize, in containerSize: CGSize) -> CGSize {
+        guard containerSize.width > 0, containerSize.height > 0 else { return .zero }
+        guard contentSize.width > 0, contentSize.height > 0 else { return containerSize }
+        let ratio = min(containerSize.width / contentSize.width, containerSize.height / contentSize.height)
+        return CGSize(
+            width: max(1, floor(contentSize.width * ratio)),
+            height: max(1, floor(contentSize.height * ratio))
+        )
+    }
+
+    static func centeredInsets(contentSize: CGSize, containerSize: CGSize) -> UIEdgeInsets {
+        let horizontal = max(0, (containerSize.width - contentSize.width) * 0.5)
+        let vertical = max(0, (containerSize.height - contentSize.height) * 0.5)
+        return UIEdgeInsets(top: vertical, left: horizontal, bottom: vertical, right: horizontal)
+    }
+
+    static func zoomRect(
+        forScale scale: CGFloat,
+        center: CGPoint,
+        in containerSize: CGSize,
+        contentBounds: CGRect
+    ) -> CGRect {
+        let clamped = clampedScale(scale)
+        guard clamped > 0, containerSize.width > 0, containerSize.height > 0 else {
+            return contentBounds
+        }
+        let width = containerSize.width / clamped
+        let height = containerSize.height / clamped
+        let clampedX = min(max(center.x, contentBounds.minX), contentBounds.maxX)
+        let clampedY = min(max(center.y, contentBounds.minY), contentBounds.maxY)
+        return CGRect(
+            x: clampedX - width * 0.5,
+            y: clampedY - height * 0.5,
+            width: width,
+            height: height
+        )
+    }
+}
+
+@MainActor
+final class GalleryZoomScrollView: UIScrollView, UIScrollViewDelegate {
+    let imageView = UIImageView()
+    let doubleTapGesture = UITapGestureRecognizer()
+
+    var reduceMotion: Bool = false
+
+    private let placeholderView: UIImageView = {
+        let config = UIImage.SymbolConfiguration(pointSize: 36, weight: .regular)
+        let view = UIImageView(image: UIImage(systemName: "photo", withConfiguration: config))
+        view.tintColor = UIColor.white.withAlphaComponent(0.45)
+        view.contentMode = .center
+        view.isHidden = true
+        return view
+    }()
+
+    private let activityIndicator: UIActivityIndicatorView = {
+        let spinner = UIActivityIndicatorView(style: .medium)
+        spinner.color = .white
+        spinner.hidesWhenStopped = true
+        return spinner
+    }()
+
+    private var lastLayoutBoundsSize: CGSize = .zero
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+        minimumZoomScale = GalleryZoomPolicy.minimumScale
+        maximumZoomScale = GalleryZoomPolicy.maximumScale
+        clipsToBounds = true
+        showsHorizontalScrollIndicator = false
+        showsVerticalScrollIndicator = false
+        contentInsetAdjustmentBehavior = .never
+        decelerationRate = .fast
+        bouncesZoom = true
+        backgroundColor = .clear
+
+        imageView.contentMode = .scaleAspectFit
+        imageView.clipsToBounds = true
+        imageView.isUserInteractionEnabled = false
+        addSubview(imageView)
+        addSubview(placeholderView)
+        addSubview(activityIndicator)
+
+        doubleTapGesture.numberOfTapsRequired = 2
+        doubleTapGesture.addTarget(self, action: #selector(onDoubleTap(_:)))
+        addGestureRecognizer(doubleTapGesture)
+
+        updatePanInteractionForCurrentZoom()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let viewportCenter = CGPoint(x: bounds.width * 0.5, y: bounds.height * 0.5)
+        placeholderView.bounds = CGRect(x: 0, y: 0, width: 64, height: 64)
+        placeholderView.center = viewportCenter
+        activityIndicator.center = viewportCenter
+
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        if bounds.size != lastLayoutBoundsSize {
+            lastLayoutBoundsSize = bounds.size
+            reconfigureContentGeometry(resetZoom: !GalleryZoomPolicy.isZoomed(zoomScale))
+        }
+    }
+
+    func showLoading() {
+        imageView.image = nil
+        placeholderView.isHidden = true
+        activityIndicator.startAnimating()
+        resetZoom(animated: false)
+    }
+
+    func setImage(_ image: UIImage?) {
+        activityIndicator.stopAnimating()
+        imageView.image = image
+        placeholderView.isHidden = (image != nil)
+        reconfigureContentGeometry(resetZoom: true)
+    }
+
+    func applyZoomScale(_ scale: CGFloat, animated: Bool) {
+        let clamped = GalleryZoomPolicy.clampedScale(scale)
+        setZoomScale(clamped, animated: animated)
+        centerContent()
+        updatePanInteractionForCurrentZoom()
+    }
+
+    func resetZoom(animated: Bool) {
+        let shouldAnimate = animated && !reduceMotion
+        if zoomScale != minimumZoomScale {
+            setZoomScale(minimumZoomScale, animated: shouldAnimate)
+        }
+        centerContent()
+        if !shouldAnimate {
+            contentOffset = CGPoint(x: -contentInset.left, y: -contentInset.top)
+        }
+        updatePanInteractionForCurrentZoom()
+    }
+
+    func handleDoubleTap(at locationInImageView: CGPoint, animated: Bool? = nil) {
+        guard imageView.image != nil else { return }
+        let shouldAnimate = (animated ?? true) && !reduceMotion
+        if GalleryZoomPolicy.isZoomed(zoomScale) {
+            resetZoom(animated: shouldAnimate)
+            return
+        }
+        let targetRect = GalleryZoomPolicy.zoomRect(
+            forScale: GalleryZoomPolicy.doubleTapZoomScale,
+            center: locationInImageView,
+            in: bounds.size,
+            contentBounds: imageView.bounds
+        )
+        panGestureRecognizer.isEnabled = true
+        bounces = true
+        alwaysBounceHorizontal = true
+        alwaysBounceVertical = true
+        zoom(to: targetRect, animated: shouldAnimate)
+        centerContent()
+        updatePanInteractionForCurrentZoom()
+    }
+
+    @objc private func onDoubleTap(_ recognizer: UITapGestureRecognizer) {
+        let location = recognizer.location(in: imageView)
+        handleDoubleTap(at: location)
+    }
+
+    private func reconfigureContentGeometry(resetZoom: Bool) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let previousScale = zoomScale
+        if zoomScale != minimumZoomScale {
+            setZoomScale(minimumZoomScale, animated: false)
+        }
+        let baseSize = GalleryZoomPolicy.aspectFitSize(
+            for: imageView.image?.size ?? .zero,
+            in: bounds.size
+        )
+        imageView.transform = .identity
+        imageView.frame = CGRect(origin: .zero, size: baseSize)
+        contentSize = baseSize
+
+        if !resetZoom && GalleryZoomPolicy.isZoomed(previousScale) {
+            setZoomScale(GalleryZoomPolicy.clampedScale(previousScale), animated: false)
+        }
+        centerContent()
+        if resetZoom || !GalleryZoomPolicy.isZoomed(zoomScale) {
+            contentOffset = CGPoint(x: -contentInset.left, y: -contentInset.top)
+        }
+        updatePanInteractionForCurrentZoom()
+    }
+
+    private func centerContent() {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        contentInset = GalleryZoomPolicy.centeredInsets(
+            contentSize: imageView.frame.size,
+            containerSize: bounds.size
+        )
+    }
+
+    private func updatePanInteractionForCurrentZoom() {
+        let zoomed = GalleryZoomPolicy.isZoomed(zoomScale)
+        panGestureRecognizer.isEnabled = zoomed
+        bounces = zoomed
+        alwaysBounceHorizontal = zoomed
+        alwaysBounceVertical = zoomed
+    }
+
+    // MARK: UIScrollViewDelegate
+
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
+        imageView.image != nil ? imageView : nil
+    }
+
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        panGestureRecognizer.isEnabled = true
+        bounces = true
+    }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        centerContent()
+        updatePanInteractionForCurrentZoom()
+    }
+
+    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+        let settled = GalleryZoomPolicy.settledScale(afterZooming: scale)
+        if settled == minimumZoomScale && abs(zoomScale - minimumZoomScale) > 0.001 {
+            resetZoom(animated: true)
+        } else {
+            centerContent()
+            updatePanInteractionForCurrentZoom()
+        }
+    }
+}
+
+struct ZoomableGalleryPageView: UIViewRepresentable {
     let item: GalleryImageItem
+    let isCurrentPage: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var settledScale: CGFloat = 1.0
-    @GestureState private var pinchMagnification: CGFloat = 1.0
-
-    private var effectiveScale: CGFloat {
-        min(max(settledScale * pinchMagnification, 1.0), 4.0)
+    private var previewURL: URL? {
+        URL(string: item.originalURL.isEmpty ? item.thumbnailURL : item.originalURL)
     }
 
-    var body: some View {
-        GeometryReader { proxy in
-            let previewURL = URL(string: item.originalURL.isEmpty ? item.thumbnailURL : item.originalURL)
-            let targetSize = CGSize(
-                width: max(200, proxy.size.width),
-                height: max(200, proxy.size.height)
-            )
-            CoverImageView(
-                url: previewURL,
-                size: targetSize,
-                cornerRadius: 0,
-                contentMode: .fit,
-                placeholderSymbol: "photo",
-                fillContainer: true,
-                showsBorder: false
-            )
-            .scaleEffect(effectiveScale)
-            .frame(width: proxy.size.width, height: proxy.size.height)
-            .contentShape(Rectangle())
-            .gesture(
-                MagnifyGesture()
-                    .updating($pinchMagnification) { value, state, _ in
-                        state = value.magnification
-                    }
-                    .onEnded { value in
-                        let clamped = min(max(settledScale * value.magnification, 1.0), 4.0)
-                        withAnimation(Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion)) {
-                            settledScale = clamped < 1.08 ? 1.0 : clamped
-                        }
-                    }
-            )
-            .onTapGesture(count: 2) {
-                withAnimation(Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion)) {
-                    settledScale = settledScale > 1.1 ? 1.0 : 2.2
-                }
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> GalleryZoomScrollView {
+        let scrollView = GalleryZoomScrollView(frame: .zero)
+        scrollView.reduceMotion = reduceMotion
+        scrollView.accessibilityIdentifier = "galleryZoomPage_\(item.index)"
+        scrollView.accessibilityLabel = "第 \(item.index) 张大图\(item.isLivePhoto ? "，实况照片" : "")"
+        context.coordinator.wasCurrentPage = isCurrentPage
+        context.coordinator.loadIfNeeded(url: previewURL, into: scrollView)
+        return scrollView
+    }
+
+    func updateUIView(_ scrollView: GalleryZoomScrollView, context: Context) {
+        scrollView.reduceMotion = reduceMotion
+        scrollView.accessibilityIdentifier = "galleryZoomPage_\(item.index)"
+        scrollView.accessibilityLabel = "第 \(item.index) 张大图\(item.isLivePhoto ? "，实况照片" : "")"
+
+        if context.coordinator.wasCurrentPage && !isCurrentPage {
+            scrollView.resetZoom(animated: false)
+        }
+        context.coordinator.wasCurrentPage = isCurrentPage
+        context.coordinator.loadIfNeeded(url: previewURL, into: scrollView)
+    }
+
+    static func dismantleUIView(_ scrollView: GalleryZoomScrollView, coordinator: Coordinator) {
+        coordinator.cancelLoad()
+        scrollView.resetZoom(animated: false)
+    }
+
+    @MainActor
+    final class Coordinator {
+        var wasCurrentPage: Bool = false
+        private var loadedURL: URL?
+        private var loadTask: Task<Void, Never>?
+
+        func cancelLoad() {
+            loadTask?.cancel()
+            loadTask = nil
+        }
+
+        func loadIfNeeded(url: URL?, into scrollView: GalleryZoomScrollView) {
+            if url == loadedURL, (scrollView.imageView.image != nil || loadTask != nil) {
+                return
             }
+            cancelLoad()
+            loadedURL = url
+
+            guard let url else {
+                scrollView.setImage(nil)
+                return
+            }
+
+            scrollView.showLoading()
+            loadTask = Task { [weak self, weak scrollView] in
+                let loadedImage = await Self.fetchImage(from: url)
+                guard !Task.isCancelled, let scrollView, let self, self.loadedURL == url else { return }
+                scrollView.setImage(loadedImage)
+                self.loadTask = nil
+            }
+        }
+
+        private static func fetchImage(from url: URL) async -> UIImage? {
+            if url.isFileURL {
+                return await Task.detached(priority: .userInitiated) {
+                    UIImage(contentsOfFile: url.path)
+                }.value
+            }
+            #if canImport(Nuke)
+            let maxDim = GalleryZoomPolicy.maxDecodedDimensionPoints
+            let request = CoverImagePipeline.makeRequest(
+                url: url,
+                targetSize: CGSize(width: maxDim, height: maxDim),
+                contentMode: .aspectFit
+            )
+            return try? await CoverImagePipeline.shared.image(for: request)
+            #else
+            guard let (data, _) = try? await URLSession.shared.data(from: url) else { return nil }
+            return UIImage(data: data)
+            #endif
         }
     }
 }
