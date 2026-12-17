@@ -17,8 +17,9 @@ struct RootView: View {
 
     @State private var splitVisibility: NavigationSplitViewVisibility = .automatic
     @State private var loggedFirstFrame = false
-    @State private var hasVisitedHome = false
-    @State private var hasVisitedPan = false
+    @State private var homeViewModel = HomeViewModel()
+    @State private var panViewModel: PanViewModel?
+    @State private var telegramViewModel: TelegramViewModel?
     @State private var isOnboardingPresented = false
 
     private static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Startup")
@@ -36,24 +37,32 @@ struct RootView: View {
                 NavigationSplitView(columnVisibility: $splitVisibility) {
                     SidebarMenuView(isCompactDrawer: false)
                 } detail: {
-                    destinationView(for: router.destination, showsMenuButton: false)
+                    mainNavigationStack(showsMenuButton: false)
                 }
             } else {
                 SidebarContainer(
                     isOpen: $bindableRouter.isSidebarOpen,
-                    edgeDragEnabled: true
+                    edgeDragEnabled: router.isSidebarEdgeDragEnabled
                 ) {
                     SidebarMenuView(isCompactDrawer: true)
                 } content: {
-                    destinationView(for: router.destination, showsMenuButton: true)
+                    mainNavigationStack(showsMenuButton: true)
                 }
             }
         }
         .overlay {
             ToastOverlay(
                 message: router.toastMessage,
-                bottomPadding: router.destination == .home ? 124 : 28
+                bottomPadding: router.path.isEmpty ? 124 : 28
             )
+        }
+        .sheet(isPresented: $bindableRouter.isSettingsSheetPresented) {
+            SettingsSheetContainer()
+                .environment(router)
+                .environment(env)
+                .environment(\.palette, activePalette)
+                .preferredColorScheme(env.themeMode.colorScheme)
+                .tint(activePalette.accent)
         }
         .sheet(item: $bindableRouter.activeSheet) { sheet in
             switch sheet {
@@ -127,11 +136,11 @@ struct RootView: View {
                     isOnboardingPresented = true
                 }
             }
-            recordVisitedDestination(router.destination)
+            ensureRouteViewModelsIfNeeded(for: router.path)
             env.bootstrapInBackgroundIfNeeded()
         }
-        .onChange(of: router.destination) { _, newDestination in
-            recordVisitedDestination(newDestination)
+        .onChange(of: router.path) { _, newPath in
+            ensureRouteViewModelsIfNeeded(for: newPath)
             UIApplication.shared.sendAction(
                 #selector(UIResponder.resignFirstResponder),
                 to: nil,
@@ -141,85 +150,149 @@ struct RootView: View {
         }
     }
 
-    private func recordVisitedDestination(_ destination: AppDestination) {
-        switch destination {
-        case .home:
-            if !hasVisitedHome { hasVisitedHome = true }
-        case .pan:
-            if !hasVisitedPan { hasVisitedPan = true }
-        default:
-            break
-        }
-    }
-
-    private func destinationTransitionKey(for destination: AppDestination) -> String {
-        switch destination {
-        case .home: return "home"
-        case .tasks: return "tasks"
-        case .library: return "library"
-        case .pan: return "pan"
-        case .telegram: return "telegram"
-        case .settings: return "settings"
-        case .help: return "help"
+    private func ensureRouteViewModelsIfNeeded(for path: [AppRoute]) {
+        for route in path {
+            switch route {
+            case .pan:
+                if panViewModel == nil {
+                    panViewModel = PanViewModel(panEngine: env.panEngine, library: env.core.library)
+                }
+            case .telegram, .telegramChannel:
+                if telegramViewModel == nil {
+                    telegramViewModel = TelegramViewModel(panEngine: env.panEngine)
+                }
+            default:
+                break
+            }
         }
     }
 
     @ViewBuilder
-    private func destinationView(for destination: AppDestination, showsMenuButton: Bool) -> some View {
-        let isHome = destination == .home
-        let isPan = destination == .pan
-        let transitionKey = destinationTransitionKey(for: destination)
+    private func mainNavigationStack(showsMenuButton: Bool) -> some View {
+        @Bindable var bindableRouter = router
 
-        ZStack {
-            if isHome || hasVisitedHome {
-                HomeView(showsMenuButton: showsMenuButton)
-                    .opacity(isHome ? 1 : 0)
-                    .allowsHitTesting(isHome)
-                    .accessibilityHidden(!isHome)
-                    .zIndex(isHome ? 1 : 0)
-            }
-
-            if isPan || hasVisitedPan {
-                PanView(showsMenuButton: showsMenuButton)
-                    .opacity(isPan ? 1 : 0)
-                    .allowsHitTesting(isPan)
-                    .accessibilityHidden(!isPan)
-                    .zIndex(isPan ? 1 : 0)
-            }
-
-            if !isHome && !isPan {
-                secondaryDestinationView(for: destination, showsMenuButton: showsMenuButton)
-                    .id(transitionKey)
-                    .transition(.opacity)
-                    .zIndex(1)
+        NavigationStack(path: $bindableRouter.path) {
+            HomeView(
+                showsMenuButton: showsMenuButton,
+                viewModel: homeViewModel
+            )
+            .navigationDestination(for: AppRoute.self) { route in
+                routeDestinationView(for: route)
             }
         }
-        .animation(
-            Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion),
-            value: transitionKey
-        )
     }
 
     @ViewBuilder
-    private func secondaryDestinationView(for destination: AppDestination, showsMenuButton: Bool) -> some View {
-        switch destination {
+    private func routeDestinationView(for route: AppRoute) -> some View {
+        switch route {
         case .tasks:
-            TasksView(showsMenuButton: showsMenuButton)
-        case .library(let sectionID, let focusSearch):
+            TasksView(showsMenuButton: false)
+        case .library(let sectionID):
             LibraryView(
                 initialSectionID: sectionID,
-                initiallyFocusSearch: focusSearch,
-                showsMenuButton: showsMenuButton
+                showsMenuButton: false
+            )
+        case .pan:
+            PanView(
+                showsMenuButton: false,
+                externalViewModel: panViewModel
             )
         case .telegram:
-            TelegramView(showsMenuButton: showsMenuButton)
-        case .settings:
-            SettingsView(showsMenuButton: showsMenuButton)
+            TelegramView(
+                showsMenuButton: false,
+                externalViewModel: telegramViewModel
+            )
+        case .telegramChannel(let url, let title):
+            if let vm = telegramViewModel {
+                TelegramDialogDestinationView(url: url, title: title, viewModel: vm)
+            } else {
+                TelegramDialogDestinationView(
+                    url: url,
+                    title: title,
+                    viewModel: TelegramViewModel(panEngine: env.panEngine)
+                )
+            }
         case .help:
-            HelpView(showsMenuButton: showsMenuButton)
-        case .home, .pan:
-            EmptyView()
+            HelpView(showsMenuButton: false)
         }
+    }
+}
+
+/// Native Settings `.sheet` shell matching the Claude iPhone app: hosts its own `NavigationStack(path:)`
+/// so nested pages (`RuntimeSelfCheckView`, `LicensesView`, `TermsDisclaimerView`) pop cleanly one level at a time
+/// and pull-down dismisses Settings without disturbing the main navigation stack.
+private struct SettingsSheetContainer: View {
+    @Environment(AppRouter.self) private var router
+    @Environment(AppEnvironment.self) private var env
+    @Environment(\.palette) private var palette
+
+    @State private var viewModel: SettingsViewModel?
+
+    var body: some View {
+        @Bindable var bindableRouter = router
+
+        NavigationStack(path: $bindableRouter.settingsPath) {
+            SettingsView(
+                showsMenuButton: false,
+                showsDismissButton: true,
+                externalViewModel: viewModel
+            )
+            .navigationDestination(for: SettingsRoute.self) { route in
+                switch route {
+                case .runtimeSelfCheck:
+                    if let vm = viewModel {
+                        RuntimeSelfCheckView(
+                            viewModel: vm,
+                            appShortVersion: appShortVersion,
+                            appBuildVersion: appBuildVersion
+                        )
+                    } else {
+                        ProgressView("正在加载内核自检…")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(palette.background.ignoresSafeArea())
+                    }
+                case .licenses:
+                    LicensesView()
+                case .termsDisclaimer:
+                    TermsDisclaimerView()
+                }
+            }
+        }
+        .overlay {
+            ToastOverlay(message: router.toastMessage, bottomPadding: 28)
+        }
+        .task {
+            if viewModel == nil {
+                let vm = SettingsViewModel(
+                    pythonRuntime: env.core.pythonRuntime,
+                    coreUpdateService: env.core.coreUpdateService,
+                    netGuard: env.core.netGuard,
+                    preferencesStore: env.core.preferencesStore,
+                    panEngine: env.panEngine
+                )
+                viewModel = vm
+                await vm.load()
+                if let mode = AppThemeMode(rawValue: vm.preferences.themeRawValue) {
+                    env.themeMode = mode
+                }
+                env.oledDark = vm.preferences.oledDark
+                env.nickname = vm.preferences.nickname
+                SettingsView.syncAvatarData(vm.avatarImageData, to: env)
+                if let diag = vm.diagnostics {
+                    env.runtimeDiagnostics = diag
+                }
+            }
+        }
+    }
+
+    private var appShortVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "2.8.1"
+    }
+
+    private var appBuildVersion: String? {
+        let raw = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
     }
 }
 
@@ -243,58 +316,7 @@ private struct SidebarMenuView: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            List {
-                Section {
-                    sidebarRow(destination: .home)
-                    sidebarRow(destination: .tasks, badgeCount: env.activeTaskCount)
-                    sidebarRow(destination: .library())
-                    sidebarRow(destination: .pan)
-                    sidebarRow(destination: .telegram)
-                    sidebarRow(destination: .settings)
-                    sidebarRow(destination: .help)
-                }
-
-                sectionGroup(title: "视频分区", kind: .video)
-                sectionGroup(title: "网盘分区", kind: .pan)
-
-                Section("最近下载") {
-                    if env.recentDownloads.isEmpty {
-                        Text("下载好的视频会出现在这里")
-                            .font(.footnote)
-                            .foregroundStyle(palette.textQuaternary)
-                    } else {
-                        ForEach(env.recentDownloads) { item in
-                            Button {
-                                openRecentDownload(item)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: item.exists ? "play.circle" : "exclamationmark.circle")
-                                        .font(.caption)
-                                        .foregroundStyle(item.exists ? palette.accent : palette.textQuaternary)
-                                    Text(item.title)
-                                        .lineLimit(1)
-                                        .foregroundStyle(item.exists ? palette.text : palette.textTertiary)
-                                }
-                            }
-                            .contextMenu {
-                                Button {
-                                    openRecentDownload(item)
-                                } label: {
-                                    Label("打开播放", systemImage: "play.fill")
-                                }
-                                Button {
-                                    navigate(.library(sectionID: item.sectionID))
-                                } label: {
-                                    Label("在历史记录中查看", systemImage: "clock.arrow.circlepath")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
-
+            sidebarList
             Divider()
                 .overlay(palette.border)
 
@@ -362,7 +384,7 @@ private struct SidebarMenuView: View {
     private var footer: some View {
         HStack(spacing: 12) {
             Button {
-                navigate(.settings)
+                openSettings()
             } label: {
                 HStack(spacing: 10) {
                     avatarView
@@ -436,42 +458,144 @@ private struct SidebarMenuView: View {
         return trimmed.first.map(String.init) ?? "链"
     }
 
-    @ViewBuilder
-    private func sidebarRow(destination: AppDestination, badgeCount: Int = 0) -> some View {
-        let isSelected = isDestinationSelected(destination)
-        Button {
-            navigate(destination)
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: destination.systemImage)
-                    .font(.body)
-                    .foregroundStyle(isSelected ? palette.accent : palette.textSecondary)
-                    .frame(width: 22)
-                Text(destination.title)
-                    .foregroundStyle(palette.text)
+    private var iPadSidebarSelection: Binding<AppDestination?> {
+        Binding(
+            get: { router.sidebarDestination },
+            set: { newValue in
+                guard let target = newValue, target != router.sidebarDestination else { return }
+                router.navigate(to: target)
             }
-        }
-        .badge(badgeCount > 0 ? Text("\(badgeCount)").monospacedDigit() : nil)
-        .badgeProminence(.increased)
-        .contentTransition(.numericText())
-        .animation(
-            Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
-            value: badgeCount
-        )
-        .listRowBackground(
-            isSelected
-                ? RoundedRectangle(cornerRadius: 10).fill(palette.selected)
-                : RoundedRectangle(cornerRadius: 10).fill(.clear)
         )
     }
 
-    private func isDestinationSelected(_ candidate: AppDestination) -> Bool {
-        switch (router.destination, candidate) {
-        case (.library(let activeSection, _), .library(let candidateSection, _)):
-            return activeSection == candidateSection
-        default:
-            return router.destination == candidate
+    @ViewBuilder
+    private var sidebarList: some View {
+        if isCompactDrawer {
+            List {
+                sidebarListContent
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+        } else {
+            List(selection: iPadSidebarSelection) {
+                sidebarListContent
+            }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
         }
+    }
+
+    @ViewBuilder
+    private var sidebarListContent: some View {
+        Section {
+            sidebarRow(destination: .home)
+            sidebarRow(destination: .tasks, badgeCount: env.activeTaskCount)
+            sidebarRow(destination: .library())
+            sidebarRow(destination: .pan)
+            sidebarRow(destination: .telegram)
+            settingsSidebarRow
+            sidebarRow(destination: .help)
+        }
+
+        sectionGroup(title: "视频分区", kind: .video)
+        sectionGroup(title: "网盘分区", kind: .pan)
+
+        Section("最近下载") {
+            if env.recentDownloads.isEmpty {
+                Text("下载好的视频会出现在这里")
+                    .font(.footnote)
+                    .foregroundStyle(palette.textQuaternary)
+            } else {
+                ForEach(env.recentDownloads) { item in
+                    Button {
+                        openRecentDownload(item)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: item.exists ? "play.circle" : "exclamationmark.circle")
+                                .font(.caption)
+                                .foregroundStyle(item.exists ? palette.accent : palette.textQuaternary)
+                            Text(item.title)
+                                .lineLimit(1)
+                                .foregroundStyle(item.exists ? palette.text : palette.textTertiary)
+                        }
+                    }
+                    .contextMenu {
+                        Button {
+                            openRecentDownload(item)
+                        } label: {
+                            Label("打开播放", systemImage: "play.fill")
+                        }
+                        Button {
+                            navigate(.library(sectionID: item.sectionID))
+                        } label: {
+                            Label("在历史记录中查看", systemImage: "clock.arrow.circlepath")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var settingsSidebarRow: some View {
+        Button {
+            openSettings()
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: AppDestination.settings.systemImage)
+                    .font(.body)
+                    .foregroundStyle(palette.textSecondary)
+                    .frame(width: 22)
+                Text(AppDestination.settings.title)
+                    .foregroundStyle(palette.text)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sidebarRow(destination: AppDestination, badgeCount: Int = 0) -> some View {
+        let isSelected = isDestinationSelected(destination)
+        let rowLabel = HStack(spacing: 12) {
+            Image(systemName: destination.systemImage)
+                .font(.body)
+                .foregroundStyle(isSelected ? palette.accent : palette.textSecondary)
+                .frame(width: 22)
+            Text(destination.title)
+                .foregroundStyle(palette.text)
+        }
+
+        if isCompactDrawer {
+            Button {
+                navigate(destination)
+            } label: {
+                rowLabel
+            }
+            .badge(badgeCount > 0 ? Text("\(badgeCount)").monospacedDigit() : nil)
+            .badgeProminence(.increased)
+            .contentTransition(.numericText())
+            .animation(
+                Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
+                value: badgeCount
+            )
+            .listRowBackground(
+                isSelected
+                    ? RoundedRectangle(cornerRadius: 10).fill(palette.selected)
+                    : RoundedRectangle(cornerRadius: 10).fill(.clear)
+            )
+        } else {
+            rowLabel
+                .tag(destination)
+                .badge(badgeCount > 0 ? Text("\(badgeCount)").monospacedDigit() : nil)
+                .badgeProminence(.increased)
+                .contentTransition(.numericText())
+                .animation(
+                    Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
+                    value: badgeCount
+                )
+        }
+    }
+
+    private func isDestinationSelected(_ candidate: AppDestination) -> Bool {
+        router.sidebarDestination == candidate
     }
 
     @ViewBuilder
@@ -488,20 +612,34 @@ private struct SidebarMenuView: View {
                 }
             } else {
                 ForEach(items) { section in
-                    let isSelected = isDestinationSelected(.library(sectionID: section.id))
-                    Button {
-                        navigate(.library(sectionID: section.id))
-                    } label: {
-                        HStack {
-                            SectionIconView(
-                                iconKey: section.iconName,
-                                size: 15,
-                                fallbackColor: isSelected ? palette.accent : palette.textSecondary,
-                                preferBrandColor: true
+                    let sectionDestination = AppDestination.library(sectionID: section.id)
+                    let isSelected = isDestinationSelected(sectionDestination)
+                    let sectionLabel = HStack {
+                        SectionIconView(
+                            iconKey: section.iconName,
+                            size: 15,
+                            fallbackColor: isSelected ? palette.accent : palette.textSecondary,
+                            preferBrandColor: true
+                        )
+                        .frame(width: 22)
+                        Text(section.name)
+                            .foregroundStyle(palette.text)
+                    }
+                    Group {
+                        if isCompactDrawer {
+                            Button {
+                                navigate(sectionDestination)
+                            } label: {
+                                sectionLabel
+                            }
+                            .listRowBackground(
+                                isSelected
+                                    ? RoundedRectangle(cornerRadius: 10).fill(palette.selected)
+                                    : RoundedRectangle(cornerRadius: 10).fill(.clear)
                             )
-                            .frame(width: 22)
-                            Text(section.name)
-                                .foregroundStyle(palette.text)
+                        } else {
+                            sectionLabel
+                                .tag(sectionDestination)
                         }
                     }
                     .badge(section.itemCount > 0 ? Text("\(section.itemCount)").monospacedDigit() : nil)
@@ -509,11 +647,6 @@ private struct SidebarMenuView: View {
                     .animation(
                         Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
                         value: section.itemCount
-                    )
-                    .listRowBackground(
-                        isSelected
-                            ? RoundedRectangle(cornerRadius: 10).fill(palette.selected)
-                            : RoundedRectangle(cornerRadius: 10).fill(.clear)
                     )
                     .contextMenu {
                         Button {
@@ -583,9 +716,9 @@ private struct SidebarMenuView: View {
         Task {
             do {
                 _ = try await env.core.library.deleteSection(id: section.id)
-                if case .library(let activeSectionID, _) = router.destination,
+                if case .library(let activeSectionID, _) = router.sidebarDestination,
                    activeSectionID == section.id {
-                    router.destination = .library()
+                    router.navigate(to: .library())
                 }
                 env.refreshSidebarMetadata()
                 router.showToast("已删除分区「\(section.name)」")
@@ -626,6 +759,16 @@ private struct SidebarMenuView: View {
                 router.navigate(to: .library(sectionID: item.sectionID))
                 router.showToast("原文件不存在或已被移动，已定位到历史记录")
             }
+        }
+    }
+
+    private func openSettings() {
+        if isCompactDrawer {
+            withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
+                router.openSettings()
+            }
+        } else {
+            router.openSettings()
         }
     }
 

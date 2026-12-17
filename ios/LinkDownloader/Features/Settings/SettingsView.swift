@@ -6,65 +6,92 @@ import UIKit
 /// Native SwiftUI `Form` settings screen mirroring Android's settings sections (PLAN.md §2 / §4 / §10 / WO-07).
 struct SettingsView: View {
     let showsMenuButton: Bool
+    var showsDismissButton: Bool = false
+    var externalViewModel: SettingsViewModel? = nil
 
     @Environment(AppRouter.self) private var router
     @Environment(AppEnvironment.self) private var env
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dismiss) private var dismiss
 
-    @State private var viewModel: SettingsViewModel?
+    @State private var localViewModel: SettingsViewModel?
     @State private var selectedAvatarPhoto: PhotosPickerItem?
     @State private var nicknameSaveTask: Task<Void, Never>?
     @State private var proxyDraft: String = ""
+    @State private var isLoginSheetPresented: Bool = false
     @State private var feedbackTrigger = 0
 
+    private var viewModel: SettingsViewModel? {
+        externalViewModel ?? localViewModel
+    }
+
     var body: some View {
-        NavigationStack {
-            Group {
-                if let vm = viewModel {
-                    settingsForm(vm: vm)
-                } else {
-                    ProgressView("正在加载设置…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+        Group {
+            if let vm = viewModel {
+                settingsForm(vm: vm)
+            } else {
+                ProgressView("正在加载设置…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .background(palette.background.ignoresSafeArea())
-            .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                if showsMenuButton {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button {
-                            withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
-                                router.isSidebarOpen = true
-                            }
-                        } label: {
-                            Image(systemName: "line.3.horizontal")
-                                .foregroundStyle(palette.text)
+        }
+        .background(palette.background.ignoresSafeArea())
+        .navigationTitle("设置")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            if showsMenuButton {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
+                            router.isSidebarOpen = true
                         }
-                        .accessibilityLabel("打开侧边栏")
+                    } label: {
+                        Image(systemName: "line.3.horizontal")
+                            .foregroundStyle(palette.text)
+                    }
+                    .accessibilityLabel("打开侧边栏")
+                }
+            }
+
+            if showsDismissButton {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        router.dismissSettings()
+                        dismiss()
                     }
                 }
             }
-            .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
-            .task {
-                if viewModel == nil {
-                    let vm = SettingsViewModel(
-                        pythonRuntime: env.core.pythonRuntime,
-                        coreUpdateService: env.core.coreUpdateService,
-                        netGuard: env.core.netGuard,
-                        preferencesStore: env.core.preferencesStore,
-                        panEngine: env.panEngine
-                    )
-                    viewModel = vm
-                    await vm.load()
-                    proxyDraft = vm.preferences.proxyURL
-                    syncEnvironmentFromPreferences(vm.preferences)
-                    Self.syncAvatarData(vm.avatarImageData, to: env)
-                    if let diag = vm.diagnostics {
-                        env.runtimeDiagnostics = diag
-                    }
+        }
+        .sheet(isPresented: $isLoginSheetPresented) {
+            LoginView()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
+        .task {
+            if let existing = externalViewModel {
+                proxyDraft = existing.preferences.proxyURL
+            } else if localViewModel == nil {
+                let vm = SettingsViewModel(
+                    pythonRuntime: env.core.pythonRuntime,
+                    coreUpdateService: env.core.coreUpdateService,
+                    netGuard: env.core.netGuard,
+                    preferencesStore: env.core.preferencesStore,
+                    panEngine: env.panEngine
+                )
+                localViewModel = vm
+                await vm.load()
+                proxyDraft = vm.preferences.proxyURL
+                syncEnvironmentFromPreferences(vm.preferences)
+                Self.syncAvatarData(vm.avatarImageData, to: env)
+                if let diag = vm.diagnostics {
+                    env.runtimeDiagnostics = diag
                 }
+            }
+        }
+        .onChange(of: externalViewModel?.preferences.proxyURL) { _, newValue in
+            if let newValue, proxyDraft.isEmpty {
+                proxyDraft = newValue
             }
         }
     }
@@ -346,7 +373,7 @@ struct SettingsView: View {
         Section("登录与 Cookie") {
             Button {
                 feedbackTrigger += 1
-                router.activeSheet = .login
+                isLoginSheetPresented = true
             } label: {
                 HStack {
                     Label("网站登录与 B站账号", systemImage: "person.badge.key")
@@ -373,13 +400,7 @@ struct SettingsView: View {
         let linkTitle = vm.allowsOnlineCoreUpdate ? "内核自检与在线更新" : "内核自检"
 
         Section(sectionTitle) {
-            NavigationLink {
-                RuntimeSelfCheckView(
-                    viewModel: vm,
-                    appShortVersion: appShortVersion,
-                    appBuildVersion: appBuildVersion
-                )
-            } label: {
+            NavigationLink(value: SettingsRoute.runtimeSelfCheck) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(linkTitle)
                         .foregroundStyle(palette.text)
@@ -440,9 +461,7 @@ struct SettingsView: View {
             LabeledContent("分发版本", value: AppEnvironment.distribution.displayName)
             LabeledContent("协议", value: "GPL-3.0")
 
-            NavigationLink {
-                LicensesView()
-            } label: {
+            NavigationLink(value: SettingsRoute.licenses) {
                 Label("开源许可与非官方声明", systemImage: "doc.text.magnifyingglass")
             }
 
@@ -545,7 +564,9 @@ struct SettingsView: View {
 }
 
 #Preview {
-    SettingsView(showsMenuButton: true)
-        .environment(AppRouter())
-        .environment(AppEnvironment.preview)
+    NavigationStack {
+        SettingsView(showsMenuButton: false, showsDismissButton: true)
+    }
+    .environment(AppRouter())
+    .environment(AppEnvironment.preview)
 }

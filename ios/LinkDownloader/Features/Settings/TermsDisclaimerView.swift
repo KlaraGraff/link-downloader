@@ -120,9 +120,7 @@ struct TermsSummaryBlockView: View {
         }
         .padding(.vertical, 4)
 
-        NavigationLink {
-            TermsDisclaimerView()
-        } label: {
+        NavigationLink(value: SettingsRoute.termsDisclaimer) {
             Label(TermsDisclaimerContent.fullLinkTitle, systemImage: "doc.text")
         }
     }

@@ -18,8 +18,7 @@ struct TasksView: View {
     private static let playableExtensions: Set<String> = ["mp4", "mov", "m4v", "m4a", "mp3", "aac", "wav"]
 
     var body: some View {
-        NavigationStack {
-            List {
+        List {
                 Section {
                     Picker("筛选", selection: $viewModel.filter) {
                         ForEach(TasksFilter.allCases) { item in
@@ -190,7 +189,6 @@ struct TasksView: View {
             .refreshable {
                 await viewModel.reload()
             }
-        }
     }
 
     // MARK: - Subviews
@@ -238,7 +236,7 @@ struct TasksView: View {
         } actions: {
             if viewModel.filter == .all {
                 Button("返回首页粘贴链接") {
-                    router.navigate(to: .home)
+                    router.popToRoot()
                 }
                 .buttonStyle(.borderedProminent)
             } else {
@@ -370,7 +368,9 @@ private struct SpeedSummaryBannerView: View {
 }
 
 #Preview {
-    TasksView(showsMenuButton: true)
-        .environment(AppRouter())
-        .environment(AppEnvironment.preview)
+    NavigationStack {
+        TasksView(showsMenuButton: false)
+    }
+    .environment(AppRouter())
+    .environment(AppEnvironment.preview)
 }

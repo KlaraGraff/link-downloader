@@ -5,6 +5,7 @@ import SwiftUI
 /// Home screen: Claude-style greeting empty state + parsed result cards + bottom composer with smart link routing (WO-05).
 struct HomeView: View {
     let showsMenuButton: Bool
+    @Bindable var viewModel: HomeViewModel
 
     @Environment(AppRouter.self) private var router
     @Environment(AppEnvironment.self) private var env
@@ -12,7 +13,6 @@ struct HomeView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    @State private var viewModel = HomeViewModel()
     @State private var greeting: String = Greetings.pick(nickname: "")
     @State private var greetingSlot: String = Greetings.slot()
     @State private var pasteTriggerCount: Int = 0
@@ -20,30 +20,35 @@ struct HomeView: View {
     @State private var selectionTriggerCount: Int = 0
     @State private var warningTriggerCount: Int = 0
     @State private var isDownloadOptionsPresented: Bool = false
+    @State private var pendingPostOptionsAction: (() -> Void)?
     @State private var isTorrentImporterPresented: Bool = false
     @State private var deferredAutoSubmitText: String?
     @FocusState private var isInputFocused: Bool
+
+    init(showsMenuButton: Bool, viewModel: HomeViewModel) {
+        self.showsMenuButton = showsMenuButton
+        self.viewModel = viewModel
+    }
 
     private var showsEmptyState: Bool {
         viewModel.cards.isEmpty || viewModel.showFreshEmptyState
     }
 
     var body: some View {
-        NavigationStack {
-            ZStack {
-                if showsEmptyState {
-                    emptyHero
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            isInputFocused = false
-                        }
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
-                } else {
-                    resultCardList
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
-                }
+        ZStack {
+            if showsEmptyState {
+                emptyHero
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        isInputFocused = false
+                    }
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
+            } else {
+                resultCardList
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98)))
             }
+        }
             .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: showsEmptyState)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
@@ -82,7 +87,8 @@ struct HomeView: View {
 
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        router.navigate(to: .tasks)
+                        isInputFocused = false
+                        router.push(.tasks)
                     } label: {
                         ZStack(alignment: .topTrailing) {
                             Image(systemName: "arrow.down.circle")
@@ -121,7 +127,7 @@ struct HomeView: View {
             .onChange(of: router.pendingInputNonce) { _, _ in
                 syncPendingInput()
             }
-            .onChange(of: router.destination) { _, _ in
+            .onChange(of: router.path) { _, _ in
                 syncPendingInput()
             }
             .onChange(of: env.isEngineReady) { _, ready in
@@ -231,14 +237,26 @@ struct HomeView: View {
                     .presentationCornerRadius(24)
                 }
             }
-            .sheet(isPresented: Binding(
-                get: { horizontalSizeClass != .regular && isDownloadOptionsPresented },
-                set: { if !$0 { isDownloadOptionsPresented = false } }
-            )) {
+            .sheet(
+                isPresented: Binding(
+                    get: { horizontalSizeClass != .regular && isDownloadOptionsPresented },
+                    set: { if !$0 { isDownloadOptionsPresented = false } }
+                ),
+                onDismiss: {
+                    if let action = pendingPostOptionsAction {
+                        pendingPostOptionsAction = nil
+                        action()
+                    }
+                }
+            ) {
                 DownloadOptionsPopover(
                     flags: $viewModel.downloadDefaults,
-                    onOpenSettings: { router.navigate(to: .settings) },
-                    onOpenLogin: { router.activeSheet = .login }
+                    onOpenSettings: {
+                        pendingPostOptionsAction = { router.openSettings() }
+                    },
+                    onOpenLogin: {
+                        pendingPostOptionsAction = { router.activeSheet = .login }
+                    }
                 )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
@@ -251,7 +269,6 @@ struct HomeView: View {
             ) { result in
                 handleTorrentImportResult(result)
             }
-        }
     }
 
     // MARK: - Empty Hero (M0 Greeting Preserved)
@@ -353,10 +370,10 @@ struct HomeView: View {
                                 router.activeSheet = .login
                             },
                             onOpenSettings: {
-                                router.navigate(to: .settings)
+                                router.openSettings(route: .runtimeSelfCheck)
                             },
                             onOpenHelp: {
-                                router.navigate(to: .help)
+                                router.push(.help)
                             }
                         )
                         .id(card.id)
@@ -517,7 +534,7 @@ struct HomeView: View {
                     }
 
                     Button {
-                        router.navigate(to: .pan)
+                        router.push(.pan)
                     } label: {
                         Label("网盘分享", systemImage: "externaldrive")
                     }
@@ -529,7 +546,7 @@ struct HomeView: View {
                     }
 
                     Button {
-                        router.navigate(to: .telegram)
+                        router.push(.telegram)
                     } label: {
                         Label("我的 Telegram 对话", systemImage: "paperplane")
                     }
@@ -549,7 +566,7 @@ struct HomeView: View {
                     Divider()
 
                     Button {
-                        router.navigate(to: .settings)
+                        router.openSettings()
                     } label: {
                         Label("下载与外观设置", systemImage: "slider.horizontal.3")
                     }
@@ -608,7 +625,7 @@ struct HomeView: View {
                 )) {
                     DownloadOptionsPopover(
                         flags: $viewModel.downloadDefaults,
-                        onOpenSettings: { router.navigate(to: .settings) },
+                        onOpenSettings: { router.openSettings() },
                         onOpenLogin: { router.activeSheet = .login }
                     )
                     .frame(minWidth: 360, idealWidth: 380, minHeight: 460)
@@ -771,7 +788,7 @@ struct HomeView: View {
         HStack(spacing: 8) {
             if router.hasQueuedPanLinks {
                 Button {
-                    router.navigate(to: .pan)
+                    router.push(.pan)
                 } label: {
                     Label("打开网盘/BT (\(router.pendingPanLinks.count))", systemImage: "externaldrive")
                         .font(.caption.weight(.medium))
@@ -782,7 +799,7 @@ struct HomeView: View {
             }
             if router.hasQueuedTelegramLinks {
                 Button {
-                    router.navigate(to: .telegram)
+                    router.push(.telegram)
                 } label: {
                     Label("打开 Telegram (\(router.pendingTelegramLinks.count))", systemImage: "paperplane")
                         .font(.caption.weight(.medium))
@@ -863,7 +880,7 @@ struct HomeView: View {
     }
 
     private func syncPendingInput() {
-        guard router.destination == .home, !router.pendingInputText.isEmpty else { return }
+        guard router.path.isEmpty, !router.pendingInputText.isEmpty else { return }
         let incoming = router.pendingInputText
         let shouldAutoSubmit = router.shouldAutoSubmitPendingInput
         router.pendingInputText = ""
@@ -880,7 +897,9 @@ struct HomeView: View {
 }
 
 #Preview {
-    HomeView(showsMenuButton: true)
-        .environment(AppRouter())
-        .environment(AppEnvironment.preview)
+    NavigationStack {
+        HomeView(showsMenuButton: true, viewModel: HomeViewModel())
+    }
+    .environment(AppRouter())
+    .environment(AppEnvironment.preview)
 }

@@ -34,7 +34,7 @@ private struct LibraryCommentsTarget: Identifiable {
 /// History & sections screen with native `List`, `.searchable`, `.quickLookPreview`, `VideoPlayer`, `ShareLink`, and `.fileExporter`.
 struct LibraryView: View {
     let initialSectionID: Int64?
-    let initiallyFocusSearch: Bool
+    var initiallyFocusSearch: Bool = false
     let showsMenuButton: Bool
 
     @Environment(AppRouter.self) private var router
@@ -44,6 +44,7 @@ struct LibraryView: View {
 
     @State private var viewModel: LibraryViewModel?
     @State private var isSearchPresented: Bool = false
+    @State private var lastConsumedSearchNonce: UInt64 = 0
     @State private var searchDebounceTask: Task<Void, Never>?
 
     @State private var quickLookURL: URL?
@@ -63,63 +64,61 @@ struct LibraryView: View {
     @State private var feedbackTrigger: Int = 0
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if let vm = viewModel {
-                    libraryContent(vm)
-                } else {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(palette.background.ignoresSafeArea())
-                }
+        Group {
+            if let vm = viewModel {
+                libraryContent(vm)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.background.ignoresSafeArea())
             }
-            .navigationTitle(navigationTitleText)
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                if showsMenuButton {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button {
-                            withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
-                                router.isSidebarOpen = true
-                            }
-                        } label: {
-                            Image(systemName: "line.3.horizontal")
-                                .foregroundStyle(palette.text)
-                        }
-                        .accessibilityLabel("打开侧边栏")
-                    }
-                }
-
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            isSectionEditorPresented = true
-                        } label: {
-                            Label("管理分区", systemImage: "folder.badge.gearshape")
-                        }
-
-                        Button {
-                            Task { await reloadAndSync() }
-                        } label: {
-                            Label("刷新", systemImage: "arrow.clockwise")
-                        }
-
-                        Divider()
-
-                        Button(role: .destructive) {
-                            isClearConfirmPresented = true
-                        } label: {
-                            Label(
-                                (viewModel?.mode ?? .downloads) == .downloads ? "清空下载记录" : "清空解析记录",
-                                systemImage: "trash"
-                            )
+        }
+        .navigationTitle(navigationTitleText)
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            if showsMenuButton {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
+                            router.isSidebarOpen = true
                         }
                     } label: {
-                        Image(systemName: "ellipsis.circle")
+                        Image(systemName: "line.3.horizontal")
                             .foregroundStyle(palette.text)
                     }
-                    .accessibilityLabel("更多操作")
+                    .accessibilityLabel("打开侧边栏")
                 }
+            }
+
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        isSectionEditorPresented = true
+                    } label: {
+                        Label("管理分区", systemImage: "folder.badge.gearshape")
+                    }
+
+                    Button {
+                        Task { await reloadAndSync() }
+                    } label: {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                    }
+
+                    Divider()
+
+                    Button(role: .destructive) {
+                        isClearConfirmPresented = true
+                    } label: {
+                        Label(
+                            (viewModel?.mode ?? .downloads) == .downloads ? "清空下载记录" : "清空解析记录",
+                            systemImage: "trash"
+                        )
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .foregroundStyle(palette.text)
+                }
+                .accessibilityLabel("更多操作")
             }
         }
         .quickLookPreview($quickLookURL)
@@ -219,7 +218,8 @@ struct LibraryView: View {
                     initialSectionID: initialSectionID
                 )
                 viewModel = vm
-                if initiallyFocusSearch {
+                if initiallyFocusSearch || router.shouldFocusLibrarySearch {
+                    lastConsumedSearchNonce = router.searchFocusNonce
                     isSearchPresented = true
                 }
                 await vm.reload()
@@ -231,8 +231,9 @@ struct LibraryView: View {
             vm.selectSection(newValue)
             Task { await reloadAndSync() }
         }
-        .onChange(of: initiallyFocusSearch) { _, shouldFocus in
-            if shouldFocus {
+        .onChange(of: router.searchFocusNonce) { _, newNonce in
+            if router.shouldFocusLibrarySearch && newNonce != lastConsumedSearchNonce {
+                lastConsumedSearchNonce = newNonce
                 isSearchPresented = true
             }
         }
@@ -736,7 +737,7 @@ struct LibraryView: View {
                     .buttonStyle(.bordered)
                 } else {
                     Button("去首页添加链接") {
-                        router.navigate(to: .home)
+                        router.popToRoot()
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -966,7 +967,9 @@ struct LibraryView: View {
 }
 
 #Preview {
-    LibraryView(initialSectionID: nil, initiallyFocusSearch: false, showsMenuButton: true)
-        .environment(AppRouter())
-        .environment(AppEnvironment.preview)
+    NavigationStack {
+        LibraryView(initialSectionID: nil, showsMenuButton: false)
+    }
+    .environment(AppRouter())
+    .environment(AppEnvironment.preview)
 }

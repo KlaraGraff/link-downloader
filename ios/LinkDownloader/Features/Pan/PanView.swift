@@ -4,56 +4,59 @@ import SwiftUI
 /// Pan share browsing screen (Baidu / Quark / 123 / Mega / PikPak / Magnet) with account management and captcha support.
 struct PanView: View {
     let showsMenuButton: Bool
+    var externalViewModel: PanViewModel? = nil
 
     @Environment(AppRouter.self) private var router
     @Environment(AppEnvironment.self) private var env
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var viewModel: PanViewModel?
+    @State private var localViewModel: PanViewModel?
     @State private var isAccountsSheetPresented: Bool = false
     @State private var feedbackTrigger: Int = 0
 
+    private var viewModel: PanViewModel? {
+        externalViewModel ?? localViewModel
+    }
+
     var body: some View {
-        NavigationStack {
-            Group {
-                if let vm = viewModel {
-                    panContent(vm)
-                } else {
-                    ProgressView()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(palette.background.ignoresSafeArea())
+        Group {
+            if let vm = viewModel {
+                panContent(vm)
+            } else {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(palette.background.ignoresSafeArea())
+            }
+        }
+        .navigationTitle("网盘")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            if showsMenuButton {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
+                            router.isSidebarOpen = true
+                        }
+                    } label: {
+                        Image(systemName: "line.3.horizontal")
+                            .foregroundStyle(palette.text)
+                    }
+                    .accessibilityLabel("打开侧边栏")
                 }
             }
-            .navigationTitle("网盘")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                if showsMenuButton {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button {
-                            withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
-                                router.isSidebarOpen = true
-                            }
-                        } label: {
-                            Image(systemName: "line.3.horizontal")
-                                .foregroundStyle(palette.text)
-                        }
-                        .accessibilityLabel("打开侧边栏")
-                    }
-                }
 
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        isAccountsSheetPresented = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "person.crop.circle")
-                            Text("账号")
-                                .font(.subheadline)
-                        }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    isAccountsSheetPresented = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "person.crop.circle")
+                        Text("账号")
+                            .font(.subheadline)
                     }
-                    .accessibilityLabel("网盘账号管理")
                 }
+                .accessibilityLabel("网盘账号管理")
             }
         }
         .sheet(isPresented: $isAccountsSheetPresented) {
@@ -63,13 +66,19 @@ struct PanView: View {
         }
         .sensoryFeedback(Motion.Feedback.submitLink, trigger: feedbackTrigger)
         .task {
-            if viewModel == nil {
-                let vm = PanViewModel(panEngine: env.panEngine, library: env.core.library)
-                viewModel = vm
-                vm.startEventListener()
-                await vm.refreshAccounts()
-                await env.checkPendingCaptchas()
+            let vm: PanViewModel
+            if let existing = viewModel {
+                vm = existing
+            } else {
+                let created = PanViewModel(panEngine: env.panEngine, library: env.core.library)
+                localViewModel = created
+                vm = created
             }
+            vm.startEventListener()
+            if vm.accounts.isEmpty {
+                await vm.refreshAccounts()
+            }
+            await env.checkPendingCaptchas()
             await consumePendingLinkIfNeeded()
         }
         .onDisappear {
@@ -250,7 +259,9 @@ struct PanView: View {
 }
 
 #Preview {
-    PanView(showsMenuButton: true)
-        .environment(AppRouter())
-        .environment(AppEnvironment.preview)
+    NavigationStack {
+        PanView(showsMenuButton: false)
+    }
+    .environment(AppRouter())
+    .environment(AppEnvironment.preview)
 }

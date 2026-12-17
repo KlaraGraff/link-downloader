@@ -14,40 +14,38 @@ struct HelpView: View {
     @State private var feedbackTrigger = 0
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if let vm = viewModel {
-                    helpContent(vm: vm)
-                } else {
-                    ProgressView("正在加载帮助…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+        Group {
+            if let vm = viewModel {
+                helpContent(vm: vm)
+            } else {
+                ProgressView("正在加载帮助…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .background(palette.background.ignoresSafeArea())
-            .navigationTitle("新手帮助")
-            .navigationBarTitleDisplayMode(.large)
-            .toolbar {
-                if showsMenuButton {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button {
-                            withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
-                                router.isSidebarOpen = true
-                            }
-                        } label: {
-                            Image(systemName: "line.3.horizontal")
-                                .foregroundStyle(palette.text)
+        }
+        .background(palette.background.ignoresSafeArea())
+        .navigationTitle("新手帮助")
+        .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            if showsMenuButton {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
+                            router.isSidebarOpen = true
                         }
-                        .accessibilityLabel("打开侧边栏")
+                    } label: {
+                        Image(systemName: "line.3.horizontal")
+                            .foregroundStyle(palette.text)
                     }
+                    .accessibilityLabel("打开侧边栏")
                 }
             }
-            .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
-            .task {
-                if viewModel == nil {
-                    let vm = HelpViewModel(helpService: env.core.helpService)
-                    viewModel = vm
-                    await vm.load()
-                }
+        }
+        .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
+        .task {
+            if viewModel == nil {
+                let vm = HelpViewModel(helpService: env.core.helpService)
+                viewModel = vm
+                await vm.load()
             }
         }
     }
@@ -387,7 +385,9 @@ private struct HelpTourSheet: View {
 }
 
 #Preview {
-    HelpView(showsMenuButton: true)
-        .environment(AppRouter())
-        .environment(AppEnvironment.preview)
+    NavigationStack {
+        HelpView(showsMenuButton: false)
+    }
+    .environment(AppRouter())
+    .environment(AppEnvironment.preview)
 }
