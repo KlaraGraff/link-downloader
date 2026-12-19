@@ -50,7 +50,8 @@
         "app/gif.py",
         "app/library_ui.py",
         "tools/testkit.py",
-        "tools/offline/media.py"
+        "tools/offline/media.py",
+        "tools/offline/updates.py"
       ],
       "max_changed_lines": 60,
       "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py).",
@@ -273,6 +274,31 @@
         "cd tools && /Users/OA/Creation/link/.venv/bin/python test_core_offline.py"
       ],
       "removal_condition": "Removed if upstream adopts equivalent test isolation"
+    },
+    {
+      "id": "P12",
+      "title": "Go fsutil.RenameNew for darwin/ios (renamex_np RENAME_EXCL with check-then-rename fallback)",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos",
+        "ios"
+      ],
+      "files": [
+        "pan/internal/fsutil/rename_other.go",
+        "pan/internal/fsutil/rename_darwin.go",
+        "pan/internal/fsutil/rename_darwin_test.go"
+      ],
+      "max_changed_lines": 110,
+      "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Mirrors rename_linux.go with renamex_np(RENAME_EXCL).",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Same shape as rename_linux.go; fixes pan finishing on macOS/iOS and the darwin test run."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "cd pan && go test -tags nowebtorrent,purego_utp ./..."
+      ],
+      "removal_condition": "Merged upstream"
     }
   ]
 }
