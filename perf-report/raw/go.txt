@@ -1,0 +1,112 @@
+go version go1.27.5 darwin/arm64
+goos: darwin
+goarch: arm64
+pkg: pandl/internal/queue
+cpu: Apple M5 Pro
+BenchmarkPerf/0/Startup-18         	   37730	     15583 ns/op	    4070 B/op	      36 allocs/op
+BenchmarkPerf/0/Startup-18         	   43831	     13161 ns/op	    4070 B/op	      36 allocs/op
+BenchmarkPerf/0/Startup-18         	   42789	     13663 ns/op	    4069 B/op	      36 allocs/op
+BenchmarkPerf/1000/Startup-18      	     333	   1605524 ns/op	 1470087 B/op	    5089 allocs/op
+BenchmarkPerf/1000/Startup-18      	     399	   1478738 ns/op	 1469940 B/op	    5088 allocs/op
+BenchmarkPerf/1000/Startup-18      	     409	   1444798 ns/op	 1469861 B/op	    5088 allocs/op
+BenchmarkPerf/1000/List-18         	   10000	     50852 ns/op	  311299 B/op	       1 allocs/op
+BenchmarkPerf/1000/List-18         	   10000	     52102 ns/op	  311298 B/op	       1 allocs/op
+BenchmarkPerf/1000/List-18         	   10000	     55649 ns/op	  311298 B/op	       1 allocs/op
+BenchmarkPerf/1000/ListJSON-18     	    1198	    494447 ns/op	  961620 B/op	      11 allocs/op
+BenchmarkPerf/1000/ListJSON-18     	    1167	    490160 ns/op	  902396 B/op	      10 allocs/op
+BenchmarkPerf/1000/ListJSON-18     	    1267	    479745 ns/op	  890004 B/op	       9 allocs/op
+BenchmarkPerf/1000/MarshalLocked-18         	    1348	    448238 ns/op	  300088 B/op	       5 allocs/op
+BenchmarkPerf/1000/MarshalLocked-18         	    1396	    438288 ns/op	  301921 B/op	       5 allocs/op
+BenchmarkPerf/1000/MarshalLocked-18         	    1274	    450817 ns/op	  293434 B/op	       5 allocs/op
+BenchmarkPerf/1000/AtomicIO-18              	     147	   3996372 ns/op	  60.50 MB/s	    1159 B/op	      14 allocs/op
+BenchmarkPerf/1000/AtomicIO-18              	     151	   3993141 ns/op	  60.55 MB/s	    1159 B/op	      14 allocs/op
+BenchmarkPerf/1000/AtomicIO-18              	     144	   4086109 ns/op	  59.17 MB/s	    1159 B/op	      14 allocs/op
+BenchmarkPerf/1000/WriteLatest-18           	     142	   4172827 ns/op	  347458 B/op	      20 allocs/op
+BenchmarkPerf/1000/WriteLatest-18           	     144	   4127799 ns/op	  337915 B/op	      20 allocs/op
+BenchmarkPerf/1000/WriteLatest-18           	     141	   4202491 ns/op	  322822 B/op	      19 allocs/op
+BenchmarkPerf/10000/Startup-18              	      39	  14427115 ns/op	15180229 B/op	   50381 allocs/op
+BenchmarkPerf/10000/Startup-18              	      40	  14268791 ns/op	15179861 B/op	   50381 allocs/op
+BenchmarkPerf/10000/Startup-18              	      42	  14175427 ns/op	15180450 B/op	   50381 allocs/op
+BenchmarkPerf/10000/List-18                 	    1228	    551083 ns/op	 3047431 B/op	       1 allocs/op
+BenchmarkPerf/10000/List-18                 	    1250	    484994 ns/op	 3047424 B/op	       1 allocs/op
+BenchmarkPerf/10000/List-18                 	    1210	    500765 ns/op	 3047439 B/op	       1 allocs/op
+BenchmarkPerf/10000/ListJSON-18             	     123	   4838697 ns/op	10599094 B/op	      15 allocs/op
+BenchmarkPerf/10000/ListJSON-18             	     100	   5362948 ns/op	10995116 B/op	      16 allocs/op
+BenchmarkPerf/10000/ListJSON-18             	     100	   5122057 ns/op	10491174 B/op	      15 allocs/op
+BenchmarkPerf/10000/MarshalLocked-18        	     100	   5037066 ns/op	 5484352 B/op	      13 allocs/op
+BenchmarkPerf/10000/MarshalLocked-18        	     130	   4532955 ns/op	 5320144 B/op	      13 allocs/op
+BenchmarkPerf/10000/MarshalLocked-18        	     132	   4520186 ns/op	 5379190 B/op	      13 allocs/op
+BenchmarkPerf/10000/AtomicIO-18             	     128	   4819135 ns/op	 510.01 MB/s	    1219 B/op	      14 allocs/op
+BenchmarkPerf/10000/AtomicIO-18             	     100	   5258747 ns/op	 467.37 MB/s	    1220 B/op	      14 allocs/op
+BenchmarkPerf/10000/AtomicIO-18             	     123	   4949250 ns/op	 496.60 MB/s	    1219 B/op	      14 allocs/op
+BenchmarkPerf/10000/WriteLatest-18          	      52	  10466304 ns/op	 4602861 B/op	      25 allocs/op
+BenchmarkPerf/10000/WriteLatest-18          	      55	  10114018 ns/op	 4248520 B/op	      23 allocs/op
+BenchmarkPerf/10000/WriteLatest-18          	      54	   9786885 ns/op	 4773952 B/op	      25 allocs/op
+PASS
+ok  	pandl/internal/queue	22.949s
+File: queue.test
+Type: cpu
+Time: 2026-12-19 17:41:58 +00
+Duration: 22.66s, Total samples = 20.75s (91.56%)
+Showing nodes accounting for 16.72s, 80.58% of 20.75s total
+Dropped 240 nodes (cum <= 0.10s)
+Showing top 20 nodes out of 145
+      flat  flat%   sum%        cum   cum%
+     2.92s 14.07% 14.07%      2.92s 14.07%  syscall.rawsyscalln
+     2.68s 12.92% 26.99%      2.68s 12.92%  runtime.madvise
+     2.42s 11.66% 38.65%      2.42s 11.66%  runtime.kevent
+     1.67s  8.05% 46.70%      1.67s  8.05%  runtime.pthread_cond_wait
+        1s  4.82% 51.52%         1s  4.82%  runtime.usleep
+     0.98s  4.72% 56.24%      0.98s  4.72%  runtime.pthread_cond_signal
+     0.90s  4.34% 60.58%      3.45s 16.63%  encoding/json/v2.makeStructArshaler.func2
+     0.80s  3.86% 64.43%      0.80s  3.86%  runtime.pthread_kill
+     0.39s  1.88% 66.31%      0.50s  2.41%  encoding/json/internal/jsonwire.AppendQuote
+     0.37s  1.78% 68.10%      0.46s  2.22%  pandl/internal/queue.(*Manager).viewLocked
+     0.36s  1.73% 69.83%      0.42s  2.02%  reflect.Value.Field
+     0.31s  1.49% 71.33%      1.23s  5.93%  pandl/internal/queue.(*Manager).List
+     0.30s  1.45% 72.77%      0.30s  1.45%  encoding/json/internal/jsonwire.ConsumeSimpleString (inline)
+     0.26s  1.25% 74.02%      0.48s  2.31%  runtime.mapaccess2_faststr
+     0.26s  1.25% 75.28%      0.46s  2.22%  runtime.scanObjectsSmall
+     0.25s  1.20% 76.48%      0.25s  1.20%  runtime.memmove
+     0.24s  1.16% 77.64%      0.34s  1.64%  runtime.tryDeferToSpanScan
+     0.23s  1.11% 78.75%      0.23s  1.11%  encoding/json/internal/jsonflags.Flags.Get
+     0.19s  0.92% 79.66%      0.57s  2.75%  encoding/json/jsontext.(*decoderState).consumeObject
+     0.19s  0.92% 80.58%      0.47s  2.27%  runtime.scanObject
+File: queue.test
+Type: cpu
+Time: 2026-12-19 17:41:58 +00
+Duration: 22.66s, Total samples = 20.75s (91.56%)
+Showing nodes accounting for 8.95s, 43.13% of 20.75s total
+Dropped 240 nodes (cum <= 0.10s)
+Showing top 30 nodes out of 145
+      flat  flat%   sum%        cum   cum%
+         0     0%     0%      9.45s 45.54%  testing.(*B).run1.func1
+         0     0%     0%      9.45s 45.54%  testing.(*B).runN
+         0     0%     0%      7.93s 38.22%  runtime.systemstack
+         0     0%     0%      3.91s 18.84%  pandl/internal/queue.BenchmarkPerf.func1.1
+         0     0%     0%      3.91s 18.84%  pandl/internal/queue.New
+         0     0%     0%      3.53s 17.01%  encoding/json.Marshal (inline)
+         0     0%     0%      3.53s 17.01%  encoding/json/v2.Marshal
+     0.01s 0.048% 0.048%      3.45s 16.63%  encoding/json/v2.makeSliceArshaler.func2
+     0.90s  4.34%  4.39%      3.45s 16.63%  encoding/json/v2.makeStructArshaler.func2
+         0     0%  4.39%      3.45s 16.63%  encoding/json/v2.marshalEncode
+     2.92s 14.07% 18.46%      2.92s 14.07%  syscall.rawsyscalln
+         0     0% 18.46%      2.92s 14.07%  syscall.syscall
+         0     0% 18.46%      2.92s 14.07%  syscall.syscalln
+         0     0% 18.46%      2.81s 13.54%  pandl/internal/queue.readSaved
+         0     0% 18.46%      2.71s 13.06%  os.ignoringEINTR (inline)
+         0     0% 18.46%      2.69s 12.96%  runtime.(*mheap).allocSpan
+     2.68s 12.92% 31.37%      2.68s 12.92%  runtime.madvise
+         0     0% 31.37%      2.64s 12.72%  runtime.schedule
+         0     0% 31.37%      2.62s 12.63%  runtime.(*mheap).alloc.func1
+         0     0% 31.37%      2.62s 12.63%  runtime.sysUsed (inline)
+         0     0% 31.37%      2.62s 12.63%  runtime.sysUsedOS (inline)
+         0     0% 31.37%      2.58s 12.43%  runtime.mcall
+         0     0% 31.37%      2.56s 12.34%  runtime.park_m
+         0     0% 31.37%      2.46s 11.86%  runtime.startTheWorldWithSema
+     2.42s 11.66% 43.04%      2.42s 11.66%  runtime.kevent
+         0     0% 43.04%      2.42s 11.66%  runtime.netpoll
+     0.01s 0.048% 43.08%      2.41s 11.61%  runtime.findRunnable
+         0     0% 43.08%      2.39s 11.52%  runtime.gcStart.func4
+     0.01s 0.048% 43.13%      2.37s 11.42%  runtime.gcBgMarkWorker.func2
+         0     0% 43.13%      2.35s 11.33%  pandl/internal/queue.(*Manager).marshalLocked

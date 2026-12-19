@@ -1,0 +1,64 @@
+Time Profiler samples 8991
+leaf
+3261 _PyEval_EvalFrameDefault
+905 gc_collect_main
+377 deduce_unreachable
+350 lstat
+277 dict_traverse
+237 dict_dealloc
+206 visit_reachable
+184 escape_unicode
+166 _PyObject_Free
+165 _PyObject_Malloc
+148 getentropy
+144 _tlv_get_addr
+127 object_recursive_isinstance
+124 visit_decref
+112 scan_once_unicode
+95 _io_TextIOWrapper_write
+94 tupledealloc
+90 write
+inclusive
+8991 start
+8986 main
+8986 pymain_main
+8982 Py_RunMain
+8919 PyEval_EvalCode
+8917 pymain_run_file
+8917 _PyRun_SimpleFile
+8917 run_mod
+8917 _PyRun_AnyFile
+8917 run_eval_code_obj
+8917 _PyRun_File
+8917 pymain_run_file_obj
+8820 _PyEval_EvalFrameDefault
+2461 type_call
+2446 slot_tp_init
+2127 gc_collect_main
+2080 _Py_HandlePending
+1185 deduce_unreachable
+Run issues were detected (trace is still ready to be viewed):
+* [Error] Failed to attach to target: Failed to attach to target process.
+
+* [Error] Failed to attach to target process
+
+	* [Error] Failed to attach to target process.
+
+Recording failed with errors. Saving output file...
+Output file saved as: alloc.trace
+
+Time Profiler Hangs instrument, 250 ms threshold, potential-hangs exported rows: 0
+
+iOS Simulator Allocations, attached while launching isolated Home, 6.588 s
+Reached specified time limit, ending recording...
+Recording completed. Saving output file...
+Output file saved as: ios-alloc.trace
+Table schemas listed by xctrace export --toc
+   1 schema="OSSignpostIntervals"
+   1 schema="PointsOfInterestEvents"
+   1 schema="StateReportingIntervals"
+   1 schema="os-log"
+   3 schema="os-signpost"
+   1 schema="os-signpost-arg"
+   1 schema="process-info"
+   1 schema="thread-info"

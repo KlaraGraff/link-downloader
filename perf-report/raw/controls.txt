@@ -1,0 +1,12 @@
+n 1000
+membership+check_ms 28.917 indexed+single_check_ms 0.160
+membership+check_ms 28.822 indexed+single_check_ms 0.166
+membership+check_ms 29.725 indexed+single_check_ms 0.168
+single_write False incremental_peak_bytes 71412
+single_write True incremental_peak_bytes 5310079
+n 10000
+membership+check_ms 5739.360 indexed+single_check_ms 4.617
+membership+check_ms 5573.183 indexed+single_check_ms 3.971
+membership+check_ms 5522.992 indexed+single_check_ms 4.203
+single_write False incremental_peak_bytes 70733
+single_write True incremental_peak_bytes 53235151

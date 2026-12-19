@@ -1,0 +1,15 @@
+rows 0 ready_ms 405.14 rpc_ms 0.06 python_decode_ms 0.02 exit_ms 11.26 bytes 21
+rows 0 ready_ms 9.58 rpc_ms 0.14 python_decode_ms 0.02 exit_ms 9.80 bytes 21
+rows 0 ready_ms 11.59 rpc_ms 0.36 python_decode_ms 0.02 exit_ms 9.31 bytes 21
+rows 0 ready_ms 13.11 rpc_ms 0.15 python_decode_ms 0.02 exit_ms 11.60 bytes 21
+rows 0 ready_ms 14.40 rpc_ms 0.23 python_decode_ms 0.02 exit_ms 9.15 bytes 21
+rows 1000 ready_ms 17.45 rpc_ms 2.16 python_decode_ms 1.00 exit_ms 11.11 bytes 262800
+rows 1000 ready_ms 14.10 rpc_ms 4.07 python_decode_ms 1.19 exit_ms 12.58 bytes 262800
+rows 1000 ready_ms 20.46 rpc_ms 12.89 python_decode_ms 1.12 exit_ms 19.95 bytes 262800
+rows 1000 ready_ms 16.31 rpc_ms 9.19 python_decode_ms 1.46 exit_ms 11.71 bytes 262800
+rows 1000 ready_ms 13.79 rpc_ms 1.64 python_decode_ms 1.10 exit_ms 10.98 bytes 262800
+rows 10000 ready_ms 25.32 rpc_ms 10.21 python_decode_ms 12.33 exit_ms 23.45 bytes 2647800
+rows 10000 ready_ms 30.56 rpc_ms 9.53 python_decode_ms 12.56 exit_ms 27.32 bytes 2647800
+rows 10000 ready_ms 33.92 rpc_ms 9.40 python_decode_ms 10.78 exit_ms 23.29 bytes 2647800
+rows 10000 ready_ms 38.58 rpc_ms 12.82 python_decode_ms 13.27 exit_ms 27.86 bytes 2647800
+rows 10000 ready_ms 39.41 rpc_ms 10.83 python_decode_ms 11.80 exit_ms 26.71 bytes 2647800

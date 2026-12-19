@@ -1,0 +1,101 @@
+Time Profiler samples 3467
+leaf
+256 _xzm_malloc_tc
+211 _xzm_free_tc
+142 _swift_isClassOrObjCExistentialType
+138 protocol witness for IteratorProtocol.next() in conformance IndexingIterator<A>
+126 swift_release
+124 swift_retain
+113 _platform_memset
+86 _free
+86 malloc_type_malloc
+78 Array.subscript.read
+77 Sequence.first(where:)
+70 <deduplicated_symbol>
+66 pthread_getspecific
+51 pwrite
+44 swift_getAssociatedTypeWitness
+40 Array._checkSubscript(_:wasNativeTypeChecked:)
+38 DYLD-STUB$$free
+34 start_wqthread
+inclusive
+2665 completeTaskWithClosure(swift::AsyncContext*, swift::SwiftError*)
+1923 thunk for @escaping @isolated(any) @callee_guaranteed @async () -> (@out A)
+1923 partial apply for thunk for @escaping @isolated(any) @callee_guaranteed @async () -> (@out A)
+1877 static MainActor.run<A>(resultType:body:)
+1861 closure #2 in TasksViewModel.startObserving()
+1861 TasksViewModel.handlePanEvent(_:)
+1861 closure #1 in closure #2 in TasksViewModel.startObserving()
+1861 partial apply for closure #2 in TasksViewModel.startObserving()
+1861 partial apply for closure #1 in closure #2 in TasksViewModel.startObserving()
+1860 TasksViewModel.upsertPanRow(_:)
+1746 Sequence.first(where:)
+1385 protocol witness for IteratorProtocol.next() in conformance IndexingIterator<A>
+739 specialized thunk for @escaping @isolated(any) @callee_guaranteed @async () -> (@out A)
+733 _CFRunLoopRunSpecificWithOptions
+731 __CFRunLoopRun
+728 thunk for @escaping @isolated(any) @callee_guaranteed @async () -> ()
+728 thunk for @escaping @callee_guaranteed @Sendable @async () -> ()
+728 PerfHostTests.testScale()
+1861 TasksViewModel.handlePanEvent(_:)
+1860 TasksViewModel.upsertPanRow(_:)
+236 GRDBDownloadStore.resetInterruptedTasksToPaused()
+230 GRDBDownloadStore.fetchAllTasks()
+110 GRDBDownloadStore.upsertTask(_:)
+57 TasksViewModel.reload()
+54 TasksViewModel.mergeRows(videoTasks:panTasks:)
+52 TasksViewModel.activeCount.getter
+52 TasksViewModel.applyDirtyProgress()
+32 TaskRowModel.update(from:)
+27 TasksViewModel.recomputeTotalSpeed()
+19 TaskRowModel.access<A>(keyPath:)
+16 TasksViewModel.handleQueueEvent(_:)
+15 TaskRowModel.isActive.getter
+15 TasksViewModel.mergeVideoRows(_:)
+10 TaskRowModel.__allocating_init(record:)
+8 TaskRowModel.init(record:)
+8 TaskRowModel.__allocating_init(panTask:)
+7 TaskRowModel.init(panTask:)
+4 TaskRowModel.shouldNotifyObservers<A>(_:_:)
+4 TasksViewModel.heldByNetworkCount.getter
+3 TaskRowModel.speedBytesPerSecond.getter
+3 TaskRowModel.isPaused.getter
+3 TaskRowModel.isFailed.getter
+3 TaskRowModel.isCompleted.getter
+3 TaskRowModel.heldByNetwork.getter
+2 TaskRowModel.savedWhere.setter
+2 TaskRowModel.panStatus.setter
+2 TaskRowModel.withMutation<A, B>(keyPath:_:)
+2 TasksViewModel.__deallocating_deinit
+2 TaskRowModel.__deallocating_deinit
+2 TaskRowModel.deinit
+2 TasksViewModel.deinit
+2 GRDBDownloadStore.__deallocating_deinit
+2 GRDBDownloadStore.deinit
+1 TaskRowModel.speedBytesPerSecond.init
+1 TaskRowModel.detailLabel.getter
+1 TaskRowModel.isCancellable.getter
+1 TaskRowModel.note.getter
+1 TaskRowModel.note.setter
+1 TaskRowModel.savedURI.setter
+1 TasksViewModel.rows.getter
+1 TaskRowModel.downloadedBytes.getter
+1 TaskRowModel.isCancellable.setter
+1 TaskRowModel.isActive.setter
+1 TaskRowModel.panStatus.getter
+1 TasksViewModel.canResumeAll.getter
+1 TasksViewModel.handleNetworkStateChange(_:)
+1 TaskRowModel.statusLabel.getter
+
+Hangs table potential-hangs rows: 0
+* [Warning] This configuration of instruments creates 1 table without a known input source.
+	* [Warning] Recovery Suggestion: This could be due to a missing package, or an error in a package under development.
+PERF n 1000
+PERF pan_pause_wall_ms 19.93704168125987 main_ms 19.763958999999886
+PERF indexed_reverse_main_ms 0.9234590000000935 rows 1000
+PERF list_layout_ms 206.5817916591186 height 53045.66666666667
+PERF n 10000
+PERF pan_pause_wall_ms 1867.4285833258182 main_ms 1862.9506249999995
+PERF indexed_reverse_main_ms 9.68566699999974 rows 10000
+PERF list_layout_ms 195.50183333922178 height 521045.6666666666
+** TEST EXECUTE SUCCEEDED **

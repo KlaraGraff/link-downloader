@@ -1,0 +1,41 @@
+         33366 function calls (33249 primitive calls) in 0.037 seconds
+
+   Ordered by: cumulative time
+   List reduced from 2518 to 18 due to restriction <18>
+
+   ncalls  tottime  percall  cumtime  percall filename:lineno(function)
+        1    0.000    0.000    0.037    0.037 session.py:15(construct)
+        1    0.000    0.000    0.037    0.037 session.py:45(new_ydl)
+        1    0.000    0.000    0.035    0.035 extractors.py:1230(register)
+        1    0.001    0.001    0.030    0.030 YoutubeDL.py:938(add_default_info_extractors)
+    22/18    0.000    0.000    0.018    0.001 <frozen importlib._bootstrap>:1358(_find_and_load)
+     12/8    0.000    0.000    0.018    0.002 <frozen importlib._bootstrap>:1306(_find_and_load_unlocked)
+       17    0.000    0.000    0.016    0.001 __init__.py:71(import_module)
+    19/17    0.000    0.000    0.016    0.001 <frozen importlib._bootstrap>:1392(_gcd_import)
+      8/6    0.000    0.000    0.016    0.003 <frozen importlib._bootstrap>:911(_load_unlocked)
+     10/8    0.000    0.000    0.016    0.002 <frozen importlib._bootstrap_external>:1021(exec_module)
+      2/1    0.005    0.002    0.016    0.016 _utils.py:5292(orderedSet_from_options)
+    20/13    0.000    0.000    0.016    0.001 <frozen importlib._bootstrap>:480(_call_with_frames_removed)
+      8/6    0.000    0.000    0.014    0.002 {built-in method builtins.exec}
+    27/25    0.000    0.000    0.013    0.001 <frozen importlib._bootstrap>:1407(_handle_fromlist)
+  266/248    0.000    0.000    0.012    0.000 compat_utils.py:34(__getattribute__)
+  157/148    0.000    0.000    0.012    0.000 {built-in method builtins.hasattr}
+        1    0.000    0.000    0.012    0.012 __init__.py:17(gen_extractor_classes)
+        1    0.000    0.000    0.012    0.012 __init__.py:53(import_extractors)
+
+
+extractor keys 1755
+orderedSet_from_options warm new_ydl_ms 17.372
+orderedSet_from_options warm new_ydl_ms 14.87
+orderedSet_from_options warm new_ydl_ms 16.432
+orderedSet_from_options warm new_ydl_ms 14.884
+orderedSet_from_options warm new_ydl_ms 15.307
+orderedSet_from_options warm new_ydl_ms 15.636
+orderedSet_from_options warm new_ydl_ms 15.43
+cached warm new_ydl_ms 1.496
+cached warm new_ydl_ms 1.126
+cached warm new_ydl_ms 2.294
+cached warm new_ydl_ms 1.387
+cached warm new_ydl_ms 1.214
+cached warm new_ydl_ms 1.105
+cached warm new_ydl_ms 0.985
