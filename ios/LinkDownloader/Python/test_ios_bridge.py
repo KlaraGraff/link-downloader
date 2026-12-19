@@ -30,6 +30,7 @@ from apple.shared.test_isolation import assert_runtime_isolated, install_test_is
 install_test_isolation(prefix="ld-ios-bridge-test-")
 
 import ios_bridge  # noqa: E402
+import parse_results  # noqa: E402  # upstream 2.9: parse store (_lock/_infos) lives here, not in android_bridge
 
 
 class IosBridgeUnitTests(unittest.TestCase):
@@ -105,14 +106,136 @@ class IosBridgeUnitTests(unittest.TestCase):
         ]
         files = ["/work/img_01.jpg", "/work/img_01.mp4", "/work/img_02.jpg"]
 
-        returned = ios_bridge._ios_join_motion(jobs, files)
-        # Non-empty return keeps android_bridge.download's `files[0]` safe.
+        numbers: list[int] = []
+        returned = ios_bridge._ios_join_motion(jobs, files, numbers)
+        # Non-empty return keeps the bridge's `files[0]` safe; numbers stay aligned with the returned files.
         self.assertEqual(returned, files)
+        self.assertEqual(numbers, [1, 1, 2])
         self.assertEqual(
             ios_bridge._tls.live_pairs,
             [{"photo": "/work/img_01.jpg", "video": "/work/img_01.mp4"}],
         )
         self.assertEqual(ios_bridge._tls.standalone_files, ["/work/img_02.jpg"])
+
+    def test_sync_python_bundle_imports_without_repo_paths(self) -> None:
+        """Stage the app bundle's Python sources with the real `sync_python.sh` and import them in a clean
+        interpreter whose sys.path holds only the staged src/ (as on device). Catches bridge modules or
+        app/core/*.py, fsutil.py, task_files.py, ffprog.py missing from the bundle."""
+        import subprocess
+
+        script = REPO_ROOT / "ios" / "Scripts" / "sync_python.sh"
+        with tempfile.TemporaryDirectory() as stage:
+            env = dict(os.environ, SYNC_PYTHON_STAGE_ROOT=stage)
+            subprocess.run(["bash", str(script), "--sources-only"], check=True, env=env,
+                           stdout=subprocess.DEVNULL, timeout=120)
+            src = os.path.join(stage, "src")
+            self.assertFalse(os.path.exists(os.path.join(src, "app", "core.py")))
+            probe = (
+                "import sys; sys.path.insert(0, sys.argv[1]);"
+                "import android_bridge, ios_bridge, parse_results, bridge_download;"
+                "import app.core, app.core.manager, app.core.tasks, app.fsutil, app.task_files, app.ffprog;"
+                "bad = [m.__file__ for m in list(sys.modules.values())"
+                "       if getattr(m, '__file__', None) and ('android_bridge' in m.__name__ or m.__name__.startswith(('app.', 'bridge_')))"
+                "       and not m.__file__.startswith(sys.argv[1])];"
+                "assert not bad, bad; print('ok')"
+            )
+            out = subprocess.run([sys.executable, "-I", "-c", probe, src], cwd=stage, env=env,
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+            self.assertEqual(out.stdout.strip(), "ok")
+
+    def test_motion_patch_targets_bridge_download_gallery_path(self) -> None:
+        """Upstream 2.9 `bridge_download._download_gallery` calls its own module-level `_join_motion`; the iOS
+        Live Photo override must replace that one, or galleries silently fall back to Motion Photo synthesis."""
+        import bridge_download
+        from unittest import mock
+
+        ab = ios_bridge._ensure_bridge()
+        ios_bridge._install_motion_patch()
+        self.assertIs(bridge_download._join_motion, ios_bridge._ios_join_motion)
+
+        jobs = [
+            (1, ["https://img.example/1.jpg"], {}, "jpg", False),
+            (1, ["https://img.example/1.mp4"], {}, "mp4", True),
+            (2, ["https://img.example/2.jpg"], {}, "jpg", False),
+        ]
+
+        class _Ydl:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def fetch_file(_ydl, _urls, _headers, path, on_bytes, _is_cancelled):
+            with open(path, "wb") as fh:
+                fh.write(b"x" * 8)
+            on_bytes(8)
+            return 8, path
+
+        fake_core = SimpleNamespace(
+            gallery_files=lambda _info, _live, _pick, _pref: jobs,
+            new_ydl=lambda _opts: _Ydl(),
+            base_options=lambda _s, _logger: {},
+            _Logger=lambda: None,
+            fetch_file=fetch_file,
+            _Stopped=type("_Stopped", (Exception,), {}),
+            friendly_error=lambda e, *_a: (f"{type(e).__name__}: {e}", ""),
+        )
+        opt = SimpleNamespace(kind="gallery", format="gallery+motion", tag="图集", streams=[], convert="", limit=0)
+        key = "TestGallery:live"
+        cb = SimpleNamespace(on_progress=lambda *_a: None, is_cancelled=lambda: False)
+        with parse_results._lock:
+            parse_results._infos[key] = ({"id": "g1", "title": "live", "vd_gallery": [{}, {}]}, [opt])
+        try:
+            with tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.object(ab, "_core", fake_core), mock.patch.object(ab, "_settings", lambda: {}):
+                ios_bridge._tls.live_pairs = None
+                res = json.loads(ab.download(key, 0, tmp, cb, False, ""))
+                self.assertNotIn("error", res)
+                photo, video, other = (os.path.join(tmp, f"live_{n}") for n in ("01.jpg", "01.mp4", "02.jpg"))
+                self.assertEqual(ios_bridge._tls.live_pairs, [{"photo": photo, "video": video}])
+                self.assertEqual(ios_bridge._tls.standalone_files, [other])
+                self.assertEqual(ios_bridge._tls.standalone_numbers, [2])
+                self.assertEqual(res["files"], [photo, video, other])
+                self.assertEqual(res["numbers"], [1, 1, 2])
+                self.assertTrue(all(os.path.exists(p) for p in (photo, video, other)))
+        finally:
+            ios_bridge._tls.live_pairs = None
+            with parse_results._lock:
+                parse_results._infos.pop(key, None)
+
+    def test_handoff_export_reads_parse_results_under_its_lock(self) -> None:
+        """`handoff_export` must use the upstream 2.9 parse store (`parse_results._lock` / `_infos`)."""
+        ios_bridge._ensure_bridge()
+        key = "TestLock:1"
+        hls_fmt = {"format_id": "hls-1", "url": "https://cdn.example/master.m3u8", "protocol": "m3u8_native"}
+        opt = SimpleNamespace(kind="video", streams=[("hls-1", 0)])
+        acquired: list[bool] = []
+        real_lock = parse_results._lock
+
+        class _RecordingLock:
+            def __enter__(self):
+                acquired.append(True)
+                return real_lock.__enter__()
+
+            def __exit__(self, *exc):
+                return real_lock.__exit__(*exc)
+
+        with real_lock:
+            parse_results._infos[key] = ({"id": "1", "formats": [hls_fmt]}, [opt])
+        parse_results._lock = _RecordingLock()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                res = ios_bridge.handoff_export("t-lock", work_dir=tmp, key=key, index=0)
+            self.assertTrue(acquired)
+            # Found the parse result (HLS -> explicit refusal), instead of "no info" or AttributeError.
+            self.assertFalse(res["supportsBackgroundHandoff"])
+            self.assertNotEqual(res.get("reason"), "无效的清晰度索引")
+        finally:
+            parse_results._lock = real_lock
+            with real_lock:
+                parse_results._infos.pop(key, None)
 
     def test_handoff_export_and_import_partial_and_complete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -208,16 +331,16 @@ class IosBridgeUnitTests(unittest.TestCase):
         key = "TestHLS:123"
         hls_fmt = {"format_id": "hls-1", "url": "https://cdn.example/master.m3u8", "protocol": "m3u8_native"}
         opt = SimpleNamespace(kind="video", streams=[("hls-1", 0)])
-        with ab._lock:
-            ab._infos[key] = ({"id": "123", "formats": [hls_fmt]}, [opt])
+        with parse_results._lock:
+            parse_results._infos[key] = ({"id": "123", "formats": [hls_fmt]}, [opt])
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 res = ios_bridge.handoff_export("t-hls", work_dir=tmp, key=key, index=0)
                 self.assertFalse(res["supportsBackgroundHandoff"])
                 self.assertEqual(res["streams"], [])
         finally:
-            with ab._lock:
-                ab._infos.pop(key, None)
+            with parse_results._lock:
+                parse_results._infos.pop(key, None)
 
     def test_handoff_export_dual_stream_whole_file_audio_and_max_chunk_bytes(self) -> None:
         ab = ios_bridge._ensure_bridge()
@@ -255,8 +378,8 @@ class IosBridgeUnitTests(unittest.TestCase):
             streams=[("80", 10000), ("30280", 2500), ("137", 12_000_000), ("30216", 0)],
         )
         info = {"id": "BV1dual", "formats": [video_fmt, audio_fmt, yt_fmt, unknown_fmt]}
-        with ab._lock:
-            ab._infos[key] = (info, [opt])
+        with parse_results._lock:
+            parse_results._infos[key] = (info, [opt])
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 # Stream 0 (video): 10% downloaded in .part + .part.vdstate
@@ -318,8 +441,8 @@ class IosBridgeUnitTests(unittest.TestCase):
                     [{"streamIndex": 3, "startOffset": 0, "endOffset": -1}],
                 )
         finally:
-            with ab._lock:
-                ab._infos.pop(key, None)
+            with parse_results._lock:
+                parse_results._infos.pop(key, None)
 
     def test_handoff_import_completed_whole_files_and_backwards_compat(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -442,8 +565,8 @@ class IosBridgeUnitTests(unittest.TestCase):
                 return _FakeResp(b"x" * 65536, delay=0.0)
             return _FakeResp(b"x" * 1024, delay=0.08)
 
-        with ab._lock:
-            ab._infos[key] = (info, [opt])
+        with parse_results._lock:
+            parse_results._infos[key] = (info, [opt])
         try:
             ios_bridge._tls.download_task_id = task_id
             known: dict[str, float] = {}
@@ -473,8 +596,8 @@ class IosBridgeUnitTests(unittest.TestCase):
         finally:
             ios_bridge._tls.download_task_id = ""
             ios_bridge._clear_ranked_urls(task_id)
-            with ab._lock:
-                ab._infos.pop(key, None)
+            with parse_results._lock:
+                parse_results._infos.pop(key, None)
 
     def test_secure_store_vds1_roundtrip_via_crypto_proxy(self) -> None:
         from app import secure_store

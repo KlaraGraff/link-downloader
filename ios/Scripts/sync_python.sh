@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Syncs shared Python core (app/*.py), android_bridge.py, ios_bridge.py, generates _bundled.py,
+# Syncs shared Python core (app/*.py, app/core/*.py), the Android bridge modules
+# (android/app/src/main/python/*.py), ios_bridge.py, generates _bundled.py,
 # installs pure-Python wheels for CPython 3.13, precompiles .pyc bytecode, and optionally copies
 # into an Xcode app bundle ($CODESIGNING_FOLDER_PATH/python or --dest <dir>).
 
@@ -41,8 +42,14 @@ YTDLP_EJS_VERSION="$(printf '%s\n' "$VERSIONS_OUT" | sed -n '2p')"
 PACKAGES_STAMP="yt-dlp==${YTDLP_VERSION}+yt-dlp-ejs==${YTDLP_EJS_VERSION}+requests+urllib3+idna+charset-normalizer+certifi+segno"
 
 DEST_PYTHON_DIR=""
+SOURCES_ONLY=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --sources-only)
+      # Stage src/ (steps 1-3) and stop: used by test_ios_bridge.py to import the bundle layout on the host.
+      SOURCES_ONLY=1
+      shift
+      ;;
     --dest)
       DEST_PYTHON_DIR="$2"
       shift 2
@@ -83,17 +90,19 @@ if [[ -z "$PYTHON_BIN" ]]; then
   exit 1
 fi
 
-STAGE_ROOT="$IOS_DIR/Build/python"
+STAGE_ROOT="${SYNC_PYTHON_STAGE_ROOT:-$IOS_DIR/Build/python}"
 SRC_DIR="$STAGE_ROOT/src"
 APP_DST="$SRC_DIR/app"
 PACKAGES_DIR="$STAGE_ROOT/app_packages"
 STAMP_FILE="$PACKAGES_DIR/.packages-stamp"
 
+# Start src/ from scratch so files upstream deleted or moved (e.g. app/core.py -> app/core/) are not bundled.
+rm -rf "$SRC_DIR"
 mkdir -p "$IOS_DIR/Build" "$APP_DST/fonts" "$PACKAGES_DIR"
 touch "$IOS_DIR/Build/.metadata_never_index"
 
 # 1. Verify manifest matches android/app/build.gradle.kts syncPythonCore and sync app/*.py
-APP_FILES_RAW="$(python3 - "$MANIFEST_PATH" "$GRADLE_FILE" <<'PY'
+APP_FILES_RAW="$(python3 - "$MANIFEST_PATH" "$GRADLE_FILE" "$REPO_ROOT/app" <<'PY'
 import json, pathlib, re, sys
 
 manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -113,8 +122,16 @@ if gradle_path.is_file():
             f"  missing_in_manifest={missing_in_manifest}\n"
             f"  extra_in_manifest={extra_in_manifest}"
         )
+app_root = pathlib.Path(sys.argv[3])
 for rel in app_files:
-    print(rel)
+    if any(ch in rel for ch in "*?["):
+        matches = sorted(p.relative_to(app_root).as_posix() for p in app_root.glob(rel) if p.is_file())
+        if not matches:
+            sys.exit(f"Error: manifest pattern matched no files under app/: {rel}")
+        for m in matches:
+            print(m)
+    else:
+        print(rel)
 PY
 )"
 
@@ -164,8 +181,10 @@ if [[ ! -f "$BUNDLED_FILE" ]] || [[ "$(cat "$BUNDLED_FILE")" != "$BUNDLED_CONTEN
   printf '%s' "$BUNDLED_CONTENT" > "$BUNDLED_FILE"
 fi
 
-# 3. Sync android_bridge.py, ios_bridge.py, and ios_help.py
-ANDROID_BRIDGE="$REPO_ROOT/android/app/src/main/python/android_bridge.py"
+# 3. Sync the Android bridge modules (android_bridge.py imports parse_results, bridge_*.py, ...),
+#    ios_bridge.py, and ios_help.py
+BRIDGE_DIR="$REPO_ROOT/android/app/src/main/python"
+ANDROID_BRIDGE="$BRIDGE_DIR/android_bridge.py"
 IOS_BRIDGE="$IOS_DIR/LinkDownloader/Python/ios_bridge.py"
 IOS_HELP="$IOS_DIR/LinkDownloader/Python/ios_help.py"
 if [[ ! -f "$ANDROID_BRIDGE" ]]; then
@@ -180,9 +199,16 @@ if [[ ! -f "$IOS_HELP" ]]; then
   echo "Error: missing $IOS_HELP" >&2
   exit 1
 fi
-rsync -au "$ANDROID_BRIDGE" "$SRC_DIR/android_bridge.py"
+for src_file in "$BRIDGE_DIR"/*.py; do
+  rsync -au "$src_file" "$SRC_DIR/$(basename "$src_file")"
+done
 rsync -au "$IOS_BRIDGE" "$SRC_DIR/ios_bridge.py"
 rsync -au "$IOS_HELP" "$SRC_DIR/ios_help.py"
+
+if [[ "$SOURCES_ONLY" -eq 1 ]]; then
+  echo "sync_python.sh: staged sources only -> $SRC_DIR"
+  exit 0
+fi
 
 # 4. Install pure-Python wheels into app_packages (cached with stamp; reuses local coordinator cache if available)
 has_required_packages() {
