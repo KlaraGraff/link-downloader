@@ -149,7 +149,12 @@ final class LiveDownloadQueueTests: XCTestCase {
         let subFiles = try FileManager.default.contentsOfDirectory(atPath: paths.documentsCategoryDir(.subtitles).path)
         XCTAssertEqual(subFiles.count, 1)
         let coverFiles = try FileManager.default.contentsOfDirectory(atPath: paths.documentsCategoryDir(.covers).path)
-        XCTAssertEqual(coverFiles.count, 1)
+        XCTAssertEqual(coverFiles.count, 2)
+        let descFile = try XCTUnwrap(coverFiles.first { $0.hasSuffix("[简介].txt") })
+        let coverFile = try XCTUnwrap(coverFiles.first { $0.hasSuffix("[封面].jpg") })
+        XCTAssertEqual(descFile.dropLast("[简介].txt".count), coverFile.dropLast("[封面].jpg".count))
+        let descURL = paths.documentsCategoryDir(.covers).appendingPathComponent(descFile)
+        XCTAssertEqual(try String(contentsOf: descURL, encoding: .utf8), "标题：视频\n\n简介：\n简介")
 
         // Work directory removed after `.done`.
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.workDirectory(forTaskID: task.id).path))
@@ -1804,6 +1809,14 @@ private actor DualStreamMockRuntime: PythonRuntime {
                     "ext": "mp4"
                 ]
             ]
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            return String(data: data, encoding: .utf8)!
+        }
+
+        if function == PythonBridgeFunction.description {
+            let dPath = URL(fileURLWithPath: outDir).appendingPathComponent("description.txt").path
+            try Data("标题：视频\n\n简介：\n简介".utf8).write(to: URL(fileURLWithPath: dPath))
+            let payload: [String: Any] = ["ok": true, "data": ["path": dPath]]
             let data = try JSONSerialization.data(withJSONObject: payload)
             return String(data: data, encoding: .utf8)!
         }

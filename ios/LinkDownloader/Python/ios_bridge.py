@@ -1233,6 +1233,57 @@ def _fn_cover(args: dict[str, Any]) -> Any:
     )
 
 
+def _publish_date(info: dict[str, Any]) -> str:
+    raw = str(info.get("upload_date") or "")
+    if len(raw) == 8 and raw.isdigit():
+        return f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"
+    ts = info.get("timestamp") or info.get("release_timestamp")
+    if isinstance(ts, (int, float)) and ts > 0:
+        from datetime import datetime, timezone
+
+        return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+    return ""
+
+
+def description_text(info: dict[str, Any] | None) -> str:
+    """Plain-text sidecar for a parsed video: title, uploader, URL, publish date, description.
+    Empty when the video has no description text (nothing worth saving)."""
+    info = info or {}
+    desc = str(info.get("description") or "").strip()
+    if not desc or desc == "-":  # Bilibili shows "-" for an empty description
+        return ""
+    rows = [
+        ("标题", info.get("title")),
+        ("作者", info.get("uploader") or info.get("channel")),
+        ("链接", info.get("webpage_url") or info.get("original_url")),
+        ("发布日期", _publish_date(info)),
+    ]
+    head = [f"{name}：{str(value).strip()}" for name, value in rows if value and str(value).strip()]
+    return "\n".join(head + ["", "简介：", desc]) + "\n"
+
+
+def _fn_description(args: dict[str, Any]) -> Any:
+    """Writes `description.txt` (UTF-8) into out_dir. Returns {path} or {error}; the host never fails a download on error."""
+    _ensure_bridge()
+    import parse_results  # type: ignore[import-not-found]
+
+    info, _ = parse_results.video(str(args.get("key") or ""))
+    text = description_text(info)
+    if not text:
+        return {"error": "这个视频没有简介"}
+    out_dir = str(args.get("out_dir") or "")
+    if not out_dir:
+        return {"error": "out_dir is required"}
+    try:
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, "description.txt")
+        with open(path, "w", encoding="utf-8") as fp:
+            fp.write(text)
+    except OSError as e:
+        return {"error": f"保存简介失败：{e}"}
+    return {"path": path}
+
+
 def _fn_comments_fetch(args: dict[str, Any]) -> Any:
     ab = _ensure_bridge()
     job_id = str(args.get("job_id") or "")
@@ -1595,6 +1646,7 @@ DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
     "clip_error": _fn_clip_error,
     "clip_close": _fn_clip_close,
     "cover": _fn_cover,
+    "description": _fn_description,
     "comments_fetch": _fn_comments_fetch,
     "cancel_comments": _fn_cancel_comments,
     "danmaku_prepare": _fn_danmaku_prepare,

@@ -974,5 +974,145 @@ class IosBridgeUnitTests(unittest.TestCase):
             self.assertIn(getattr(help_guide, key), titles)
 
 
+
+_BILI_TIERS = {
+    # quality id: (label, height, fps, dynamic range, codecs offered)
+    32: ("清晰 480P", 480, 30, "SDR", ("avc1.64001F", "hev1.1.6.L120.90", "av01.0.04M.08")),
+    64: ("高清 720P", 720, 30, "SDR", ("avc1.64001F", "hev1.1.6.L120.90", "av01.0.05M.08")),
+    80: ("高清 1080P", 1080, 30, "SDR", ("avc1.640032", "hev1.1.6.L120.90", "av01.0.08M.08")),
+    112: ("高清 1080P+", 1080, 30, "SDR", ("avc1.640032", "hev1.1.6.L120.90", "av01.0.08M.08")),
+    116: ("高清 1080P60", 1080, 60, "SDR", ("avc1.640032", "hev1.1.6.L120.90", "av01.0.09M.08")),
+    120: ("超清 4K", 2160, 30, "SDR", ("hev1.1.6.L153.90", "av01.0.12M.08")),
+    100: ("智能修复", 1080, 30, "SDR", ("av01.0.08M.08",)),
+    125: ("真彩 HDR", 2160, 30, "HDR10", ("hev1.2.4.L153.90",)),
+}
+
+
+def _bili_info(signed_in: bool) -> dict:
+    """Fixture modelled on yt-dlp's BiliBili extractor: one format per (tier, codec) plus DASH audio.
+    Without a login cookie the playurl API stops at 1080P; with SESSDATA it returns the account's tiers."""
+    tiers = [q for q in _BILI_TIERS if signed_in or q <= 80]
+    formats = []
+    for q in tiers:
+        label, height, fps, dr, codecs = _BILI_TIERS[q]
+        for i, vcodec in enumerate(codecs):
+            formats.append({
+                "format_id": f"{q}-{i}", "format": label, "quality": q, "ext": "mp4", "vcodec": vcodec,
+                "acodec": "none", "width": height * 16 // 9, "height": height, "fps": fps,
+                "dynamic_range": dr, "tbr": q * 30 - i * 100, "protocol": "https",
+                "url": f"https://upos.example.invalid/{q}-{i}.m4s",
+            })
+    formats.append({"format_id": "30280", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "abr": 192,
+                    "protocol": "https", "url": "https://upos.example.invalid/a.m4s"})
+    return {"id": "BV1test", "title": "t", "extractor_key": "BiliBili", "duration": 60, "formats": formats}
+
+
+class BilibiliFormatSelectionTests(unittest.TestCase):
+    """D1/D2: best tier first when signed in; per tier AVC > HEVC, AV1 only with hardware decode."""
+
+    def setUp(self) -> None:
+        assert_runtime_isolated()
+        from unittest import mock
+        from app import core
+
+        self.ab = ios_bridge._ensure_bridge()
+        self.av1 = False
+
+        def fake_host(kind: str, payload: str) -> str:
+            d = json.loads(payload)
+            codec = d["codec"]
+            ok = codec in ("h264", "h265") or (codec == "av1" and self.av1)
+            return json.dumps({"container": "mp4" if ok else ""})
+
+        ios_bridge._set_host_call_for_test(fake_host)
+        self.enterContext(mock.patch.multiple(self.ab, _core=core, _codec_pref="compat", _show_hdr=True,
+                                              _media_caps=ios_bridge._Caps()))
+
+    def tearDown(self) -> None:
+        ios_bridge._set_host_call_for_test(None)
+        assert_runtime_isolated()
+
+    def videos(self, signed_in: bool) -> list[tuple[int, str]]:
+        info, options = self.ab._phone_options(_bili_info(signed_in))
+        fmts = {f["format_id"]: f for f in info["formats"]}
+        return [(fmts[o.streams[0][0]]["quality"], self.ab._core.codec_family(fmts[o.streams[0][0]]["vcodec"]))
+                for o in options if o.kind == "video"]
+
+    def test_without_login_default_is_1080p_avc(self) -> None:
+        self.assertEqual(self.videos(False), [(80, "h264"), (64, "h264"), (32, "h264")])
+
+    def test_signed_in_default_is_highest_tier(self) -> None:
+        got = self.videos(True)
+        # First option is what the app selects by default: HDR, then 4K, 1080P60, 1080P+ ...
+        self.assertEqual([q for q, _ in got], [125, 120, 116, 112, 80, 64, 32])
+        self.assertEqual(dict(got)[120], "h265")         # 4K has no AVC: HEVC before AV1
+        self.assertEqual(dict(got)[116], "h264")
+
+    def test_av1_only_with_hardware_decode(self) -> None:
+        self.assertNotIn(100, dict(self.videos(True)))   # AV1-only tier hidden without hardware AV1
+        self.av1 = True
+        self.ab._media_caps = ios_bridge._Caps()
+        got = dict(self.videos(True))
+        self.assertEqual(got[100], "av1")
+        self.assertEqual(got[120], "h265")               # still prefers HEVC when both exist
+        self.assertEqual(got[80], "h264")
+
+    def test_hdr_hidden_when_setting_off(self) -> None:
+        self.ab._show_hdr = False
+        self.assertEqual(self.videos(True)[0][0], 120)
+
+    def test_bilibili_login_cookie_reaches_extraction(self) -> None:
+        from unittest import mock
+        from app import bilibili, core
+
+        sess = bilibili._make_cookie("SESSDATA", "x", 0)
+        with mock.patch.object(bilibili, "load_cookies", return_value=[sess]), \
+                mock.patch.object(core, "cookie_file_names", return_value=[]):
+            self.assertIn(sess, core.folder_cookies())
+
+
+class DescriptionWriterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        assert_runtime_isolated()
+        ios_bridge._ensure_bridge()
+
+    def tearDown(self) -> None:
+        assert_runtime_isolated()
+
+    def test_text_has_metadata_and_description(self) -> None:
+        text = ios_bridge.description_text({
+            "title": "标题 A", "uploader": "UP 主", "webpage_url": "https://www.bilibili.com/video/BV1x",
+            "upload_date": "20261201", "description": "第一行\n第二行",
+        })
+        self.assertEqual(text, "标题：标题 A\n作者：UP 主\n链接：https://www.bilibili.com/video/BV1x\n"
+                               "发布日期：2026-12-01\n\n简介：\n第一行\n第二行\n")
+
+    def test_text_falls_back_to_timestamp_and_skips_missing(self) -> None:
+        text = ios_bridge.description_text({"description": "d", "timestamp": 1764547200})
+        self.assertEqual(text, "发布日期：2025-12-01\n\n简介：\nd\n")
+
+    def test_no_description_means_no_file(self) -> None:
+        for desc in (None, "", "  ", "-"):
+            self.assertEqual(ios_bridge.description_text({"title": "t", "description": desc}), "")
+        self.assertEqual(ios_bridge.description_text(None), "")
+
+    def test_dispatch_writes_utf8_file(self) -> None:
+        key = "TestDesc:1"
+        with parse_results._lock:
+            parse_results._infos[key] = ({"title": "视频", "description": "简介 ✓"}, [])
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                env = json.loads(ios_bridge.dispatch("description", json.dumps({"key": key, "out_dir": tmp})))
+                self.assertTrue(env["ok"])
+                path = env["data"]["path"]
+                self.assertEqual(os.path.dirname(path), tmp)
+                self.assertEqual(Path(path).read_text(encoding="utf-8"), "标题：视频\n\n简介：\n简介 ✓\n")
+                env = json.loads(ios_bridge.dispatch("description", json.dumps({"key": "missing", "out_dir": tmp})))
+                self.assertIn("error", env["data"])
+                self.assertEqual(os.listdir(tmp), ["description.txt"])
+        finally:
+            with parse_results._lock:
+                parse_results._infos.pop(key, None)
+
 if __name__ == "__main__":
     unittest.main()
