@@ -183,14 +183,24 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     }
 
     public func resetInterruptedTasksToPaused() async throws -> [DownloadTaskRecord] {
+        try await recoverTasks(includeUnchanged: false)
+    }
+
+    public func recoverTaskSnapshot() async throws -> [DownloadTaskRecord] {
+        try await recoverTasks(includeUnchanged: true)
+    }
+
+    private func recoverTasks(includeUnchanged: Bool) async throws -> [DownloadTaskRecord] {
         let dbWriter = try await writerProvider.resolve()
         return try await dbWriter.write { db in
             let rows = try DownloadTaskRow.fetchAll(
                 db,
                 sql: "SELECT * FROM downloads ORDER BY created_at DESC"
             )
-            var changed: [DownloadTaskRecord] = []
-            let now = Date()
+            var result: [DownloadTaskRecord] = []
+            if includeUnchanged { result.reserveCapacity(rows.count) }
+            // Use the same timestamp precision as a subsequent SQLite read.
+            let now = Date(timeIntervalSince1970: Date().timeIntervalSince1970)
             for row in rows {
                 let record = row.toDomain()
                 let hasSavedURI = !(record.savedURI ?? "").isEmpty
@@ -201,10 +211,12 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
                 if nextStatus != record.status {
                     let updated = record.updating(status: nextStatus, updatedAt: now)
                     try DownloadTaskRow(from: updated).save(db)
-                    changed.append(updated)
+                    result.append(updated)
+                } else if includeUnchanged {
+                    result.append(record)
                 }
             }
-            return changed
+            return result
         }
     }
 

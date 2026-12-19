@@ -97,7 +97,11 @@ public protocol DownloadStore: Sendable {
     func fetchTask(id: String) async throws -> DownloadTaskRecord?
     func upsertTask(_ record: DownloadTaskRecord) async throws
     func deleteTask(id: String) async throws
+    /// Returns only the tasks changed by restart recovery.
     func resetInterruptedTasksToPaused() async throws -> [DownloadTaskRecord]
+
+    /// Applies restart recovery and returns all tasks in fetchAllTasks order.
+    func recoverTaskSnapshot() async throws -> [DownloadTaskRecord]
 
     func insertChunks(_ chunks: [BackgroundChunkRecord]) async throws
     func replaceChunks(taskID: String, with chunks: [BackgroundChunkRecord]) async throws -> [BackgroundChunkRecord]
@@ -113,6 +117,11 @@ public protocol DownloadStore: Sendable {
 }
 
 public extension DownloadStore {
+    func recoverTaskSnapshot() async throws -> [DownloadTaskRecord] {
+        _ = try await resetInterruptedTasksToPaused()
+        return try await fetchAllTasks()
+    }
+
     func replaceChunks(taskID: String, with chunks: [BackgroundChunkRecord]) async throws -> [BackgroundChunkRecord] {
         try await deleteChunks(taskID: taskID)
         try await insertChunks(chunks)

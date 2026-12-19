@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import CoreKit
 
@@ -82,6 +83,80 @@ final class GRDBDownloadStoreTests: XCTestCase {
         XCTAssertEqual(byID["t-finishing-nosave"]?.status, .paused)
         XCTAssertEqual(byID["t-done"]?.status, .done)
         XCTAssertEqual(byID["t-failed"]?.status, .failed)
+    }
+
+    func testRecoverySnapshotMatchesPersistedOrderAndPreservesPendingTransfer() async throws {
+        let store = try GRDBDownloadStore.inMemory()
+        let cases: [(String, DownloadStatus, String?)] = [
+            ("running", .running, nil), ("saved", .finishing, "photos://asset"),
+            ("empty", .finishing, ""), ("missing", .finishing, nil),
+            ("background", .backgroundDownloading, nil), ("complete", .done, "files://output")
+        ]
+        for (index, item) in cases.enumerated() {
+            let (id, status, uri) = item
+            try await store.upsertTask(DownloadTaskRecord(
+                id: id, title: "Same title", platform: "Local", optionLabel: "720p", status: status,
+                createdAt: Date(timeIntervalSince1970: Double(index)), mediaKey: "media-\(id)",
+                workDirectory: "/work/\(id)", downloadedBytes: 12, savedURI: uri
+            ))
+        }
+        try await store.insertChunks([
+            BackgroundChunkRecord(taskID: "background", streamIndex: 0, partFilePath: "/work/background/v.part",
+                                  startOffset: 12, endOffset: 32, state: .pending)
+        ])
+        let pending = try await store.fetchChunks(taskID: "background", states: nil)
+        let snapshot = try await store.recoverTaskSnapshot()
+        XCTAssertEqual(snapshot.map(\.id), cases.reversed().map { $0.0 })
+        XCTAssertEqual(snapshot.map(\.status), [.done, .paused, .paused, .paused, .done, .paused])
+        XCTAssertEqual(snapshot.map(\.mediaKey), snapshot.map { "media-\($0.id)" })
+        XCTAssertEqual(snapshot.map(\.savedURI), cases.reversed().map { $0.2 })
+        let persisted = try await store.fetchAllTasks()
+        let chunks = try await store.fetchChunks(taskID: "background", states: nil)
+        XCTAssertEqual(snapshot, persisted)
+        XCTAssertEqual(chunks, pending)
+        let unchanged = try await store.recoverTaskSnapshot()
+        XCTAssertEqual(unchanged, snapshot)
+        let changed = try await store.resetInterruptedTasksToPaused()
+        XCTAssertTrue(changed.isEmpty)
+    }
+
+    func testFailedRecoveryRollsBackAndQueueReadsOriginalRecords() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths(applicationSupport: root, documents: root, caches: root)
+        let store = try GRDBDownloadStore(paths: paths)
+        for index in 1...2 {
+            try await store.upsertTask(DownloadTaskRecord(
+                id: String(index), title: "Task", platform: "Local", optionLabel: "720p",
+                status: .running, createdAt: Date(timeIntervalSince1970: Double(index))
+            ))
+        }
+        let original = try await store.fetchAllTasks()
+        // Fail the second update so the first must roll back with it.
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(paths.iosDatabaseURL.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        XCTAssertEqual(sqlite3_exec(db, """
+            CREATE TRIGGER fail_reset BEFORE UPDATE ON downloads WHEN OLD.id = '1'
+            BEGIN SELECT RAISE(ABORT, 'reset failed'); END;
+            """, nil, nil, nil), SQLITE_OK)
+        do {
+            _ = try await store.recoverTaskSnapshot()
+            XCTFail("Expected recovery to throw")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("reset failed"))
+        }
+        let persisted = try await store.fetchAllTasks()
+        XCTAssertEqual(persisted, original)
+        let queue = LiveDownloadQueue(
+            store: store, progressStore: LiveProgressStore(), pythonRuntime: FakePythonRuntime(),
+            mediaSaver: FakeMediaSaver(), library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: FakeNetGuard(), preferencesStore: FakePreferencesStore(), paths: paths,
+            postProcessor: .passthrough, notifier: NoopNotifier()
+        )
+        await queue.recoverAfterLaunch()
+        let loaded = await queue.tasks()
+        XCTAssertEqual(loaded, original)
     }
 
     func testBackgroundChunksLifecycleAndCascadeDelete() async throws {
