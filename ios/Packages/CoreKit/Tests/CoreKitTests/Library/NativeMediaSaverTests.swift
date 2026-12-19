@@ -30,6 +30,35 @@ final class NativeMediaSaverTests: XCTestCase {
         XCTAssertEqual(saver.safeFilename("   ...///   ", maxLength: 80), "video")
     }
 
+    func testTitleToFilenameSanitizesAndCapsBytes() {
+        let saver = NativeMediaSaver(photoLibrary: MockPhotoLibraryBackend())
+        func name(_ raw: String) -> String { saver.sanitizedFilenameWithExtension(raw, defaultExtension: "mp4") }
+
+        // Unsafe characters, control chars, leading dots, trailing spaces/dots.
+        let unsafe = name("..a/b\\c:d*e?f\"g<h>i|j\u{0}\u{7}k .. .mp4")
+        XCTAssertEqual(unsafe, "a b c：d e？f g h i｜j k.mp4")
+        XCTAssertFalse(unsafe.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) })
+
+        // Long CJK title: capped by UTF-8 bytes, cut on a character boundary, extension kept.
+        let cjk = name(String(repeating: "测试标题", count: 30) + " [1080P].mp4")
+        XCTAssertLessThanOrEqual(cjk.utf8.count, NativeMediaSaver.maxFilenameBytes)
+        XCTAssertTrue(cjk.hasSuffix("测.mp4") || cjk.hasSuffix("试.mp4") || cjk.hasSuffix("标.mp4") || cjk.hasSuffix("题.mp4"))
+        XCTAssertNotNil(cjk.data(using: .utf8))
+
+        // Emoji (multi-scalar graphemes) never split.
+        let family = "👨‍👩‍👧‍👦"
+        let emoji = name(String(repeating: family, count: 20) + ".mp4")
+        XCTAssertLessThanOrEqual(emoji.utf8.count, NativeMediaSaver.maxFilenameBytes)
+        XCTAssertTrue(emoji.dropLast(4).allSatisfy { String($0) == family })
+        XCTAssertTrue(emoji.hasSuffix(".mp4"))
+        XCTAssertEqual(name("a\u{202E}4pm.exe [720P].mp4"), "a 4pm.exe [720P].mp4", "bidi override must not survive")
+
+        // Title with dots keeps them; only the real extension is split off.
+        XCTAssertEqual(name("Vol.2 第1集 [720P].MP4"), "Vol.2 第1集 [720P].mp4")
+        XCTAssertEqual(name("???"), "？？？.mp4")
+        XCTAssertEqual(name("  ...  .mp4"), "video.mp4")
+    }
+
     func testSaveVideoPlayableAndUnplayableFallbackAndDeduplication() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreKit-Saver-\(UUID().uuidString)", isDirectory: true)
@@ -59,6 +88,8 @@ final class NativeMediaSaverTests: XCTestCase {
         )
         XCTAssertTrue(photoResult.primaryURI.hasPrefix("photos://"))
         XCTAssertEqual(photoResult.fileSizeBytes, 13)
+        let photoNames = await photoMock.originalFilenames
+        XCTAssertEqual(photoNames, ["我的视频 [1080P].mp4"], "Photos asset must be named after the title, not input.mp4")
 
         // 2. Unplayable video (e.g. AV1 on older device) -> automatically degrades to Files.
         let unplayableSaver = NativeMediaSaver(
@@ -76,7 +107,7 @@ final class NativeMediaSaverTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: savedFallbackURL.path))
         XCTAssertTrue(savedFallbackURL.path.contains("链接解析下载器/视频/"))
 
-        // 3. Duplicate filename in Files -> appends ` (1)` without overwriting.
+        // 3. Duplicate filename in Files -> appends ` (2)` without overwriting.
         let duplicateResult = try await unplayableSaver.saveVideo(
             fileURL: sourceURL,
             suggestedFilename: "AV1视频 [4K].mp4",
@@ -84,7 +115,9 @@ final class NativeMediaSaverTests: XCTestCase {
         )
         let duplicateURL = try XCTUnwrap(URL(string: duplicateResult.primaryURI))
         XCTAssertNotEqual(duplicateURL, savedFallbackURL)
-        XCTAssertTrue(duplicateURL.lastPathComponent.contains("(1)"))
+        XCTAssertEqual(duplicateURL.lastPathComponent, "AV1视频 [4K] (2).mp4")
+        let third = try await unplayableSaver.saveVideo(fileURL: sourceURL, suggestedFilename: "AV1视频 [4K].mp4", destination: .files)
+        XCTAssertEqual(try XCTUnwrap(URL(string: third.primaryURI)).lastPathComponent, "AV1视频 [4K] (3).mp4")
 
         // 4. `.both` writes to Photos AND Files.
         let bothResult = try await playableSaver.saveVideo(
@@ -166,14 +199,18 @@ private actor MockPhotoLibraryBackend: PhotoLibraryBackend {
     private var savedIDs: Set<String> = []
     private var counter = 0
 
-    func saveVideo(at fileURL: URL) async throws -> String {
+    private(set) var originalFilenames: [String?] = []
+
+    func saveVideo(at fileURL: URL, originalFilename: String?) async throws -> String {
+        originalFilenames.append(originalFilename)
         counter += 1
         let id = "mock-video-\(counter)"
         savedIDs.insert(id)
         return id
     }
 
-    func saveImage(at fileURL: URL) async throws -> String {
+    func saveImage(at fileURL: URL, originalFilename: String?) async throws -> String {
+        originalFilenames.append(originalFilename)
         counter += 1
         let id = "mock-image-\(counter)"
         savedIDs.insert(id)

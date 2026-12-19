@@ -1294,7 +1294,9 @@ public actor LiveDownloadQueue: DownloadQueue {
         await persistTransition(taskID: taskID, to: .saving)
         updateStageProgress(taskID: taskID, fraction: 1.0, stage: "正在保存")
 
-        let safeTitle = mediaSaver.safeFilename(title, maxLength: 80)
+        // Byte cap leaves room for the " [tag] [弹幕版].ext" suffix inside NativeMediaSaver.maxFilenameBytes,
+        // so a long CJK / emoji title is shortened instead of losing the quality tag.
+        let safeTitle = NativeMediaSaver.truncated(mediaSaver.safeFilename(title, maxLength: 80), maxUTF8Bytes: 150)
         let baseName = burnedDanmaku ? "\(safeTitle) [\(tag)] [弹幕版]" : "\(safeTitle) [\(tag)]"
         let suggestedFilename = "\(baseName).\(fileExtension)"
 
