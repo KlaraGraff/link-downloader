@@ -56,6 +56,60 @@ final class AVAssetClipReaderTests: XCTestCase {
         }
     }
 
+    func testContractRejectsWholeMovieWrongTracksAndDisguisedContainer() async throws {
+        let url = workDir.appendingPathComponent("source.mp4")
+        try await SyntheticMediaFactory.makeVideoMP4(at: url, codec: .h264, width: 160, height: 96,
+                                                      fps: 24, durationSeconds: 2)
+        for contract in [MediaExportContract(duration: 1, video: true, audio: false),
+                         MediaExportContract(duration: 2, video: true, audio: true)] {
+            do {
+                try await contract.verify(url)
+                XCTFail("Invalid output accepted")
+            } catch MediaKitError.writerFailed { }
+        }
+        var bytes = try Data(contentsOf: url)
+        bytes.replaceSubrange(8..<12, with: "qt  ".utf8)
+        try bytes.write(to: url)
+        do {
+            try await MediaExportContract(duration: 2, video: true, audio: false).verify(url)
+            XCTFail("Wrong container accepted")
+        } catch { }
+    }
+
+    func testM4ASelectionDiscardsCombinedVideo() async throws {
+        let source = workDir.appendingPathComponent("combined.mp4")
+        try await SyntheticMediaFactory.makeMuxedMP4(at: source, codec: .h264, width: 160, height: 96,
+                                                      fps: 24, durationSeconds: 2)
+        let output = try await AVAssetClipReader().exportClip(
+            from: source, range: ClipRange(startSeconds: 0, endSeconds: 2),
+            outputURL: workDir.appendingPathComponent("audio.m4a"))
+        let asset = AVURLAsset(url: output)
+        let audio = try await asset.loadTracks(withMediaType: .audio)
+        let video = try await asset.loadTracks(withMediaType: .video)
+        XCTAssertEqual(audio.count, 1)
+        XCTAssertTrue(video.isEmpty)
+        XCTAssertEqual(String(decoding: try Data(contentsOf: output)[4..<12], as: UTF8.self), "ftypM4A ")
+    }
+
+    func testClipRejectsMissingSecondTrackAndClosesReaders() async throws {
+        let source = workDir.appendingPathComponent("video.mp4")
+        try await SyntheticMediaFactory.makeVideoMP4(at: source, codec: .h264, width: 160, height: 96,
+                                                      fps: 24, durationSeconds: 2)
+        let video = SpyClipByteSource(data: try Data(contentsOf: source))
+        let wrongAudio = SpyClipByteSource(data: video.data)
+        let output = workDir.appendingPathComponent("missing-audio.mp4")
+        do {
+            _ = try await AVAssetClipReader().exportRemoteClip(
+                RemoteClipRequest(videoSource: video, audioSource: wrongAudio,
+                                  range: ClipRange(startSeconds: 0, endSeconds: 1), outputURL: output),
+                onProgress: { _ in })
+            XCTFail("A dual-stream request must retain both tracks")
+        } catch MediaKitError.missingTrack { }
+        XCTAssertEqual(video.closeCount, 1)
+        XCTAssertEqual(wrongAudio.closeCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+    }
+
     func testExportLocalClipTrimsDurationAndRemainsPlayable() async throws {
         let sourceURL = workDir.appendingPathComponent("source_3s.mp4")
         let clipURL = workDir.appendingPathComponent("local_clip.mp4")

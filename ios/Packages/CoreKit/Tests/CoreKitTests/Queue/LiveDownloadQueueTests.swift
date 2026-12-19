@@ -376,6 +376,42 @@ final class LiveDownloadQueueTests: XCTestCase {
         }
     }
 
+    func testWholeClipCannotSaveUntrimmedDownload() async throws {
+        try await assertMissingExporterFails(clip: true)
+    }
+
+    func testExtractAudioCannotSaveOriginalVideo() async throws {
+        try await assertMissingExporterFails(clip: false)
+    }
+
+    private func assertMissingExporterFails(clip: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths(applicationSupport: root.appendingPathComponent("support"),
+                                 documents: root.appendingPathComponent("docs"), caches: root.appendingPathComponent("cache"))
+        let queue = LiveDownloadQueue(
+            store: try GRDBDownloadStore(paths: paths), progressStore: LiveProgressStore(),
+            pythonRuntime: TSStreamMockRuntime(extractAudio: !clip),
+            mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()),
+            library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+            preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .files)),
+            paths: paths, postProcessor: MediaPostProcessor(exportClip: { _, _, _, _, _ in nil }),
+            notifier: NoopNotifier()
+        )
+        let media = ParsedMedia(id: "whole", key: "key", title: "HLS 视频", platform: "test",
+                                sourceURL: "https://example.org/video", options: [])
+        _ = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags(),
+                                    clipRange: clip ? TimeRangeSeconds(start: 1, end: 2) : nil, pickedImageIndices: nil)
+        try await waitUntil(timeout: 5) {
+            let status = await queue.tasks().first?.status
+            return status == .done || status == .failed
+        }
+        let result = await queue.tasks().first
+        XCTAssertEqual(result?.status, .failed)
+        XCTAssertNil(result?.savedURI)
+    }
+
     func testTSRemuxAndRecoverAfterLaunch() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreKit-Queue-TS-\(UUID().uuidString)", isDirectory: true)
@@ -1794,6 +1830,8 @@ private actor DualStreamMockRuntime: PythonRuntime {
 }
 
 private actor TSStreamMockRuntime: PythonRuntime {
+    let extractAudio: Bool
+    init(extractAudio: Bool = false) { self.extractAudio = extractAudio }
     func start() async throws {}
     func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
     func diagnostics() async -> RuntimeDiagnostics {
@@ -1813,7 +1851,7 @@ private actor TSStreamMockRuntime: PythonRuntime {
         let payload: [String: Any] = [
             "ok": true,
             "data": [
-                "files": [tsPath],
+                "files": [tsPath], "extractAudio": extractAudio,
                 "subs": [],
                 "title": "HLS 视频",
                 "tag": "720P",

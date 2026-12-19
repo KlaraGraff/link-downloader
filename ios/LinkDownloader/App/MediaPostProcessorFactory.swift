@@ -1,3 +1,4 @@
+@preconcurrency import AVFoundation
 import CoreKit
 import Foundation
 import MediaKit
@@ -44,7 +45,9 @@ final class PythonClipByteSource: ClipByteSource, @unchecked Sendable {
         }
         guard shouldClose else { return }
         if let args = try? encodeJSON(["id": readerID]) {
-            _ = try? await runtime.call(function: PythonBridgeFunction.clipClose, argsJSON: args)
+            await Task.detached(priority: .utility) { [runtime] in
+                _ = try? await runtime.call(function: PythonBridgeFunction.clipClose, argsJSON: args)
+            }.value
         }
     }
 }
@@ -107,6 +110,23 @@ enum MediaPostProcessorFactory {
                         onProgress: onProgress
                     )
                 }
+            },
+            exportLocal: { source, target, range, requireAudio in
+                try await mapCancellation {
+                    let asset = AVURLAsset(url: source)
+                    let hasAudio = try await !asset.loadTracks(withMediaType: .audio).isEmpty
+                    guard !requireAudio || hasAudio else { throw MediaKitError.missingTrack("audio") }
+                    let end: Double
+                    if let range { end = range.end } else { end = try await asset.load(.duration).seconds }
+                    let clip = ClipRange(startSeconds: range?.start ?? 0, endSeconds: end)
+                    let exported = try await media.clipReader.exportClip(from: source, range: clip, outputURL: target)
+                    guard exported == target else { throw MediaKitError.writerFailed("导出文件路径错误") }
+                    return MediaPostProcessor.ExportPlan(range: range, duration: clip.durationSeconds,
+                                                         video: target.pathExtension == "mp4", audio: hasAudio)
+                }
+            },
+            verifyExport: { url, plan in
+                try await MediaExportContract(duration: plan.duration, video: plan.video, audio: plan.audio).verify(url)
             },
             burnDanmaku: { videoURL, layoutJSONURL, outputURL, fps, areaPercent, onProgress in
                 try await mapCancellation {
@@ -226,6 +246,32 @@ enum MediaPostProcessorFactory {
         let raw = try await runtime.call(function: PythonBridgeFunction.clipPrepare, argsJSON: args)
         let dict = try unwrapJSONObject(raw, function: PythonBridgeFunction.clipPrepare)
 
+        let streams = (dict["streams"] as? [Any] ?? []).compactMap { $0 as? [String: Any] }
+        var readers: [Int: PythonClipByteSource] = [:]
+        for stream in streams {
+            guard let id = intValue(stream["id"]) else { continue }
+            readers[id] = PythonClipByteSource(
+                runtime: runtime, readerID: id, totalBytes: int64Value(stream["size"]) ?? 0,
+                contentTypeUTI: stream["kind"] as? String == "audio" ? "public.mpeg-4-audio" : "public.mpeg-4"
+            )
+        }
+        // Ownership starts at prepare, including malformed, mixed and stale responses.
+        do {
+            let result = try await exportPrepared(dict, readers: readers, record: record, range: range,
+                                                  workDir: workDir, media: media, onProgress: onProgress)
+            for reader in readers.values { await reader.close() }
+            return result
+        } catch {
+            for reader in readers.values { await reader.close() }
+            throw error
+        }
+    }
+
+    private static func exportPrepared(
+        _ dict: [String: Any], readers: [Int: PythonClipByteSource], record: DownloadTaskRecord,
+        range: TimeRangeSeconds, workDir: URL, media: MediaServices,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) async throws -> MediaPostProcessor.ClipPostProcessOutput? {
         if let cancelled = dict["cancelled"] as? Bool, cancelled {
             throw MediaKitError.cancelled
         }
@@ -244,50 +290,33 @@ enum MediaPostProcessorFactory {
         }
         let tag = (dict["tag"] as? String) ?? "片段"
         let usedIndex = intValue(dict["index"]) ?? record.optionIndex
+        guard usedIndex == record.optionIndex else {
+            throw PythonBridgeError.remoteError(code: "key_error", message: "下载选项已失效")
+        }
         let ext = ((dict["ext"] as? String)?.isEmpty == false ? (dict["ext"] as? String) : nil) ?? "mp4"
         let note = (dict["note"] as? String) ?? ""
         let streams = (dict["streams"] as? [[String: Any]]) ?? []
-        guard !streams.isEmpty else {
-            return nil
+        let kinds = streams.compactMap { $0["kind"] as? String }
+        guard kinds.count == streams.count, [["both"], ["audio"], ["video", "audio"]].contains(kinds),
+              ext == (kinds == ["audio"] ? "m4a" : "mp4") else {
+            throw MediaKitError.unsupportedFormat("片段轨道或封装格式错误")
         }
 
         let outputURL = workDir.appendingPathComponent("clip_output.\(ext)")
         let clipRange = ClipRange(startSeconds: range.start, endSeconds: range.end)
-        let contentUTI = ext.lowercased() == "m4a" ? "public.mpeg-4-audio" : "public.mpeg-4"
-
-        // Case 1: Remote byte-range streams (`id` + `size`)
-        let hasDirectIDs = streams.allSatisfy { intValue($0["id"]) != nil }
-        if hasDirectIDs {
-            var videoSource: PythonClipByteSource?
-            var audioSource: PythonClipByteSource?
-
-            for stream in streams {
-                guard let readerID = intValue(stream["id"]),
-                      let size = int64Value(stream["size"]) else { continue }
-                let kind = (stream["kind"] as? String) ?? "both"
-                let src = PythonClipByteSource(
-                    runtime: runtime,
-                    readerID: readerID,
-                    totalBytes: size,
-                    contentTypeUTI: kind == "audio" ? "public.mpeg-4-audio" : contentUTI
-                )
-                if kind == "audio" && videoSource != nil {
-                    audioSource = src
-                } else if videoSource == nil {
-                    videoSource = src
-                } else if audioSource == nil {
-                    audioSource = src
-                }
+        if !readers.isEmpty {
+            let sources = streams.compactMap { intValue($0["id"]).flatMap { readers[$0] } }
+            guard sources.count == streams.count, readers.count == streams.count else {
+                throw MediaKitError.unsupportedFormat("无法同时裁剪远程与本地轨道")
             }
-
-            guard let primary = videoSource else { return nil }
             let request = RemoteClipRequest(
-                videoSource: primary,
-                audioSource: audioSource,
+                videoSource: sources[0],
+                audioSource: sources.count == 2 ? sources[1] : nil,
                 range: clipRange,
                 outputURL: outputURL
             )
             let exported = try await media.clipReader.exportRemoteClip(request, onProgress: onProgress)
+            guard exported == outputURL else { throw MediaKitError.writerFailed("导出文件路径错误") }
             return MediaPostProcessor.ClipPostProcessOutput(
                 outputURL: exported,
                 title: title,
@@ -299,13 +328,17 @@ enum MediaPostProcessorFactory {
         }
 
         // Case 2: Local downloaded fragments (`path` + `offset`)
-        var trimmedPaths: [(kind: String, url: URL)] = []
+        var trimmedPaths: [URL] = []
         for (idx, stream) in streams.enumerated() {
-            guard let path = stream["path"] as? String, !path.isEmpty else { continue }
+            guard let path = stream["path"] as? String, !path.isEmpty else {
+                throw MediaKitError.unreadableInput("片段缺少媒体文件")
+            }
             let kind = (stream["kind"] as? String) ?? "both"
-            let offset = doubleValue(stream["offset"]) ?? 0
-            let localStart = max(0, range.start - offset)
-            let localEnd = max(localStart + 0.1, range.end - offset)
+            guard let offset = doubleValue(stream["offset"]), offset.isFinite, offset <= range.start else {
+                throw MediaKitError.unreadableInput("片段起始时间超出范围")
+            }
+            let localStart = range.start - offset
+            let localEnd = range.end - offset
             let sourceURL = URL(fileURLWithPath: path)
             let targetURL = streams.count == 1
                 ? outputURL
@@ -324,29 +357,31 @@ enum MediaPostProcessorFactory {
                 range: ClipRange(startSeconds: localStart, endSeconds: localEnd),
                 outputURL: targetURL
             )
-            trimmedPaths.append((kind: kind, url: trimmed))
+            guard trimmed == targetURL else { throw MediaKitError.writerFailed("导出文件路径错误") }
+            trimmedPaths.append(trimmed)
             onProgress(Double(idx + 1) / Double(streams.count + (streams.count > 1 ? 1 : 0)))
         }
 
         if trimmedPaths.count == 1 {
             onProgress(1.0)
             return MediaPostProcessor.ClipPostProcessOutput(
-                outputURL: trimmedPaths[0].url,
+                outputURL: trimmedPaths[0],
                 title: title,
                 tag: tag,
                 optionIndex: usedIndex,
                 fileExtension: ext,
                 note: note
             )
-        } else if trimmedPaths.count >= 2 {
-            let videoURL = trimmedPaths.first(where: { $0.kind != "audio" })?.url ?? trimmedPaths[0].url
-            let audioURL = trimmedPaths.first(where: { $0.kind == "audio" })?.url ?? trimmedPaths[1].url
+        } else if trimmedPaths.count == 2 {
+            let videoURL = trimmedPaths[0]
+            let audioURL = trimmedPaths[1]
             let merged = try await media.muxer.merge(
                 MuxRequest(videoURL: videoURL, audioURL: audioURL, outputURL: outputURL, preserveDolbyVision: true),
                 onProgress: { frac in
                     onProgress(0.6 + frac * 0.4)
                 }
             )
+            try await MediaExportContract(duration: range.duration, video: true, audio: true).verify(merged)
             return MediaPostProcessor.ClipPostProcessOutput(
                 outputURL: merged,
                 title: title,
@@ -357,7 +392,7 @@ enum MediaPostProcessorFactory {
             )
         }
 
-        return nil
+        throw MediaKitError.missingTrack("video/audio")
     }
 }
 

@@ -27,6 +27,26 @@ public struct MediaPostProcessor: Sendable {
         _ onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> ClipPostProcessOutput?
 
+    /// A whole download still owes the requested clip or audio extraction.
+    public struct ExportPlan: Codable, Sendable {
+        public let range: TimeRangeSeconds?
+        public let duration: Double
+        public let video: Bool
+        public let audio: Bool
+
+        public init(range: TimeRangeSeconds?, duration: Double, video: Bool, audio: Bool) {
+            self.range = range
+            self.duration = duration
+            self.video = video
+            self.audio = audio
+        }
+    }
+
+    public typealias LocalExportHandler = @Sendable (
+        _ source: URL, _ target: URL, _ range: TimeRangeSeconds?, _ requireAudio: Bool
+    ) async throws -> ExportPlan
+    public typealias VerifyHandler = @Sendable (URL, ExportPlan) async throws -> Void
+
     public typealias DanmakuBurnHandler = @Sendable (
         _ videoURL: URL,
         _ layoutJSONURL: URL,
@@ -66,6 +86,8 @@ public struct MediaPostProcessor: Sendable {
     public var remuxTS: TSRemuxHandler
     public var makeGIF: GifHandler
     public var exportClip: ClipHandler?
+    public var exportLocal: LocalExportHandler?
+    public var verifyExport: VerifyHandler?
     public var burnDanmaku: DanmakuBurnHandler?
 
     public init(
@@ -74,6 +96,8 @@ public struct MediaPostProcessor: Sendable {
         remuxTS: @escaping TSRemuxHandler = { try await MediaPostProcessor.defaultRemuxTS(inputURL: $0, outputURL: $1) },
         makeGIF: @escaping GifHandler = { try await MediaPostProcessor.defaultMakeGIF(sourceVideoURL: $0, outputGIFURL: $1, maxBytes: $2, onProgress: $3) },
         exportClip: ClipHandler? = nil,
+        exportLocal: LocalExportHandler? = nil,
+        verifyExport: VerifyHandler? = nil,
         burnDanmaku: DanmakuBurnHandler? = nil
     ) {
         self.merge = merge
@@ -81,6 +105,8 @@ public struct MediaPostProcessor: Sendable {
         self.remuxTS = remuxTS
         self.makeGIF = makeGIF
         self.exportClip = exportClip
+        self.exportLocal = exportLocal
+        self.verifyExport = verifyExport
         self.burnDanmaku = burnDanmaku
     }
 
@@ -867,6 +893,15 @@ public actor LiveDownloadQueue: DownloadQueue {
                 }
                 failedDuringDownload = false
                 let readyURL = workDir.appendingPathComponent(readyArtifact.filename, isDirectory: false)
+                guard readyArtifact.exportPlan?.range == activeRecord.clipRange else {
+                    throw QueueControlError.expiredSelection
+                }
+                if let plan = readyArtifact.exportPlan {
+                    guard readyArtifact.fileExtension == readyURL.pathExtension else {
+                        throw QueueControlError.expiredSelection
+                    }
+                    try await verifyExport(readyURL, plan: plan)
+                }
                 let danmakuURL: URL? = readyArtifact.danmakuXMLPath.flatMap { path in
                     FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
                 }
@@ -976,6 +1011,9 @@ public actor LiveDownloadQueue: DownloadQueue {
 
             // 2. Gallery + Live Photos branch.
             if response.gallery == true {
+                guard activeRecord.clipRange == nil, response.extractAudio != true else {
+                    throw QueueControlError.expiredSelection
+                }
                 try await completeGalleryPipeline(
                     taskID: taskID,
                     record: activeRecord,
@@ -1110,8 +1148,29 @@ public actor LiveDownloadQueue: DownloadQueue {
                 if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
             }
 
+            var exportPlan: MediaPostProcessor.ExportPlan?
+            if activeRecord.clipRange != nil || response.extractAudio == true {
+                guard let export = postProcessor.exportLocal, files.count <= 2 else {
+                    throw QueueControlError.downloadFailed("无法导出所选片段或音频")
+                }
+                await persistTransition(taskID: taskID, to: .converting)
+                let audioOnly = response.extractAudio == true || response.audioOnly == true
+                ext = audioOnly ? "m4a" : "mp4"
+                let target = workDir.appendingPathComponent("selection.\(ext)")
+                guard !files.contains(target), target != outputURL else { throw QueueControlError.expiredSelection }
+                let plan = try await export(outputURL, target, activeRecord.clipRange, audioOnly || files.count == 2)
+                guard plan.video == !audioOnly, plan.range == activeRecord.clipRange,
+                      (files.count == 1 && !audioOnly) || plan.audio else {
+                    throw QueueControlError.downloadFailed("导出轨道不符合要求")
+                }
+                exportPlan = plan
+                consumedSourceFiles = Array(Set(files + [outputURL]))
+                outputURL = target
+                if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+            }
+
             // 5. GIF conversion (X animated GIF).
-            if let gifMaxBytes = response.gif, gifMaxBytes > 0 {
+            if exportPlan == nil, let gifMaxBytes = response.gif, gifMaxBytes > 0 {
                 await persistTransition(taskID: taskID, to: .converting)
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "转成 GIF")
                 let gifURL = workDir.appendingPathComponent("out.gif", isDirectory: false)
@@ -1139,7 +1198,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             // 6. Optional danmaku burning (if enabled and composer wired).
             var danmakuXML: URL?
             var burnedDanmaku = false
-            if activeRecord.flags.danmaku, let burnHandler = postProcessor.burnDanmaku {
+            if exportPlan?.video != false, activeRecord.flags.danmaku, let burnHandler = postProcessor.burnDanmaku {
                 await persistTransition(taskID: taskID, to: .burning)
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "生成弹幕版")
                 do {
@@ -1181,6 +1240,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                 if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
             }
 
+            if let exportPlan { try await verifyExport(outputURL, plan: exportPlan) }
+
             // Persist ready-to-save manifest and drop consumed source streams BEFORE `saveVideo`
             // so peak disk drops from 3x (sources + merged + Photos copy) to 2x (merged + Photos copy).
             // If saving fails (e.g. `.photos` permission/storage error), `merged.mp4` + manifest remain for instant retry.
@@ -1189,6 +1250,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                 if finalSize > 0,
                    outputURL.deletingLastPathComponent().standardizedFileURL == workDir.standardizedFileURL {
                     let readyArtifact = ReadyMergedArtifact(
+                        exportPlan: exportPlan,
                         taskID: taskID,
                         mediaKey: activeRecord.mediaKey,
                         sourceURL: activeRecord.sourceURL,
@@ -1279,6 +1341,15 @@ public actor LiveDownloadQueue: DownloadQueue {
         let result = try BridgeJSONCodec.decodePayload(RawDanmakuPrepare.self, from: raw)
         if let error = result.error, !error.isEmpty { throw QueueControlError.downloadFailed(error) }
         return result
+    }
+
+    private func verifyExport(_ url: URL, plan: MediaPostProcessor.ExportPlan) async throws {
+        guard let verify = postProcessor.verifyExport,
+              url.pathExtension.lowercased() == (plan.video ? "mp4" : "m4a"),
+              plan.range == nil || plan.duration == plan.range?.duration else {
+            throw QueueControlError.downloadFailed("无法验证导出文件")
+        }
+        try await verify(url, plan)
     }
 
     private func completeVideoPipeline(
@@ -2017,6 +2088,7 @@ private enum QueueControlError: Error, LocalizedError {
 }
 
 private struct ReadyMergedArtifact: Codable, Sendable {
+    let exportPlan: MediaPostProcessor.ExportPlan?
     // Legacy manifests lack these fields and cannot establish ownership after a restart.
     let taskID: String
     let mediaKey: String
@@ -2034,6 +2106,8 @@ private struct ReadyMergedArtifact: Codable, Sendable {
 }
 
 private struct RawDownloadResult: Decodable {
+    let extractAudio: Bool?
+    let audioOnly: Bool?
     let video_key: String?
     let files: [String]?
     let subs: [RawSubtitleItem]?

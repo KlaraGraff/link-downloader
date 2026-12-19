@@ -156,6 +156,10 @@ public struct AVAssetClipReader: ClipReader, Sendable {
     ) async throws {
         try Task.checkCancellationOrThrowMediaCancelled()
 
+        let audioOnly = outputURL.pathExtension.lowercased() == "m4a"
+        guard audioOnly || outputURL.pathExtension.lowercased() == "mp4" else {
+            throw MediaKitError.unsupportedFormat(outputURL.pathExtension)
+        }
         var selected: [SelectedTrack] = []
         var maxDuration: Double = 0
         var hasVideo = false
@@ -165,7 +169,8 @@ public struct AVAssetClipReader: ClipReader, Sendable {
             if durationCM.isNumeric && durationCM.seconds.isFinite {
                 maxDuration = max(maxDuration, durationCM.seconds)
             }
-            for mediaType in source.allowedTypes {
+            let before = selected.count
+            for mediaType in source.allowedTypes where !audioOnly || mediaType == .audio {
                 if let track = try await source.asset.loadTracks(withMediaType: mediaType).first {
                     let drivesProgress: Bool
                     if mediaType == .video && !hasVideo {
@@ -182,6 +187,7 @@ public struct AVAssetClipReader: ClipReader, Sendable {
                     ))
                 }
             }
+            guard selected.count > before else { throw MediaKitError.missingTrack("video/audio") }
         }
 
         if !hasVideo, let firstIndex = selected.indices.first {
@@ -194,7 +200,7 @@ public struct AVAssetClipReader: ClipReader, Sendable {
             )
         }
 
-        guard !selected.isEmpty else {
+        guard !selected.isEmpty, hasVideo != audioOnly else {
             throw MediaKitError.missingTrack("video/audio")
         }
 
@@ -209,7 +215,7 @@ public struct AVAssetClipReader: ClipReader, Sendable {
             end: CMTime(seconds: effectiveEnd, preferredTimescale: 600)
         )
 
-        let fileType: AVFileType = (!hasVideo && outputURL.pathExtension.lowercased() == "m4a") ? .m4a : .mp4
+        let fileType: AVFileType = audioOnly ? .m4a : .mp4
 
         let isAllLocalFiles = sources.allSatisfy { $0.asset.url.isFileURL }
         if isAllLocalFiles {
@@ -233,8 +239,10 @@ public struct AVAssetClipReader: ClipReader, Sendable {
                     fileType: fileType,
                     onProgress: onProgress
                 )
-            } catch let error as MediaKitError where error == .cancelled {
-                throw error
+            } catch MediaKitError.cancelled {
+                throw MediaKitError.cancelled
+            } catch MediaKitError.writerFailed(let message) {
+                throw MediaKitError.writerFailed(message)
             } catch {
                 try Task.checkCancellationOrThrowMediaCancelled()
                 try await exportWithPassthroughSession(
@@ -245,6 +253,13 @@ public struct AVAssetClipReader: ClipReader, Sendable {
                     onProgress: onProgress
                 )
             }
+        }
+        do {
+            try await MediaExportContract(duration: range.durationSeconds, video: hasVideo,
+                                          audio: selected.contains { $0.mediaType == .audio }).verify(outputURL)
+        } catch {
+            try? FileManager.default.removeItem(at: outputURL)
+            throw error
         }
     }
 
@@ -321,7 +336,7 @@ public struct AVAssetClipReader: ClipReader, Sendable {
                 }
             }
 
-            guard !primed.isEmpty else {
+            guard primed.count == selected.count else {
                 throw MediaKitError.unreadableInput("选定时间范围内没有媒体样本")
             }
 
@@ -335,14 +350,7 @@ public struct AVAssetClipReader: ClipReader, Sendable {
             }
 
             var pipes: [ActivePipe] = []
-            var earliestPTS: CMTime = .positiveInfinity
-
             for (index, p) in primed.enumerated() {
-                let pts = CMSampleBufferGetPresentationTimeStamp(p.firstSample)
-                if pts.isValid && pts.isNumeric && CMTimeCompare(pts, earliestPTS) < 0 {
-                    earliestPTS = pts
-                }
-
                 let hint = try await p.track.load(.formatDescriptions).first
                 let input = AVAssetWriterInput(mediaType: p.mediaType, outputSettings: nil, sourceFormatHint: hint)
                 input.expectsMediaDataInRealTime = false
@@ -365,127 +373,52 @@ public struct AVAssetClipReader: ClipReader, Sendable {
                 throw MediaKitError.writerFailed(assetWriter.error?.localizedDescription ?? "裁剪写入启动失败")
             }
 
-            let sessionStart = (earliestPTS.isValid && earliestPTS.isNumeric) ? earliestPTS : timeRange.start
+            let sessionStart = timeRange.start
             assetWriter.startSession(atSourceTime: sessionStart)
 
             let expectedSpan = max(0.001, timeRange.duration.seconds)
             let rangeStartSec = sessionStart.seconds
 
-            final class PumpState: @unchecked Sendable {
-                private let lock = OSAllocatedUnfairLock(initialState: State())
-                private struct State {
-                    var cancelled = false
-                    var error: Error?
-                    var lastProgress: Double = -1
-                    var lastReportTime: CFAbsoluteTime = 0
-                }
-                var isCancelled: Bool { lock.withLock { $0.cancelled } }
-                var firstError: Error? { lock.withLock { $0.error } }
-                func markCancelled() { lock.withLock { $0.cancelled = true } }
-                func record(_ err: Error) {
-                    lock.withLock { if $0.error == nil { $0.error = err } }
-                }
-                func shouldReport(_ value: Double, now: CFAbsoluteTime) -> Bool {
-                    lock.withLock { s in
-                        if s.lastProgress < 0 || (value - s.lastProgress) >= 0.02 || (now - s.lastReportTime) >= 0.1 {
-                            s.lastProgress = value
-                            s.lastReportTime = now
-                            return true
+            final class Cursor: @unchecked Sendable {
+                var pending: CMSampleBuffer?
+                var lastProgress = -1.0
+                var lastTime = 0.0
+                init(_ first: CMSampleBuffer) { pending = first }
+            }
+
+            try await WriterTrack.run(pipes.map { pipe in
+                let cursor = Cursor(pipe.primed.firstSample)
+                return WriterTrack(queue: pipe.queue, request: {
+                    pipe.input.requestMediaDataWhenReady(on: pipe.queue, using: $0)
+                }, ready: { pipe.input.isReadyForMoreMediaData }, appendNext: {
+                    guard let sample = cursor.pending ?? pipe.primed.output.copyNextSampleBuffer() else {
+                        if pipe.primed.reader.status == .failed {
+                            throw pipe.primed.reader.error ?? MediaKitError.unreadableInput("读取裁剪样本失败")
                         }
                         return false
                     }
-                }
-            }
-
-            let state = PumpState()
-            let group = DispatchGroup()
-            var cancelHooks: [@Sendable () -> Void] = []
-
-            for pipe in pipes {
-                group.enter()
-                final class TrackBox: @unchecked Sendable {
-                    var finished = false
-                    var pendingFirst: CMSampleBuffer?
-                    init(_ first: CMSampleBuffer) { self.pendingFirst = first }
-                }
-                let box = TrackBox(pipe.primed.firstSample)
-
-                let finish: @Sendable () -> Void = {
-                    guard !box.finished else { return }
-                    box.finished = true
-                    box.pendingFirst = nil
-                    if state.isCancelled || state.firstError != nil {
-                        pipe.primed.reader.cancelReading()
+                    cursor.pending = nil
+                    if pipe.primed.drivesProgress {
+                        let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                        let now = CFAbsoluteTimeGetCurrent()
+                        let fraction = min(0.99, max(0, (pts.seconds - rangeStartSec) / expectedSpan))
+                        if pts.isNumeric && (fraction - cursor.lastProgress >= 0.02 || now - cursor.lastTime >= 0.1) {
+                            cursor.lastProgress = fraction
+                            cursor.lastTime = now
+                            onProgress(fraction)
+                        }
                     }
+                    guard pipe.input.append(sample) else {
+                        throw MediaKitError.writerFailed("写入裁剪样本失败")
+                    }
+                    return true
+                }, finish: { aborted in
+                    if aborted { pipe.primed.reader.cancelReading() }
                     pipe.input.markAsFinished()
-                    group.leave()
-                }
-                cancelHooks.append {
-                    pipe.queue.async(execute: finish)
-                }
-
-                pipe.input.requestMediaDataWhenReady(on: pipe.queue) {
-                    while pipe.input.isReadyForMoreMediaData && !box.finished {
-                        if state.isCancelled {
-                            finish()
-                            return
-                        }
-                        let nextSample: CMSampleBuffer?
-                        if let first = box.pendingFirst {
-                            box.pendingFirst = nil
-                            nextSample = first
-                        } else {
-                            nextSample = pipe.primed.output.copyNextSampleBuffer()
-                        }
-
-                        if let sample = nextSample {
-                            if pipe.primed.drivesProgress {
-                                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                                if pts.isValid && pts.isNumeric {
-                                    let fraction = min(0.99, max(0.0, (pts.seconds - rangeStartSec) / expectedSpan))
-                                    if state.shouldReport(fraction, now: CFAbsoluteTimeGetCurrent()) {
-                                        onProgress(fraction)
-                                    }
-                                }
-                            }
-                            if !pipe.input.append(sample) {
-                                state.record(MediaKitError.writerFailed("写入裁剪样本失败"))
-                                finish()
-                                return
-                            }
-                        } else {
-                            if pipe.primed.reader.status == .failed {
-                                state.record(pipe.primed.reader.error ?? MediaKitError.unreadableInput("读取裁剪样本失败"))
-                            }
-                            finish()
-                            return
-                        }
-                    }
-                }
-            }
-
-            let hooks = cancelHooks
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    group.notify(queue: DispatchQueue.global(qos: .utility)) {
-                        continuation.resume()
-                    }
-                }
-            } onCancel: {
-                state.markCancelled()
-                for hook in hooks { hook() }
-            }
-
-            if state.isCancelled || Task.isCancelled {
-                throw MediaKitError.cancelled
-            }
-            if let error = state.firstError {
-                if let writerError = assetWriter.error {
-                    throw MediaKitError.writerFailed(writerError.localizedDescription)
-                }
-                throw error
-            }
-
+                })
+            }, writer: assetWriter)
+            try Task.checkCancellationOrThrowMediaCancelled()
+            assetWriter.endSession(atSourceTime: timeRange.end)
             await assetWriter.finishWriting()
             guard assetWriter.status == .completed else {
                 throw MediaKitError.writerFailed(assetWriter.error?.localizedDescription ?? "裁剪写入未完成")
@@ -520,7 +453,7 @@ public struct AVAssetClipReader: ClipReader, Sendable {
         let exportAsset: AVAsset
         let exportTimeRange: CMTimeRange
 
-        if selected.count == 1 || Set(selected.map { $0.asset.url }).count == 1 {
+        if fileType != .m4a && Set(selected.map { $0.asset.url }).count == 1 {
             exportAsset = selected[0].asset
             exportTimeRange = timeRange
         } else {
