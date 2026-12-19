@@ -6,6 +6,8 @@ import time
 from .. import runtime_update, core
 from ..config import ROOT, ffmpeg_dir
 
+_EXE = '.exe' if os.name == 'nt' else ''
+
 
 _ALREADY_RE = re.compile(r'\[download\] (.+) has already been downloaded')
 _FRAG_FILE_RE = re.compile(r'\.part-Frag\d+ has already been downloaded')     # 接着下时已经下好、还没合并的分片
@@ -69,7 +71,7 @@ def _find_js_runtimes(verify=True):
     for name in ('deno', 'node', 'bun'):
         if name in runtimes:
             continue
-        bundled = os.path.join(ROOT, 'runtime', f'{name}.exe')
+        bundled = os.path.join(ROOT, 'runtime', name + _EXE)
         if os.path.isfile(bundled):
             runtimes[name] = {'path': bundled}
         elif shutil.which(name):
