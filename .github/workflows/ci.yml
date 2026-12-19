@@ -18,13 +18,19 @@ jobs:
   ios-corekit:
     name: iOS（CoreKit 单元测试）
     if: github.event_name == 'pull_request' && github.base_ref == 'apple'
-    runs-on: macos-26
+    # 与本机验证使用相同的 Xcode。26.6 在 Tier 2 交接测试期间触发 Swift 任务分配器中止。
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: 运行 CoreKit 单元测试
         working-directory: ios/Packages/CoreKit
-        run: swift test --scratch-path "$RUNNER_TEMP/CoreKit.noindex"
+        run: |
+          xcodebuild -version
+          swift --version
+          swift test -c debug --no-parallel --scratch-path "$RUNNER_TEMP/CoreKit.noindex"
 
   windows:
     name: 电脑版（Windows，依赖装齐）
