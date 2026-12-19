@@ -97,6 +97,14 @@ PACKAGES_DIR="$STAGE_ROOT/app_packages"
 STAMP_FILE="$PACKAGES_DIR/.packages-stamp"
 
 # Start src/ from scratch so files upstream deleted or moved (e.g. app/core.py -> app/core/) are not bundled.
+# SYNC_PYTHON_STAGE_ROOT (tests use a temp dir) must not make this delete anything but a tree staged here before.
+if [[ -n "${SYNC_PYTHON_STAGE_ROOT:-}" ]]; then
+  case "$STAGE_ROOT" in /|"$HOME"|"$HOME"/) echo "Error: SYNC_PYTHON_STAGE_ROOT=$STAGE_ROOT is not a stage dir." >&2; exit 1 ;; esac
+  if [[ -e "$SRC_DIR" && ! -f "$SRC_DIR/ios_bridge.py" ]]; then
+    echo "Error: $SRC_DIR exists but was not staged by sync_python.sh (no ios_bridge.py); not deleting it." >&2
+    exit 1
+  fi
+fi
 rm -rf "$SRC_DIR"
 mkdir -p "$IOS_DIR/Build" "$APP_DST/fonts" "$PACKAGES_DIR"
 touch "$IOS_DIR/Build/.metadata_never_index"

@@ -144,6 +144,23 @@ class IosBridgeUnitTests(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stderr[-2000:])
             self.assertEqual(out.stdout.strip(), "ok")
 
+    def test_sync_python_override_never_deletes_an_unstaged_src(self) -> None:
+        """`sync_python.sh` rebuilds `<stage>/src` with `rm -rf`; with SYNC_PYTHON_STAGE_ROOT pointing at a
+        directory it did not stage (or at `/`), it must stop instead of deleting."""
+        import subprocess
+
+        script = REPO_ROOT / "ios" / "Scripts" / "sync_python.sh"
+        with tempfile.TemporaryDirectory() as stage:
+            keep = Path(stage, "src", "keep.txt")
+            keep.parent.mkdir()
+            keep.write_text("x")
+            for root in (stage, "/"):
+                with self.subTest(root=root):
+                    out = subprocess.run(["bash", str(script), "--sources-only"], capture_output=True, text=True,
+                                         env=dict(os.environ, SYNC_PYTHON_STAGE_ROOT=root), timeout=60)
+                    self.assertNotEqual(out.returncode, 0)
+                    self.assertTrue(keep.exists())
+
     def test_motion_patch_targets_bridge_download_gallery_path(self) -> None:
         """Upstream 2.9 `bridge_download._download_gallery` calls its own module-level `_join_motion`; the iOS
         Live Photo override must replace that one, or galleries silently fall back to Motion Photo synthesis."""
