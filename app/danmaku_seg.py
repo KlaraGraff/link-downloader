@@ -15,13 +15,13 @@ import math
 import os
 import re
 import tempfile
+import xml.etree.ElementTree as ET
 from xml.sax.saxutils import escape, quoteattr
 
 SEGMENT_SECONDS = 360
 MAX_SEGMENTS = 240          # 24 小时
 SEG_URL = 'https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid={cid}&segment_index={index}'
 _CID = re.compile(r'^https?://comment\.bilibili\.com/(\d+)\.xml')
-_LEGACY_D = re.compile(r'<d p="([^"]*)">.*?</d>', re.S)
 _BAD_CHARS = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
 
 # DanmakuElem 字段号 → 名字。字符串字段之外都是 varint
@@ -58,6 +58,8 @@ def _fields(buf):
             value, pos = buf[pos:pos + size], pos + size
         elif wire in (1, 5):
             pos += 8 if wire == 1 else 4
+            if pos > len(buf):
+                raise ValueError('protobuf 定长字段不完整')
             continue
         else:
             raise ValueError(f'protobuf 不支持的类型 {wire}')
@@ -88,36 +90,49 @@ def parse_segment(data):
 def _rows(elems):
     """DanmakuElem → {弹幕id: (时间, '<d p="时间,模式,字号,颜色,发送时间,弹幕池,用户哈希,弹幕id,权重">正文</d>')}"""
     rows = {}
-    for e in elems:
-        dmid = e.get('idStr') or str(e.get('id', ''))
+    for n, e in enumerate(elems):
+        dmid = e.get('idStr') or str(e.get('id') or '')
         text = _BAD_CHARS.sub('', e.get('content', ''))
-        if not text or dmid in rows:
+        if not text or (dmid and dmid in rows):
             continue
         t = max(0, e.get('progress', 0)) / 1000
         p = (f"{t:.5f},{e.get('mode') or 1},{e.get('fontsize') or 25},{e.get('color', 0) & 0xFFFFFF},"
              f"{e.get('ctime', 0)},{e.get('pool', 0)},{_BAD_CHARS.sub('', e.get('midHash', ''))},{dmid},"
              f"{e.get('weight', 0)}")
-        rows[dmid] = (t, f'<d p={quoteattr(p)}>{escape(text)}</d>')
+        rows[dmid or ('seg', n)] = (t, _row(p, text))
     return rows
 
 
+def _row(p, text):
+    return f'<d p={quoteattr(p)}>{escape(text)}</d>'
+
+
+def _parse(data):
+    """和 danmaku.parse_xml 一样读 XML（先去掉非法控制字符）。XML 不完整时抛 ET.ParseError。"""
+    return ET.fromstring(_BAD_CHARS.sub('', data.decode('utf-8', 'replace')))
+
+
 def _legacy_rows(data):
-    """旧 XML 里的 <d> 原样保留（按弹幕 id 去重）：未登录时分段接口给得少，两边合起来最全。"""
+    """旧 XML 里的每条 <d> 都保留（引号、空白写法不限）：未登录时分段接口给得少，两边合起来最全。
+    有弹幕 id 的按 id 去重，没有 id 的各算一条；时间读不出的排在最后。"""
     rows = {}
-    for m in _LEGACY_D.finditer(data.decode('utf-8', 'replace')):
-        p = m.group(1).split(',')
+    for n, d in enumerate(_parse(data).iter('d')):
+        p = d.get('p') or ''
+        fields = p.split(',')
         try:
-            rows.setdefault(p[7] if len(p) > 7 and p[7] else m.group(0), (float(p[0]), m.group(0)))
+            t = float(fields[0])
         except ValueError:
-            continue
+            t = math.inf
+        dmid = fields[7] if len(fields) > 7 else ''
+        rows.setdefault(dmid or ('legacy', n), (t, _row(p, d.text or '')))
     return rows
 
 
 def to_xml(elems, cid='', legacy=b''):
     """写成旧版弹幕 XML，现有的解析、转 ASS、烧录都能直接读。返回 (bytes, 条数)。"""
     rows = _legacy_rows(legacy) if legacy else {}
-    rows.update(_rows(elems))
-    body = ''.join(row for _, row in sorted(rows.values(), key=lambda r: r[0]))
+    rows.update(_rows(elems))     # 同一个 id：用分段接口的
+    body = ''.join(row for _, row in sorted(rows.values(), key=lambda r: r[0]))   # 稳定排序：同一时间保持原顺序
     head = (f'<?xml version="1.0" encoding="UTF-8"?><i><chatserver>chat.bilibili.com</chatserver>'
             f'<chatid>{escape(str(cid))}</chatid><mission>0</mission><maxlimit>{len(rows)}</maxlimit>'
             f'<state>0</state><real_name>0</real_name><source>seg.so</source>')
@@ -145,12 +160,13 @@ def fetch(ydl, info, log=None):
     elems = []
     try:
         for index in range(1, count + 1):
-            got = parse_segment(ydl.urlopen(Request(SEG_URL.format(cid=cid, index=index), headers=headers)).read())
+            with ydl.urlopen(Request(SEG_URL.format(cid=cid, index=index), headers=headers)) as resp:
+                got = parse_segment(resp.read())
             if not got and not duration:
                 break
             elems.extend(got)
     except Exception as e:  # noqa: BLE001 - 失败只退回旧接口
-        _log(log, f'完整弹幕获取失败，改用旧接口的弹幕（条数可能不全）：{e}')
+        _log(log, f'完整弹幕获取失败，改用旧接口的弹幕（条数可能不全）：{_reason(e)}')
         return None
     if not elems:
         _log(log, '分段接口没有返回弹幕，改用旧接口的弹幕')
@@ -158,26 +174,38 @@ def fetch(ydl, info, log=None):
     return cid, elems
 
 
-def write(path, fetched):
-    """把分段接口的弹幕和已下载的旧 XML 合并，原子地写回 path。返回合并后的条数。"""
+def write(path, fetched, log=None):
+    """把分段接口的弹幕和已下载的旧 XML 合并，原子地写回 path。返回合并后的条数。
+    失败（旧 XML 读不出、合并结果不合法、写入出错）时原文件不动，记下原因，返回 0。"""
     cid, elems = fetched
+    temp = None
     try:
-        with open(path, 'rb') as fp:
-            legacy = fp.read()
-    except FileNotFoundError:
-        legacy = b''
-    data, count = to_xml(elems, cid, legacy)
-    fd, temp = tempfile.mkstemp(prefix='.dmseg-', dir=os.path.dirname(path) or '.')
-    try:
+        try:
+            with open(path, 'rb') as fp:
+                legacy = fp.read()
+        except FileNotFoundError:
+            legacy = b''
+        data, count = to_xml(elems, cid, legacy)
+        if len(list(_parse(data).iter('d'))) != count:
+            raise ValueError('合并结果条数不对')
+        fd, temp = tempfile.mkstemp(prefix='.dmseg-', dir=os.path.dirname(path) or '.')
         with os.fdopen(fd, 'wb') as fp:
             fp.write(data)
         os.chmod(temp, 0o644)
         os.replace(temp, path)
-    except BaseException:
-        if os.path.exists(temp):
+        return count
+    except Exception as e:  # noqa: BLE001 - 合并失败不影响已下载的旧 XML
+        _log(log, f'完整弹幕合并失败，保留旧接口的弹幕：{_reason(e)}')
+        return 0
+    finally:
+        if temp and os.path.exists(temp):
             os.remove(temp)
-        raise
-    return count
+
+
+def _reason(e):
+    """只记异常类型和 HTTP 状态码：异常文字里可能带 Cookie、签名网址等。"""
+    status = getattr(e, 'status', None) or getattr(e, 'code', None)
+    return type(e).__name__ + (f' HTTP {status}' if isinstance(status, int) else '')
 
 
 def _log(log, msg):

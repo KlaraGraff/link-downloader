@@ -22,7 +22,7 @@ public struct DanmakuFileLookup: Sendable {
 
     /// `<baseName>.xml`, or the newest `<baseName> (n).xml` the saver wrote when the name was taken.
     public func url(baseName: String) -> URL? {
-        let stem = sanitize(baseName, 100)      // NativeMediaSaver.saveExtra cleans extra names with maxLength 100
+        let stem = Self.fileStem(sanitize(baseName, 100))   // as NativeMediaSaver.saveExtra names "<baseName>.xml"
         let exact = directory.appendingPathComponent("\(stem).xml", isDirectory: false)
         if FileManager.default.fileExists(atPath: exact.path) { return exact }
         return newest { name in
@@ -35,12 +35,12 @@ public struct DanmakuFileLookup: Sendable {
     /// missing (no tag, or the history label differs from the tag), any `<safeTitle> [*].xml`
     /// matches and the newest wins.
     public func url(title: String, tag: String? = nil, burned: Bool = false) -> URL? {
-        let safeTitle = sanitize(title, 80)
+        let safeTitle = NativeMediaSaver.truncated(sanitize(title, 80), maxUTF8Bytes: Self.titleBytes)   // as the queue
         if let tag, !tag.isEmpty {
             let base = burned ? "\(safeTitle) [\(tag)] [弹幕版]" : "\(safeTitle) [\(tag)]"
             if let found = url(baseName: base) { return found }
         }
-        let prefix = sanitize(safeTitle, 100) + " ["
+        let prefix = Self.fileStem(sanitize(safeTitle, 100)) + " ["
         return newest { $0.hasSuffix(".xml") && $0.hasPrefix(prefix) }
     }
 
@@ -58,6 +58,14 @@ public struct DanmakuFileLookup: Sendable {
             if let found = url(title: title, tag: tag, burned: burned) { return found }
         }
         return nil
+    }
+
+    /// Queue's title cap (`LiveDownloadQueue`: 150 UTF-8 bytes, leaving room for " [tag] [弹幕版]").
+    static let titleBytes = 150
+
+    /// Same byte cap `NativeMediaSaver.sanitizedFilenameWithExtension` applies before adding ".xml".
+    static func fileStem(_ cleaned: String) -> String {
+        NativeMediaSaver.truncated(cleaned, maxUTF8Bytes: NativeMediaSaver.maxFilenameBytes - ".xml".utf8.count)
     }
 
     /// `"名字 (2)"` → `"名字"`: the video and its XML can get different copy numbers.

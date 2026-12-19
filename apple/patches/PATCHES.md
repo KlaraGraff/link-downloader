@@ -8,7 +8,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 
 | ID | Category | Upstream Files | Budget (lines) | Conflict Risk | Upstream PR Status | Removal Condition |
 | :-: | :-: | --- | ---: | :-: | :-: | --- |
-| **P01** | `b_upstream_pr` | `app/config.py`, `app/core/manager.py`, `app/core/options.py`, `app/danmaku.py`, `app/gif.py`, `app/library_ui.py`, `tools/testkit.py`, `tools/offline/media.py`, `tools/offline/updates.py` | 70 | low | prepared locally (`upstream-prs/`) | Merged upstream |
+| **P01** | `b_upstream_pr` | `app/config.py`, `app/core/manager.py`, `app/core/options.py`, `app/danmaku.py`, `app/gif.py`, `app/library_ui.py`, `tools/testkit.py`, `tools/offline/media.py`, `tools/offline/updates.py` | 75 | low | prepared locally (`upstream-prs/`) | Merged upstream |
 | **P02** | `b_upstream_pr` | `pan/internal/provider/telegram/telegram.go`, `pan/internal/provider/torrent/torrent.go` | 6 | low | prepared locally (`upstream-prs/`) | Merged upstream (`pan/` → 0 diff) |
 | **P03** | `b_upstream_pr` | `.github/workflows/r2-release.yml` | 5 | low | prepared locally (`upstream-prs/`) | Merged upstream |
 | **P04** | `b_upstream_pr` | `app/core/errors.py`, `app/pan.py`, `app/runtime_update.py`, `app/theme.py` | 52 | medium | prepared locally (`upstream-prs/`) | Hooks merged upstream |
@@ -20,11 +20,12 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P11** | `c_local_only` | `tools/test_app_update.py`, `tools/offline/__init__.py` | 16 | low | none (test isolation guard) | Upstream adopts equivalent isolation |
 | **P12** | `b_upstream_pr` | `pan/internal/fsutil/rename_other.go`, new `rename_darwin.go` + `rename_darwin_test.go` | 110 | low | not prepared yet | Merged upstream |
 | **P13** | `b_upstream_pr` | `app/page_sniff.py`, `app/sniffer.py`, `tools/offline/login.py` | 200 | medium | not prepared yet (upstream PR candidate: platform-neutral sniff fixes) | Merged upstream |
-| **P14** | `b_upstream_pr` | new `app/danmaku_seg.py`, `android/app/src/main/python/bridge_extras.py`, `android/app/build.gradle.kts`, `tools/offline/render.py`, new `tools/offline/fixtures/bili_dm_seg.b64` | 420 | low | not prepared yet (upstream PR candidate: full Bilibili danmaku via seg.so) | Merged upstream |
+| **P14** | `b_upstream_pr` | new `app/danmaku_seg.py`, `android/app/src/main/python/bridge_extras.py`, `android/app/build.gradle.kts`, `tools/offline/render.py`, new `tools/offline/fixtures/bili_dm_seg.b64` | 530 | low | not prepared yet (upstream PR candidate: full Bilibili danmaku via seg.so) | Merged upstream |
 
 ### P14 notes
 
-- The desktop call site (9 lines in `app/core/manager.py`, `_download_extras`) is counted under P01, because the checker maps each file to one patch; P01's budget went from 60 to 70 for it.
+- The desktop call site (~12 lines in `app/core/manager.py`, `_download_extras`) is counted under P01, because the checker maps each file to one patch; P01's budget went from 60 to 75 for it.
+- P14 grew from 420 to 530 with the #36 review fixes (lossless merge, fallbacks, sanitized logs); most of it is tests.
 - `apple/shared/python_core_manifest.json` lists `danmaku_seg.py` next to the Android `syncPythonCore` entry so iOS bundles it.
 
 ### Optional Stability Refactor (Not Applied Locally)

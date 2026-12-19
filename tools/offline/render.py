@@ -381,7 +381,7 @@ class DanmakuSegmentTest(unittest.TestCase):
             self.data = base64.b64decode(f.read())
         self.folder = tempfile.mkdtemp(dir=_TMP)
 
-    def ydl(self, fail=None, legacy=True, base=None):
+    def ydl(self, fail=None, legacy=True, base=None, on_url=None):
         test, asked = self, []
 
         class Ydl:
@@ -398,6 +398,8 @@ class DanmakuSegmentTest(unittest.TestCase):
 
             def urlopen(self, req):
                 asked.append(req)
+                if on_url:
+                    on_url()
                 if fail:
                     raise fail
                 return io.BytesIO(test.data if req.url.endswith('segment_index=1') else b'')
@@ -416,7 +418,7 @@ class DanmakuSegmentTest(unittest.TestCase):
         elem = b'\x10' + b'\xff' * 9 + b'\x01' + b'\x3a\x02hi' + b'\x45\x00\x00\x00\x00' + b'\x49' + b'\x00' * 8
         data = b'\x0a' + bytes([len(elem)]) + elem + b'\x10\x01' + b'\x22\x00'
         self.assertEqual(self.seg.parse_segment(data), [{'progress': -1, 'content': 'hi'}])
-        for bad in (b'\x0a\x05ab', b'\x08\xff', b'\x0b'):
+        for bad in (b'\x0a\x05ab', b'\x08\xff', b'\x0b', b'\x0d\x01', b'\x09\x00\x00'):   # 定长字段不完整也要报错
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.seg.parse_segment(bad)
 
@@ -458,9 +460,54 @@ class DanmakuSegmentTest(unittest.TestCase):
             self.assertIsNone(self.seg.fetch(ydl, info))
         self.assertEqual(asked, [])
         logged = []
-        ydl, asked = self.ydl(fail=OSError('HTTP Error 412'))
+        ydl, asked = self.ydl(fail=ConnectionError('reset'))
         self.assertIsNone(self.seg.fetch(ydl, self.INFO, lambda *a: logged.append(a)))
-        self.assertIn('412', logged[0][1])
+        self.assertIn('ConnectionError', logged[0][1])
+
+    def test_merge_keeps_every_legacy_row(self):
+        """旧 XML 的写法不限（单引号、多余空白、没有 id）；没有 id 的分段弹幕也各算一条；同一时间保持原顺序"""
+        from app import danmaku
+        legacy = ("<?xml version='1.0' encoding='UTF-8'?>\n<i>\n  <d p='2.0,1,25,0,0,0,h,11,1'>单引号</d>\n"
+                  '  <d  p="1.0,1,25,0,0,0,h,,1" >没有id一</d><d p="1.0,1,25,0,0,0,h,,1">没有id二</d>\n'
+                  '  <d p="3.0,1,25,0,0,0,h,12,1">原来的</d></i>').encode()
+        self.assertEqual(len(danmaku.parse_xml(legacy)), 4)
+        seg = [{'progress': 1000, 'content': '分段无id一'}, {'progress': 1000, 'content': '分段无id二'},
+               {'idStr': '12', 'progress': 3000, 'content': '分段同id'}]
+        data, count = self.seg.to_xml(seg, self.CID, legacy)
+        self.assertEqual(count, 6)
+        self.assertEqual([i[4] for i in danmaku.parse_xml(data)],
+                         ['没有id一', '没有id二', '分段无id一', '分段无id二', '单引号', '分段同id'])
+
+    def test_write_failure_keeps_original(self):
+        path = os.path.join(self.folder, 'a.xml')
+        fetched = (self.CID, self.seg.parse_segment(self.data))
+        for original, patch in ((self.LEGACY, mock.patch.object(self.seg.os, 'replace', side_effect=OSError('disk full'))),
+                                ('<i><d p="1,1,25,0,0,0,h,1,1">坏的', contextlib.nullcontext())):
+            with self.subTest(original=original[:10]):
+                with open(path, 'w', encoding='utf-8') as f:
+                    f.write(original)
+                logged = []
+                with patch:
+                    self.assertEqual(self.seg.write(path, fetched, lambda *a: logged.append(a)), 0)
+                with open(path, encoding='utf-8') as f:
+                    self.assertEqual(f.read(), original)
+                self.assertIn('保留旧接口', logged[0][1])
+                self.assertEqual(os.listdir(self.folder), ['a.xml'])
+
+    def test_logs_hide_secrets(self):
+        """异常文字里的 Cookie、签名网址不能进日志：两种日志都只记类型和状态码"""
+        secret = 'SECRET-SESSDATA-123'
+        err = OSError(f'Cookie: SESSDATA={secret} https://api.bilibili.com/x?w_rid={secret}')
+        err.status = 412
+        logged = []
+        self.assertIsNone(self.seg.fetch(self.ydl(fail=err)[0], self.INFO, lambda *a: logged.append(a)))
+        with self.assertLogs('app.danmaku_seg', 'WARNING') as cm:
+            self.assertIsNone(self.seg.fetch(self.ydl(fail=err)[0], self.INFO))
+            with mock.patch.object(self.seg.os, 'replace', side_effect=OSError(secret)):
+                self.seg.write(os.path.join(self.folder, 'b.xml'), (self.CID, self.seg.parse_segment(self.data)))
+        text = repr(logged) + repr(cm.output)
+        self.assertNotIn(secret, text)
+        self.assertIn('OSError HTTP 412', text)
 
     def run_manager(self, ydl, base):
         from app import config
@@ -483,9 +530,15 @@ class DanmakuSegmentTest(unittest.TestCase):
         base = os.path.join(self.folder, 'v')
         self.assertEqual(self.run_manager(self.ydl(base=base)[0], base)[0], 33)
         base = os.path.join(self.folder, 'w')
-        count, logs = self.run_manager(self.ydl(fail=OSError('timed out'), base=base)[0], base)
+        count, logs = self.run_manager(self.ydl(fail=TimeoutError('timed out'), base=base)[0], base)
         self.assertEqual(count, 2)
-        self.assertTrue(any('改用旧接口' in m and 'timed out' in m for m in logs))
+        self.assertTrue(any('改用旧接口' in m and 'TimeoutError' in m for m in logs))
+        base = os.path.join(self.folder, 'x')       # 旧 XML 没下到：只用分段接口的
+        self.assertEqual(self.run_manager(self.ydl(legacy=False, base=base)[0], base)[0], 32)
+        base = os.path.join(self.folder, 'y')       # 合并失败：旧 XML 照样转成 ASS
+        with mock.patch.object(self.seg, 'to_xml', side_effect=OSError('disk full')):
+            self.assertEqual(self.run_manager(self.ydl(base=base)[0], base)[0], 2)
+        self.assertTrue(os.path.exists(base + '.danmaku.ass'))
 
         sys.path.insert(0, BRIDGE)
         import android_bridge as b
@@ -499,6 +552,30 @@ class DanmakuSegmentTest(unittest.TestCase):
                     r = json.loads(b.danmaku_prepare('dm', 0, folder))
                 with open(r['xml'], 'rb') as f:
                     self.assertEqual(len(re.findall(rb'<d p=', f.read())), want)
+
+        # 分段接口用完了附件的等待时间：退回旧 XML 照样排版；用户停止才报「已停止」
+        import bridge_extras
+        from app import fastdl
+        clock = [0.0]
+        for cancel, want in ((False, 2), (True, None)):
+            with self.subTest(cancel=cancel):
+                folder = tempfile.mkdtemp(dir=_TMP)
+
+                def expire():
+                    clock[0] += 1000
+                    flags['cancel'] = cancel
+                    raise fastdl.Cancelled()        # 和真实的 urlopen 一样：到时间就停
+                flags = {'cancel': False}
+                cb = types.SimpleNamespace(is_cancelled=lambda: flags['cancel'], on_progress=lambda *a: None)
+                ydl, _ = self.ydl(base=os.path.join(folder, 'dm'), on_url=expire)
+                with mock.patch.object(b, '_core', core), mock.patch.dict(b._infos, {'dm': (self.INFO, [option])}), \
+                        mock.patch.object(core, 'new_ydl', lambda opts: ydl), \
+                        mock.patch.object(bridge_extras.time, 'monotonic', lambda: clock[0]):
+                    r = json.loads(b.danmaku_prepare('dm', 0, folder, callback=cb))
+                if want is None:
+                    self.assertEqual(r.get('error'), '弹幕下载已停止')
+                else:
+                    self.assertEqual(r.get('count'), want, r)
 
 
 @needs('PySide6')

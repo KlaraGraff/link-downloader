@@ -910,13 +910,13 @@ class DownloadManager:
         if got:
             self.log('info', f'[任务{task.id}] 已保存字幕：' + '、'.join(core.sub_name(lang, lang in autos) for lang in got))
         xml = base + '.danmaku.xml'
-        if want_dm and os.path.exists(xml):
+        if want_dm and (full_dm or os.path.exists(xml)):
             fmt = next((f for f in info.get('formats') or [] if f.get('format_id') == task.option.streams[0][0]),
                        info) if task.option.streams else info
             try:
-                task.files.check(xml)
-                if full_dm:
-                    danmaku_seg.write(xml, full_dm)
+                if os.path.lexists(xml):
+                    task.files.check(xml)
+                if full_dm and danmaku_seg.write(xml, full_dm, lambda lv, m: self.log(lv, f'[任务{task.id}] {m}')):
                     task.files.finished(xml, changed=True)
                 if task.recovery and os.path.lexists(base + '.danmaku.ass'):
                     task.files.check(base + '.danmaku.ass')

@@ -53,8 +53,8 @@
         "tools/offline/media.py",
         "tools/offline/updates.py"
       ],
-      "max_changed_lines": 70,
-      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 70 since the danmaku segment PR: app/core/manager.py also carries the 9-line danmaku_seg call of P14 (the checker maps each file to one patch).",
+      "max_changed_lines": 75,
+      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch).",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Pure stdlib '.exe' if os.name == 'nt' else '' and module-level DANMAKU_FONT constant; also fixes upstream ubuntu-latest CI skipping ffmpeg tests."
@@ -341,8 +341,8 @@
         "tools/offline/render.py",
         "tools/offline/fixtures/bili_dm_seg.b64"
       ],
-      "max_changed_lines": 420,
-      "reason": "comment.bilibili.com/{cid}.xml caps danmaku (sample: 600 of 2263). New app/danmaku_seg.py fetches api.bilibili.com/x/v2/dm/web/seg.so in 6-minute segments through the yt-dlp session (user cookies, headers), decodes DmSegMobileReply with a pure-Python protobuf reader, merges with the legacy XML by danmaku id and rewrites the same XML format, so parse_xml / ASS / burn-in / iOS DanmakuLayoutParser are unchanged. Segment API failure keeps the legacy XML and logs why. Call sites: desktop _download_extras (app/core/manager.py, counted under P01) and phone danmaku_prepare (bridge_extras.py); the module is added to the Android syncPythonCore list (and apple/shared/python_core_manifest.json). Tests: DanmakuSegmentTest with a recorded real segment (base64 fixture).",
+      "max_changed_lines": 530,
+      "reason": "comment.bilibili.com/{cid}.xml caps danmaku (sample: 600 of 2263). New app/danmaku_seg.py fetches api.bilibili.com/x/v2/dm/web/seg.so in 6-minute segments through the yt-dlp session (user cookies, headers), decodes DmSegMobileReply with a pure-Python protobuf reader, merges with the legacy XML by danmaku id and rewrites the same XML format, so parse_xml / ASS / burn-in / iOS DanmakuLayoutParser are unchanged. Segment API failure keeps the legacy XML and logs why. Call sites: desktop _download_extras (app/core/manager.py, counted under P01) and phone danmaku_prepare (bridge_extras.py); the module is added to the Android syncPythonCore list (and apple/shared/python_core_manifest.json). Tests: DanmakuSegmentTest with a recorded real segment (base64 fixture). Budget 530 after the #36 review: lossless structural merge, write/timeout fallbacks, sanitized logs; most of the growth is tests.",
       "upstream_pr": {
         "status": "none",
         "pitch": "More danmaku for every platform with no new dependency: logged-in users get the full set, logged-out users get legacy ∪ segments (sample 600 → 766)."

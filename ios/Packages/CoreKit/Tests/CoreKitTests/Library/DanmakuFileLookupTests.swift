@@ -46,13 +46,26 @@ final class DanmakuFileLookupTests: XCTestCase {
     func testBurnedAndDuplicateNames() async throws {
         let plain = try await save("标题 [720P]", age: 100)
         let burned = try await save("标题 [720P] [弹幕版]", age: 50)
-        let again = try await save("标题 [720P]")                       // name taken → "标题 [720P] (1).xml"
-        XCTAssertEqual(again.lastPathComponent, "标题 [720P] (1).xml")
+        let again = try await save("标题 [720P]")                       // name taken → "标题 [720P] (2).xml"
+        XCTAssertEqual(again.lastPathComponent, "标题 [720P] (2).xml")
         XCTAssertEqual(lookup.url(baseName: "标题 [720P]"), plain)
         XCTAssertEqual(lookup.url(title: "标题", tag: "720P", burned: true), burned)
         XCTAssertEqual(lookup.url(title: "标题"), again)                 // newest wins without a tag
         XCTAssertEqual(DanmakuFileLookup.droppingCopySuffix("a [1] (12)"), "a [1]")
         XCTAssertEqual(DanmakuFileLookup.droppingCopySuffix("a (b)"), "a (b)")
+    }
+
+    /// The queue caps titles at 150 UTF-8 bytes: 60 CJK characters (180 bytes) are saved as 50.
+    func testLongCJKTitleUsesQueueByteCap() async throws {
+        let title = String(repeating: "弹", count: 60)
+        let queueTitle = NativeMediaSaver.truncated(saver.safeFilename(title, maxLength: 80), maxUTF8Bytes: 150)
+        XCTAssertEqual(queueTitle.count, 50)
+        let saved = try await save("\(queueTitle) [1080P] [弹幕版]")
+        XCTAssertEqual(lookup.url(title: title, tag: "1080P", burned: true), saved)
+        XCTAssertEqual(lookup.url(title: title), saved)
+        let item = HistoryItem(id: 4, title: title, platform: "B站", sourceURL: "", savedURI: "photos://y", sizeBytes: 1,
+                               quality: "1080P 弹幕版")
+        XCTAssertEqual(lookup.url(for: item), saved)
     }
 
     func testHistoryItem() async throws {
