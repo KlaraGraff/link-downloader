@@ -90,7 +90,7 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
         let next = controls.options
         alpha = next.opacity
         let changed = pixels != size || next.stride != options.stride ||
-            next.size != options.size || next.area != options.area
+            next.size != options.size || next.area != options.area || next.blockLevel != options.blockLevel
         options = next
         guard changed else { refresh(); return }
         pixels = size
@@ -110,13 +110,13 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
             }.value
             guard let self, !Task.isCancelled else { return }
             self.timeline = result
-            self.controls.available = result?.layout.items.isEmpty == false
+            self.controls.available = result?.layout.hasSourceItems == true
             self.refresh()
         }
     }
 
     private func refresh() {
-        isHidden = !options.enabled || controls.pip || !controls.available || timeline == nil
+        isHidden = !options.enabled || controls.pip || !controls.available || timeline?.layout.items.isEmpty != false
         if !isHidden, controller?.player?.timeControlStatus == .playing {
             if link == nil {
                 let display = CADisplayLink(target: self, selector: #selector(tick))

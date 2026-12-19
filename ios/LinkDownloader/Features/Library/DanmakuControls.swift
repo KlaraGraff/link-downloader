@@ -6,6 +6,12 @@ struct DanmakuOptions: Codable, Equatable {
     var opacity = 0.82
     var size = 1.0
     var area = 75
+    // Older saved options have no weight field.
+    private var minimumWeight: Int?
+    var blockLevel: Int {
+        get { minimumWeight ?? 0 }
+        set { minimumWeight = newValue }
+    }
 }
 
 @MainActor @Observable
@@ -55,6 +61,10 @@ struct DanmakuButtons: View {
             NavigationStack {
                 Form {
                     Toggle("Show danmaku", isOn: $controls.options.enabled)
+                    Stepper(value: $controls.options.blockLevel, in: 0...10) {
+                        LabeledContent("Block level", value: String(controls.options.blockLevel))
+                    }
+                    .accessibilityIdentifier("danmaku.blockLevel")
                     LabeledContent("Density") {
                         Picker("Density", selection: $controls.options.stride) {
                             Text("Low").tag(4)

@@ -8,6 +8,33 @@ final class DanmakuTimelineTests: XCTestCase {
         <d p="20,6,25,16777215">reverse</d></i>
         """.utf8)
 
+    func testBlockLevelFiltersNinthFieldBeforeSampling() throws {
+        let data = Data("""
+            <i><d p="0,1,25,1,0,0,a,10,4">low</d><d p="1,1,25,1,0,0,b,1,5">equal</d>
+            <d p="2,1,25,1,0,0,c,2,10">high</d><d p="3,1,25,1">legacy</d>
+            <d p="4,1,25,1,0,0,d,3,bad">invalid</d></i>
+            """.utf8)
+        var options = DanmakuOptions()
+        let pixels = CGSize(width: 640, height: 360)
+        func texts() throws -> [String] {
+            try DanmakuTimeline(data: data, pixels: pixels, options: options).layout.items.map(\.text)
+        }
+        XCTAssertEqual(options.blockLevel, 0)
+        options.stride = 1
+        XCTAssertEqual(try texts(), ["low", "equal", "high", "legacy", "invalid"])
+        options.blockLevel = 5
+        XCTAssertEqual(try texts(), ["equal", "high"])
+        options.stride = 2
+        XCTAssertEqual(try texts(), ["equal"])
+        options.blockLevel = 10
+        XCTAssertEqual(try texts(), ["high"])
+        let blocked = try DanmakuTimeline(data: xml, pixels: pixels, options: options).layout
+        XCTAssertTrue(blocked.items.isEmpty)
+        XCTAssertTrue(blocked.hasSourceItems)
+        let saved = try JSONEncoder().encode(options)
+        XCTAssertEqual(try JSONDecoder().decode(DanmakuOptions.self, from: saved).blockLevel, 10)
+    }
+
     func testWindowIncludesStartAndExcludesEnd() throws {
         let layout = try DanmakuLayoutParser.parseXML(data: xml, videoWidth: 640, videoHeight: 360)
         XCTAssertEqual(layout.visibleIndices(at: 0), [])

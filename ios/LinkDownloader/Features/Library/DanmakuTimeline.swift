@@ -35,7 +35,8 @@ actor DanmakuTimeline {
     init(data: Data, pixels: CGSize, options: DanmakuOptions) throws {
         layout = try DanmakuLayoutParser.parseXML(
             data: data, videoWidth: Int(pixels.width), videoHeight: Int(pixels.height),
-            displayAreaPercent: options.area, fontScale: options.size, samplingStride: options.stride, opacity: 1)
+            displayAreaPercent: options.area, fontScale: options.size, samplingStride: options.stride,
+            minimumWeight: options.blockLevel, opacity: 1)
         renderer = DanmakuSpriteRenderer(layout: layout, renderSize: pixels)
     }
 

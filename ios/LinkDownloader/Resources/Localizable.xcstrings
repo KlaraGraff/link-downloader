@@ -1,6 +1,7 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Block level" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Block level"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"屏蔽等级"}}}},
     "Show danmaku" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Show danmaku"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"显示弹幕"}}}},
     "Danmaku settings" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Danmaku settings"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"弹幕设置"}}}},
     "Density" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Density"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"密度"}}}},
