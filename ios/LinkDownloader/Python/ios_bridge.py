@@ -788,6 +788,31 @@ def handoff_export(
     }
 
 
+def _write_vdstate_segments(part_path: str, state_path: str, st: dict[str, Any], segments: list[list[int]]) -> None:
+    """Rewrites only `segments` of an existing `.part.vdstate`, keeping upstream fastdl's other fields.
+
+    fastdl (2.9+) stores version / resource / etag / digest (and file / mtime_ns when the part is bound).
+    Keeping resource + etag lets the foreground resume take fastdl's cheap path instead of re-reading
+    already written ranges ("正在核对已下载部分"). The background session wrote into the part, so a bound
+    identity / mtime is refreshed to the file as it is now.
+    """
+    new_state = dict(st)
+    new_state["segments"] = segments
+    try:
+        if "mtime_ns" in new_state:
+            new_state["mtime_ns"] = os.stat(part_path).st_mtime_ns
+        if new_state.get("file"):
+            from app import fastdl  # type: ignore[import-not-found]
+
+            new_state["file"] = fastdl.part_identity(part_path)
+    except OSError:
+        pass
+    tmp_path = state_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(new_state, fh)
+    os.replace(tmp_path, state_path)
+
+
 def handoff_import(
     task_id: str,
     done_ranges: list[dict[str, Any]],
@@ -846,10 +871,7 @@ def handoff_import(
                     pass
             new_segments = [[s, e, 0] for s, e in new_remaining]
             remaining_bytes += sum(e - s for s, e in new_remaining)
-            tmp_path = state_path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as fh:
-                json.dump({"total": total, "segments": new_segments}, fh)
-            os.replace(tmp_path, state_path)
+            _write_vdstate_segments(part_path, state_path, st, new_segments)
 
     for raw_path in completed_whole_files or []:
         final_path = str(raw_path or "")
