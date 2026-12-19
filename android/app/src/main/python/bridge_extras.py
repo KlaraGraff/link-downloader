@@ -17,6 +17,7 @@ def _extra_options(callback):
 
     def stopped():
         return time.monotonic() >= end or (cb is not None and cb.is_cancelled())
+    stopped.cancelled = lambda: cb is not None and cb.is_cancelled()
 
     opts = core.base_options(bridge._settings(), core._Logger())
     opts.update(socket_timeout=10, retries=1, fragment_retries=1, vd_cancel_http=stopped)
@@ -75,7 +76,7 @@ def danmaku_prepare(key, index, out_dir, start=0.0, end=0.0, area=75, callback=N
     if not bridge._core.has_danmaku(info):
         return json.dumps({'error': '这个视频没有弹幕'}, ensure_ascii=False)
     core = bridge._core
-    from app import danmaku
+    from app import danmaku, danmaku_seg
     os.makedirs(out_dir, exist_ok=True)
     base = os.path.join(out_dir, 'dm')
     o, stopped = _extra_options(callback)
@@ -84,11 +85,16 @@ def danmaku_prepare(key, index, out_dir, start=0.0, end=0.0, area=75, callback=N
     try:
         with core.new_ydl(o) as ydl:
             ydl.process_ie_result(dict(info), download=True)
+            late = stopped()
+            # 旧 XML 有条数上限：按段取全部弹幕合并进去。超时只是退回旧 XML，用户停止才算停止
+            full = None if late else danmaku_seg.fetch(ydl, info)
     except Exception as e:  # noqa: BLE001
         return json.dumps({'error': f'获取弹幕失败：{core.friendly_error(e)[0]}'}, ensure_ascii=False)
-    if stopped():
+    if late or stopped.cancelled():
         return json.dumps({'error': '弹幕下载已停止'}, ensure_ascii=False)
     xml = next((path for path, _ in _completed(base + '.danmaku.')), None)
+    if full and danmaku_seg.write(xml or base + '.danmaku.xml', full):    # 合并失败时旧 XML 原样留着
+        xml = xml or base + '.danmaku.xml'
     if not xml:
         return json.dumps({'error': '获取弹幕失败'}, ensure_ascii=False)
     if end > start:

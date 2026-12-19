@@ -114,6 +114,20 @@ final class DanmakuTests: XCTestCase {
         XCTAssertEqual(portraitCanvas.height, 1920)
     }
 
+    /// XML written by `app/danmaku_seg.py` (full danmaku from the protobuf segment API, merged with the
+    /// legacy XML) parses the same as on desktop: expected rows are `app/danmaku.py layout(xml, 1920, 1080, 75)`.
+    func testParseSegmentAPIXMLMatchesPythonLayout() throws {
+        let xml = #"<?xml version="1.0" encoding="UTF-8"?><i><chatserver>chat.bilibili.com</chatserver><chatid>44556552012</chatid><mission>0</mission><maxlimit>4</maxlimit><state>0</state><real_name>0</real_name><source>seg.so</source><d p="1.00000,5,25,16711680,0,0,,9,0">a&lt;b &amp; "c"</d><d p="7.71500,1,25,16777215,1797590322,0,81da9c94,2269111106662865152,11">真快啊，又一年了</d><d p="32.26800,1,25,16777215,1797590323,0,c5f8a594,2269111112451272704,11">限定up</d><d p="42.02800,4,25,16777215,1797601216,0,a11aa2d2,2269202484356758016,11">恍然大悟</d></i>"#
+        let layout = try DanmakuLayoutParser.parseXML(data: Data(xml.utf8), videoWidth: 1920, videoHeight: 1080)
+        let got = layout.items.map { [$0.startTime, Double($0.kind.rawValue), $0.fontSize, Double($0.colorRGB), Double($0.row)] }
+        XCTAssertEqual(got, [[1.0, 2, 46, 16711680, 0], [7.715, 0, 46, 16777215, 0],
+                             [32.268, 0, 46, 16777215, 0], [42.028, 3, 46, 16777215, 0]])
+        XCTAssertEqual(layout.items.map(\.text), ["a<b & \"c\"", "真快啊，又一年了", "限定up", "恍然大悟"])
+        for (item, width) in zip(layout.items, [231.8, 368.0, 143.5, 184.0]) {
+            XCTAssertEqual(item.estimatedWidth, width, accuracy: 0.05)   // Python rounds to 0.1
+        }
+    }
+
     // MARK: - Encoder Planner Tests
 
     func testEncoderPlanner60And120FPSAndHEVCFallback() {
