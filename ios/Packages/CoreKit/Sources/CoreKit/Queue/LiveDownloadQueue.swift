@@ -207,6 +207,8 @@ public actor LiveDownloadQueue: DownloadQueue {
     private var liveHandles: [String: (key: String, option: MediaOption?)] = [:]
     private var tasksByID: [String: DownloadTaskRecord] = [:]
     private var orderedIDs: [String] = [] // newest first
+    // A slot covers both launch preflight and the worker, including all actor suspensions.
+    private var workerSlots: [String: UUID] = [:]
     private var runningHandles: [String: Task<Void, Never>] = [:]
     private var pausingIDs: Set<String> = []
     private var cancellingIDs: Set<String> = []
@@ -361,7 +363,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         let heldByNet = (reason == .meteredNetwork) ? true : current.heldByNetwork
 
-        if current.status == .queued {
+        if current.status == .queued || (current.status == .running && runningHandles[taskID] == nil) {
             await persistTransition(
                 taskID: taskID,
                 to: .paused,
@@ -630,6 +632,7 @@ public actor LiveDownloadQueue: DownloadQueue {
     /// During bounded background wakes (`waitForCompletion == true`), tasks larger than
     /// `maxInlineBackgroundFinishBytes` defer merging until the user opens the app to avoid 25 s truncation.
     public func resumeAfterBackgroundReconciliation(taskIDs: [String], waitForCompletion: Bool = false) async {
+        let deadline = ContinuousClock.now + .seconds(25)
         guard !taskIDs.isEmpty else { return }
 
         if tasksByID.isEmpty {
@@ -664,9 +667,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                   record.status == .backgroundDownloading || record.status == .paused else {
                 continue
             }
-            let chunks = (try? await store.fetchChunks(taskID: taskID, states: nil)) ?? []
-            let hasInFlight = chunks.contains { $0.state == .pending || $0.state == .downloading }
-            if hasInFlight {
+            guard let chunks = try? await store.fetchChunks(taskID: taskID, states: nil),
+                  LiveBackgroundTransfer.isReconciled(taskID: taskID, chunks: chunks, paths: paths) else {
                 continue
             }
             if record.heldByNetwork, await netGuard.isBlocked {
@@ -676,6 +678,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             if waitForCompletion {
                 let estimatedBytes = await estimatedTaskTotalBytes(for: record)
                 if estimatedBytes > maxInlineBackgroundFinishBytesLimit {
+                    guard tasksByID[taskID] == record, !hasStopRequest(taskID) else { continue }
                     await markBackgroundReadyToMerge(taskID: taskID, record: record, estimatedBytes: estimatedBytes)
                     continue
                 }
@@ -705,31 +708,11 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         guard waitForCompletion, !resumedIDs.isEmpty else { return }
 
-        // Bounded wait so `urlSessionDidFinishEvents` allows muxing/saving/notification to complete
-        // while still guaranteeing Apple's system completionHandler is always invoked promptly.
-        let deadline = Date().addingTimeInterval(25.0)
-        while Date() < deadline {
-            let activeIDs = resumedIDs.filter { id in
-                tasksByID[id]?.status.isActive == true
-            }
-            guard !activeIDs.isEmpty else { break }
-
-            if let runningID = activeIDs.first(where: { runningHandles[$0] != nil }),
-               let handle = runningHandles[runningID] {
-                let remaining = max(0.05, deadline.timeIntervalSinceNow)
-                await withTaskGroup(of: Void.self) { group in
-                    group.addTask {
-                        await handle.value
-                    }
-                    group.addTask {
-                        try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
-                    }
-                    _ = await group.next()
-                    group.cancelAll()
-                }
-            } else {
-                try? await Task.sleep(nanoseconds: 50_000_000)
-            }
+        // Awaiting a detached worker's value cannot be interrupted by group cancellation.
+        while ContinuousClock.now < deadline,
+              resumedIDs.contains(where: { tasksByID[$0]?.status.isActive == true }) {
+            do { try await Task.sleep(for: .milliseconds(50)) }
+            catch { return }
         }
     }
 
@@ -829,18 +812,26 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     private func scheduleNextIfNeeded() async {
         let limit = await concurrencyLimit()
-        while runningHandles.count < limit {
+        while workerSlots.count < limit {
             // FIFO scheduling among queued tasks (orderedIDs is newest-first, so scan reversed).
             guard let nextID = orderedIDs.reversed().first(where: { id in
-                tasksByID[id]?.status == .queued && runningHandles[id] == nil
+                tasksByID[id]?.status == .queued && workerSlots[id] == nil && !hasStopRequest(id)
             }) else {
                 break
             }
 
-            guard let record = tasksByID[nextID] else { break }
+            let generation = UUID()
+            workerSlots[nextID] = generation
+            defer {
+                if workerSlots[nextID] == generation, runningHandles[nextID] == nil {
+                    workerSlots.removeValue(forKey: nextID)
+                }
+            }
 
-            // Metered network guard check before launching download.
-            if await netGuard.isBlocked && !record.exemptFromNetworkGuard {
+            let blocked = await netGuard.isBlocked
+            guard workerSlots[nextID] == generation, let record = tasksByID[nextID],
+                  record.status == .queued, !hasStopRequest(nextID) else { continue }
+            if blocked && !record.exemptFromNetworkGuard {
                 await persistTransition(taskID: nextID, to: .paused, heldByNetwork: true)
                 if !(await netGuard.hasDeclinedCellularPrompt) {
                     broadcast(.meteredGuardTriggered(pausedCount: 1))
@@ -850,15 +841,14 @@ public actor LiveDownloadQueue: DownloadQueue {
                 continue
             }
 
-            pausingIDs.remove(nextID)
-            cancellingIDs.remove(nextID)
-            backgroundHandingOffIDs.remove(nextID)
             await persistTransition(taskID: nextID, to: .running)
+            guard workerSlots[nextID] == generation, tasksByID[nextID]?.status == .running,
+                  !hasStopRequest(nextID) else { continue }
 
             let worker = Task.detached(priority: .utility) { [weak self] in
                 guard let self else { return }
                 let suppressReschedule = await self.runTaskPipeline(taskID: nextID)
-                await self.finishWorkerSlot(taskID: nextID, suppressReschedule: suppressReschedule)
+                await self.finishWorkerSlot(taskID: nextID, generation: generation, suppressReschedule: suppressReschedule)
             }
             runningHandles[nextID] = worker
         }
@@ -1294,7 +1284,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                         burnedDanmaku: burnedDanmaku,
                         notes: notes
                     )
-                    Self.saveReadyArtifact(readyArtifact, in: workDir)
+                    try Self.saveReadyArtifact(readyArtifact, in: workDir)
                     var candidates = consumedSourceFiles
                     if let intermediateMergedURL {
                         candidates.append(intermediateMergedURL)
@@ -1625,7 +1615,9 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     // MARK: - Helpers
 
-    private func finishWorkerSlot(taskID: String, suppressReschedule: Bool = false) async {
+    private func finishWorkerSlot(taskID: String, generation: UUID, suppressReschedule: Bool) async {
+        guard workerSlots[taskID] == generation else { return }
+        workerSlots.removeValue(forKey: taskID)
         runningHandles.removeValue(forKey: taskID)
         lastContinuedProgressReportAt.removeValue(forKey: taskID)
         if !suppressReschedule {
@@ -1679,8 +1671,11 @@ public actor LiveDownloadQueue: DownloadQueue {
     }
 
     private func isStopping(taskID: String) -> Bool {
-        Task.isCancelled
-            || pausingIDs.contains(taskID)
+        Task.isCancelled || hasStopRequest(taskID)
+    }
+
+    private func hasStopRequest(_ taskID: String) -> Bool {
+        pausingIDs.contains(taskID)
             || cancellingIDs.contains(taskID)
             || backgroundHandingOffIDs.contains(taskID)
     }
@@ -1912,10 +1907,15 @@ public actor LiveDownloadQueue: DownloadQueue {
         workDir.appendingPathComponent(readyArtifactManifestName, isDirectory: false)
     }
 
-    private static func saveReadyArtifact(_ artifact: ReadyMergedArtifact, in workDir: URL) {
+    private static func saveReadyArtifact(_ artifact: ReadyMergedArtifact, in workDir: URL) throws {
         let manifestURL = readyArtifactManifestURL(in: workDir)
-        if let data = try? JSONEncoder().encode(artifact) {
-            try? data.write(to: manifestURL, options: .atomic)
+        let data = try JSONEncoder().encode(artifact)
+        try data.write(to: manifestURL, options: .atomic)
+        let committed = try Data(contentsOf: manifestURL)
+        guard committed == data,
+              try JSONDecoder().decode(ReadyMergedArtifact.self, from: committed).fileSizeBytes > 0,
+              fileSize(at: workDir.appendingPathComponent(artifact.filename)) == artifact.fileSizeBytes else {
+            throw CocoaError(.fileWriteUnknown)
         }
     }
 

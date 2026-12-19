@@ -3,6 +3,103 @@ import XCTest
 @testable import CoreKit
 
 final class LiveBackgroundTransferTests: XCTestCase {
+    func testBackgroundDeadlineIncludesStalledReconciliation() async throws {
+        try await exerciseBackgroundDeadline(stallRead: true)
+    }
+
+    func testBackgroundDeadlineDoesNotWaitForInlineWorker() async throws {
+        try await exerciseBackgroundDeadline(stallRead: false)
+    }
+
+    private func exerciseBackgroundDeadline(stallRead: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths(applicationSupport: root, documents: root, caches: root)
+        let store = CountingDownloadStore(wrapping: try GRDBDownloadStore(paths: paths))
+        let gate = QueueTestGate()
+        if stallRead {
+            await store.gateRead(gate)
+        } else {
+            let id = UUID().uuidString
+            let part = root.appendingPathComponent("video.part")
+            try Data(count: 4).write(to: part)
+            try await store.upsertTask(DownloadTaskRecord(
+                id: id, title: "test", platform: "test", optionLabel: "test",
+                status: .backgroundDownloading, workDirectory: root.path, totalBytes: 4
+            ))
+            _ = try await store.replaceChunks(taskID: id, with: [
+                BackgroundChunkRecord(id: 0, taskID: id, streamIndex: 0, partFilePath: part.path,
+                                      startOffset: 0, endOffset: 4, state: .completed)
+            ])
+        }
+        let transfer = LiveBackgroundTransfer(
+            store: store, pythonRuntime: UnsupportedHandoffRuntime(), progressStore: LiveProgressStore(),
+            netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+            paths: paths, sessionConfiguration: .ephemeral
+        )
+        if !stallRead {
+            transfer.setReconciliationCompletionHandler { _, inline in
+                XCTAssertTrue(inline)
+                await gate.holdFirst()
+            }
+        }
+        let fired = expectation(description: "callback before stalled work finishes")
+        fired.assertForOverFulfill = true
+        let identifier = LiveBackgroundTransfer.defaultSessionIdentifier
+        await transfer.handleBackgroundSessionEvents(identifier: identifier) { fired.fulfill() }
+        transfer.handleBackgroundSessionFinished(identifier: identifier, timeout: .milliseconds(40))
+        await fulfillment(of: [fired], timeout: 2)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !(await gate.waiting), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let waiting = await gate.waiting
+        XCTAssertTrue(waiting)
+        await gate.release()
+        try await Task.sleep(for: .milliseconds(100))
+    }
+
+    func testReconciliationKeepsPlanWhenExpectedRangeIsMissingOrFailed() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let store = try GRDBDownloadStore(paths: paths)
+        let transfer = LiveBackgroundTransfer(
+            store: store, pythonRuntime: UnsupportedHandoffRuntime(), progressStore: LiveProgressStore(),
+            netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+            paths: paths, sessionConfiguration: .ephemeral
+        )
+        let ready = ActorBox<[String]>([])
+        transfer.setReconciliationCompletionHandler { ids, _ in await ready.mutate { $0 += ids } }
+        for missingRow in [true, false] {
+            let id = UUID().uuidString
+            let work = paths.workDirectory(forTaskID: id)
+            let part = work.appendingPathComponent("video.part")
+            try await store.upsertTask(DownloadTaskRecord(
+                id: id, title: "test", platform: "test", optionLabel: "test",
+                status: .backgroundDownloading, workDirectory: work.path, totalBytes: 8
+            ))
+            let stream = BackgroundHandoffStreamMeta(
+                streamIndex: 0, urlCandidates: [], partFilePath: part.path, stateFilePath: "", totalBytes: 8
+            )
+            let plan = BackgroundHandoffPlan(taskID: id, totalBytes: 8, streams: [stream])
+            try BackgroundHandoffPlanStore.save(plan, paths: paths)
+            try Data(count: 4).write(to: part)
+            var rows = [BackgroundChunkRecord(id: 0, taskID: id, streamIndex: 0, partFilePath: part.path,
+                                              startOffset: 0, endOffset: 4, state: .completed)]
+            if !missingRow {
+                rows.append(BackgroundChunkRecord(id: 0, taskID: id, streamIndex: 0, partFilePath: part.path,
+                                                  startOffset: 4, endOffset: 8, state: .failed))
+            }
+            _ = try await store.replaceChunks(taskID: id, with: rows)
+            let count = try await transfer.reconcilePendingChunks()
+            XCTAssertEqual(count, 1)
+            XCTAssertEqual(BackgroundHandoffPlanStore.load(taskID: id, paths: paths), plan)
+            let callbacks = await ready.value
+            XCTAssertTrue(callbacks.isEmpty)
+        }
+    }
+
     func testRangeSlicingHonorsMacroChunksAndPositiveCap() {
         let tenMB: Int64 = 10 * 1024 * 1024
         let sixtyFourMB = BackgroundChunkSlicer.defaultMacroChunkBytes
@@ -1401,7 +1498,12 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
     }
 }
 
-private actor CountingDownloadStore: DownloadStore {
+actor CountingDownloadStore: DownloadStore {
+    var runningGate: QueueTestGate?
+    var readGate: QueueTestGate?
+    func gateRunning(_ gate: QueueTestGate) { runningGate = gate }
+    func gateRead(_ gate: QueueTestGate) { readGate = gate }
+
     struct Counts: Sendable {
         var replaceChunks: Int = 0
         var insertChunks: Int = 0
@@ -1420,7 +1522,10 @@ private actor CountingDownloadStore: DownloadStore {
 
     func fetchAllTasks() async throws -> [DownloadTaskRecord] { try await base.fetchAllTasks() }
     func fetchTask(id: String) async throws -> DownloadTaskRecord? { try await base.fetchTask(id: id) }
-    func upsertTask(_ record: DownloadTaskRecord) async throws { try await base.upsertTask(record) }
+    func upsertTask(_ record: DownloadTaskRecord) async throws {
+        if record.status == .running { await runningGate?.holdFirst() }
+        try await base.upsertTask(record)
+    }
     func deleteTask(id: String) async throws { try await base.deleteTask(id: id) }
     func resetInterruptedTasksToPaused() async throws -> [DownloadTaskRecord] { try await base.resetInterruptedTasksToPaused() }
 
@@ -1461,7 +1566,8 @@ private actor CountingDownloadStore: DownloadStore {
     }
 
     func fetchTaskIDsWithChunks(states: Set<BackgroundChunkState>) async throws -> [String] {
-        try await base.fetchTaskIDsWithChunks(states: states)
+        await readGate?.holdFirst()
+        return try await base.fetchTaskIDsWithChunks(states: states)
     }
 
     func markChunksReconciled(chunkIDs: [Int64]) async throws {

@@ -458,9 +458,9 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         var totalRemainingBytes: Int64 = 0
 
         for stream in payload.streams {
-            let sliced = stream.urlCandidates.isEmpty
-                ? []
-                : Self.sliceRanges(stream.remainingRanges, maxChunkBytes: stream.maxChunkBytes)
+            // A missing URL must not turn an outstanding stream into pre-handoff bytes.
+            guard stream.remainingRanges.isEmpty || !stream.urlCandidates.isEmpty else { return (true, []) }
+            let sliced = Self.sliceRanges(stream.remainingRanges, maxChunkBytes: stream.maxChunkBytes)
             let isWholeFileStream = sliced.contains { $0.isWholeFile }
             let streamRemainingBytes = isWholeFileStream
                 ? max(0, stream.totalBytes)
@@ -719,24 +719,22 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         var totalReconciled = 0
         var readyTaskIDs: [String] = []
         for taskID in taskIDs {
-            let count = try await reconcilePendingChunks(forTaskID: taskID)
-            totalReconciled += count
-            if count > 0 {
-                let allChunks = (try? await store.fetchChunks(taskID: taskID, states: nil)) ?? []
-                let hasInFlight = allChunks.contains { $0.state == .pending || $0.state == .downloading }
-                if !hasInFlight {
-                    readyTaskIDs.append(taskID)
-                }
-            }
+            let result = try await reconcileTask(taskID)
+            totalReconciled += result.count
+            if result.ready { readyTaskIDs.append(taskID) }
         }
         return (totalReconciled, readyTaskIDs)
     }
 
     public func reconcilePendingChunks(forTaskID taskID: String) async throws -> Int {
+        try await reconcileTask(taskID).count
+    }
+
+    private func reconcileTask(_ taskID: String) async throws -> (count: Int, ready: Bool) {
         await waitForPendingDelegateWrites()
 
         let completedChunks = try await store.fetchChunks(taskID: taskID, states: [.completed])
-        guard !completedChunks.isEmpty else { return 0 }
+        guard !completedChunks.isEmpty else { return (0, false) }
 
         var doneRanges: [HandoffDoneRange] = []
         var completedWholeFiles: [String] = []
@@ -770,7 +768,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             reconciledIDs.append(chunk.id)
         }
 
-        guard !reconciledIDs.isEmpty else { return 0 }
+        guard !reconciledIDs.isEmpty else { return (0, false) }
 
         // Ensure embedded Python is initialized on cold background wakes before calling `handoff_import`.
         try? await pythonRuntime.start()
@@ -796,15 +794,57 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
         try await store.markChunksReconciled(chunkIDs: reconciledIDs)
 
-        let remaining = (try? await store.fetchChunks(taskID: taskID, states: [.pending, .downloading, .completed, .failed])) ?? []
-        if remaining.isEmpty {
+        let chunks = try await store.fetchChunks(taskID: taskID, states: nil)
+        let ready = Self.isReconciled(taskID: taskID, chunks: chunks, paths: paths)
+        if ready {
             BackgroundHandoffPlanStore.remove(taskID: taskID, paths: paths)
             _ = stateLock.withLock {
                 handoffPlansByTaskID.removeValue(forKey: taskID)
             }
         }
 
-        return reconciledIDs.count
+        return (reconciledIDs.count, ready)
+    }
+
+    static func isReconciled(taskID: String, chunks: [BackgroundChunkRecord], paths: StoragePaths) -> Bool {
+        guard !chunks.isEmpty, chunks.allSatisfy({ $0.taskID == taskID && $0.state == .reconciled }) else {
+            return false
+        }
+        // A successfully reconciled plan is removed. While present it must account for
+        // every expected stream, even when a chunk row is missing entirely.
+        let planURL = BackgroundHandoffPlanStore.planURL(paths: paths, taskID: taskID)
+        guard FileManager.default.fileExists(atPath: planURL.path) else { return true }
+        guard let plan = BackgroundHandoffPlanStore.load(taskID: taskID, paths: paths),
+              plan.taskID == taskID, plan.version == BackgroundHandoffPlan.currentVersion,
+              plan.preHandoffDownloadedBytes >= 0, plan.totalBytes >= plan.preHandoffDownloadedBytes else {
+            return false
+        }
+        let groups = Dictionary(grouping: chunks, by: \.streamIndex)
+        guard groups.count == plan.streams.count else { return false }
+        var remaining = plan.totalBytes - plan.preHandoffDownloadedBytes
+        for stream in plan.streams {
+            guard stream.preHandoffDownloadedBytes >= 0, stream.totalBytes >= stream.preHandoffDownloadedBytes,
+                  let rows = groups[stream.streamIndex],
+                  rows.allSatisfy({ $0.partFilePath == stream.partFilePath }) else { return false }
+            let expected = stream.totalBytes - stream.preHandoffDownloadedBytes
+            guard expected <= remaining else { return false }
+            if rows.count == 1, rows[0].isWholeFile {
+                // Whole-file totals can be estimates. Import verified the actual file.
+                remaining -= expected
+                continue
+            }
+            var bytes: Int64 = 0
+            var end: Int64 = 0
+            for row in rows.sorted(by: { $0.startOffset < $1.startOffset }) {
+                guard row.startOffset >= end, row.endOffset > row.startOffset,
+                      row.endOffset <= stream.totalBytes else { return false }
+                bytes += row.endOffset - row.startOffset
+                end = row.endOffset
+            }
+            guard bytes == expected else { return false }
+            remaining -= bytes
+        }
+        return remaining == 0
     }
 
     // MARK: - Tier 3: `beginBackgroundTask` Fallback + Local Notification
@@ -1106,18 +1146,35 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         recordChunkFailureAsync(meta: meta)
     }
 
-    internal func handleBackgroundSessionFinished(identifier: String) {
-        Task.detached(priority: .utility) { [weak self] in
-            guard let self else { return }
-            let (_, readyTaskIDs) = (try? await self.reconcilePendingChunksInternal()) ?? (0, [])
+    internal func handleBackgroundSessionFinished(identifier: String, timeout: Duration = .seconds(25)) {
+        let deadline = ContinuousClock.now + timeout
+        // Capture this wake's handler before either task starts. A late worker must never
+        // consume a subsequent wake's callback for the same URLSession identifier.
+        let completion = SessionCompletion(popCompletionHandler(for: identifier))
+        let timer = Task { @MainActor in
+            do { try await Task.sleep(until: deadline, clock: .continuous) }
+            catch { return }
+            completion.finish()
+        }
+        Task.detached(priority: .utility) { [self] in
+            let (_, readyTaskIDs) = (try? await reconcilePendingChunksInternal()) ?? (0, [])
             if !readyTaskIDs.isEmpty {
-                let completionHandler = self.stateLock.withLock { self.onChunksReconciled }
-                await completionHandler?(readyTaskIDs, true)
+                let handler = stateLock.withLock { onChunksReconciled }
+                await handler?(readyTaskIDs, true)
             }
-            let handler = self.popCompletionHandler(for: identifier)
-            await MainActor.run {
-                handler?()
-            }
+            timer.cancel()
+            await completion.finish()
+        }
+    }
+
+    @MainActor private final class SessionCompletion {
+        private var handler: (@Sendable () -> Void)?
+        nonisolated init(_ handler: (@Sendable () -> Void)?) { self.handler = handler }
+
+        func finish() {
+            let callback = handler
+            handler = nil
+            callback?()
         }
     }
 
@@ -1193,12 +1250,12 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
 
     private func reportCumulativeProgress(forTaskID taskID: String) async {
-        let allChunks = (try? await store.fetchChunks(taskID: taskID, states: nil)) ?? []
+        guard let allChunks = try? await store.fetchChunks(taskID: taskID, states: nil) else { return }
         let plan = loadOrCacheHandoffPlan(forTaskID: taskID)
         let planStreamsByIndex = Dictionary(uniqueKeysWithValues: (plan?.streams ?? []).map { ($0.streamIndex, $0) })
 
         let completedChunkBytes = allChunks
-            .filter { $0.state == .completed || $0.state == .reconciled }
+            .filter { ($0.state == .completed && $0.localFilePath == nil) || $0.state == .reconciled }
             .reduce(Int64(0)) { partial, chunk in
                 if chunk.isWholeFile {
                     let finalPath = Self.finalFilePath(forPartPath: chunk.partFilePath)

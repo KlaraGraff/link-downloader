@@ -2,6 +2,42 @@ import XCTest
 @testable import CoreKit
 
 final class LiveDownloadQueueTests: XCTestCase {
+    func testSchedulerReservesSlotAcrossGuardAndRunningWrite() async throws {
+        for blockGuard in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = StoragePaths(applicationSupport: root, documents: root, caches: root)
+            let store = CountingDownloadStore(wrapping: try GRDBDownloadStore(paths: paths))
+            let gate = QueueTestGate()
+            if !blockGuard { await store.gateRunning(gate) }
+            let runtime = ControllableDownloadRuntime(delayNanoseconds: 150_000_000)
+            let queue = LiveDownloadQueue(
+                store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
+                mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()),
+                library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: GatedGuard(gate: blockGuard ? gate : nil), preferencesStore: FakePreferencesStore(),
+                paths: paths, notifier: NoopNotifier(), maxConcurrentDownloads: 1
+            )
+            func enqueue(_ id: String) async throws -> DownloadTaskRecord {
+                try await queue.enqueue(media: ParsedMedia(
+                    id: id, key: id, title: id, platform: "test", sourceURL: "https://example.invalid/" + id,
+                    options: [MediaOption(id: 0, label: "1080P", container: "mp4", tag: "1080P")]
+                ), optionIndex: 0, flags: DownloadFlags())
+            }
+            let first = Task { try await enqueue("first") }
+            try await waitUntil(timeout: 2) { await gate.waiting }
+            let second = try await enqueue("second")
+            XCTAssertEqual(second.status, .queued)
+            let checks = await gate.calls
+            XCTAssertEqual(checks, 1)
+            await gate.release()
+            _ = try await first.value
+            try await waitUntil(timeout: 4) { await queue.tasks().allSatisfy { $0.status == .done } }
+            let peak = await runtime.peakConcurrentDownloads
+            XCTAssertEqual(peak, 1)
+        }
+    }
+
     func testConcurrencyLimitRespectsMaxConcurrentDownloads() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreKit-Queue-Conc-\(UUID().uuidString)", isDirectory: true)
@@ -970,6 +1006,14 @@ final class LiveDownloadQueueTests: XCTestCase {
     }
 
     func testSaveFailureDeletesConsumedSourcesPreservesMergedAndRetrySkipsDownloadAndMerge() async throws {
+        try await exerciseSaveRetry(failCheckpoint: false)
+    }
+
+    func testCheckpointFailureKeepsInputsThroughSubsequentSaveFailure() async throws {
+        try await exerciseSaveRetry(failCheckpoint: true)
+    }
+
+    private func exerciseSaveRetry(failCheckpoint: Bool) async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreKit-Queue-SaveRetry-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
@@ -995,6 +1039,12 @@ final class LiveDownloadQueueTests: XCTestCase {
         let postProcessor = MediaPostProcessor(
             merge: { _, _, outputURL, onProgress in
                 await mergeCalls.mutate { $0 += 1 }
+                if failCheckpoint, await mergeCalls.value == 1 {
+                    try FileManager.default.createDirectory(
+                        at: outputURL.deletingLastPathComponent().appendingPathComponent(".merged_ready.json"),
+                        withIntermediateDirectories: false
+                    )
+                }
                 try Data("complete-merged-video-data".utf8).write(to: outputURL)
                 onProgress(1.0)
                 return outputURL
@@ -1031,6 +1081,20 @@ final class LiveDownloadQueueTests: XCTestCase {
             await queue.tasks().first(where: { $0.id == task.id })?.status == .failed
         }
 
+        if failCheckpoint {
+            let saves = await spySaver.saveVideoCalls
+            XCTAssertEqual(saves, 0)
+            for name in ["video.mp4", "audio.m4a"] {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent(name).path))
+            }
+            guard saves == 0 else { return }
+            try FileManager.default.removeItem(at: workDir.appendingPathComponent(".merged_ready.json"))
+            await queue.retry(taskID: task.id)
+            try await waitUntil(timeout: 5) {
+                await queue.tasks().first(where: { $0.id == task.id })?.status == .failed
+            }
+        }
+
         // Consumed source streams MUST have been deleted BEFORE `saveVideo` was called (3x -> 2x peak disk),
         // while `merged.mp4` MUST remain on disk after `.photos` save failure for zero-remerge retry.
         let sawSourcesDeleted = await spySaver.sawSourceStreamsDeletedBeforeFirstSave
@@ -1055,8 +1119,10 @@ final class LiveDownloadQueueTests: XCTestCase {
         let totalDownloads = await runtime.totalDownloadCalls
         let totalMerges = await mergeCalls.value
         let totalSaves = await spySaver.saveVideoCalls
-        XCTAssertEqual(totalDownloads, 1, "Retry with verified merged.mp4 must not re-invoke Python download")
-        XCTAssertEqual(totalMerges, 1, "Retry with verified merged.mp4 must not re-run merge")
+        let fresh = await runtime.freshDownloadCount
+        XCTAssertEqual(fresh, 1)
+        XCTAssertEqual(totalDownloads, failCheckpoint ? 2 : 1, "Retry with verified merged.mp4 must not re-invoke Python download")
+        XCTAssertEqual(totalMerges, failCheckpoint ? 2 : 1, "Retry with verified merged.mp4 must not re-run merge")
         XCTAssertEqual(totalSaves, 2)
         XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.path))
     }
@@ -1565,6 +1631,10 @@ final class LiveDownloadQueueTests: XCTestCase {
             try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
             try Data(repeating: 0xAA, count: videoBytes).write(to: work.appendingPathComponent("video.mp4"))
             try Data(repeating: 0xBB, count: audioBytes).write(to: work.appendingPathComponent("audio.m4a"))
+            _ = try await store.replaceChunks(taskID: task.id, with: [
+                BackgroundChunkRecord(id: 0, taskID: task.id, streamIndex: 0, partFilePath: work.path,
+                    startOffset: 0, endOffset: Int64(videoBytes + audioBytes), state: .reconciled)
+            ])
             return task.id
         }
         let smallID = try await handoff("small", videoBytes: 384, audioBytes: 128, total: 512)
@@ -1580,6 +1650,24 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertEqual(mergesAfterSmall, 1)
         let readyAfterSmall = await spyNotifier.readyToMergeTaskIDs
         XCTAssertTrue(readyAfterSmall.isEmpty)
+
+        for state in [BackgroundChunkState.failed, .completed] {
+            let rows = [BackgroundChunkState.reconciled, state].enumerated().map { index, state in
+                BackgroundChunkRecord(id: 0, taskID: largeID, streamIndex: index,
+                    partFilePath: largeWorkDir.appendingPathComponent(String(index)).path,
+                    startOffset: 0, endOffset: 1024, state: state)
+            }
+            _ = try await store.replaceChunks(taskID: largeID, with: rows)
+            await queue.resumeAfterBackgroundReconciliation(taskIDs: [largeID], waitForCompletion: true)
+            let premature = await spyNotifier.readyToMergeTaskIDs
+            XCTAssertTrue(premature.isEmpty)
+            let record = await queue.tasks().first { $0.id == largeID }
+            XCTAssertEqual(record?.downloadedBytes, 0)
+        }
+        _ = try await store.replaceChunks(taskID: largeID, with: [
+            BackgroundChunkRecord(id: 0, taskID: largeID, streamIndex: 0, partFilePath: largeWorkDir.path,
+                startOffset: 0, endOffset: 4096, state: .reconciled)
+        ])
 
         // 2. Background wake for large task MUST NOT merge inline; stays `.backgroundDownloading` + notifies user.
         await queue.resumeAfterBackgroundReconciliation(taskIDs: [largeID], waitForCompletion: true)
@@ -2440,4 +2528,27 @@ private final class QueueRangeMockURLProtocol: URLProtocol, @unchecked Sendable 
         finished = true
         instanceLock.unlock()
     }
+}
+
+actor QueueTestGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var calls = 0
+    var waiting: Bool { continuation != nil }
+    func holdFirst() async {
+        calls += 1
+        if calls == 1 { await withCheckedContinuation { continuation = $0 } }
+    }
+    func release() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+private struct GatedGuard: NetGuard {
+    let gate: QueueTestGate?
+    let policy = MeteredNetworkPolicy.allow
+    var isBlocked: Bool { get async { await gate?.holdFirst(); return false } }
+    func currentState() async -> NetworkPathState { .wifi }
+    func setPolicy(_ policy: MeteredNetworkPolicy) async {}
+    func stateStream() async -> AsyncStream<NetworkPathState> { AsyncStream { $0.finish() } }
 }
