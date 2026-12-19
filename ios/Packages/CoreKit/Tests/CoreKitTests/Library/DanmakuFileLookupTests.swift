@@ -31,14 +31,19 @@ final class DanmakuFileLookupTests: XCTestCase {
         return saved
     }
 
+    // Directory enumeration can return /private/var while the saver uses /var for the same file.
+    private func assertSameFile(_ actual: URL?, _ expected: URL, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(actual?.resolvingSymlinksInPath(), expected.resolvingSymlinksInPath(), file: file, line: line)
+    }
+
     func testFindsByBaseNameAndTitle() async throws {
         let title = "测试: 视频/标题?"
         let base = "\(saver.safeFilename(title, maxLength: 80)) [1080P]"
         let saved = try await save(base)
-        XCTAssertEqual(lookup.url(baseName: base), saved)
-        XCTAssertEqual(lookup.url(title: title, tag: "1080P"), saved)
-        XCTAssertEqual(lookup.url(title: title), saved)                 // no tag: prefix match
-        XCTAssertEqual(lookup.url(title: title, tag: "1080P", burned: true), saved)   // falls back to the prefix
+        assertSameFile(lookup.url(baseName: base), saved)
+        assertSameFile(lookup.url(title: title, tag: "1080P"), saved)
+        assertSameFile(lookup.url(title: title), saved)                 // no tag: prefix match
+        assertSameFile(lookup.url(title: title, tag: "1080P", burned: true), saved)   // falls back to the prefix
         XCTAssertNil(lookup.url(title: "别的视频"))
         XCTAssertNil(lookup.url(baseName: "测试"))
     }
@@ -48,9 +53,9 @@ final class DanmakuFileLookupTests: XCTestCase {
         let burned = try await save("标题 [720P] [弹幕版]", age: 50)
         let again = try await save("标题 [720P]")                       // name taken → "标题 [720P] (2).xml"
         XCTAssertEqual(again.lastPathComponent, "标题 [720P] (2).xml")
-        XCTAssertEqual(lookup.url(baseName: "标题 [720P]"), plain)
-        XCTAssertEqual(lookup.url(title: "标题", tag: "720P", burned: true), burned)
-        XCTAssertEqual(lookup.url(title: "标题"), again)                 // newest wins without a tag
+        assertSameFile(lookup.url(baseName: "标题 [720P]"), plain)
+        assertSameFile(lookup.url(title: "标题", tag: "720P", burned: true), burned)
+        assertSameFile(lookup.url(title: "标题"), again)                 // newest wins without a tag
         XCTAssertEqual(DanmakuFileLookup.droppingCopySuffix("a [1] (12)"), "a [1]")
         XCTAssertEqual(DanmakuFileLookup.droppingCopySuffix("a (b)"), "a (b)")
     }
@@ -61,11 +66,11 @@ final class DanmakuFileLookupTests: XCTestCase {
         let queueTitle = NativeMediaSaver.truncated(saver.safeFilename(title, maxLength: 80), maxUTF8Bytes: 150)
         XCTAssertEqual(queueTitle.count, 50)
         let saved = try await save("\(queueTitle) [1080P] [弹幕版]")
-        XCTAssertEqual(lookup.url(title: title, tag: "1080P", burned: true), saved)
-        XCTAssertEqual(lookup.url(title: title), saved)
+        assertSameFile(lookup.url(title: title, tag: "1080P", burned: true), saved)
+        assertSameFile(lookup.url(title: title), saved)
         let item = HistoryItem(id: 4, title: title, platform: "B站", sourceURL: "", savedURI: "photos://y", sizeBytes: 1,
                                quality: "1080P 弹幕版")
-        XCTAssertEqual(lookup.url(for: item), saved)
+        assertSameFile(lookup.url(for: item), saved)
     }
 
     func testHistoryItem() async throws {
@@ -77,13 +82,13 @@ final class DanmakuFileLookupTests: XCTestCase {
             savedURI: paths.documentsCategoryDir(.video).appendingPathComponent("文件里的 [480P] (3).mp4").absoluteString,
             sizeBytes: 1
         )
-        XCTAssertEqual(lookup.url(for: fromFile), fileVideo)
+        assertSameFile(lookup.url(for: fromFile), fileVideo)
         // Photos destination: renamed in history, original title + "1080P 弹幕版" still find it.
         let fromPhotos = HistoryItem(
             id: 2, title: "改过的名字", platform: "B站", sourceURL: "", savedURI: "photos://abc", sizeBytes: 1,
             originalTitle: "旧标题", quality: "1080P 弹幕版"
         )
-        XCTAssertEqual(lookup.url(for: fromPhotos), burned)
+        assertSameFile(lookup.url(for: fromPhotos), burned)
         let missing = HistoryItem(id: 3, title: "没有弹幕", platform: "B站", sourceURL: "", savedURI: "photos://x", sizeBytes: 1)
         XCTAssertNil(lookup.url(for: missing))
     }
