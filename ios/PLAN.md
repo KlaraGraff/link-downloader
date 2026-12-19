@@ -426,7 +426,7 @@ cd ../..    # 确认结果并写回 PLAN.md 后再清理 build/
 - AVFoundation：`bash ios/spikes/avfoundation/gen_samples.sh <目录>`（要 Homebrew 的 ffmpeg），再按 `ios/spikes/avfoundation/merge_spike.swift` 开头的注释编译成模拟器程序，`xcrun simctl spawn` 运行。
 - JavaScriptCore：装好 `yt-dlp==2026.12.12` 和 `yt-dlp-ejs==0.9.0` 后 `python3 ios/spikes/jsc/jsc_timing.py`（要能连 YouTube）。
 
-所有可行性验证和日常构建测试一律在本机跑（已删除 `.github/workflows/ios-spike.yml`；GitHub Actions 仅用于打 tag 正式发布）。
+可行性验证和日常构建测试在本机跑（已删除 `.github/workflows/ios-spike.yml`）。除打 tag 正式发布外，GitHub Actions 还会在目标分支为 `apple` 的 PR 上运行 CoreKit 单元测试，无需模拟器。
 
 ## 13. 里程碑（按顺序做）
 
