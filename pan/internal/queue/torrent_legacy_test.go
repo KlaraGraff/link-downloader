@@ -16,7 +16,6 @@ import (
 	"testing"
 
 	"pandl/internal/engine"
-	"pandl/internal/fsutil"
 	"pandl/internal/share"
 )
 
@@ -100,7 +99,7 @@ func (r *upgradeBT) Resolve(context.Context, json.RawMessage, bool) (*engine.Sou
 			if err := r.fill(ctx, path+".part", "", r.single); err != nil {
 				return err
 			}
-			if err := fsutil.RenameNew(path+".part", path); err != nil {
+			if err := engine.FetchGuard(ctx).FinishSingle(path); err != nil {
 				return engine.Permanent(err)
 			}
 		}

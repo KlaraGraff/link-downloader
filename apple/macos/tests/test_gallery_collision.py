@@ -154,7 +154,7 @@ class GalleryCollisionTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 _copy_new(src, dest)
         self.assertEqual(src.read_bytes(), b'original')
-        self.assertEqual(dest.read_bytes(), b'corrupt!')
+        self.assertFalse(dest.exists())
 
     def test_retry_collision_at_publication(self):
         from app import task_files
@@ -178,7 +178,12 @@ class GalleryCollisionTest(unittest.TestCase):
         from app.task_files import _copy_new
         src, dest = self.folder / 'source.part', self.folder / 'image.jpg'
         src.write_bytes(b'original')
-        with patch('os.fsync', side_effect=lambda _: dest.write_bytes(b'personal')), self.assertRaises(OSError):
+        def edit(_):
+            if dest.exists():
+                dest.write_bytes(b'personal')
+                raise OSError(errno.EIO, 'flush failed')
+
+        with patch('os.fsync', side_effect=edit), self.assertRaises(OSError):
             _copy_new(src, dest)
         self.assertEqual(src.read_bytes(), b'original')
         self.assertEqual(dest.read_bytes(), b'personal')
@@ -190,6 +195,8 @@ class GalleryCollisionTest(unittest.TestCase):
         src.write_bytes(b'original')
 
         def replace(_):
+            if not dest.exists():
+                return
             dest.unlink()
             dest.write_bytes(b'personal')
 

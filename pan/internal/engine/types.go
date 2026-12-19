@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"sync"
+
+	"pandl/internal/fsutil"
 )
 
 // Source 描述一个可下载的地址，由平台适配器提供。
@@ -75,8 +77,22 @@ type fetchGuardKey struct{}
 
 // OutputGuard 保留各文件验完时的快照，避免其他文件还在下载时把外部修改登记为自己的。
 type OutputGuard struct {
-	Accept func(string, *os.File) bool
-	sealed sync.Map // 相对路径 -> [大小, 修改时间]，nil 表示落盘失败
+	Published os.FileInfo // verified single torrent copy, set after writes finish
+	Accept    func(string, *os.File) bool
+	sealed    sync.Map // 相对路径 -> [大小, 修改时间]，nil 表示落盘失败
+}
+
+// FinishSingle carries the verified identity across a non-atomic .part move.
+func (g *OutputGuard) FinishSingle(path string) error {
+	if g == nil {
+		return fsutil.RenameNew(path+".part", path)
+	}
+	copied, err := fsutil.PublishChecked(path+".part", path, g.Accept)
+	if err == nil && copied[""] != nil {
+		g.Published = copied[""]
+		g.Reserve("", g.Published.Size(), g.Published.ModTime().UnixNano())
+	}
+	return err
 }
 
 func (g *OutputGuard) Reserve(rel string, size, modified int64) {

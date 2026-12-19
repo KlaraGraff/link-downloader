@@ -1,11 +1,13 @@
 """电脑版任务的临时文件清单。只有写入时登记的文件才允许取消清理。"""
 import contextlib
 import errno
+import hashlib
 import os
 import re
 import shutil
 import stat
 import sys
+import tempfile
 import threading
 import uuid
 
@@ -16,18 +18,56 @@ from .config import FILENAME_TEMPLATES
 _publish_lock = threading.Lock()
 
 
-def _copy_new(source, dest):
-    # 校验失败的目标可能已被用户替换或原地编辑，不能按路径删除。
+def _require(path, expected):
+    if not expected or signature(path) != expected:
+        raise OSError('下载文件已变化，请重新下载')
+
+
+def _copy_new(source, dest, expected=None):
     from .fsutil import sha256
-    with open(source, 'rb') as src, open(dest, 'xb') as dst:
-        original = _stamp(os.fstat(src.fileno()))
-        shutil.copyfileobj(src, dst)
-        dst.flush()
-        os.fsync(dst.fileno())
-        copied = _stamp(os.fstat(dst.fileno()))
-        if (signature(dest) != copied or sha256(source) != sha256(dest)
-                or signature(dest) != copied or signature(source) != original):
-            raise OSError('下载文件复制校验失败')
+    expected = expected or signature(source)
+    _require(source, expected)
+    with open(source, 'rb') as src:
+        if _stamp(os.fstat(src.fileno())) != expected:
+            raise OSError('下载文件已变化，请重新下载')
+        # 先在私有临时文件里完成复制和校验。失败不会占用成品名。
+        with tempfile.TemporaryFile(dir=os.path.dirname(dest)) as stage:
+            shutil.copyfileobj(src, stage)
+            stage.flush()
+            os.fsync(stage.fileno())
+            stage.seek(0)
+            digest = hashlib.file_digest(stage, 'sha256').hexdigest()
+            if digest != sha256(source):
+                raise OSError('下载文件复制校验失败')
+            _require(source, expected)
+            stage.seek(0)
+            with open(dest, 'x+b', buffering=0) as dst:
+                written = 0
+                try:
+                    while chunk := stage.read(1024 * 1024):
+                        count = dst.write(chunk)
+                        written += count
+                        if count != len(chunk):
+                            raise OSError(errno.ENOSPC, '下载文件写入不完整')
+                    os.fsync(dst.fileno())
+                    copied = _stamp(os.fstat(dst.fileno()))
+                    _require(dest, copied)
+                    if digest != sha256(dest):
+                        raise OSError('下载文件复制校验失败')
+                    _require(source, expected)
+                    _require(dest, copied)
+                except OSError:
+                    # 仅撤销仍是本次写入前缀的文件，保留换入件和原地编辑。
+                    stamp = _stamp(os.fstat(dst.fileno()))
+                    stage.seek(0)
+                    dst.seek(0)
+                    if (stamp[2] == written and signature(dest) == stamp and
+                            all(chunk == stage.read(len(chunk)) for chunk in iter(lambda: dst.read(1024 * 1024), b'')) and
+                            signature(dest) == stamp):
+                        os.unlink(dest)
+                    raise
+    _require(dest, copied)
+    _require(source, expected)
     os.unlink(source)
     return copied
 
@@ -41,8 +81,9 @@ def _rename_exclusive(source, dest):
         raise OSError(code, os.strerror(code), dest)
 
 
-def _move_new(source, dest):
-    before = signature(source)
+def _move_new(source, dest, expected=None):
+    before = expected or signature(source)
+    _require(source, before)
     if os.name == 'nt':
         os.rename(source, dest)  # Windows 不覆盖
     else:
@@ -54,11 +95,14 @@ def _move_new(source, dest):
                 if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
                     raise
         try:
+            _require(source, before)
             os.link(source, dest)
         except OSError as exc:
             if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS):
                 raise
-            return _copy_new(source, dest)
+            return _copy_new(source, dest, before)
+        _require(dest, before)
+        _require(source, before)
         os.unlink(source)
     return before
 
@@ -314,7 +358,7 @@ class TaskFiles:
                 except OSError as e:
                     for p, published in reversed(moved):
                         if published and signature(targets[p]) == published:
-                            restored = _move_new(targets[p], p)
+                            restored = _move_new(targets[p], p, published)
                             self._files[p] = restored
                             parts[p] = (*parts[p][:2], restored)
                     if isinstance(e, FileExistsError):

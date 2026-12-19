@@ -133,3 +133,80 @@ func TestRenameNewFallbackRaceAndInterruptedCopy(t *testing.T) {
 		}
 	}
 }
+
+func TestCopyTreePreservesSourcesOnChange(t *testing.T) {
+	for _, replacement := range []bool{true, false} {
+		dir := t.TempDir()
+		src, dst := filepath.Join(dir, "pack.pandl"), filepath.Join(dir, "pack")
+		if err := os.Mkdir(src, 0700); err != nil {
+			t.Fatal(err)
+		}
+		a, b := filepath.Join(src, "a"), filepath.Join(src, "b")
+		for _, p := range []string{a, b} {
+			if err := os.WriteFile(p, []byte("data"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		old, sync := renameNoReplace, syncCopy
+		renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
+		syncCopy = func(f *os.File) error {
+			if replacement && filepath.Base(f.Name()) == "a" {
+				if err := os.Rename(b, filepath.Join(dir, "saved")); err != nil {
+					t.Fatal(err)
+				}
+				return os.WriteFile(b, []byte("mine"), 0600)
+			}
+			if !replacement && filepath.Base(f.Name()) == "b" {
+				return os.WriteFile(filepath.Join(dst, "a"), []byte("user edit"), 0600)
+			}
+			return sync(f)
+		}
+		_, err := PublishNew(src, dst)
+		renameNoReplace, syncCopy = old, sync
+		if err == nil {
+			t.Error("published changed tree")
+		}
+		want := "data"
+		if replacement {
+			want = "mine"
+		}
+		if got, err := os.ReadFile(b); err != nil || string(got) != want {
+			t.Errorf("lost %s: %v", want, err)
+		}
+		if _, err := os.Stat(a); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+func TestCopyRetryUsesOriginalName(t *testing.T) {
+	old, sync := renameNoReplace, syncCopy
+	defer func() { renameNoReplace, syncCopy = old, sync }()
+	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "film.pandl"), filepath.Join(dir, "film")
+	if err := os.WriteFile(src, []byte("movie"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	syncCopy = func(f *os.File) error {
+		if err := f.Truncate(2); err != nil {
+			t.Fatal(err)
+		}
+		return unix.EIO
+	}
+	for range 2 {
+		if err := RenameNew(src, dst); !errors.Is(err, unix.EIO) {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+			t.Fatal("partial final")
+		}
+	}
+	syncCopy = sync
+	if err := RenameNew(src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "movie" {
+		t.Fatal(err)
+	}
+}

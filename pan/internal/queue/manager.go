@@ -1345,7 +1345,14 @@ func (m *Manager) finalize(t *Task) error {
 			return err
 		}
 	}
-	copied, err := fsutil.PublishNew(partial, final)
+	expected := make(map[string]OutputFile, len(t.Outputs))
+	for _, f := range t.Outputs {
+		expected[f.Relative] = f
+	}
+	copied, err := fsutil.PublishChecked(partial, final, func(rel string, h *os.File) bool {
+		f, ok := expected[rel]
+		return ok && f.matchesHandle(h)
+	})
 	if err != nil {
 		return engine.Permanent(fmt.Errorf("下载完成但重命名文件失败：%w", err))
 	}
@@ -1358,7 +1365,7 @@ func (m *Manager) finalize(t *Task) error {
 				return errOutputChanged
 			}
 			now, err := inspectOutput(final, previous.Relative, false)
-			if err != nil || now.ID != fileID(nil, info) || now.Modified != info.ModTime().UnixNano() || now.Size != info.Size() {
+			if err != nil || now != copiedOutput(previous.Relative, info) {
 				return errOutputChanged
 			}
 			outputs[i] = now

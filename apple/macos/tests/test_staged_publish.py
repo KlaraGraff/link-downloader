@@ -82,10 +82,10 @@ class StagedPublishTest(unittest.TestCase):
         move = task_files._move_new
         foreign = self.root / sub.name
 
-        def race(src, dst):
+        def race(src, dst, *args):
             if Path(dst) == foreign:
                 foreign.write_bytes(b'personal')
-            return move(src, dst)
+            return move(src, dst, *args)
 
         with patch('os.link', side_effect=OSError(errno.ENOTSUP, 'no links')), patch.object(
                 task_files, '_move_new', race):
@@ -94,3 +94,46 @@ class StagedPublishTest(unittest.TestCase):
         self.assertFalse((self.root / video.name).exists())
         for ext in ('.mp4', '.srt'):
             self.assertEqual((self.root / ('clip (2)' + ext)).read_bytes(), ext.encode())
+
+    def test_audio_retry_after_short_copy(self):
+        src, dst = self.root / 'stage', self.root / 'clip.m4a'
+        src.write_bytes(b'audio')
+
+        def short_copy(reader, writer):
+            writer.write(reader.read(2))
+            raise OSError(errno.ENOSPC, 'full')
+
+        with patch('os.link', side_effect=OSError(errno.ENOTSUP, 'unsupported')):
+            for _ in range(2):
+                with patch('shutil.copyfileobj', short_copy), self.assertRaises(OSError):
+                    core.DownloadManager._publish_audio(str(src), str(dst))
+                self.assertEqual(src.read_bytes(), b'audio')
+                self.assertFalse(dst.exists())
+            self.assertEqual(core.DownloadManager._publish_audio(str(src), str(dst)), str(dst))
+        self.assertEqual(dst.read_bytes(), b'audio')
+        self.assertEqual(list(self.root.iterdir()), [dst])
+
+    def test_rollback_replacement_survives_cleanup(self):
+        files = task_files.TaskFiles(str(self.root))
+        final = self.root / 'movie.mp4'
+        video = Path(files.temp(str(final)))
+        sub = video.with_suffix('.srt')
+        for path in (video, sub):
+            path.write_bytes(b'data')
+            files.remember(str(path))
+        task = SimpleNamespace(filepath=str(video), attachments={str(sub): 'sub'}, burned_path='', danmaku_xml='')
+
+        def race(src, dst):
+            if Path(dst) == self.root / sub.name:
+                Path(dst).write_bytes(b'foreign')
+            if Path(src) == final:
+                final.rename(self.root / 'saved')
+                final.write_bytes(b'personal')
+            if Path(dst).name == 'movie (2).mp4':
+                raise OSError(errno.ENOSPC, 'full')
+            raise OSError(errno.ENOTSUP, 'unsupported')
+
+        with patch('os.link', race), self.assertRaises(OSError):
+            files.publish(task, str(video))
+        files.cleanup()
+        self.assertEqual(final.read_bytes(), b'personal')

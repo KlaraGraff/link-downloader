@@ -53,8 +53,8 @@
         "tools/offline/media.py",
         "tools/offline/updates.py"
       ],
-      "max_changed_lines": 115,
-      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks, plus P22 audio publication.",
+      "max_changed_lines": 120,
+      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 120 includes the P18 membership index and registration before UI callbacks, plus P22 audio publication.",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Pure stdlib '.exe' if os.name == 'nt' else '' and module-level DANMAKU_FONT constant; also fixes upstream ubuntu-latest CI skipping ffmpeg tests."
@@ -289,7 +289,7 @@
         "pan/internal/fsutil/rename_darwin.go",
         "pan/internal/fsutil/rename_darwin_test.go"
       ],
-      "max_changed_lines": 300,
+      "max_changed_lines": 445,
       "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Use renamex_np(RENAME_EXCL) or copy and verify with exclusive creation on unsupported volumes (A18).",
       "upstream_pr": {
         "status": "none",
@@ -494,7 +494,7 @@
       "removal_condition": "Merged upstream"
     },
     {
-      "id": "P23",
+      "id": "P27",
       "title": "Resume only system-paused Pan transfers after mobile interruptions",
       "category": "b_upstream_pr",
       "platforms": ["ios"],
@@ -550,8 +550,26 @@
       "max_changed_lines": 160,
       "reason": "A18 exclusive publication on unsupported volumes with verified identities and no-overwrite guarantees.",
       "upstream_pr": {"status": "none", "pitch": "Preserve user files during staged publication on removable volumes."},
+      "reason": "A18 requires exclusive publication on volumes without hard links and updated file identities after a verified copy. P01 includes audio, P16 gallery and P12 Darwin rename.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Preserve user files during staged publication on removable volumes."
+      },
       "conflict_risk": "low",
       "verified_by": ["python -m unittest apple.macos.tests.test_staged_publish", "cd pan && go test ./internal/fsutil ./internal/queue"],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P27",
+      "title": "Keep verified torrent identities across fallback moves",
+      "category": "b_upstream_pr",
+      "platforms": ["macos", "ios"],
+      "files": ["pan/internal/engine/types.go", "pan/internal/provider/torrent/workfiles.go", "pan/internal/queue/torrent_files.go", "pan/internal/queue/torrent_legacy_test.go"],
+      "max_changed_lines": 100,
+      "reason": "A18 copy fallback changes file identity at torrent completion, migration and rollback. Only transfer ownership from verified copies.",
+      "upstream_pr": {"status": "none", "pitch": "Preserve torrent resume and cleanup after non-atomic moves."},
+      "conflict_risk": "low",
+      "verified_by": ["bash apple/macos/tests/test_pan_publish.sh"],
       "removal_condition": "Merged upstream"
     }
   ]
