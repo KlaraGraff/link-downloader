@@ -169,7 +169,11 @@ final class TaskRowModel: Identifiable {
         if detailLabel != nextDetail { detailLabel = nextDetail }
         if statusLabel != nextStatusLabel { statusLabel = nextStatusLabel }
         if statusChanged { downloadStatus = record.status }
-        if isActive != record.status.isActive { isActive = record.status.isActive }
+        if isActive != record.status.isActive {
+            // A late progress sample received while paused belongs to the previous run.
+            if !isActive && speedBytesPerSecond != 0 { speedBytesPerSecond = 0 }
+            isActive = record.status.isActive
+        }
         if isPaused != (record.status == .paused) { isPaused = (record.status == .paused) }
         if isFailed != (record.status == .failed) { isFailed = (record.status == .failed) }
         if isCompleted != (record.status == .done) { isCompleted = (record.status == .done) }
@@ -289,8 +293,27 @@ final class TasksViewModel {
     private let tickIntervalNanoseconds: UInt64
 
     var filter: TasksFilter = .all
-    var rows: [TaskRowModel] = []
-    var totalSpeedBytesPerSecond: Int64 = 0
+    // Display order lives in the array. Keep all matches so progress also reaches
+    // duplicate snapshot IDs, while status events still update the first match.
+    private var orderedRows: [TaskRowModel] = []
+    @ObservationIgnored private var rowsByID: [String: [TaskRowModel]] = [:]
+    var rows: [TaskRowModel] {
+        get { orderedRows }
+        set {
+            orderedRows = newValue
+            rowsByID = Dictionary(grouping: newValue, by: \.id)
+            var count = 0
+            var speed: Int64 = 0
+            for row in newValue where row.isActive {
+                count += 1
+                speed += row.speedBytesPerSecond
+            }
+            if activeCount != count { activeCount = count }
+            if totalSpeedBytesPerSecond != speed { totalSpeedBytesPerSecond = speed }
+        }
+    }
+    private(set) var activeCount = 0
+    private(set) var totalSpeedBytesPerSecond: Int64 = 0
     var isMeteredPromptPresented: Bool = false
     var isMeteredPromptForced: Bool = false
     var meteredPausedCount: Int = 0
@@ -344,10 +367,6 @@ final class TasksViewModel {
         }
     }
 
-    var activeCount: Int {
-        rows.filter(\.isActive).count
-    }
-
     var heldByNetworkCount: Int {
         rows.filter(\.heldByNetwork).count
     }
@@ -378,7 +397,6 @@ final class TasksViewModel {
         let panTasks = (try? await panEngine.listTasks()) ?? []
         mergeRows(videoTasks: videoTasks, panTasks: panTasks)
         networkState = await netGuard.currentState()
-        recomputeTotalSpeed()
     }
 
     /// Starts the <= 4 Hz UI progress polling loop (PLAN.md §6).
@@ -453,12 +471,20 @@ final class TasksViewModel {
     func applyDirtyProgress() async {
         let dirty = await progressStore.consumeDirtySnapshot()
         guard !dirty.isEmpty else { return }
-        for row in rows {
-            if let update = dirty[row.id] ?? dirty[row.rawTaskID] {
-                row.apply(progress: update)
+        var speedDelta: Int64 = 0
+        for (key, progress) in dirty {
+            // A key may itself be a raw ID with a prefix. Qualified values
+            // win over raw fallbacks regardless of dictionary iteration order.
+            for id in [key, "video:\(key)", "pan:\(key)"] {
+                guard id == key || dirty[id] == nil, let matches = rowsByID[id] else { continue }
+                for row in matches {
+                    let previous = row.speedBytesPerSecond
+                    row.apply(progress: progress)
+                    if row.isActive { speedDelta += row.speedBytesPerSecond - previous }
+                }
             }
         }
-        recomputeTotalSpeed()
+        if speedDelta != 0 { totalSpeedBytesPerSecond += speedDelta }
     }
 
     // MARK: - Single-Row Actions
@@ -508,8 +534,7 @@ final class TasksViewModel {
         case .pan:
             try? await panEngine.removeMany(taskIDs: [row.rawTaskID], deleteFile: false)
             await progressStore.remove(taskID: row.id)
-            rows.removeAll { $0.id == row.id }
-            recomputeTotalSpeed()
+            removeRows(ids: [row.id])
         }
     }
 
@@ -533,8 +558,7 @@ final class TasksViewModel {
             try? await panEngine.removeMany(taskIDs: [row.rawTaskID], deleteFile: false)
         }
         await progressStore.remove(taskID: row.id)
-        rows.removeAll { $0.id == row.id }
-        recomputeTotalSpeed()
+        removeRows(ids: [row.id])
     }
 
     // MARK: - Batch & Metered Guard Actions
@@ -666,20 +690,16 @@ final class TasksViewModel {
         isMeteredPromptPresented = true
     }
 
-    private func handleQueueEvent(_ event: DownloadQueueEvent) {
+    func handleQueueEvent(_ event: DownloadQueueEvent) {
         switch event {
         case .snapshot(let records):
-            mergeVideoRows(records)
-            recomputeTotalSpeed()
+            mergeRows(videoTasks: records)
         case .taskUpdated(let record):
             upsertVideoRow(record)
-            recomputeTotalSpeed()
         case .taskRemoved(let id):
-            rows.removeAll { $0.id == "video:\(id)" }
-            recomputeTotalSpeed()
+            removeRows(ids: ["video:\(id)"])
         case .taskCompleted(let record, let toastMessage):
             upsertVideoRow(record)
-            recomputeTotalSpeed()
             if !toastMessage.isEmpty {
                 lastToastMessage = toastMessage
             }
@@ -694,25 +714,15 @@ final class TasksViewModel {
         switch event {
         case .tasksUpdated(let updated, let removedIDs):
             if !removedIDs.isEmpty {
-                let removedSet = Set(removedIDs.map { "pan:\($0)" })
-                rows.removeAll { removedSet.contains($0.id) }
+                removeRows(ids: Set(removedIDs.map { "pan:\($0)" }))
             }
-            if updated.count == 1 {
-                upsertPanRow(updated[0])
-            } else if !updated.isEmpty {
-                // Index surviving objects only for this burst. The array owns display order.
-                var byID = Dictionary(rows.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                for task in updated {
-                    if let row = byID["pan:\(task.id)"] {
-                        row.update(from: task)
-                    } else {
-                        let row = TaskRowModel(panTask: task)
-                        rows.append(row)
-                        byID[row.id] = row
-                    }
+            for task in updated {
+                if let row = rowsByID["pan:\(task.id)"]?.first {
+                    updateRow(row) { row.update(from: task) }
+                } else {
+                    insertRow(TaskRowModel(panTask: task))
                 }
             }
-            recomputeTotalSpeed()
         default:
             break
         }
@@ -720,109 +730,96 @@ final class TasksViewModel {
 
     private func reloadVideoOnly() async {
         let videoTasks = await downloadQueue.tasks()
-        mergeVideoRows(videoTasks)
-        recomputeTotalSpeed()
+        mergeRows(videoTasks: videoTasks)
     }
 
     private func reloadPanOnly() async {
         let panTasks = (try? await panEngine.listTasks()) ?? []
-        mergePanRows(panTasks)
-        recomputeTotalSpeed()
+        mergeRows(panTasks: panTasks)
     }
 
-    private func mergePanRows(_ panTasks: [PanTask]) {
-        let existingByID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
-        let videoRows = rows.filter { $0.source == .video }
-        var nextPanRows: [TaskRowModel] = []
-        nextPanRows.reserveCapacity(panTasks.count)
-
-        for panTask in panTasks {
-            let key = "pan:\(panTask.id)"
-            if let existing = existingByID[key] {
-                existing.update(from: panTask)
-                nextPanRows.append(existing)
-            } else {
-                nextPanRows.append(TaskRowModel(panTask: panTask))
-            }
-        }
-
-        let combined = videoRows + nextPanRows
-        if rows.map(\.id) != combined.map(\.id) {
-            rows = combined
-        }
-    }
-
-    private func mergeRows(videoTasks: [DownloadTaskRecord], panTasks: [PanTask]) {
-        let existingByID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+    // A nil source keeps its current rows. Match repeated IDs by occurrence
+    // so two positions in a snapshot never reuse the same object.
+    private func mergeRows(videoTasks: [DownloadTaskRecord]? = nil, panTasks: [PanTask]? = nil) {
         var nextRows: [TaskRowModel] = []
-        nextRows.reserveCapacity(videoTasks.count + panTasks.count)
-
-        for record in videoTasks {
-            let key = "video:\(record.id)"
-            if let existing = existingByID[key] {
-                existing.update(from: record)
-                nextRows.append(existing)
-            } else {
-                nextRows.append(TaskRowModel(record: record))
-            }
+        nextRows.reserveCapacity(max(rows.count, (videoTasks?.count ?? 0) + (panTasks?.count ?? 0)))
+        var offsets: [String: Int] = [:]
+        func takeRow(_ key: String) -> TaskRowModel? {
+            guard let matches = rowsByID[key] else { return nil }
+            let offset = offsets[key, default: 0]
+            guard offset < matches.count else { return nil }
+            offsets[key] = offset + 1
+            return matches[offset]
         }
 
-        for panTask in panTasks {
-            let key = "pan:\(panTask.id)"
-            if let existing = existingByID[key] {
-                existing.update(from: panTask)
-                nextRows.append(existing)
-            } else {
-                nextRows.append(TaskRowModel(panTask: panTask))
+        if let videoTasks {
+            for record in videoTasks {
+                if let existing = takeRow("video:\(record.id)") {
+                    updateRow(existing) { existing.update(from: record) }
+                    nextRows.append(existing)
+                } else {
+                    nextRows.append(TaskRowModel(record: record))
+                }
             }
+        } else {
+            nextRows.append(contentsOf: rows.filter { $0.source == .video })
         }
-
-        if rows.map(\.id) != nextRows.map(\.id) {
+        if let panTasks {
+            for task in panTasks {
+                if let existing = takeRow("pan:\(task.id)") {
+                    updateRow(existing) { existing.update(from: task) }
+                    nextRows.append(existing)
+                } else {
+                    nextRows.append(TaskRowModel(panTask: task))
+                }
+            }
+        } else {
+            nextRows.append(contentsOf: rows.filter { $0.source == .pan })
+        }
+        if !rows.elementsEqual(nextRows, by: { $0 === $1 }) {
             rows = nextRows
-        }
-    }
-
-    private func mergeVideoRows(_ records: [DownloadTaskRecord]) {
-        let existingByID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
-        let panRows = rows.filter { $0.source == .pan }
-        var nextVideoRows: [TaskRowModel] = []
-        nextVideoRows.reserveCapacity(records.count)
-
-        for record in records {
-            let key = "video:\(record.id)"
-            if let existing = existingByID[key] {
-                existing.update(from: record)
-                nextVideoRows.append(existing)
-            } else {
-                nextVideoRows.append(TaskRowModel(record: record))
-            }
-        }
-
-        let combined = nextVideoRows + panRows
-        if rows.map(\.id) != combined.map(\.id) {
-            rows = combined
         }
     }
 
     private func upsertVideoRow(_ record: DownloadTaskRecord) {
         let key = "video:\(record.id)"
-        if let existing = rows.first(where: { $0.id == key }) {
-            existing.update(from: record)
+        if let existing = rowsByID[key]?.first {
+            updateRow(existing) { existing.update(from: record) }
         } else {
-            rows.insert(TaskRowModel(record: record), at: 0)
+            insertRow(TaskRowModel(record: record))
         }
     }
 
-    private func upsertPanRow(_ panTask: PanTask) {
-        let key = "pan:\(panTask.id)"
-        if let existing = rows.first(where: { $0.id == key }) {
-            existing.update(from: panTask)
+    private func updateRow(_ row: TaskRowModel, mutation: () -> Void) {
+        let wasActive = row.isActive
+        let oldSpeed = wasActive ? row.speedBytesPerSecond : 0
+        mutation()
+        if wasActive != row.isActive { activeCount += row.isActive ? 1 : -1 }
+        let newSpeed = row.isActive ? row.speedBytesPerSecond : 0
+        if oldSpeed != newSpeed { totalSpeedBytesPerSecond += newSpeed - oldSpeed }
+    }
+
+    private func insertRow(_ row: TaskRowModel) {
+        rowsByID[row.id] = [row]
+        if row.source == .video {
+            orderedRows.insert(row, at: 0)
         } else {
-            rows.append(TaskRowModel(panTask: panTask))
+            orderedRows.append(row)
+        }
+        if row.isActive {
+            activeCount += 1
+            if row.speedBytesPerSecond != 0 { totalSpeedBytesPerSecond += row.speedBytesPerSecond }
         }
     }
 
-    private func recomputeTotalSpeed() {
-        totalSpeedBytesPerSecond = rows.reduce(0) { $0 + ($1.isActive ? $1.speedBytesPerSecond : 0) }
+    private func removeRows(ids: Set<String>) {
+        for id in ids {
+            guard let removed = rowsByID.removeValue(forKey: id) else { continue }
+            for row in removed where row.isActive {
+                activeCount -= 1
+                if row.speedBytesPerSecond != 0 { totalSpeedBytesPerSecond -= row.speedBytesPerSecond }
+            }
+        }
+        orderedRows.removeAll { ids.contains($0.id) }
     }
 }
