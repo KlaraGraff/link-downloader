@@ -91,11 +91,15 @@ class DownloadManager:
         self.on_update(task)
         self._schedule()
 
-    def restore(self, task, *, previous=None):
-        """恢复上次未完成的任务（已暂停，不自动开始）。"""
+    def register_restored(self, task, previous=None):
+        """登记上次未完成的任务，不触发界面回调。"""
         if task.section and not task.downloaded:
             task.total = task.estimated_size()
         self._register(task, previous)
+
+    def restore(self, task, *, previous=None):
+        """恢复上次未完成的任务（已暂停，不自动开始）。"""
+        self.register_restored(task, previous)
         self.on_update(task)
 
     def _transition(self, task, status=None, **changes):

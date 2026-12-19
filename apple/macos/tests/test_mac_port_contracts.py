@@ -14,6 +14,7 @@ import ast
 import os
 import pathlib
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -55,6 +56,90 @@ class MacPortContractTests(unittest.TestCase):
 
     def setUp(self):
         assert_runtime_isolated()
+
+    def task_host(self):
+        from types import MethodType
+        from app import config, core, gui, task_store
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.enterContext(mock.patch.object(task_store, 'PATH', os.path.join(directory.name, 'tasks.json')))
+        host = self._window(system_quit=False)
+        host.tray = mock.Mock()
+        host.isActiveWindow.return_value = host.isVisible.return_value = False
+        host._prev_status, host.task_views, host.task_lines = {}, {}, {}
+        host.task_row, host.rows, host._stale_views = {}, {}, set()
+        host.settings = config.Settings()
+        host.settings.notify_done = True
+        for name in ('_tray_message', '_restore_tasks', '_save_tasks', '_on_status_changed', '_on_task_updated'):
+            setattr(host, name, MethodType(getattr(gui.MainWindow, name), host))
+        self.enterContext(mock.patch.object(gui, 'TaskView', return_value=None))
+        host.bridge = gui.Bridge()
+        host.bridge.task_updated.connect(host._on_task_updated)
+        host.manager = core.DownloadManager(lambda: host.settings, host.bridge.task_updated.emit, None)
+        return host
+
+    @staticmethod
+    def download(status):
+        from app import config, core
+
+        url = 'https://example.invalid/clip.mp4'
+        info = dict(id='1', title='clip', webpage_url=url, extractor_key='Generic', duration=10,
+                    formats=[dict(format_id='v', ext='mp4', height=720, vcodec='avc1', acodec='none', url=url)])
+        video = core.Parser._make(url, info, config.Settings())
+        task = core.DownloadTask(video, video.options[0], config.DATA)
+        task.status, task.error = status, 'offline'
+        return task
+
+    def test_inactive_restore_then_quit_keeps_failed_and_paused(self):
+        from app import core, gui, task_store
+
+        host = self.task_host()
+        expected = [core.FAILED, core.PAUSED]
+        self.assertEqual(task_store.save([self.download(s) for s in expected]), 2)
+        try:
+            host._restore_tasks()
+        finally:
+            with mock.patch.object(task_store, 'save', wraps=task_store.save) as save:
+                self._run_shutdown(host, real_save=True)
+                save.assert_called_once_with(host.manager.tasks)
+            self.assertEqual([t.status for t in task_store.load()], expected)
+        host.tray.showMessage.assert_called_once_with('下载失败', 'clip\noffline', gui.QSystemTrayIcon.Warning, 5000)
+        host._check_all_done.assert_called_once_with()
+
+    def test_inactive_live_failure_warns_and_checks_completion(self):
+        from app import core, gui
+
+        host = self.task_host()
+        task = self.download(core.RUNNING)
+        host.manager.restore(task)
+        task.status = core.FAILED
+        host.manager.on_update(task)
+        host.tray.showMessage.assert_called_once_with('下载失败', 'clip\noffline', gui.QSystemTrayIcon.Warning, 5000)
+        host._check_all_done.assert_called_once_with()
+
+    def test_restore_survives_ui_errors_and_reentrant_save(self):
+        from app import core, task_store
+
+        host = self.task_host()
+        expected = [core.FAILED, core.PAUSED]
+        self.assertEqual(task_store.save([self.download(s) for s in expected]), 2)
+        snapshots = []
+
+        def broken_view(task):
+            host._save_tasks()
+            snapshots.append([t.status for t in task_store.load()])
+            raise RuntimeError('view failed')
+
+        host.manager.on_update = broken_view
+        host.tray.showMessage.side_effect = RuntimeError('tray failed')
+        with self.assertLogs('app.task_events', level='WARNING'):
+            host._restore_tasks()
+        self.assertEqual(snapshots, [expected, expected])
+        host._check_all_done.assert_called_once_with()
+        host.tray.showMessage.assert_called_once()
+        host._save_tasks()
+        self.assertEqual([t.status for t in task_store.load()], expected)
 
     def test_every_module_showing_app_version_gets_display_version(self):
         import importlib
@@ -105,12 +190,13 @@ class MacPortContractTests(unittest.TestCase):
         win.saveGeometry.return_value.toBase64.return_value = b"geom"
         return win
 
-    def _run_shutdown(self, win, timer=None):
+    def _run_shutdown(self, win, timer=None, *, real_save=False):
         from app import gui
 
         timer = timer or mock.MagicMock()
         order = []
-        win._save_tasks.side_effect = lambda: order.append("save_tasks")
+        if not real_save:
+            win._save_tasks.side_effect = lambda: order.append("save_tasks")
         win._save_settings.side_effect = lambda: order.append("save_settings")
         win.pan.stop.side_effect = lambda: order.append("pan_stop")
         qapp = mock.MagicMock()
