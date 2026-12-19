@@ -1592,9 +1592,10 @@ public actor LiveDownloadQueue: DownloadQueue {
         cancellingIDs.remove(taskID)
         backgroundHandingOffIDs.remove(taskID)
 
-        // Ensure any residual background `URLSession` tasks are cancelled and completed chunks flushed
-        // before foreground Python touches `.part` / `.part.vdstate`.
-        _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
+        // Reclaim removes chunk records. Only do it when a live foreground transfer can take over.
+        if liveHandles[taskID] != nil {
+            _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
+        }
 
         guard let latest = tasksByID[taskID],
               isEligible(latest.status),
