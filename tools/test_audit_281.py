@@ -562,13 +562,15 @@ class OwnershipTest(Case):
         self.own_store()
         self.own_queue()
 
-        def fetch(ydl, urls, headers, path, on_bytes, stopped):
-            Path(path).write_bytes(b'original')
-            on_bytes(8)
-            return 8, path
+        def open_image(request):
+            response = io.BytesIO(b'original')
+            response.headers = {'Content-Type': 'image/jpeg'}
+            return response
 
-        self.swap(core, fetch_file=fetch)
-        info = {'id': '1', 'title': 'demo', 'vd_gallery': [{'url': 'url'}] * 4}
+        ydl = core.new_ydl({'quiet': True, 'cachedir': False})
+        self.swap(ydl, urlopen=open_image)
+        self.swap(core, new_ydl=lambda *_: ydl)
+        info = {'id': '1', 'title': 'demo', 'vd_gallery': [{'url': 'https://example.invalid/image'}] * 4}
         opt = core.gallery_options(info)[0]
         v = core.ParsedVideo('https://example.invalid/1', info, 'demo', 'demo', 0, 'demo', [opt])
         t = core.DownloadTask(v, opt, str(self.d))
@@ -601,8 +603,12 @@ class OwnershipTest(Case):
         self.swap(up, add_many=swapped)
         w.cloud_upload_task(again)
         self.drain(up)
-        self.assertEqual(received, [str(third)])
-        self.assertEqual(recycled, [str(third)])
+        # 被用户替换的第一张要另存一份，不能上传或删除替换后的原路径。
+        fresh = again.outputs[0]['path']
+        self.assertNotEqual(fresh, str(first))
+        self.assertEqual(Path(fresh).read_bytes(), b'original')
+        self.assertCountEqual(received, [fresh, str(third)])
+        self.assertCountEqual(recycled, [fresh, str(third)])
         self.assertEqual(first.read_bytes(), b'personal')
         self.assertEqual(second.read_bytes(), b'replaced')
 
