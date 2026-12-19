@@ -15,6 +15,17 @@ permissions:
   contents: read
 
 jobs:
+  ios-corekit:
+    name: iOS（CoreKit 单元测试）
+    if: github.event_name == 'pull_request' && github.base_ref == 'apple'
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: 运行 CoreKit 单元测试
+        working-directory: ios/Packages/CoreKit
+        run: swift test --scratch-path "$RUNNER_TEMP/CoreKit.noindex"
+
   windows:
     name: 电脑版（Windows，依赖装齐）
     runs-on: windows-latest
