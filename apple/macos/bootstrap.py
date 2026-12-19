@@ -136,8 +136,8 @@ def install_gui_adapters() -> None:
 
     orig_tray_message = gui.MainWindow._tray_message
 
-    def mac_tray_message(self, title, body):
-        return orig_tray_message(self, title, wording.wording(body))
+    def mac_tray_message(self, title, body, icon=gui.QSystemTrayIcon.Information):
+        return orig_tray_message(self, title, wording.wording(body), icon)
 
     gui.MainWindow._tray_message = mac_tray_message
 

@@ -52,8 +52,8 @@
         "tools/offline/media.py",
         "tools/offline/updates.py"
       ],
-      "max_changed_lines": 110,
-      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 110 includes the P18 membership index.",
+      "max_changed_lines": 115,
+      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks.",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Pure stdlib '.exe' if os.name == 'nt' else '' and module-level DANMAKU_FONT constant; also fixes upstream ubuntu-latest CI skipping ffmpeg tests."
@@ -192,8 +192,8 @@
         "app/sidebar.py",
         "app/update_mixin.py"
       ],
-      "max_changed_lines": 75,
-      "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS. Budget 75 includes the P18 GUI call sites.",
+      "max_changed_lines": 100,
+      "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS. Budget 100 includes the P18 GUI call sites, startup save guard and status processing on view errors.",
       "upstream_pr": {
         "status": "none",
         "pitch": "PySide6 macOS desktop UI only."
@@ -418,8 +418,8 @@
       "category": "b_upstream_pr",
       "platforms": ["macos", "windows"],
       "files": ["app/task_events.py", "tools/guikit.py", "tools/offline/tasks.py"],
-      "max_changed_lines": 150,
-      "reason": "Restoring paused tasks repeatedly scans the growing queue. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07.",
+      "max_changed_lines": 170,
+      "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Avoid quadratic startup work in both desktop clients while preserving live events and failure alerts."

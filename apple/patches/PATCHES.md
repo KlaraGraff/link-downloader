@@ -8,13 +8,13 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 
 | ID | Category | Upstream Files | Budget (lines) | Conflict Risk | Upstream PR Status | Removal Condition |
 | :-: | :-: | --- | ---: | :-: | :-: | --- |
-| **P01** | `b_upstream_pr` | `app/core/manager.py`, `app/core/options.py`, `app/danmaku.py`, `app/gif.py`, `app/library_ui.py`, `tools/testkit.py`, `tools/offline/media.py`, `tools/offline/updates.py` | 110 | low | prepared locally (`upstream-prs/`) | Merged upstream |
+| **P01** | `b_upstream_pr` | `app/core/manager.py`, `app/core/options.py`, `app/danmaku.py`, `app/gif.py`, `app/library_ui.py`, `tools/testkit.py`, `tools/offline/media.py`, `tools/offline/updates.py` | 115 | low | prepared locally (`upstream-prs/`) | Merged upstream |
 | **P02** | `b_upstream_pr` | `pan/internal/provider/telegram/telegram.go`, `pan/internal/provider/torrent/torrent.go` | 6 | low | prepared locally (`upstream-prs/`) | Merged upstream (`pan/` → 0 diff) |
 | **P03** | `b_upstream_pr` | `.github/workflows/r2-release.yml` | 5 | low | prepared locally (`upstream-prs/`) | Merged upstream |
 | **P04** | `b_upstream_pr` | `app/core/errors.py`, `app/pan.py`, `app/runtime_update.py`, `app/theme.py` | 52 | medium | prepared locally (`upstream-prs/`) | Hooks merged upstream |
 | **P05** | `b_upstream_pr` | `app/browser.py` | 38 | medium | prepared locally (`upstream-prs/`) | Hook merged upstream |
 | **P06** | `c_local_only` | `README.md` | 10 | low | none (fork notice) | Permanent |
-| **P07** | `c_local_only` | `app/gui.py`, `app/sidebar.py`, `app/update_mixin.py` | 75 | high | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
+| **P07** | `c_local_only` | `app/gui.py`, `app/sidebar.py`, `app/update_mixin.py` | 100 | high | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P08** | `c_local_only` | `app/titlebar.py` | 42 | low | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P09** | `c_local_only` | `app/settings_dialog.py` | 22 | medium | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P11** | `c_local_only` | `tools/test_app_update.py`, `tools/test_consistency.py`, `tools/offline/__init__.py` | 33 | low | none (test isolation guard) | Upstream adopts equivalent isolation |
@@ -24,7 +24,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P15** | `b_upstream_pr` | `app/config.py`, `tools/test_gui_smoke.py` | 100 | low | upstream PR candidate (A03, publish only complete desktop imports) | Merged upstream |
 | **P16** | `b_upstream_pr` | `app/core/gallery.py`, `tools/test_audit_281.py` | 190 | low | upstream PR candidate (A02 desktop gallery collisions) | Merged upstream |
 | **P17** | `b_upstream_pr` | `android/app/src/main/python/bridge_download.py` | 12 | low | upstream PR candidate for media identity checks on URL refresh | Merged upstream |
-| **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 150 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
+| **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 170 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
 | **P19** | `b_upstream_pr` | `app/task_store.py`, `tools/offline/boundaries.py` | 115 | low | desktop task snapshot batching | Merged upstream |
 | **P20** | `c_local_only` | `.github/workflows/ci.yml` | 17 | low | none (CoreKit PR job, #51) | Equivalent Apple-owned workflow |
 | **P21** | `b_upstream_pr` | `pan/internal/queue/transfer_test.go` | 18 | low | upstream PR candidate (Windows transfer lifecycle test, #52) | Merged upstream |

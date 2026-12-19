@@ -1,5 +1,9 @@
 """电脑版下载状态变化。界面只提供存盘、上传、提示等动作，这里不加载 Qt。"""
+import logging
+
 from . import core
+
+log = logging.getLogger(__name__)
 
 
 def advance(previous, task, on_change):
@@ -11,6 +15,9 @@ def advance(previous, task, on_change):
 
 
 def on_status_changed(host, task, prev, warning):
+    pending = getattr(host, '_restored_failures', None)
+    if pending is not None:
+        pending.discard(task.id)
     host._tasks_save_timer.start()
     s = task.status
     if s in (core.DONE, core.EXISTS) and prev is not None and prev not in (core.DONE, core.EXISTS):
@@ -32,18 +39,32 @@ def on_status_changed(host, task, prev, warning):
 
 
 def _notify_failed(host, task, warning):
-    if host.settings.notify_done and not host.isActiveWindow():
-        host._tray_message('下载失败', f'{task.video.title}\n{task.error}', warning)
+    try:
+        if host.settings.notify_done and not host.isActiveWindow():
+            host._tray_message('下载失败', f'{task.video.title}\n{task.error}', warning)
+    except Exception as exc:
+        log.warning('无法显示下载失败通知：%s', type(exc).__name__)
 
 
 def restore_batch(host, tasks, warning):
     """恢复的状态是初始值。保留失败提示，整批只存盘、检查完成一次。"""
+    # 界面回调可能抛错，也可能触发退出存盘。先登记整批，避免只存下前几项。
+    host._restored_failures = set()
+    for task in tasks:
+        host.manager.register_restored(task, host._prev_status)
+        if task.status == core.FAILED:
+            host._restored_failures.add(task.id)
+    host._tasks_registered = True
     if not tasks:
         return
     for task in tasks:
-        status = task.status
-        host.manager.restore(task, previous=host._prev_status)
-        if status == core.FAILED:
+        try:
+            host.manager.on_update(task)
+        except Exception as exc:
+            log.warning('无法显示恢复的任务：%s', type(exc).__name__)
+        # 前一条通知期间可能继续下载，实时状态变化已接管该任务的提示。
+        if task.id in host._restored_failures:
+            host._restored_failures.remove(task.id)
             _notify_failed(host, task, warning)
     # 旧版 tasks.json 里可能有明文 Cookie，立即按新格式重写。
     host._save_tasks(wait=False)
