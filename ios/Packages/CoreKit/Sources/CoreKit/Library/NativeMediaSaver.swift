@@ -26,9 +26,11 @@ public enum MediaSaverError: Error, Sendable, Equatable, LocalizedError {
 }
 
 /// Injectable Photos backend so unit tests never trigger OS photo permission alerts.
+/// `originalFilename` becomes the asset's filename in Photos (shown when exporting, sharing or AirDropping);
+/// nil keeps the source file's own name.
 public protocol PhotoLibraryBackend: Sendable {
-    func saveVideo(at fileURL: URL) async throws -> String
-    func saveImage(at fileURL: URL) async throws -> String
+    func saveVideo(at fileURL: URL, originalFilename: String?) async throws -> String
+    func saveImage(at fileURL: URL, originalFilename: String?) async throws -> String
     func assetExists(localIdentifier: String) async -> Bool
 }
 
@@ -36,24 +38,22 @@ public protocol PhotoLibraryBackend: Sendable {
 public struct SystemPhotoLibraryBackend: PhotoLibraryBackend {
     public init() {}
 
-    public func saveVideo(at fileURL: URL) async throws -> String {
+    public func saveVideo(at fileURL: URL, originalFilename: String?) async throws -> String {
         #if canImport(Photos)
         try await ensureAddOnlyAuthorization()
         return try await performCreation {
-            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)?
-                .placeholderForCreatedAsset?.localIdentifier
+            Self.createAsset(type: .video, fileURL: fileURL, originalFilename: originalFilename)
         }
         #else
         throw MediaSaverError.photoAssetCreationFailed("当前平台不支持系统相册")
         #endif
     }
 
-    public func saveImage(at fileURL: URL) async throws -> String {
+    public func saveImage(at fileURL: URL, originalFilename: String?) async throws -> String {
         #if canImport(Photos)
         try await ensureAddOnlyAuthorization()
         return try await performCreation {
-            PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: fileURL)?
-                .placeholderForCreatedAsset?.localIdentifier
+            Self.createAsset(type: .photo, fileURL: fileURL, originalFilename: originalFilename)
         }
         #else
         throw MediaSaverError.photoAssetCreationFailed("当前平台不支持系统相册")
@@ -76,6 +76,18 @@ public struct SystemPhotoLibraryBackend: PhotoLibraryBackend {
     }
 
     #if canImport(Photos)
+    /// Without `originalFilename` Photos names the asset after the temp file (e.g. `merged.mp4`),
+    /// which then shows up as "merged 2.mp4" etc. when exported or shared.
+    private static func createAsset(type: PHAssetResourceType, fileURL: URL, originalFilename: String?) -> String? {
+        let request = PHAssetCreationRequest.forAsset()
+        let options = PHAssetResourceCreationOptions()
+        if let originalFilename, !originalFilename.isEmpty {
+            options.originalFilename = originalFilename
+        }
+        request.addResource(with: type, fileURL: fileURL, options: options)
+        return request.placeholderForCreatedAsset?.localIdentifier
+    }
+
     private func ensureAddOnlyAuthorization() async throws {
         let current = PHPhotoLibrary.authorizationStatus(for: .addOnly)
         switch current {
@@ -150,12 +162,16 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
             .replacingOccurrences(of: ":", with: "：")
             .replacingOccurrences(of: "?", with: "？")
 
+        // `.controlCharacters` also holds format chars; keep the emoji joiners (ZWJ/ZWNJ, flag tags) so
+        // 👨‍👩‍👧‍👦 is not split, but still drop the rest (e.g. U+202E that could fake the extension).
         let forbidden = CharacterSet(charactersIn: "\\/*\"<>")
             .union(.newlines)
             .union(.controlCharacters)
+            .subtracting(CharacterSet(charactersIn: "\u{200C}\u{200D}"))
+            .subtracting(CharacterSet(charactersIn: UnicodeScalar(0xE0020)!...UnicodeScalar(0xE007F)!))
 
         let replacedScalars = text.unicodeScalars.map { scalar -> Character in
-            if forbidden.contains(scalar) || scalar == "\t" {
+            if forbidden.contains(scalar) {
                 return " "
             }
             return Character(scalar)
@@ -226,8 +242,8 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
 
             case .photos:
                 let localID = isImage
-                    ? try await photoLibrary.saveImage(at: fileURL)
-                    : try await photoLibrary.saveVideo(at: fileURL)
+                    ? try await photoLibrary.saveImage(at: fileURL, originalFilename: safeFile)
+                    : try await photoLibrary.saveVideo(at: fileURL, originalFilename: safeFile)
                 return SavedMediaResult(
                     primaryURI: "photos://\(localID)",
                     secondaryFileURL: nil,
@@ -237,8 +253,8 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
 
             case .both:
                 let localID = isImage
-                    ? try await photoLibrary.saveImage(at: fileURL)
-                    : try await photoLibrary.saveVideo(at: fileURL)
+                    ? try await photoLibrary.saveImage(at: fileURL, originalFilename: safeFile)
+                    : try await photoLibrary.saveVideo(at: fileURL, originalFilename: safeFile)
                 let secondaryURL = try Self.copyToCategoryDir(
                     sourceURL: fileURL,
                     directory: paths.documentsCategoryDir(.video),
@@ -274,9 +290,9 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                 let ext = fileURL.pathExtension.lowercased()
                 let localID: String
                 if Self.imageExtensions.contains(ext) || ext.isEmpty {
-                    localID = try await photoLibrary.saveImage(at: fileURL)
+                    localID = try await photoLibrary.saveImage(at: fileURL, originalFilename: nil)
                 } else {
-                    localID = try await photoLibrary.saveVideo(at: fileURL)
+                    localID = try await photoLibrary.saveVideo(at: fileURL, originalFilename: nil)
                 }
                 if firstURI == nil {
                     firstURI = "photos://\(localID)"
@@ -292,7 +308,7 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                 if let livePhotoSaver, FileManager.default.fileExists(atPath: pair.videoURL.path) {
                     uri = try await livePhotoSaver(pair)
                 } else {
-                    let localID = try await photoLibrary.saveImage(at: pair.photoURL)
+                    let localID = try await photoLibrary.saveImage(at: pair.photoURL, originalFilename: nil)
                     uri = "photos://\(localID)"
                 }
                 if firstURI == nil {
@@ -365,16 +381,32 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
         }
     }
 
-    private func sanitizedFilenameWithExtension(_ rawName: String, defaultExtension: String) -> String {
-        let url = URL(fileURLWithPath: rawName)
-        let ext = url.pathExtension.isEmpty ? defaultExtension : url.pathExtension
-        let stemRaw = url.pathExtension.isEmpty ? rawName : url.deletingPathExtension().lastPathComponent
-        let cleanStem = safeFilename(stemRaw, maxLength: 100)
+    /// Longest final filename in UTF-8 bytes (APFS allows 255; leave room for " (n)" and Photos' own suffixes).
+    static let maxFilenameBytes = 200
+
+    /// Title-based filename: sanitized stem, lowercase extension, at most `maxFilenameBytes` UTF-8 bytes in total.
+    func sanitizedFilenameWithExtension(_ rawName: String, defaultExtension: String) -> String {
+        let pathExt = (rawName as NSString).pathExtension
+        let ext = pathExt.isEmpty ? defaultExtension : pathExt
+        let stemRaw = pathExt.isEmpty ? rawName : String(rawName.dropLast(pathExt.count + 1))
         let cleanExt = ext.trimmingCharacters(in: CharacterSet.alphanumerics.inverted).lowercased()
-        if cleanExt.isEmpty {
-            return cleanStem
+        let suffix = cleanExt.isEmpty ? "" : ".\(cleanExt)"
+        let stem = Self.truncated(safeFilename(stemRaw, maxLength: 100), maxUTF8Bytes: Self.maxFilenameBytes - suffix.utf8.count)
+        return stem + suffix
+    }
+
+    /// Cuts on a Character (grapheme) boundary so CJK and emoji are never split.
+    public static func truncated(_ text: String, maxUTF8Bytes: Int) -> String {
+        var out = ""
+        var used = 0
+        for ch in text {
+            let n = String(ch).utf8.count
+            if used + n > maxUTF8Bytes { break }
+            out.append(ch)
+            used += n
         }
-        return "\(cleanStem).\(cleanExt)"
+        let trimmed = out.trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespaces))
+        return trimmed.isEmpty ? "video" : trimmed
     }
 
     private static func effectiveExtension(suggestedFilename: String, fallbackURL: URL) -> String {
@@ -405,13 +437,13 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
         }
     }
 
-    private static func uniqueURL(in directory: URL, filename: String, fileManager: FileManager) -> URL {
+    static func uniqueURL(in directory: URL, filename: String, fileManager: FileManager) -> URL {
         let initial = directory.appendingPathComponent(filename, isDirectory: false)
         guard fileManager.fileExists(atPath: initial.path) else { return initial }
 
         let ext = initial.pathExtension
         let stem = initial.deletingPathExtension().lastPathComponent
-        var counter = 1
+        var counter = 2
         while true {
             let candidateName = ext.isEmpty ? "\(stem) (\(counter))" : "\(stem) (\(counter)).\(ext)"
             let candidate = directory.appendingPathComponent(candidateName, isDirectory: false)

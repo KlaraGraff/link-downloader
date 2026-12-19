@@ -155,6 +155,55 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.workDirectory(forTaskID: task.id).path))
     }
 
+    /// Regression: a merged Bilibili-style video saved to Photos must carry the title, not the temp `merged.mp4`
+    /// (Photos then exported/shared it as "merged 2.mp4" and so on).
+    func testMergedVideoSavedToPhotosIsNamedAfterTitle() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-Queue-MergedName-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let photos = RecordingPhotoBackend()
+        let queue = LiveDownloadQueue(
+            store: try GRDBDownloadStore(paths: paths),
+            progressStore: LiveProgressStore(),
+            pythonRuntime: DualStreamMockRuntime(),
+            mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: photos, playabilityChecker: { _ in true }),
+            library: FakeLibrary(),
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+            preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .photos)),
+            paths: paths,
+            postProcessor: MediaPostProcessor(merge: { _, _, outputURL, _ in
+                try Data("merged-mp4-bytes".utf8).write(to: outputURL)
+                return outputURL
+            }),
+            notifier: RecordingNotifier()
+        )
+        let media = ParsedMedia(
+            id: "bili-1",
+            key: "Bilibili:BV1xx411c7mD",
+            title: "【4K】这是一个测试视频：B站/音视频分离？| 第2集",
+            platform: "哔哩哔哩",
+            sourceURL: "https://www.bilibili.com/video/BV1xx411c7mD",
+            options: [MediaOption(id: 0, label: "1080P", container: "mp4", tag: "1080P", streamCount: 2)]
+        )
+        let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+        try await waitUntil(timeout: 5.0) {
+            await queue.tasks().first { $0.id == task.id }?.status == .done
+        }
+
+        let saved = await photos.saved
+        XCTAssertEqual(saved.count, 1)
+        XCTAssertEqual(saved.first?.source, "merged.mp4", "merge still writes the temp file")
+        // Title comes from the bridge response ("视频:含非法/字符?").
+        XCTAssertEqual(saved.first?.originalFilename, "视频：含非法 字符？ [1080P].mp4")
+    }
+
     func testFinishingPhaseCannotBeCancelled() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreKit-Queue-Finish-\(UUID().uuidString)", isDirectory: true)
@@ -1654,9 +1703,25 @@ final class LiveDownloadQueueTests: XCTestCase {
 
 // MARK: - Queue Test Doubles
 
+actor RecordingPhotoBackend: PhotoLibraryBackend {
+    private(set) var saved: [(source: String, originalFilename: String?)] = []
+
+    func saveVideo(at fileURL: URL, originalFilename: String?) async throws -> String {
+        saved.append((fileURL.lastPathComponent, originalFilename))
+        return "rec-video-\(saved.count)"
+    }
+
+    func saveImage(at fileURL: URL, originalFilename: String?) async throws -> String {
+        saved.append((fileURL.lastPathComponent, originalFilename))
+        return "rec-image-\(saved.count)"
+    }
+
+    func assetExists(localIdentifier: String) async -> Bool { !localIdentifier.isEmpty }
+}
+
 struct StubPhotoBackend: PhotoLibraryBackend {
-    func saveVideo(at fileURL: URL) async throws -> String { "stub-video-\(UUID().uuidString)" }
-    func saveImage(at fileURL: URL) async throws -> String { "stub-image-\(UUID().uuidString)" }
+    func saveVideo(at fileURL: URL, originalFilename: String?) async throws -> String { "stub-video-\(UUID().uuidString)" }
+    func saveImage(at fileURL: URL, originalFilename: String?) async throws -> String { "stub-image-\(UUID().uuidString)" }
     func assetExists(localIdentifier: String) async -> Bool { !localIdentifier.isEmpty }
 }
 
