@@ -27,6 +27,13 @@
 
 ### 修复
 
+- [Mac 版] 不同图集里的同名图片以前可能互相覆盖。现在遇到重名会另取文件名，原图也会保留。
+- [Mac 版] 导入旧版数据失败后，下次启动可能仍会导入部分内容。现在只会应用完整导入的数据，也不会重复导入。
+- [iOS 版] 重新打开应用时，等待中的下载可能消失，续传也可能选错视频。现在会保留任务，续传或更新链接前先核对视频和网址，无法确认时请你重新选择。
+- [iOS 版] 部分带 E-AC-3 音轨的视频转成 MP4 后会丢失声音。现在如果转换会丢失音轨，就保留原始 TS 文件。
+- [iOS 版] 代理网址中的用户名和密码可能泄露。现在会拒绝这类网址，并清除以前保存的含账号密码的代理地址。
+- [Apple 版] B站视频以前可能只下载到部分弹幕。现在会分段获取完整弹幕，如果获取失败，仍会保留能下载到的部分。
+- [iOS 版] 下载 B站视频封面时，以前只保存图片。现在有简介的视频还会在封面旁保存一份简介文本。登录后默认选择账号可用的最高清晰度，同一清晰度优先选 AVC，其次是 HEVC。只有设备支持硬件播放 AV1 时，才会显示仅提供 AV1 的清晰度。
 - [Apple 版] 修复 X（推特）手机端分享的动图链接（结尾带「/video/1」）解析失败的问题。
 - [Apple 版] 网站用自己的方式加密的视频，现在会直接标明加了密、下不了，不再只显示一个看不懂的英文单词。
 - [Apple 版] 同名视频会另存一份，不再覆盖原文件；删除历史记录会保留已下载的文件。
@@ -60,8 +67,8 @@
 
 | 平台 | 文件名 | 大小（字节） | SHA-256 |
 | --- | --- | ---: | --- |
-| macOS (Apple Silicon, macOS 15+) | `LinkDownloader-2.9.2-mac.1-macos-arm64.dmg` | 122318089 | `fa5b34ccb248a73d2b44f3378a273199506424fc59442200fdb162cdc6b81956` |
-| iOS 未签名侧载 IPA (iOS 17+) | `LinkDownloader-2.9.2-ios.1-unsigned.ipa` | 46479942 | `adec11824c1231a16ebc4a35f973480322a1f80dae1ed4cfdab52cad56468816` |
+| macOS (Apple Silicon, macOS 15+) | `LinkDownloader-2.9.2-mac.1-macos-arm64.dmg` | 122329086 | `241a23b02c874c5673ab6dcf82e2d86c982a823403b1b53835ae26bbc15a7027` |
+| iOS 未签名侧载 IPA (iOS 17+) | `LinkDownloader-2.9.2-ios.1-unsigned.ipa` | 46516099 | `20c77e40f24bcad276d42df7d62cd84f4594db223e3a640dc775c1144341d379` |
 
 ---
 
@@ -91,6 +98,13 @@ This release brings in the upstream 2.9.0–2.9.2 changes that apply to Mac and 
 - **[macOS]** Quitting is safer: ⌘Q, Dock "Quit" and logout first pause tasks, stop the netdisk engine and save tasks and settings. Cleanup is capped at 9 seconds, so quitting never hangs.
 
 #### Fixes
+- **[macOS]** Images from different galleries could overwrite each other when their names matched. The app now picks a new name and keeps both files.
+- **[macOS]** A failed import from an older version could still apply some data on the next launch. Only complete imports take effect, and each is applied once.
+- **[iOS]** Pending downloads could disappear on relaunch or resume with the wrong video. The app now keeps pending tasks and checks the video and URL before resuming or refreshing a link. If it cannot confirm a match, it asks you to select the video again.
+- **[iOS]** Converting some videos with E-AC-3 audio to MP4 could leave them silent. The app now keeps the original TS file if conversion would drop an audio track.
+- **[iOS]** A proxy address could expose a username and password. The app now rejects addresses containing credentials and clears any such addresses saved earlier.
+- **[Apple]** Bilibili downloads could miss much of the danmaku. The app now fetches comments in sections to get the full set and keeps the available comments if that fails.
+- **[iOS]** Saving a Bilibili cover used to save just the image. The app now saves the video description beside it as a text file when available. When you sign in, the default is the highest quality your account can access. At each quality, the app prefers AVC, then HEVC. AV1-only options appear on devices with hardware AV1 decoding.
 - **[Apple]** Fixed X (Twitter) mobile share links to GIFs (ending in `/video/1`).
 - **[Apple]** Videos encrypted with a site's own scheme are now marked as encrypted, instead of failing with an unclear English word.
 - **[Apple]** Same-name videos are saved as a new copy instead of replacing the old file. Deleting history keeps the downloaded files.
