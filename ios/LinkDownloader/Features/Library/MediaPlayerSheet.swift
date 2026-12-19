@@ -3,7 +3,7 @@ import Photos
 import SwiftUI
 import UIKit
 
-/// Target opened in `MediaPlayerSheet` (Photos asset via AVKit `VideoPlayer`, or fallback local video).
+/// Target opened in `MediaPlayerSheet` (Photos asset or local file).
 struct MediaPlayerTarget: Identifiable, Equatable {
     enum Source: Equatable {
         case photoLibrary(localIdentifier: String)
@@ -15,7 +15,8 @@ struct MediaPlayerTarget: Identifiable, Equatable {
     let source: Source
 }
 
-/// Native media playback sheet: plays Photos library assets via `AVKit.VideoPlayer` (or image preview for photos).
+/// Native full-screen media player: videos play edge to edge in `AVPlayerViewController` with system controls;
+/// photos and loading/error states keep a navigation bar with a close button.
 struct MediaPlayerSheet: View {
     let target: MediaPlayerTarget
 
@@ -28,14 +29,51 @@ struct MediaPlayerSheet: View {
     @State private var errorMessage: String?
 
     var body: some View {
+        Group {
+            if let player {
+                // Video gets the whole screen: no navigation bar, no safe-area inset.
+                ZStack(alignment: .topLeading) {
+                    SystemVideoPlayer(player: player)
+                        .ignoresSafeArea()
+                        .accessibilityIdentifier("mediaPlayer.video")
+                    closeButton
+                }
+            } else {
+                photoOrStatusStack
+            }
+        }
+        .task(id: target.id) {
+            await loadMedia()
+        }
+        .onDisappear {
+            player?.pause()
+            player = nil
+        }
+    }
+
+    private var closeButton: some View {
+        Button {
+            dismiss()
+        } label: {
+            Image(systemName: "xmark")
+                .font(.body.weight(.semibold))
+                .frame(width: 30, height: 30)
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.circle)
+        .tint(.white)
+        .accessibilityLabel("关闭")
+        .accessibilityIdentifier("mediaPlayer.close")
+        .padding(.leading, 16)
+        .padding(.top, 8)
+    }
+
+    private var photoOrStatusStack: some View {
         NavigationStack {
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                if let player {
-                    VideoPlayer(player: player)
-                        .ignoresSafeArea(edges: .bottom)
-                } else if let photoImage {
+                if let photoImage {
                     Image(uiImage: photoImage)
                         .resizable()
                         .scaledToFit()
@@ -68,13 +106,6 @@ struct MediaPlayerSheet: View {
                 }
             }
             .toolbarBackground(.visible, for: .navigationBar)
-            .task(id: target.id) {
-                await loadMedia()
-            }
-            .onDisappear {
-                player?.pause()
-                player = nil
-            }
         }
     }
 
@@ -86,6 +117,7 @@ struct MediaPlayerSheet: View {
         switch target.source {
         case .localFile(let url):
             let avPlayer = AVPlayer(url: url)
+            avPlayer.isMuted = LinkDownloaderApp.isUITestIsolated // UI tests must stay silent on the host Mac
             player = avPlayer
             avPlayer.play()
 
@@ -155,6 +187,26 @@ struct MediaPlayerSheet: View {
             ) { image, _ in
                 continuation.resume(returning: image)
             }
+        }
+    }
+}
+
+/// System `AVPlayerViewController` (native controls, PiP, AirPlay) sized to the full screen.
+private struct SystemVideoPlayer: UIViewControllerRepresentable {
+    let player: AVPlayer
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.player = player
+        controller.videoGravity = .resizeAspect
+        controller.allowsPictureInPicturePlayback = true
+        controller.view.backgroundColor = .black
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        if controller.player !== player {
+            controller.player = player
         }
     }
 }

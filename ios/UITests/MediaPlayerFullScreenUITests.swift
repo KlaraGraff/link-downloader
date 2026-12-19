@@ -1,0 +1,69 @@
+import XCTest
+
+/// The in-app player must fill the whole window with no navigation bar, in portrait and landscape.
+final class MediaPlayerFullScreenUITests: XCTestCase {
+    private static let uiTimeout: TimeInterval = 10
+    /// Title the `-LD_UITEST_OPEN_PLAYER` hook gives the player (`RootView.openUITestPlayerIfRequested`).
+    private static let sampleTitle = "示例已完成视频"
+
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+    }
+
+    override func tearDownWithError() throws {
+        XCUIDevice.shared.orientation = .portrait
+    }
+
+    func testPlayerFillsScreenInPortrait() {
+        let app = launchWithPlayer()
+        assertPlayerFillsWindow(in: app, context: "portrait")
+    }
+
+    func testPlayerFillsScreenInLandscape() {
+        let app = launchWithPlayer()
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let window = app
+        let landscape = NSPredicate { _, _ in window.frame.width > window.frame.height }
+        wait(for: [XCTNSPredicateExpectation(predicate: landscape, object: nil)], timeout: Self.uiTimeout)
+        assertPlayerFillsWindow(in: app, context: "landscape")
+    }
+
+    func testDoneReturnsToApp() {
+        let app = launchWithPlayer()
+        let video = app.otherElements["mediaPlayer.video"]
+        XCTAssertTrue(video.waitForExistence(timeout: Self.uiTimeout))
+        let close = app.buttons["mediaPlayer.close"]
+        if !close.isHittable { video.tap() } // reveal the system playback controls
+        XCTAssertTrue(close.waitForExistence(timeout: Self.uiTimeout), "Player should offer a close button")
+        close.tap()
+        XCTAssertTrue(app.buttons["打开侧边栏"].waitForExistence(timeout: Self.uiTimeout), "Close should return to Home")
+        XCTAssertTrue(video.waitForNonExistence(timeout: Self.uiTimeout), "Player should be dismissed")
+    }
+
+    // MARK: - Helpers
+
+    private func launchWithPlayer() -> XCUIApplication {
+        let app = XCUIApplication()
+        // Optional real clip via TEST_RUNNER_LD_SAMPLE_VIDEO; a missing file still opens the player view.
+        let sample = ProcessInfo.processInfo.environment["LD_SAMPLE_VIDEO"]
+            ?? NSTemporaryDirectory() + "ld-uitest-player-sample.mp4"
+        app.launchArguments = ["-LD_UITEST_ISOLATED", "-LD_UITEST_OPEN_PLAYER", sample]
+        app.launch()
+        return app
+    }
+
+    private func assertPlayerFillsWindow(in app: XCUIApplication, context: String) {
+        let video = app.otherElements["mediaPlayer.video"]
+        XCTAssertTrue(video.waitForExistence(timeout: Self.uiTimeout), "Player should open (\(context))")
+        let window = app.frame
+        sleep(2)
+        let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        shot.name = "player-\(context)"
+        shot.lifetime = .keepAlways
+        add(shot)
+        let settled = NSPredicate { _, _ in video.frame.equalTo(window) }
+        let result = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: settled, object: nil)], timeout: 3)
+        XCTAssertEqual(result, .completed, "Video view \(video.frame) should equal window \(window) (\(context))")
+        XCTAssertFalse(app.navigationBars[Self.sampleTitle].exists, "Player must not show a navigation bar over the video (\(context))")
+    }
+}
