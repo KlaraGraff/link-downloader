@@ -304,6 +304,14 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 			reader.OnDataAC32(tsTrack, func(pts int64, frames [][]byte) error {
 				return tb.handleAC3(store, pts, frames)
 			})
+
+		case *tscodecs.KLV, *tscodecs.DVBSubtitle:
+			// Metadata and subtitles are outside the audio/video remux.
+			continue
+
+		default:
+			// Unknown streams may carry audio or video. Keep the TS for fallback.
+			return false, fmt.Errorf("remux: unsupported MPEG-TS codec %T on PID %d", c, tsTrack.PID)
 		}
 	}
 
@@ -326,8 +334,10 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 	}
 
 	active := finalizeTracks(builders)
-	if len(active) == 0 {
-		return false, errors.New("remux: no decodable samples found in MPEG-TS")
+	// Each source audio/video track has one builder. Missing samples or
+	// codec parameters must not turn a partial MP4 into a successful remux.
+	if len(active) != len(builders) {
+		return false, fmt.Errorf("remux: only %d of %d MPEG-TS tracks have usable samples and codec parameters", len(active), len(builders))
 	}
 
 	tmpOut, err := os.CreateTemp(outDir, ".remux-out-*.mp4")
