@@ -8,6 +8,7 @@ import threading
 import time
 from PySide6.QtWidgets import QSystemTrayIcon
 from . import APP_VERSION, core, core_update, proc_job, runtime_update, ui
+from .titlebar import MAC
 
 log = logging.getLogger('app')
 
@@ -142,6 +143,9 @@ class UpdateMixin:
         if self.instance is not None:
             self.instance.close()       # 先放开「只能开一个」的锁，不然新进程会以为自己是第二个实例，直接退出
         args = [sys.executable, *sys.argv[1:]] if getattr(sys, 'frozen', False) else [sys.executable, *sys.argv]
+        app = os.path.dirname(os.path.dirname(os.path.dirname(sys.executable)))
+        if MAC and getattr(sys, 'frozen', False) and app.endswith('.app'):
+            args = ['/usr/bin/open', '-n', app]         # 通过系统打开，程序坞、菜单栏才认得它是同一个软件
         try:
             with proc_job.detached():   # 不跟着本进程一起被结束
                 subprocess.Popen(args, cwd=os.getcwd(), close_fds=True)

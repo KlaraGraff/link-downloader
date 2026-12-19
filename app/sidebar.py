@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout
 from . import APP_NAME, avatar, icons, ui
 from .history import PAN, VIDEO
 from .theme import c
-from .titlebar import TITLE_H
+from .titlebar import MAC, SIDE_MIN_W, SIDE_TOP, TITLE_H
 from .ui import IconButton, NavItem, Spark, sync_layout
 from .widgets import ElidedLabel
 from .fmt import fmt_ago
@@ -24,7 +24,7 @@ class SidebarMixin:
         v = QVBoxLayout(sb)
         # 右边不留边距：中间的滚动区一直伸到侧边栏右边缘，滚动条就在最右边那 10px 里（和 Claude 一样）；
         # 最上面一行、左下角的头像各自在右边留 10px。最上面一行放在标题栏那一行（TITLE_H）的正中
-        v.setContentsMargins(10, (TITLE_H - 32) // 2, 0, 10)
+        v.setContentsMargins(10, (TITLE_H - 32) // 2 + SIDE_TOP, 0, 10)
         v.setSpacing(0)
         top = QHBoxLayout()
         top.setContentsMargins(6, 0, 10, 0)
@@ -135,13 +135,14 @@ class SidebarMixin:
 
     def _set_collapsed(self, on, save=False):
         self.settings.sidebar_collapsed = on
-        self.sidebar.setFixedWidth(ui.side_h(60) if on else self.side_width())
+        self.sidebar.setFixedWidth(max(SIDE_MIN_W, ui.side_h(60)) if on else self.side_width())
         if getattr(self, 'side_grip', None) is not None:
             self.side_grip.setVisible(not on)
             self.side_grip.place()
         for w in (self.brand, self.side_spark, self.side_lists):
             w.setVisible(not on)
-        self.side_top.setContentsMargins(0 if on else 6, 0, 10, 0)
+        # 收起时按钮居中（侧边栏左边距 10；Windows 上宽 60，正好右边也是 10 左右）
+        self.side_top.setContentsMargins(0 if on else 6, 0, (self.sidebar.width() - 32) // 2 if on and MAC else 10, 0)
         for n in (*self.navs.values(), self.nav_search):
             n.set_collapsed(on)
         self.account.set_collapsed(on)
