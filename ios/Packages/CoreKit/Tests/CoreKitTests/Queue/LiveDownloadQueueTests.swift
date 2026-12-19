@@ -445,178 +445,150 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertTrue(didRemux)
     }
 
-    /// Regression test for #40:
-    /// After an app restart, Python's in-memory `_infos` cache is empty and `download(key, index)`
-    /// returns `key_error`. `LiveDownloadQueue` must silently re-parse `sourceURL`, re-match the
-    /// saved quality by `savedTag`/`optionResolution`, persist the refreshed key/index, and resume
-    /// the existing `.part`/`.part.vdstate` files in `work/<taskID>/`.
-    func testRestartResumeReparsesOnKeyErrorMatchesOptionAndResumesPartFile() async throws {
-        let tempRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("CoreKit-P0-40-Resume-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
-
-        let paths = StoragePaths(
-            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
-            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
-            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
-        )
-        let store = try GRDBDownloadStore(paths: paths)
-        let taskID = "restart-resume-task"
-        let workDir = paths.workDirectory(forTaskID: taskID)
-        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
-
-        // Seed existing partial download artifacts that MUST be preserved & resumed across re-parse.
-        let partURL = workDir.appendingPathComponent("video.mp4.part", isDirectory: false)
-        let stateURL = workDir.appendingPathComponent("video.mp4.part.vdstate", isDirectory: false)
-        let partialPrefix = Data("existing-part-prefix-".utf8)
-        try partialPrefix.write(to: partURL)
-        try VDStateFile.write(
-            VDStateFile.Snapshot(
-                total: 100,
-                segments: [VDStateFile.Segment(start: 0, end: 100, done: Int64(partialPrefix.count))]
-            ),
-            to: stateURL
-        )
-
-        // Persist a task from a previous process session (optionIndex was 0, tag "1080P", resolution 1080).
-        let seeded = DownloadTaskRecord(
-            id: taskID,
-            title: "重启续传测试视频",
-            platform: "B站",
-            optionLabel: "1080P · MP4",
-            status: .running,
-            mediaKey: "BiliBili:BVStaleKey",
-            sourceURL: "https://www.bilibili.com/video/BV40Resume",
-            optionIndex: 0,
-            savedTag: "1080P",
-            workDirectory: workDir.path,
-            downloadedBytes: Int64(partialPrefix.count),
-            totalBytes: 100,
-            optionResolution: 1080
-        )
-        try await store.upsertTask(seeded)
-
-        // Verify `optionResolution` persisted via GRDB v2 migration.
-        let fetchedOpt = try await store.fetchTask(id: taskID)
-        let fetched = try XCTUnwrap(fetchedOpt)
-        XCTAssertEqual(fetched.optionResolution, 1080)
-        XCTAssertEqual(fetched.sourceURL, "https://www.bilibili.com/video/BV40Resume")
-        XCTAssertEqual(fetched.savedTag, "1080P")
-
-        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
-        let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .files))
-        let mediaSaver = NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend())
-        let library = FakeLibrary()
-        let notifier = RecordingNotifier()
-        let runtime = ColdRestartMockRuntime(
-            expectedURL: "https://www.bilibili.com/video/BV40Resume",
-            refreshedKey: "BiliBili:BVRefreshedKey"
-        )
-
-        let queue = LiveDownloadQueue(
-            store: store,
-            progressStore: LiveProgressStore(),
-            pythonRuntime: runtime,
-            mediaSaver: mediaSaver,
-            library: library,
-            backgroundTransfer: FakeBackgroundTransfer(),
-            netGuard: netGuard,
-            preferencesStore: prefsStore,
-            paths: paths,
-            postProcessor: .passthrough,
-            notifier: notifier
-        )
-
-        // Simulate app relaunch: `.running` resets to `.paused`.
-        await queue.recoverAfterLaunch()
-        let recovered = await queue.tasks().first(where: { $0.id == taskID })
-        XCTAssertEqual(recovered?.status, .paused)
-
-        // User taps Resume -> hits KeyError -> silently re-parses -> matches index 1 (1080P) -> resumes `.part`.
-        await queue.resume(taskID: taskID, bypassMeteredGuard: false)
-
-        try await waitUntil(timeout: 5.0) {
-            await queue.tasks().first(where: { $0.id == taskID })?.status == .done
+    func testRelaunchRejectsSameTitleReadyArtifactWithoutMatchingIdentity() async throws {
+        for identity in [
+            [:], ["taskID": "A", "mediaKey": "Fixture:B", "sourceURL": "https://example.invalid/A"],
+            ["taskID": "A", "mediaKey": "Fixture:A", "sourceURL": "https://example.invalid/B"],
+            ["taskID": "B", "mediaKey": "Fixture:A", "sourceURL": "https://example.invalid/A"]
+        ] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = StoragePaths.temporary(root: root)
+            let store = try GRDBDownloadStore(paths: paths)
+            let work = paths.workDirectory(forTaskID: "A")
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            let merged = work.appendingPathComponent("merged.mp4")
+            try Data("B".utf8).write(to: merged)
+            var manifest: [String: Any] = [
+                "filename": "merged.mp4", "fileSizeBytes": 1, "title": "Shared", "tag": "360P",
+                "usedIndex": 0, "fileExtension": "mp4", "subs": [], "burnedDanmaku": false, "notes": []
+            ]
+            for (key, value) in identity { manifest[key] = value }
+            let file = work.appendingPathComponent(".merged_ready.json")
+            let bytes = try JSONSerialization.data(withJSONObject: manifest)
+            try bytes.write(to: file)
+            try await store.upsertTask(DownloadTaskRecord(
+                id: "A", title: "Shared", platform: "Fixture", optionLabel: "360P", status: .failed,
+                mediaKey: "Fixture:A", sourceURL: "https://example.invalid/A", workDirectory: work.path
+            ))
+            let queue = LiveDownloadQueue(
+                store: store, progressStore: LiveProgressStore(), pythonRuntime: FakePythonRuntime(),
+                mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()), library: FakeLibrary(),
+                backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .files)),
+                paths: paths, notifier: NoopNotifier()
+            )
+            await queue.recoverAfterLaunch()
+            await queue.retry(taskID: "A")
+            try await waitUntil(timeout: 5) { await queue.tasks().first?.status.isActive == false }
+            let row = await queue.tasks().first
+            XCTAssertEqual(row?.status, .failed)
+            XCTAssertNil(row?.savedURI)
+            XCTAssertEqual(try Data(contentsOf: merged), Data("B".utf8))
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
         }
-
-        let parseCalls = await runtime.parseURLs
-        XCTAssertEqual(parseCalls, ["https://www.bilibili.com/video/BV40Resume"])
-
-        let downloadAttempts = await runtime.downloadAttempts
-        XCTAssertEqual(downloadAttempts.count, 2, "First attempt should hit key_error, second should succeed after re-parse")
-        XCTAssertEqual(downloadAttempts[0].key, "BiliBili:BVStaleKey")
-        XCTAssertEqual(downloadAttempts[0].index, 0)
-        XCTAssertEqual(downloadAttempts[1].key, "BiliBili:BVRefreshedKey")
-        XCTAssertEqual(downloadAttempts[1].index, 1, "Must re-match 1080P at its new index (1) instead of stale index 0 (4K)")
-        XCTAssertTrue(downloadAttempts[1].sawExistingPartFile, "Existing .part/.vdstate in workDir must remain intact for resume")
-
-        let finalTasks = await queue.tasks()
-        let finalRecord = try XCTUnwrap(finalTasks.first(where: { $0.id == taskID }))
-        XCTAssertEqual(finalRecord.status, .done)
-        XCTAssertEqual(finalRecord.mediaKey, "BiliBili:BVRefreshedKey")
-        XCTAssertEqual(finalRecord.optionIndex, 1)
-        XCTAssertEqual(finalRecord.optionResolution, 1080)
-
-        let savedURL = try XCTUnwrap(finalRecord.savedURI.flatMap(URL.init(string:)))
-        let savedData = try Data(contentsOf: savedURL)
-        XCTAssertEqual(String(data: savedData, encoding: .utf8), "existing-part-prefix-resumed-tail")
     }
 
-    func testRestartResumeOptionMatchingPriority() {
-        let options = [
-            MediaOption(id: 0, label: "4K · H.265 · MP4", container: "mp4", tag: "4K", resolution: 2160),
-            MediaOption(id: 1, label: "1080P · H.265 · MP4", container: "mp4", tag: "1080P", resolution: 1080),
-            MediaOption(id: 2, label: "1080P · H.264 · MP4", container: "mp4", tag: "1080P", resolution: 1080),
-            MediaOption(id: 3, label: "720P · H.264 · MP4", container: "mp4", tag: "720P", resolution: 720)
-        ]
+    func testRelaunchRefusesLegacyAndStableKeysBeforeDownloadOrClip() async throws {
+        for clip in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = StoragePaths.temporary(root: root)
+            let store = try GRDBDownloadStore(paths: paths)
+            let work = paths.workDirectory(forTaskID: "A")
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            let part = work.appendingPathComponent("video.mp4.part")
+            let state = work.appendingPathComponent("video.mp4.part.vdstate")
+            try Data("partial-A".utf8).write(to: part)
+            try Data("state-A".utf8).write(to: state)
+            try await store.upsertTask(DownloadTaskRecord(
+                id: "A", title: "A", platform: "Fixture", optionLabel: "360P", status: .running,
+                mediaKey: clip ? "Fixture:A" : "parse:1", sourceURL: "https://example.invalid/A",
+                clipRange: clip ? TimeRangeSeconds(start: 0, end: 1) : nil, workDirectory: work.path
+            ))
+            try await store.insertChunks([BackgroundChunkRecord(
+                taskID: "A", streamIndex: 0, partFilePath: part.path, startOffset: 0, endOffset: 9
+            )])
+            let library = FakeLibrary()
+            let runtime = SelectionRuntime(response: #"{"ok":true,"data":{"title":"B","video_key":"Fixture:B"}}"#)
+            let bg = paths.backgroundChunksDirectory(forTaskID: "A")
+            try FileManager.default.createDirectory(at: bg, withIntermediateDirectories: true)
+            let plan = BackgroundHandoffPlanStore.planURL(paths: paths, taskID: "A")
+            try Data("pending-plan".utf8).write(to: plan)
+            let chunk = bg.appendingPathComponent("pending.bin")
+            try Data("chunk".utf8).write(to: chunk)
+            let transfer = LiveBackgroundTransfer(
+                store: store, pythonRuntime: runtime, progressStore: LiveProgressStore(),
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                notifier: NoopNotifier(), paths: paths, sessionConfiguration: .ephemeral
+            )
+            let queue = LiveDownloadQueue(
+                store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
+                mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()), library: library,
+                backgroundTransfer: transfer,
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                preferencesStore: FakePreferencesStore(), paths: paths,
+                postProcessor: MediaPostProcessor(exportClip: { _, _, _, _, _ in
+                    XCTFail("Must not prepare a restored clip with a stale handle")
+                    return nil
+                }), notifier: NoopNotifier()
+            )
+            await queue.recoverAfterLaunch()
+            await queue.resume(taskID: "A")
+            try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .failed }
+            let task = try await store.fetchTask(id: "A")
+            XCTAssertTrue(task?.errorMessage?.contains("重新解析") == true)
+            XCTAssertNil(task?.savedURI)
+            let calls = await runtime.calls
+            XCTAssertEqual(calls, [])
+            let history = await library.recentDownloads(limit: 10)
+            XCTAssertTrue(history.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: part), Data("partial-A".utf8))
+            XCTAssertEqual(try Data(contentsOf: state), Data("state-A".utf8))
+            let chunks = try await store.fetchChunks(taskID: "A", states: nil)
+            XCTAssertEqual(chunks.map(\.state), [.pending])
+            XCTAssertEqual(try Data(contentsOf: plan), Data("pending-plan".utf8))
+            XCTAssertEqual(try Data(contentsOf: chunk), Data("chunk".utf8))
+        }
+    }
 
-        // Exact tag + label tie-breaker picks index 2 even when fallbackIndex was 0.
-        XCTAssertEqual(
-            LiveDownloadQueue.matchOptionIndex(
-                in: options,
-                savedTag: "1080P",
-                optionLabel: "1080P · H.264 · MP4",
-                optionResolution: 1080,
-                fallbackIndex: 0
-            ),
-            2
-        )
-
-        // Exact resolution match when tag changed (e.g. localized label update).
-        XCTAssertEqual(
-            LiveDownloadQueue.matchOptionIndex(
-                in: options,
-                savedTag: "高清",
-                optionLabel: "旧标签",
-                optionResolution: 720,
-                fallbackIndex: 0
-            ),
-            3
-        )
-
-        // Nearest resolution fallback when exact resolution is no longer offered.
-        XCTAssertEqual(
-            LiveDownloadQueue.matchOptionIndex(
-                in: options,
-                savedTag: "1440P",
-                optionLabel: "1440P",
-                optionResolution: 1440,
-                fallbackIndex: 0
-            ),
-            1
-        )
-
-        // Clamped index fallback when no metadata matches.
-        XCTAssertEqual(
-            LiveDownloadQueue.matchOptionIndex(
-                in: options,
-                savedTag: nil,
-                optionLabel: "未知",
-                optionResolution: nil,
-                fallbackIndex: 99
-            ),
-            3
-        )
+    func testPersistsStableIdentityAndRejectsExpiredOrForeignResponses() async throws {
+        for response in [
+            #"{"ok":false,"code":"key_error","error":"parse:1"}"#,
+            #"{"ok":true,"data":{"error":"所选格式已失效，请重新解析"}}"#,
+            #"{"ok":true,"data":{"title":"A","video_key":"Fixture:B"}}"#,
+            #"{"ok":true,"data":{"title":"B","video_key":"Fixture:A"}}"#
+        ] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = StoragePaths.temporary(root: root)
+            let store = try GRDBDownloadStore(paths: paths)
+            let runtime = SelectionRuntime(response: response)
+            let library = FakeLibrary()
+            let queue = LiveDownloadQueue(
+                store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
+                mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()), library: library,
+                backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                preferencesStore: FakePreferencesStore(), paths: paths, notifier: NoopNotifier()
+            )
+            let media = PythonParseService.decodeMedia([
+                "key": "ios:current:parse:1", "video_key": "Fixture:A", "title": "A",
+                "url": "https://example.invalid/A", "options": [["label": "360P"]]
+            ], fallbackURL: "")
+            let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+            try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .failed }
+            let row = try await store.fetchTask(id: task.id)
+            XCTAssertEqual(row?.mediaKey, "Fixture:A")
+            XCTAssertEqual(row?.sourceURL, "https://example.invalid/A")
+            XCTAssertTrue(row?.errorMessage?.contains("重新解析") == true, response)
+            XCTAssertNil(row?.savedURI)
+            let calls = await runtime.calls
+            XCTAssertEqual(calls, [PythonBridgeFunction.download])
+            let history = await library.recentDownloads(limit: 10)
+            XCTAssertTrue(history.isEmpty)
+        }
     }
 
     func testStateMachinePreservesWorkDirectoryOnAllFailures() {
@@ -1009,7 +981,8 @@ final class LiveDownloadQueueTests: XCTestCase {
 
         let media = ParsedMedia(
             id: "save-retry-1",
-            key: "BiliBili:BVSaveRetry",
+            key: "ios:live:parse:1",
+            videoKey: "BiliBili:BVSaveRetry",
             title: "保存失败保留成品重试测试",
             platform: "B站",
             sourceURL: "https://www.bilibili.com/video/BVSaveRetry",
@@ -1030,10 +1003,17 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("audio.m4a").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("merged.mp4").path))
 
-        // Retry jumps straight to `.saving` without re-downloading or re-merging.
-        await queue.retry(taskID: task.id)
+        // A matching identity permits a save retry even in a new queue with no live parse handle.
+        let restored = LiveDownloadQueue(
+            store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
+            mediaSaver: spySaver, library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard, preferencesStore: prefsStore, paths: paths,
+            postProcessor: postProcessor, notifier: NoopNotifier()
+        )
+        await restored.recoverAfterLaunch()
+        await restored.retry(taskID: task.id)
         try await waitUntil(timeout: 5.0) {
-            await queue.tasks().first(where: { $0.id == task.id })?.status == .done
+            await restored.tasks().first(where: { $0.id == task.id })?.status == .done
         }
 
         let totalDownloads = await runtime.totalDownloadCalls
@@ -1506,7 +1486,7 @@ final class LiveDownloadQueueTests: XCTestCase {
         let mediaSaver = NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend())
         let library = FakeLibrary()
         let spyNotifier = BackgroundWakeSpyNotifier()
-        let runtime = SkipExistingDualStreamRuntime()
+        let runtime = SkipExistingDualStreamRuntime(waitForHandoff: true)
         let mergeCount = ActorBox<Int>(0)
 
         let postProcessor = MediaPostProcessor(
@@ -1536,45 +1516,25 @@ final class LiveDownloadQueueTests: XCTestCase {
             maxInlineBackgroundFinishBytes: thresholdBytes
         )
 
-        // Prepare Task 1 (small: 384 B video + 128 B audio = 512 B <= 1 KB threshold).
-        let smallID = "bg-small-inline"
-        let smallWorkDir = paths.workDirectory(forTaskID: smallID)
-        try FileManager.default.createDirectory(at: smallWorkDir, withIntermediateDirectories: true)
-        try Data(repeating: 0xAA, count: 384).write(to: smallWorkDir.appendingPathComponent("video.mp4"))
-        try Data(repeating: 0xBB, count: 128).write(to: smallWorkDir.appendingPathComponent("audio.m4a"))
-        try await store.upsertTask(DownloadTaskRecord(
-            id: smallID,
-            title: "小文件后台直合",
-            platform: "B站",
-            optionLabel: "720P",
-            status: .backgroundDownloading,
-            mediaKey: "BiliBili:BVSmall",
-            sourceURL: "https://www.bilibili.com/video/BVSmall",
-            optionIndex: 0,
-            savedTag: "720P",
-            workDirectory: smallWorkDir.path,
-            totalBytes: 512
-        ))
-
-        // Prepare Task 2 (large: 3 KB video + 1 KB audio = 4 KB > 1 KB threshold; totalBytes nil to verify disk measurement).
-        let largeID = "bg-large-defer"
+        // Exercise a live handoff. A cold wake without live parse handles must stop before download.
+        func handoff(_ key: String, videoBytes: Int, audioBytes: Int, total: Int64?) async throws -> String {
+            let media = ParsedMedia(
+                id: key, key: key, title: "双流测试视频", platform: "B站", sourceURL: "https://example.invalid/" + key,
+                options: [MediaOption(id: 0, label: "4K", container: "mp4", sizeBytes: total, tag: "4K")]
+            )
+            let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+            let suspended = await queue.suspendForBackgroundHandoff(taskID: task.id)
+            XCTAssertTrue(suspended)
+            let work = paths.workDirectory(forTaskID: task.id)
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            try Data(repeating: 0xAA, count: videoBytes).write(to: work.appendingPathComponent("video.mp4"))
+            try Data(repeating: 0xBB, count: audioBytes).write(to: work.appendingPathComponent("audio.m4a"))
+            return task.id
+        }
+        let smallID = try await handoff("small", videoBytes: 384, audioBytes: 128, total: 512)
+        let largeID = try await handoff("large", videoBytes: 3_072, audioBytes: 1_024, total: nil)
         let largeWorkDir = paths.workDirectory(forTaskID: largeID)
-        try FileManager.default.createDirectory(at: largeWorkDir, withIntermediateDirectories: true)
-        try Data(repeating: 0xCC, count: 3_072).write(to: largeWorkDir.appendingPathComponent("video.mp4"))
-        try Data(repeating: 0xDD, count: 1_024).write(to: largeWorkDir.appendingPathComponent("audio.m4a"))
-        try await store.upsertTask(DownloadTaskRecord(
-            id: largeID,
-            title: "2.76 GB 4K 大视频",
-            platform: "B站",
-            optionLabel: "4K",
-            status: .backgroundDownloading,
-            mediaKey: "BiliBili:BVLarge276",
-            sourceURL: "https://www.bilibili.com/video/BVLarge276",
-            optionIndex: 0,
-            savedTag: "4K",
-            workDirectory: largeWorkDir.path,
-            totalBytes: nil
-        ))
+        await runtime.finishHandoff()
 
         // 1. Background wake for small task completes inline inside `resumeAfterBackgroundReconciliation`.
         await queue.resumeAfterBackgroundReconciliation(taskIDs: [smallID], waitForCompletion: true)
@@ -1940,23 +1900,11 @@ private actor SlowHistoryLibrary: Library {
     func deleteSection(id: Int64) async throws -> Bool { try await inner.deleteSection(id: id) }
 }
 
-private actor ColdRestartMockRuntime: PythonRuntime {
-    struct DownloadAttempt: Sendable {
-        let key: String
-        let index: Int
-        let sawExistingPartFile: Bool
-    }
+private actor SelectionRuntime: PythonRuntime {
+    let response: String
+    private(set) var calls: [String] = []
 
-    let expectedURL: String
-    let refreshedKey: String
-    private var knownKeys: Set<String> = []
-    private(set) var parseURLs: [String] = []
-    private(set) var downloadAttempts: [DownloadAttempt] = []
-
-    init(expectedURL: String, refreshedKey: String) {
-        self.expectedURL = expectedURL
-        self.refreshedKey = refreshedKey
-    }
+    init(response: String) { self.response = response }
 
     func start() async throws {}
     func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
@@ -1965,72 +1913,8 @@ private actor ColdRestartMockRuntime: PythonRuntime {
     }
 
     func call(function: String, argsJSON: String) async throws -> String {
-        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
-        switch function {
-        case PythonBridgeFunction.parse:
-            let url = (args["url"] as? String) ?? ""
-            parseURLs.append(url)
-            guard url == expectedURL else {
-                return "{\"ok\":true,\"data\":{\"error\":\"链接无效\"}}"
-            }
-            knownKeys.insert(refreshedKey)
-            let payload: [String: Any] = [
-                "ok": true,
-                "data": [
-                    "key": refreshedKey,
-                    "url": url,
-                    "title": "重启续传测试视频",
-                    "platform": "B站",
-                    "options": [
-                        ["label": "4K · MP4", "tag": "4K", "kind": "video", "res": 2160, "size": 400, "streams": 1],
-                        ["label": "1080P · MP4", "tag": "1080P", "kind": "video", "res": 1080, "size": 100, "streams": 1],
-                        ["label": "720P · MP4", "tag": "720P", "kind": "video", "res": 720, "size": 50, "streams": 1]
-                    ]
-                ]
-            ]
-            let data = try JSONSerialization.data(withJSONObject: payload)
-            return String(data: data, encoding: .utf8)!
-
-        case PythonBridgeFunction.download:
-            let key = (args["key"] as? String) ?? ""
-            let index = (args["index"] as? Int) ?? 0
-            let outDir = (args["out_dir"] as? String) ?? NSTemporaryDirectory()
-            let workDir = URL(fileURLWithPath: outDir, isDirectory: true)
-            let partURL = workDir.appendingPathComponent("video.mp4.part", isDirectory: false)
-            let stateURL = workDir.appendingPathComponent("video.mp4.part.vdstate", isDirectory: false)
-            let hasPart = FileManager.default.fileExists(atPath: partURL.path)
-                && FileManager.default.fileExists(atPath: stateURL.path)
-            downloadAttempts.append(DownloadAttempt(key: key, index: index, sawExistingPartFile: hasPart))
-
-            guard knownKeys.contains(key) else {
-                // Exact wire envelope produced by ios_bridge.dispatch when android_bridge._infos[key] raises KeyError.
-                return "{\"ok\":false,\"code\":\"key_error\",\"error\":\"'\(key)'\"}"
-            }
-
-            let prefix = (try? Data(contentsOf: partURL)) ?? Data()
-            let completed = prefix + Data("resumed-tail".utf8)
-            let finalURL = workDir.appendingPathComponent("video.mp4", isDirectory: false)
-            try completed.write(to: finalURL)
-            try? FileManager.default.removeItem(at: partURL)
-            try? FileManager.default.removeItem(at: stateURL)
-
-            let payload: [String: Any] = [
-                "ok": true,
-                "data": [
-                    "files": [finalURL.path],
-                    "subs": [],
-                    "title": "重启续传测试视频",
-                    "tag": "1080P",
-                    "index": index,
-                    "ext": "mp4"
-                ]
-            ]
-            let data = try JSONSerialization.data(withJSONObject: payload)
-            return String(data: data, encoding: .utf8)!
-
-        default:
-            return "{\"ok\":true,\"data\":{}}"
-        }
+        calls.append(function)
+        return response
     }
 }
 
@@ -2041,7 +1925,12 @@ private actor SkipExistingDualStreamRuntime: PythonRuntime {
     private(set) var freshDownloadCount = 0
     private(set) var skippedExistingCount = 0
 
-    init(videoSize: Int = 64, audioSize: Int = 32) {
+    private var waitForHandoff: Bool
+
+    func finishHandoff() { waitForHandoff = false }
+
+    init(videoSize: Int = 64, audioSize: Int = 32, waitForHandoff: Bool = false) {
+        self.waitForHandoff = waitForHandoff
         self.videoSize = videoSize
         self.audioSize = audioSize
     }
@@ -2056,6 +1945,7 @@ private actor SkipExistingDualStreamRuntime: PythonRuntime {
         guard function == PythonBridgeFunction.download else {
             return "{\"ok\":true,\"data\":{}}"
         }
+        while waitForHandoff { try await Task.sleep(nanoseconds: 10_000_000) }
         totalDownloadCalls += 1
         let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
         let outDir = (args["out_dir"] as? String) ?? NSTemporaryDirectory()
@@ -2079,7 +1969,8 @@ private actor SkipExistingDualStreamRuntime: PythonRuntime {
             "data": [
                 "files": [vURL.path, aURL.path],
                 "subs": [],
-                "title": "双流测试视频",
+                "video_key": args["video_key"] ?? "",
+                "title": args["title"] ?? "双流测试视频",
                 "tag": "4K",
                 "index": 0,
                 "ext": "mp4"

@@ -20,9 +20,8 @@ public struct MediaPostProcessor: Sendable {
     ) async throws -> (url: URL, note: String)
 
     public typealias ClipHandler = @Sendable (
-        _ taskID: String,
-        _ mediaKey: String,
-        _ optionIndex: Int,
+        _ record: DownloadTaskRecord,
+        _ handle: String,
         _ range: TimeRangeSeconds,
         _ workDir: URL,
         _ onProgress: @escaping @Sendable (Double) -> Void
@@ -178,6 +177,8 @@ public actor LiveDownloadQueue: DownloadQueue {
     private let maxConcurrencyOverride: Int?
     private let maxInlineBackgroundFinishBytesLimit: Int64
 
+    // Never repopulate from GRDB. A previous process may have used the same parse:N for another item.
+    private var liveHandles: [String: String] = [:]
     private var tasksByID: [String: DownloadTaskRecord] = [:]
     private var orderedIDs: [String] = [] // newest first
     private var runningHandles: [String: Task<Void, Never>] = [:]
@@ -227,6 +228,9 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         if let liveTransfer = backgroundTransfer as? LiveBackgroundTransfer {
             self.didWireBackgroundTransfer = true
+            liveTransfer.setForegroundReclaimEligibility { [weak self] taskID in
+                await self?.liveHandles[taskID] != nil
+            }
             liveTransfer.setTier3PauseHandler { [weak self] taskID in
                 await self?.pause(taskID: taskID, reason: .backgroundSuspended)
             }
@@ -280,7 +284,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             flags: flags,
             errorMessage: nil,
             createdAt: now,
-            mediaKey: media.key,
+            mediaKey: media.videoKey ?? "",
             sourceURL: media.sourceURL,
             optionIndex: optionIndex,
             savedTag: opt?.tag ?? baseLabel,
@@ -299,6 +303,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         )
 
         try await store.upsertTask(record)
+        liveHandles[id] = media.key
         tasksByID[record.id] = record
         orderedIDs.insert(record.id, at: 0)
         broadcast(.taskUpdated(record))
@@ -369,7 +374,6 @@ public actor LiveDownloadQueue: DownloadQueue {
             broadcast(.taskUpdated(updated))
         }
         await pythonRuntime.cancelTask(taskID: taskID)
-        await pythonRuntime.cancelParse(cardID: Self.resumeParseCardID(for: taskID))
         runningHandles[taskID]?.cancel()
     }
 
@@ -412,7 +416,6 @@ public actor LiveDownloadQueue: DownloadQueue {
                 await handle.value
             } else {
                 await pythonRuntime.cancelTask(taskID: taskID)
-                await pythonRuntime.cancelParse(cardID: Self.resumeParseCardID(for: taskID))
                 handle.cancel()
                 // Worker will observe `cancellingIDs` and finalize `.cancelled` + cleanup.
                 return
@@ -529,7 +532,6 @@ public actor LiveDownloadQueue: DownloadQueue {
         cancellingIDs.remove(taskID)
 
         await pythonRuntime.cancelTask(taskID: taskID)
-        await pythonRuntime.cancelParse(cardID: Self.resumeParseCardID(for: taskID))
         let handle = runningHandles[taskID]
         handle?.cancel()
         if let handle {
@@ -714,8 +716,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         ensureNetGuardObserverStarted()
 
         // Reconcile any background URLSession chunks that completed while the app was terminated
-        // (auto-resuming fully completed tasks via `onChunksReconciled`), then reclaim any leftover
-        // background tasks so no stale `URLSession` tasks or orphan `bg_chunks` remain.
+        // and reclaim only those the live queue can resume. Unverified tasks keep their pending work.
         _ = try? await backgroundTransfer.reconcilePendingChunks()
         _ = await backgroundTransfer.reclaimAllToForeground()
 
@@ -828,20 +829,16 @@ public actor LiveDownloadQueue: DownloadQueue {
     // MARK: - Task Execution Pipeline (PLAN.md §7)
 
     private func runTaskPipeline(taskID: String) async -> Bool {
-        guard let initialRecord = tasksByID[taskID] else { return false }
-        var activeRecord = initialRecord
-        let workDir = URL(fileURLWithPath: initialRecord.workDirectory, isDirectory: true)
+        guard let activeRecord = tasksByID[taskID] else { return false }
+        let workDir = URL(fileURLWithPath: activeRecord.workDirectory, isDirectory: true)
 
         var failedDuringDownload = true
-        var finalStatus: DownloadStatus = initialRecord.status
+        var finalStatus: DownloadStatus = activeRecord.status
         var wasBackgroundHandoff = false
 
         do {
             try await prepareWorkDirectory(workDir)
             await backgroundTransfer.beginContinuedProcessing(taskID: taskID, title: activeRecord.title)
-
-            // Reconcile any background chunks before resuming Python download.
-            _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
 
             if isStopping(taskID: taskID) {
                 throw QueueControlError.interrupted
@@ -850,6 +847,12 @@ public actor LiveDownloadQueue: DownloadQueue {
             // Fast-path retry: if a verified merged/post-processed artifact already exists in `workDir`
             // (e.g. a previous `.saving` to Photos failed), skip download & merge and jump straight to `.saving`.
             if let readyArtifact = Self.loadVerifiedReadyArtifact(in: workDir) {
+                guard readyArtifact.taskID == taskID,
+                      !activeRecord.mediaKey.isEmpty, readyArtifact.mediaKey == activeRecord.mediaKey,
+                      !activeRecord.sourceURL.isEmpty, readyArtifact.sourceURL == activeRecord.sourceURL,
+                      readyArtifact.title == activeRecord.title else {
+                    throw QueueControlError.expiredSelection
+                }
                 failedDuringDownload = false
                 let readyURL = workDir.appendingPathComponent(readyArtifact.filename, isDirectory: false)
                 let danmakuURL: URL? = readyArtifact.danmakuXMLPath.flatMap { path in
@@ -877,6 +880,14 @@ public actor LiveDownloadQueue: DownloadQueue {
                 return false
             }
 
+            guard let handle = liveHandles[taskID], !handle.isEmpty else {
+                throw QueueControlError.expiredSelection
+            }
+
+            // Reconcile only after establishing that this task can resume.
+            _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
+            if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+
             // 1. Download (or Clip extraction if clipRange + postProcessor.exportClip is configured).
             if let clipRange = activeRecord.clipRange,
                let clipHandler = postProcessor.exportClip {
@@ -897,34 +908,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                         )
                     }
                 }
-                let clipResult: MediaPostProcessor.ClipPostProcessOutput?
-                do {
-                    clipResult = try await clipHandler(
-                        taskID,
-                        activeRecord.mediaKey,
-                        activeRecord.optionIndex,
-                        clipRange,
-                        workDir,
-                        clipProgress
-                    )
-                } catch {
-                    if Self.isMissingParsedInfoError(error) {
-                        activeRecord = try await reparseForResume(taskID: taskID, record: activeRecord)
-                        if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
-                        clipResult = try await clipHandler(
-                            taskID,
-                            activeRecord.mediaKey,
-                            activeRecord.optionIndex,
-                            clipRange,
-                            workDir,
-                            clipProgress
-                        )
-                    } else {
-                        throw error
-                    }
-                }
-
-                if let clipResult {
+                if let clipResult = try await clipHandler(activeRecord, handle, clipRange, workDir, clipProgress) {
+                    guard clipResult.title == activeRecord.title else { throw QueueControlError.expiredSelection }
                     failedDuringDownload = false
                     try await completeVideoPipeline(
                         taskID: taskID,
@@ -945,30 +930,22 @@ public actor LiveDownloadQueue: DownloadQueue {
                 }
             }
 
-            let response: RawDownloadResult
-            do {
-                response = try await invokeDownload(taskID: taskID, record: activeRecord, workDir: workDir)
-            } catch {
-                if Self.isMissingParsedInfoError(error) {
-                    // Process restarted (Python `_infos` empty): silently re-parse `sourceURL`,
-                    // re-match the saved quality option, and resume `.part`/`.vdstate` in `workDir`.
-                    activeRecord = try await reparseForResume(taskID: taskID, record: activeRecord)
-                    if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
-                    response = try await invokeDownload(taskID: taskID, record: activeRecord, workDir: workDir)
-                } else {
-                    throw error
-                }
-            }
-
+            let response = try await invokeDownload(taskID: taskID, record: activeRecord, handle: handle, workDir: workDir)
             if let errorText = response.error, !errorText.isEmpty {
                 if response.cancelled == true || isStopping(taskID: taskID) {
                     throw QueueControlError.interrupted
                 }
+                if errorText == "所选格式已失效，请重新解析" { throw QueueControlError.expiredSelection }
                 throw QueueControlError.downloadFailed(errorText)
             }
 
             if isStopping(taskID: taskID) {
                 throw QueueControlError.interrupted
+            }
+
+            if response.video_key != nil || !activeRecord.mediaKey.isEmpty,
+               response.video_key != activeRecord.mediaKey || response.title != activeRecord.title {
+                throw QueueControlError.expiredSelection
             }
 
             // Download stage succeeded; failures from here on are post-processing/saving failures.
@@ -984,6 +961,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                 try await completeGalleryPipeline(
                     taskID: taskID,
                     record: activeRecord,
+                    handle: handle,
                     files: files,
                     livePairs: (response.live_pairs ?? []).map {
                         LivePhotoPairPath(photoURL: URL(fileURLWithPath: $0.photo), videoURL: URL(fileURLWithPath: $0.video))
@@ -1143,13 +1121,13 @@ public actor LiveDownloadQueue: DownloadQueue {
             // 6. Optional danmaku burning (if enabled and composer wired).
             var danmakuXML: URL?
             var burnedDanmaku = false
-            if initialRecord.flags.danmaku, let burnHandler = postProcessor.burnDanmaku {
+            if activeRecord.flags.danmaku, let burnHandler = postProcessor.burnDanmaku {
                 await persistTransition(taskID: taskID, to: .burning)
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "生成弹幕版")
                 do {
                     let dmDir = workDir.appendingPathComponent("dm", isDirectory: true)
                     let dmArgs = try BridgeJSONCodec.encodeObject([
-                        "key": activeRecord.mediaKey,
+                        "key": handle,
                         "index": usedIndex,
                         "out_dir": dmDir.path,
                         "start": activeRecord.clipRange?.start ?? 0.0,
@@ -1167,8 +1145,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                             outputURL,
                             URL(fileURLWithPath: layoutPath),
                             burnedOut,
-                            initialRecord.flags.danmakuFPS,
-                            initialRecord.flags.danmakuAreaPercent
+                            activeRecord.flags.danmakuFPS,
+                            activeRecord.flags.danmakuAreaPercent
                         ) { [weak self] fraction in
                             guard let self else { return }
                             Task.detached(priority: .utility) {
@@ -1199,6 +1177,9 @@ public actor LiveDownloadQueue: DownloadQueue {
                 if finalSize > 0,
                    outputURL.deletingLastPathComponent().standardizedFileURL == workDir.standardizedFileURL {
                     let readyArtifact = ReadyMergedArtifact(
+                        taskID: taskID,
+                        mediaKey: activeRecord.mediaKey,
+                        sourceURL: activeRecord.sourceURL,
                         filename: outputURL.lastPathComponent,
                         fileSizeBytes: finalSize,
                         title: resolvedTitle,
@@ -1249,10 +1230,11 @@ public actor LiveDownloadQueue: DownloadQueue {
                 (finalStatus, wasBackgroundHandoff) = await handlePipelineInterruption(taskID: taskID)
             } else {
                 finalStatus = .failed
-                let message = error.localizedDescription
+                let message = Self.isMissingParsedInfoError(error)
+                    ? QueueControlError.expiredSelection.localizedDescription : error.localizedDescription
                 await persistTransition(taskID: taskID, to: .failed, errorMessage: message)
                 await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
-                await notifier.notifyDownloadFailed(taskID: taskID, title: initialRecord.title, error: message)
+                await notifier.notifyDownloadFailed(taskID: taskID, title: activeRecord.title, error: message)
             }
         }
 
@@ -1264,7 +1246,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         // Cleanup work directory strictly according to `DownloadStateMachine.preservesWorkDirectory`.
         if !DownloadStateMachine.preservesWorkDirectory(on: finalStatus, failedDuringDownload: failedDuringDownload) {
-            await cleanupWorkArtifacts(for: initialRecord)
+            await cleanupWorkArtifacts(for: activeRecord)
         }
         if !wasBackgroundHandoff {
             await progressStore.remove(taskID: taskID)
@@ -1342,9 +1324,9 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
 
         var coverSaved = false
-        if record.flags.cover {
+        if record.flags.cover, let handle = liveHandles[taskID] {
             let coverDir = workDir.appendingPathComponent("cover", isDirectory: true)
-            if let coverArgs = try? BridgeJSONCodec.encodeObject(["key": record.mediaKey, "out_dir": coverDir.path]),
+            if let coverArgs = try? BridgeJSONCodec.encodeObject(["key": handle, "out_dir": coverDir.path]),
                let coverRaw = try? await pythonRuntime.call(function: PythonBridgeFunction.cover, argsJSON: coverArgs),
                let coverResp = try? BridgeJSONCodec.decodePayload(RawCoverResult.self, from: coverRaw),
                let coverPath = coverResp.path {
@@ -1358,11 +1340,9 @@ public actor LiveDownloadQueue: DownloadQueue {
                     coverSaved = true
                 }
             }
-        }
-        if record.flags.cover {
             // Description sidecar (title, uploader, URL, date, text) next to the cover; best-effort.
             let descDir = workDir.appendingPathComponent("description", isDirectory: true)
-            if let descArgs = try? BridgeJSONCodec.encodeObject(["key": record.mediaKey, "out_dir": descDir.path]),
+            if let descArgs = try? BridgeJSONCodec.encodeObject(["key": handle, "out_dir": descDir.path]),
                let descRaw = try? await pythonRuntime.call(function: PythonBridgeFunction.description, argsJSON: descArgs),
                let descResp = try? BridgeJSONCodec.decodePayload(RawCoverResult.self, from: descRaw),
                let descPath = descResp.path {
@@ -1375,13 +1355,15 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
 
         let qualitySuffix = burnedDanmaku ? " 弹幕版" : ""
-        try? await library.recordDownload(
-            mediaKey: record.mediaKey,
-            optionIndex: usedIndex,
-            savedURI: saved.primaryURI,
-            sizeBytes: saved.fileSizeBytes,
-            qualitySuffix: qualitySuffix
-        )
+        if let handle = liveHandles[taskID] {
+            try? await library.recordDownload(
+                mediaKey: handle,
+                optionIndex: usedIndex,
+                savedURI: saved.primaryURI,
+                sizeBytes: saved.fileSizeBytes,
+                qualitySuffix: qualitySuffix
+            )
+        }
 
         await cleanupWorkArtifacts(for: record)
         await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: true)
@@ -1417,6 +1399,7 @@ public actor LiveDownloadQueue: DownloadQueue {
     private func completeGalleryPipeline(
         taskID: String,
         record: DownloadTaskRecord,
+        handle: String,
         files: [URL],
         livePairs: [LivePhotoPairPath],
         title: String,
@@ -1450,7 +1433,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         cancellingIDs.remove(taskID)
 
         try? await library.recordDownload(
-            mediaKey: record.mediaKey,
+            mediaKey: handle,
             optionIndex: usedIndex,
             savedURI: saved.primaryURI,
             sizeBytes: saved.fileSizeBytes,
@@ -1482,12 +1465,6 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
     }
 
-    // MARK: - Restart-Resume Silent Re-Parse Helpers (#40)
-
-    private static func resumeParseCardID(for taskID: String) -> String {
-        "resume-\(taskID)"
-    }
-
     private static func isMissingParsedInfoError(_ error: Error) -> Bool {
         guard case let PythonBridgeError.remoteError(code, _) = error else {
             return false
@@ -1499,12 +1476,16 @@ public actor LiveDownloadQueue: DownloadQueue {
     private func invokeDownload(
         taskID: String,
         record: DownloadTaskRecord,
+        handle: String,
         workDir: URL
     ) async throws -> RawDownloadResult {
         let pickString = (record.pickedImageIndices ?? []).map(String.init).joined(separator: ",")
         let downloadArgs: [String: Any] = [
             "task_id": taskID,
-            "key": record.mediaKey,
+            "key": handle,
+            "video_key": record.mediaKey,
+            "source_url": record.sourceURL,
+            "title": record.title,
             "index": record.optionIndex,
             "out_dir": workDir.path,
             "want_subs": record.flags.subtitles,
@@ -1513,133 +1494,6 @@ public actor LiveDownloadQueue: DownloadQueue {
         let argsJSON = try BridgeJSONCodec.encodeObject(downloadArgs)
         let rawResponse = try await pythonRuntime.call(function: PythonBridgeFunction.download, argsJSON: argsJSON)
         return try BridgeJSONCodec.decodePayload(RawDownloadResult.self, from: rawResponse)
-    }
-
-    private func reparseForResume(
-        taskID: String,
-        record: DownloadTaskRecord
-    ) async throws -> DownloadTaskRecord {
-        let sourceURL = record.sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !sourceURL.isEmpty else {
-            throw QueueControlError.downloadFailed("任务缺少原始链接，请重新解析后再下载")
-        }
-
-        updateStageProgress(taskID: taskID, fraction: 0, stage: "重新解析链接")
-        let parseArgs = try BridgeJSONCodec.encodeObject([
-            "url": sourceURL,
-            "probe": false,
-            "card_id": Self.resumeParseCardID(for: taskID),
-            "needs_queue": false
-        ])
-        let raw = try await pythonRuntime.call(function: PythonBridgeFunction.parse, argsJSON: parseArgs)
-        if isStopping(taskID: taskID) {
-            throw QueueControlError.interrupted
-        }
-
-        let dict = try PythonBridgeJSON.unwrapDictionary(raw, function: PythonBridgeFunction.parse)
-        if let errorTitle = dict["error"] as? String, !errorTitle.isEmpty {
-            throw PythonParseService.decodeParseError(dict, title: errorTitle)
-        }
-
-        let parsedMedia: ParsedMedia
-        if let videosRaw = dict["videos"] as? [[String: Any]] {
-            let candidates = videosRaw.map { PythonParseService.decodeMedia($0, fallbackURL: sourceURL) }
-            if let exactKey = candidates.first(where: { !$0.key.isEmpty && $0.key == record.mediaKey }) {
-                parsedMedia = exactKey
-            } else if let exactTitle = candidates.first(where: { !$0.title.isEmpty && $0.title == record.title }) {
-                parsedMedia = exactTitle
-            } else if let first = candidates.first {
-                parsedMedia = first
-            } else {
-                throw QueueControlError.downloadFailed("重新解析未返回可下载的视频")
-            }
-        } else if dict["playlist"] != nil {
-            throw QueueControlError.downloadFailed("合集链接无法自动续传，请重新选择分集下载")
-        } else {
-            parsedMedia = PythonParseService.decodeMedia(dict, fallbackURL: sourceURL)
-        }
-
-        let matchedIndex = Self.matchOptionIndex(
-            in: parsedMedia.options,
-            savedTag: record.savedTag,
-            optionLabel: record.optionLabel,
-            optionResolution: record.optionResolution,
-            fallbackIndex: record.optionIndex
-        )
-        let matchedOption = parsedMedia.options.indices.contains(matchedIndex) ? parsedMedia.options[matchedIndex] : nil
-        let nextKey = parsedMedia.key.isEmpty ? record.mediaKey : parsedMedia.key
-        let nextResolution = matchedOption?.resolution ?? record.optionResolution
-        let nextTag = matchedOption?.tag ?? record.savedTag
-
-        let latest = tasksByID[taskID] ?? record
-        let refreshed = latest.updating(
-            mediaKey: nextKey,
-            optionIndex: matchedIndex,
-            savedTag: nextTag,
-            optionResolution: nextResolution
-        )
-        tasksByID[taskID] = refreshed
-        try? await store.upsertTask(refreshed)
-        broadcast(.taskUpdated(refreshed))
-        return refreshed
-    }
-
-    /// Deterministically re-matches a previously selected quality option after re-parsing on restart.
-    internal static func matchOptionIndex(
-        in options: [MediaOption],
-        savedTag: String?,
-        optionLabel: String,
-        optionResolution: Int?,
-        fallbackIndex: Int
-    ) -> Int {
-        guard !options.isEmpty else { return 0 }
-
-        let targetTag = (savedTag ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let targetLabel = optionLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let targetRes = (optionResolution ?? 0) > 0 ? optionResolution : nil
-
-        // 1. Exact `tag` match (breaking ties by resolution, then label, then closest index).
-        if !targetTag.isEmpty {
-            let tagMatches = options.enumerated().filter { $0.element.tag == targetTag }
-            if tagMatches.count == 1 {
-                return tagMatches[0].offset
-            }
-            if tagMatches.count > 1 {
-                if !targetLabel.isEmpty, let byLabel = tagMatches.first(where: { $0.element.label == targetLabel }) {
-                    return byLabel.offset
-                }
-                if let targetRes, let byRes = tagMatches.first(where: { $0.element.resolution == targetRes }) {
-                    return byRes.offset
-                }
-                if let closest = tagMatches.min(by: { abs($0.offset - fallbackIndex) < abs($1.offset - fallbackIndex) }) {
-                    return closest.offset
-                }
-            }
-        }
-
-        // 2. Exact `label` match.
-        if !targetLabel.isEmpty,
-           let labelMatch = options.enumerated().first(where: { $0.element.label == targetLabel }) {
-            return labelMatch.offset
-        }
-
-        // 3. Exact `resolution` match, then nearest resolution.
-        if let targetRes {
-            if let exactRes = options.enumerated().first(where: { $0.element.resolution == targetRes }) {
-                return exactRes.offset
-            }
-            let withResolution = options.enumerated().filter { $0.element.resolution > 0 }
-            if let nearest = withResolution.min(by: {
-                let d0 = abs($0.element.resolution - targetRes)
-                let d1 = abs($1.element.resolution - targetRes)
-                return d0 != d1 ? d0 < d1 : $0.offset < $1.offset
-            }) {
-                return nearest.offset
-            }
-        }
-
-        // 4. Clamped previous index.
-        return min(max(fallbackIndex, 0), options.count - 1)
     }
 
     // MARK: - Helpers
@@ -1746,9 +1600,10 @@ public actor LiveDownloadQueue: DownloadQueue {
         cancellingIDs.remove(taskID)
         backgroundHandingOffIDs.remove(taskID)
 
-        // Ensure any residual background `URLSession` tasks are cancelled and completed chunks flushed
-        // before foreground Python touches `.part` / `.part.vdstate`.
-        _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
+        // Reclaim removes chunk records. Only do it when a live foreground transfer can take over.
+        if liveHandles[taskID] != nil {
+            _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
+        }
 
         guard let latest = tasksByID[taskID],
               isEligible(latest.status),
@@ -2040,6 +1895,7 @@ public actor LiveDownloadQueue: DownloadQueue {
     }
 
     private func cleanupWorkArtifacts(for record: DownloadTaskRecord) async {
+        liveHandles.removeValue(forKey: record.id)
         let workPath = record.workDirectory
         if !workPath.isEmpty {
             await Task.detached(priority: .utility) {
@@ -2111,11 +1967,14 @@ private final class PostProcessProgressThrottle: @unchecked Sendable {
 
 private enum QueueControlError: Error, LocalizedError {
     case interrupted
+    case expiredSelection
     case downloadFailed(String)
     case insufficientDiskSpace(requiredBytes: Int64, availableBytes: Int64)
 
     var errorDescription: String? {
         switch self {
+        case .expiredSelection:
+            return "下载选项已失效，已保留下载进度。请重新解析原链接并选择格式。"
         case .interrupted:
             return "已中断"
         case .downloadFailed(let message):
@@ -2131,6 +1990,10 @@ private enum QueueControlError: Error, LocalizedError {
 }
 
 private struct ReadyMergedArtifact: Codable, Sendable {
+    // Legacy manifests lack these fields and cannot establish ownership after a restart.
+    let taskID: String
+    let mediaKey: String
+    let sourceURL: String
     let filename: String
     let fileSizeBytes: Int64
     let title: String
@@ -2144,6 +2007,7 @@ private struct ReadyMergedArtifact: Codable, Sendable {
 }
 
 private struct RawDownloadResult: Decodable {
+    let video_key: String?
     let files: [String]?
     let subs: [RawSubtitleItem]?
     let title: String?

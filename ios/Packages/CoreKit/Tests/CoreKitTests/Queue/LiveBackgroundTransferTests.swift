@@ -446,10 +446,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.path), "Work dir must be cleaned up after .done")
     }
 
-    /// Regression test for #41 (foreground / cold-launch reconciliation path):
-    /// When chunks completed while the app was terminated, `recoverAfterLaunch()` reconciles them
-    /// and automatically resumes the paused task to finish saving and posting a completion notification.
-    func testRecoverAfterLaunchAutoResumesReconciledBackgroundTask() async throws {
+    /// Cold launch may finish assembling local bytes, but cannot select media through the old handle.
+    func testRecoverAfterLaunchPreservesReconciledBackgroundTaskForReselection() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreKit-P0-41-Launch-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
@@ -549,7 +547,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
 
         let deadline = Date().addingTimeInterval(5.0)
         while Date() < deadline {
-            if await queue.tasks().first(where: { $0.id == taskID })?.status == .done {
+            if await queue.tasks().first(where: { $0.id == taskID })?.status == .failed {
                 break
             }
             try await Task.sleep(nanoseconds: 25_000_000)
@@ -557,11 +555,18 @@ final class LiveBackgroundTransferTests: XCTestCase {
 
         let finalTasks = await queue.tasks()
         let finalRecord = try XCTUnwrap(finalTasks.first(where: { $0.id == taskID }))
-        XCTAssertEqual(finalRecord.status, .done)
-        let savedURL = try XCTUnwrap(finalRecord.savedURI.flatMap(URL.init(string:)))
-        XCTAssertEqual(try Data(contentsOf: savedURL), fullPayload)
+        XCTAssertEqual(finalRecord.status, .failed)
+        XCTAssertTrue(finalRecord.errorMessage?.contains("重新解析") == true)
+        XCTAssertNil(finalRecord.savedURI)
+        let downloadCalls = await runtime.downloadCalls
+        XCTAssertEqual(downloadCalls, 0)
+        XCTAssertEqual(try Data(contentsOf: workDir.appendingPathComponent("video.mp4")), fullPayload)
+        let chunks = try await store.fetchChunks(taskID: taskID, states: nil)
+        XCTAssertEqual(chunks.map(\.state), [.reconciled])
         let completedIDs = await notifier.completedTaskIDs
-        XCTAssertEqual(completedIDs, [taskID])
+        XCTAssertTrue(completedIDs.isEmpty)
+        let history = await library.recentDownloads(limit: 10)
+        XCTAssertTrue(history.isEmpty)
     }
 
     func testBoundedFourSlotSlidingWindowStreamsToPartAndMatchesSHA256() async throws {

@@ -378,6 +378,22 @@
         "python tools/test_audit_281.py -k gallery"
       ],
       "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P17",
+      "title": "Reject a different media item before overlaying metadata during phone URL refresh",
+      "category": "b_upstream_pr",
+      "platforms": ["ios"],
+      "files": ["android/app/src/main/python/bridge_download.py"],
+      "max_changed_lines": 12,
+      "reason": "A refreshed stream can belong to another video with the same format ID. The iOS adapter cannot check the fresh ID once the shared bridge has replaced it with the old one.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Allow phone clients to require the same source URL and video key on refresh before reusing work. Stop before quality fallback can clear the directory."
+      },
+      "conflict_risk": "low",
+      "verified_by": ["python ios/LinkDownloader/Python/test_ios_bridge.py", "python tools/test_core_offline.py"],
+      "removal_condition": "Merged upstream"
     }
   ]
 }

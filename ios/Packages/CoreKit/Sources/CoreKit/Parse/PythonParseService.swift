@@ -322,6 +322,7 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
         return ParsedMedia(
             id: key.isEmpty ? UUID().uuidString : key,
             key: key,
+            videoKey: dict["video_key"] as? String,
             title: title,
             platform: platform,
             sourceURL: sourceURL,
