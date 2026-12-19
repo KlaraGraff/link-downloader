@@ -277,7 +277,10 @@ public enum DanmakuLayoutParser {
         data: Data,
         videoWidth: Int,
         videoHeight: Int,
-        displayAreaPercent: Int = defaultDisplayAreaPercent
+        displayAreaPercent: Int = defaultDisplayAreaPercent,
+        fontScale: Double = 1,
+        samplingStride: Int = 1,
+        opacity: Double = defaultOpacity
     ) throws -> DanmakuLayout {
         let cleaned = stripInvalidXMLControlBytes(from: data)
         let delegate = BilibiliXMLParserDelegate()
@@ -290,9 +293,12 @@ public enum DanmakuLayoutParser {
 
         let area = min(100, max(10, displayAreaPercent))
         let canvas = canvasSize(videoWidth: videoWidth, videoHeight: videoHeight)
-        let base = baseSize(width: canvas.width, height: canvas.height)
+        let nominal = baseSize(width: canvas.width, height: canvas.height)
+        let base = Int((Double(nominal) * min(3, max(0.5, fontScale))).rounded())
         let rowH = base + 6
-        let sortedRaw = delegate.entries.sorted { $0.time < $1.time }
+        let sortedRaw = delegate.entries.enumerated().compactMap {
+            $0.offset.isMultiple(of: max(1, samplingStride)) ? $0.element : nil
+        }.sorted { $0.time < $1.time }
 
         let placed = placeItems(
             sortedRaw,
@@ -309,7 +315,7 @@ public enum DanmakuLayoutParser {
             rowHeight: Double(rowH),
             scrollSeconds: defaultScrollSeconds,
             fixedSeconds: defaultFixedSeconds,
-            opacity: defaultOpacity,
+            opacity: opacity,
             items: placed
         )
     }
