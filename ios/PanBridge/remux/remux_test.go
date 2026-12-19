@@ -3,6 +3,7 @@ package remux
 import (
 	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -42,6 +43,53 @@ func trackDurationSeconds(samples []*pmp4.Sample, timeScale uint32) float64 {
 		total += uint64(s.Duration)
 	}
 	return float64(total) / float64(timeScale)
+}
+
+func TestRemuxTS_PreservesMixedTracksOrFails(t *testing.T) {
+	for _, tool := range []string{"ffmpeg", "ffprobe"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s not installed", tool)
+		}
+	}
+	for _, tc := range []struct {
+		name, audio, videoFilter string
+		wantError                bool
+	}{
+		{"unsupported audio", "eac3", "null", true},
+		{"no video samples", "aac", "select=0", true},
+		{"supported", "aac", "null", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src, dst := filepath.Join(dir, "in.ts"), filepath.Join(dir, "out.mp4")
+			runFFmpeg(t, "-nostdin", "-f", "lavfi", "-i", "color=c=blue:s=192x128:r=25:d=1.2",
+				"-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "1.2",
+				"-vf", tc.videoFilter, "-c:v", "libx264", "-bf", "0", "-c:a", tc.audio, "-f", "mpegts", src)
+			checkTracks := func(path string) {
+				t.Helper()
+				streams := probeWithFFprobe(t, path).Streams
+				if len(streams) != 2 || streams[0].CodecName != "h264" || streams[1].CodecName != tc.audio {
+					t.Fatalf("expected H.264 + %s in %s, got %+v", tc.audio, path, streams)
+				}
+			}
+			checkTracks(src)
+			err := RemuxTS(src, dst)
+			if tc.wantError {
+				if err == nil {
+					t.Fatal("remux succeeded despite a missing track")
+				}
+				if _, err := os.Stat(dst); !os.IsNotExist(err) {
+					t.Fatalf("expected no output, stat error = %v", err)
+				}
+				checkTracks(src)
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkTracks(dst)
+		})
+	}
 }
 
 func TestRemuxTS_H264AACSample(t *testing.T) {
