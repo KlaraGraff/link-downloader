@@ -526,6 +526,23 @@ else:
             with open(parts["bad"] + ".vdstate", encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), '{"total": 1000, "segm')
 
+    def test_handoff_export_rejects_mixed_direct_video_and_hls_audio(self) -> None:
+        ios_bridge._ensure_bridge()
+        formats = [
+            dict(format_id="video", protocol="https", url="https://example.invalid/v", filesize=8),
+            dict(format_id="audio", protocol="m3u8_native", url="https://example.invalid/a.m3u8"),
+        ]
+        opt = SimpleNamespace(kind="video", streams=[("video", 8), ("audio", 8)])
+        key = parse_results.remember(video=(dict(id="mixed", formats=formats), [opt]))
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                result = ios_bridge.handoff_export("mixed", tmp, key, 0)
+                self.assertFalse(result["supportsBackgroundHandoff"])
+                self.assertEqual(result["streams"], [])
+        finally:
+            with parse_results._lock:
+                parse_results._infos.pop(key, None)
+
     def test_handoff_export_rejects_hls_streams(self) -> None:
         ab = ios_bridge._ensure_bridge()
         key = "TestHLS:123"

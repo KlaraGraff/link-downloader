@@ -204,6 +204,9 @@ public actor LiveDownloadQueue: DownloadQueue {
     private let maxInlineBackgroundFinishBytesLimit: Int64
 
     // Never repopulate from GRDB. A previous process may have used the same parse:N for another item.
+    // If disk pressure prevents committing the manifest, keep the exact fallback
+    // selection in this process. Re-entering Python with the original index can erase it.
+    private var pendingCheckpoints: [String: (artifact: ReadyMergedArtifact, inputs: [URL])] = [:]
     private var liveHandles: [String: (key: String, option: MediaOption?)] = [:]
     private var tasksByID: [String: DownloadTaskRecord] = [:]
     private var orderedIDs: [String] = [] // newest first
@@ -400,8 +403,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         if heldByNet != current.heldByNetwork {
             let updated = current.updating(heldByNetwork: heldByNet)
             tasksByID[taskID] = updated
-            try? await store.upsertTask(updated)
-            broadcast(.taskUpdated(updated))
+            await persistCurrent(updated)
         }
         await pythonRuntime.cancelTask(taskID: taskID)
         runningHandles[taskID]?.cancel()
@@ -498,8 +500,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             optionResolution: current.optionResolution
         )
         tasksByID[taskID] = cleared
-        try? await store.upsertTask(cleared)
-        broadcast(.taskUpdated(cleared))
+        await persistCurrent(cleared)
 
         await scheduleNextIfNeeded()
     }
@@ -874,7 +875,8 @@ public actor LiveDownloadQueue: DownloadQueue {
 
             // Fast-path retry: if a verified merged/post-processed artifact already exists in `workDir`
             // (e.g. a previous `.saving` to Photos failed), skip download & merge and jump straight to `.saving`.
-            if let readyArtifact = Self.loadVerifiedReadyArtifact(in: workDir) {
+            let pending = pendingCheckpoints[taskID]
+            if let readyArtifact = pending?.artifact ?? Self.loadVerifiedReadyArtifact(in: workDir) {
                 guard readyArtifact.taskID == taskID,
                       !activeRecord.mediaKey.isEmpty, readyArtifact.mediaKey == activeRecord.mediaKey,
                       !activeRecord.sourceURL.isEmpty, readyArtifact.sourceURL == activeRecord.sourceURL,
@@ -906,6 +908,9 @@ public actor LiveDownloadQueue: DownloadQueue {
                     } else if label.hasPrefix("仅音频") || readyArtifact.tag == "音频" || activeRecord.savedTag == "音频" {
                         throw QueueControlError.expiredSelection
                     }
+                }
+                if let pending {
+                    try commitCheckpoint(readyArtifact, inputs: pending.inputs, workDir: workDir)
                 }
                 let danmakuURL: URL? = readyArtifact.danmakuXMLPath.flatMap { path in
                     FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
@@ -1284,15 +1289,11 @@ public actor LiveDownloadQueue: DownloadQueue {
                         burnedDanmaku: burnedDanmaku,
                         notes: notes
                     )
-                    try Self.saveReadyArtifact(readyArtifact, in: workDir)
                     var candidates = consumedSourceFiles
                     if let intermediateMergedURL {
                         candidates.append(intermediateMergedURL)
                     }
-                    let outputStandardized = outputURL.standardizedFileURL
-                    for candidate in candidates where candidate.standardizedFileURL != outputStandardized {
-                        Self.removeFileIfExists(candidate)
-                    }
+                    try commitCheckpoint(readyArtifact, inputs: candidates, workDir: workDir)
                 }
             }
 
@@ -1773,8 +1774,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             )
         }
         tasksByID[taskID] = updated
-        try? await store.upsertTask(updated)
-        broadcast(.taskUpdated(updated))
+        await persistCurrent(updated)
 
         if (updated.totalBytes ?? 0) >= Self.longDownloadNotificationByteThreshold {
             requestNotificationAuthorizationIfNeeded()
@@ -1800,8 +1800,8 @@ public actor LiveDownloadQueue: DownloadQueue {
             note: Self.backgroundReadyToMergeNote
         )
         tasksByID[taskID] = updated
-        try? await store.upsertTask(updated)
-        broadcast(.taskUpdated(updated))
+        await persistCurrent(updated)
+        guard tasksByID[taskID] == updated, !hasStopRequest(taskID) else { return }
 
         await progressStore.update(TaskProgress(
             taskID: LiveProgressStore.videoKey(for: taskID),
@@ -1907,6 +1907,16 @@ public actor LiveDownloadQueue: DownloadQueue {
         workDir.appendingPathComponent(readyArtifactManifestName, isDirectory: false)
     }
 
+    private func commitCheckpoint(_ artifact: ReadyMergedArtifact, inputs: [URL], workDir: URL) throws {
+        pendingCheckpoints[artifact.taskID] = (artifact, inputs)
+        try Self.saveReadyArtifact(artifact, in: workDir)
+        pendingCheckpoints.removeValue(forKey: artifact.taskID)
+        let output = workDir.appendingPathComponent(artifact.filename).standardizedFileURL
+        for input in inputs where input.standardizedFileURL != output {
+            Self.removeFileIfExists(input)
+        }
+    }
+
     private static func saveReadyArtifact(_ artifact: ReadyMergedArtifact, in workDir: URL) throws {
         let manifestURL = readyArtifactManifestURL(in: workDir)
         let data = try JSONEncoder().encode(artifact)
@@ -1977,6 +1987,24 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
     }
 
+    // Store calls can finish out of order. A late writer repairs the row with the
+    // current snapshot (or deletion) before returning and never emits its stale event.
+    private func persistCurrent(_ record: DownloadTaskRecord) async {
+        var snapshot = record
+        while true {
+            try? await store.upsertTask(snapshot)
+            guard let current = tasksByID[record.id] else {
+                try? await store.deleteTask(id: record.id)
+                return
+            }
+            if current == snapshot {
+                if current == record { broadcast(.taskUpdated(record)) }
+                return
+            }
+            snapshot = current
+        }
+    }
+
     private func persistTransition(
         taskID: String,
         to nextStatus: DownloadStatus,
@@ -2007,8 +2035,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             errorMessage: errorMessage
         )
         tasksByID[taskID] = updated
-        try? await store.upsertTask(updated)
-        broadcast(.taskUpdated(updated))
+        await persistCurrent(updated)
     }
 
     private func prepareWorkDirectory(_ url: URL) async throws {
@@ -2022,6 +2049,7 @@ public actor LiveDownloadQueue: DownloadQueue {
     }
 
     private func cleanupWorkArtifacts(for record: DownloadTaskRecord) async {
+        pendingCheckpoints.removeValue(forKey: record.id)
         liveHandles.removeValue(forKey: record.id)
         let workPath = record.workDirectory
         if !workPath.isEmpty {

@@ -71,7 +71,7 @@ public actor LiveNetGuard: NetGuard {
     private var hasReceivedPathUpdate: Bool
     private var temporaryCellularConsent: Bool = false
     private var declinedCellularPrompt: Bool = false
-    private var forgetConsentTask: Task<Void, Never>?
+    private var consentDeadline: ContinuousClock.Instant?
     private(set) var forgetDeclineTask: Task<Void, Never>?
     private let consentForgetDelayNanoseconds: UInt64
 
@@ -106,7 +106,6 @@ public actor LiveNetGuard: NetGuard {
 
     deinit {
         pathMonitor?.cancel()
-        forgetConsentTask?.cancel()
         forgetDeclineTask?.cancel()
         for continuation in continuations.values {
             continuation.finish()
@@ -124,6 +123,7 @@ public actor LiveNetGuard: NetGuard {
     }
 
     public var isBlocked: Bool {
+        expireConsentIfNeeded()
         let metered = (pathState == .cellular || pathState == .constrained)
         guard metered else { return false }
         switch currentPolicy {
@@ -137,6 +137,7 @@ public actor LiveNetGuard: NetGuard {
     }
 
     public var allowsCellularAccess: Bool {
+        expireConsentIfNeeded()
         switch currentPolicy {
         case .allow:
             return true
@@ -172,8 +173,7 @@ public actor LiveNetGuard: NetGuard {
     public func recordCellularDeclined() async {
         declinedCellularPrompt = true
         temporaryCellularConsent = false
-        forgetConsentTask?.cancel()
-        forgetConsentTask = nil
+        consentDeadline = nil
         forgetDeclineTask?.cancel()
         forgetDeclineTask = nil
     }
@@ -202,8 +202,7 @@ public actor LiveNetGuard: NetGuard {
     public func grantTemporaryCellularConsent() {
         temporaryCellularConsent = true
         declinedCellularPrompt = false
-        forgetConsentTask?.cancel()
-        forgetConsentTask = nil
+        consentDeadline = nil
         forgetDeclineTask?.cancel()
         forgetDeclineTask = nil
         broadcast(pathState)
@@ -225,18 +224,13 @@ public actor LiveNetGuard: NetGuard {
         // The first real Wi-Fi report confirms the placeholder and must wake recovery.
         let changed = !hasReceivedPathUpdate || newState != pathState
         hasReceivedPathUpdate = true
+        // Evaluate elapsed Wi-Fi time before a cellular update changes the path.
+        expireConsentIfNeeded()
         pathState = newState
 
         if newState == .wifi {
-            if temporaryCellularConsent && forgetConsentTask == nil {
-                let delay = consentForgetDelayNanoseconds
-                forgetConsentTask = Task { [weak self] in
-                    if delay > 0 {
-                        try? await Task.sleep(nanoseconds: delay)
-                    }
-                    guard !Task.isCancelled else { return }
-                    await self?.clearTemporaryConsent()
-                }
+            if temporaryCellularConsent && consentDeadline == nil {
+                consentDeadline = .now + .nanoseconds(consentForgetDelayNanoseconds)
             }
             if declinedCellularPrompt && forgetDeclineTask == nil {
                 let delay = consentForgetDelayNanoseconds
@@ -252,8 +246,7 @@ public actor LiveNetGuard: NetGuard {
             }
         } else if newState == .cellular || newState == .constrained {
             // Re-entered metered network before the grace period elapsed: keep existing consent or decline.
-            forgetConsentTask?.cancel()
-            forgetConsentTask = nil
+            consentDeadline = nil
             forgetDeclineTask?.cancel()
             forgetDeclineTask = nil
         }
@@ -263,8 +256,9 @@ public actor LiveNetGuard: NetGuard {
         }
     }
 
-    private func clearTemporaryConsent() {
-        forgetConsentTask = nil
+    private func expireConsentIfNeeded() {
+        guard let deadline = consentDeadline, ContinuousClock.now >= deadline else { return }
+        consentDeadline = nil
         guard pathState == .wifi else { return }
         temporaryCellularConsent = false
     }

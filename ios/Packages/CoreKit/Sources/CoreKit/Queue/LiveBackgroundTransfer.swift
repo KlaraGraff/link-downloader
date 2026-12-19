@@ -53,7 +53,10 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private let pumpGate = TaskSerialGate()
 
     private let stateLock = NSLock()
-    private var backgroundCompletionHandlers: [String: @Sendable () -> Void] = [:]
+    // The session can already be attached when UIKit registers the wake.
+    // Pair events and handlers FIFO in either order under stateLock.
+    private var registrations: [SessionCompletion] = []
+    private var earlyFinishes: [SessionCompletion] = []
     private var continuedTaskTitles: [String: String] = [:]
     private var taskIDByContinuedIdentifier: [String: String] = [:]
     private var customRegisteredContinuedIdentifiers: Set<String> = []
@@ -689,17 +692,28 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         identifier: String,
         completionHandler: @escaping @Sendable () -> Void
     ) async {
-        stateLock.withLock {
-            backgroundCompletionHandlers[identifier] = completionHandler
-        }
+        registerBackgroundSessionEvents(identifier: identifier, deadline: .now + .seconds(25),
+                                        completionHandler: completionHandler)
+    }
 
-        _ = getOrCreateURLSession()
-
-        if identifier != sessionIdentifier {
-            // Unknown identifier: complete immediately so iOS does not penalize the app.
-            let handler = popCompletionHandler(for: identifier)
-            await MainActor.run { handler?() }
+    /// Register synchronously from UIKit, before reattaching the session off the main thread.
+    public func registerBackgroundSessionEvents(
+        identifier: String, deadline: ContinuousClock.Instant,
+        completionHandler: @escaping @Sendable () -> Void
+    ) {
+        guard identifier == sessionIdentifier else {
+            Task { @MainActor in completionHandler() }
+            return
         }
+        let completion = stateLock.withLock {
+            if !earlyFinishes.isEmpty { return earlyFinishes.removeFirst() }
+            let wake = SessionCompletion()
+            registrations.append(wake)
+            return wake
+        }
+        Task { @MainActor in completion.register(completionHandler) }
+        armDeadline(deadline, for: completion)
+        Task.detached(priority: .utility) { [self] in _ = getOrCreateURLSession() }
     }
 
     public func reconcilePendingChunks() async throws -> Int {
@@ -790,30 +804,35 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         }
         let importArgs = try BridgeJSONCodec.encodeObject(importPayload)
         let importResp = try await pythonRuntime.call(function: PythonBridgeFunction.handoffImport, argsJSON: importArgs)
-        try BridgeJSONCodec.verifySuccess(from: importResp)
-
-        try await store.markChunksReconciled(chunkIDs: reconciledIDs)
+        let result = try BridgeJSONCodec.decodePayload(ImportResult.self, from: importResp)
+        // Python can return ok for a skipped or partial .vdstate. Keep those rows
+        // retryable. A completed sibling may already have been renamed to its final path.
+        let completed = Set(result.completedFiles)
+        guard result.updatedFiles >= completed.count, !completed.isEmpty else { return (0, false) }
+        let offered = Set(reconciledIDs)
+        let confirmed = completedChunks.filter {
+            offered.contains($0.id) && completed.contains(Self.finalFilePath(forPartPath: $0.partFilePath))
+        }.map(\.id)
+        guard !confirmed.isEmpty else { return (0, false) }
+        try await store.markChunksReconciled(chunkIDs: confirmed)
 
         let chunks = try await store.fetchChunks(taskID: taskID, states: nil)
-        let ready = Self.isReconciled(taskID: taskID, chunks: chunks, paths: paths)
-        if ready {
-            BackgroundHandoffPlanStore.remove(taskID: taskID, paths: paths)
-            _ = stateLock.withLock {
-                handoffPlansByTaskID.removeValue(forKey: taskID)
-            }
-        }
+        let ready = result.remainingBytes == 0 && Self.isReconciled(taskID: taskID, chunks: chunks, paths: paths)
+        return (confirmed.count, ready)
+    }
 
-        return (reconciledIDs.count, ready)
+    private struct ImportResult: Decodable {
+        let updatedFiles: Int
+        let completedFiles: [String]
+        let remainingBytes: Int64
     }
 
     static func isReconciled(taskID: String, chunks: [BackgroundChunkRecord], paths: StoragePaths) -> Bool {
         guard !chunks.isEmpty, chunks.allSatisfy({ $0.taskID == taskID && $0.state == .reconciled }) else {
             return false
         }
-        // A successfully reconciled plan is removed. While present it must account for
-        // every expected stream, even when a chunk row is missing entirely.
-        let planURL = BackgroundHandoffPlanStore.planURL(paths: paths, taskID: taskID)
-        guard FileManager.default.fileExists(atPath: planURL.path) else { return true }
+        // Keep the sidecar until reclaim so the queue can repeat this check
+        // after suspension. A missing or unreadable plan proves nothing.
         guard let plan = BackgroundHandoffPlanStore.load(taskID: taskID, paths: paths),
               plan.taskID == taskID, plan.version == BackgroundHandoffPlan.currentVersion,
               plan.preHandoffDownloadedBytes >= 0, plan.totalBytes >= plan.preHandoffDownloadedBytes else {
@@ -1148,30 +1167,48 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
     internal func handleBackgroundSessionFinished(identifier: String, timeout: Duration = .seconds(25)) {
         let deadline = ContinuousClock.now + timeout
-        // Capture this wake's handler before either task starts. A late worker must never
-        // consume a subsequent wake's callback for the same URLSession identifier.
-        let completion = SessionCompletion(popCompletionHandler(for: identifier))
-        let timer = Task { @MainActor in
-            do { try await Task.sleep(until: deadline, clock: .continuous) }
-            catch { return }
-            completion.finish()
+        guard identifier == sessionIdentifier else { return }
+        let completion = stateLock.withLock {
+            if !registrations.isEmpty { return registrations.removeFirst() }
+            let wake = SessionCompletion()
+            earlyFinishes.append(wake)
+            return wake
         }
+        armDeadline(deadline, for: completion)
         Task.detached(priority: .utility) { [self] in
             let (_, readyTaskIDs) = (try? await reconcilePendingChunksInternal()) ?? (0, [])
             if !readyTaskIDs.isEmpty {
                 let handler = stateLock.withLock { onChunksReconciled }
                 await handler?(readyTaskIDs, true)
             }
-            timer.cancel()
             await completion.finish()
+        }
+    }
+
+    private func armDeadline(_ deadline: ContinuousClock.Instant, for completion: SessionCompletion) {
+        Task { @MainActor [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) }
+            catch { return }
+            self?.stateLock.withLock {
+                self?.registrations.removeAll { $0 === completion }
+                self?.earlyFinishes.removeAll { $0 === completion }
+            }
+            completion.finish()
         }
     }
 
     @MainActor private final class SessionCompletion {
         private var handler: (@Sendable () -> Void)?
-        nonisolated init(_ handler: (@Sendable () -> Void)?) { self.handler = handler }
+        private var finished = false
+        nonisolated init() {}
+
+        func register(_ callback: @escaping @Sendable () -> Void) {
+            if finished { callback() }
+            else { handler = callback }
+        }
 
         func finish() {
+            finished = true
             let callback = handler
             handler = nil
             callback?()
@@ -1278,7 +1315,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             cumulativeDoneBytes = completedChunkBytes
         }
 
-        let fraction = totalBytes > 0 ? min(max(Double(cumulativeDoneBytes) / Double(totalBytes), 0), 1) : 0
+        // Flushing the last byte does not prove the import accepted every stream.
+        let fraction = totalBytes > 0 ? min(max(Double(cumulativeDoneBytes) / Double(totalBytes), 0), 0.9999) : 0
         await progressStore.update(TaskProgress(
             taskID: LiveProgressStore.videoKey(for: taskID),
             fractionCompleted: fraction,
@@ -1335,13 +1373,6 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             guard let items = try? fm.contentsOfDirectory(at: bgDir, includingPropertiesForKeys: nil) else { return }
             for item in items { try? fm.removeItem(at: item) }
         }.value
-    }
-
-    private func popCompletionHandler(for identifier: String) -> (@Sendable () -> Void)? {
-        stateLock.lock()
-        let handler = backgroundCompletionHandlers.removeValue(forKey: identifier)
-        stateLock.unlock()
-        return handler
     }
 
     private func waitForPendingDelegateWrites() async {

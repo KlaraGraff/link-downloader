@@ -189,11 +189,11 @@ final class BackgroundWholeFileHandoffTests: XCTestCase {
         let completedWhole = try XCTUnwrap(importCall["completed_whole_files"] as? [String])
         XCTAssertEqual(completedWhole, [audioFinalURL.path])
 
-        // All chunks reconciled and handoff plan cleaned up.
+        // The queue can still verify the plan after reconciliation.
         let reconciledRows = try await store.fetchChunks(taskID: taskID, states: [.reconciled])
         XCTAssertEqual(reconciledRows.count, 2)
         XCTAssertTrue(try VDStateFile.read(at: videoStateURL).isComplete)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: BackgroundHandoffPlanStore.planURL(paths: paths, taskID: taskID).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: BackgroundHandoffPlanStore.planURL(paths: paths, taskID: taskID).path))
     }
 
     func testWholeFileRejectsHtmlXmlAndHttp403ThenRetriesNextCandidateURL() async throws {
@@ -476,6 +476,7 @@ private actor WholeFileStubPythonRuntime: PythonRuntime {
         case PythonBridgeFunction.handoffImport:
             let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
             recordedImports.append(args)
+            var completed = args["completed_whole_files"] as? [String] ?? []
             if let videoStateURL,
                let rawRanges = args["done_ranges"] as? [[String: Any]],
                !rawRanges.isEmpty {
@@ -486,14 +487,17 @@ private actor WholeFileStubPythonRuntime: PythonRuntime {
                         endOffset: (item["end_offset"] as? NSNumber)?.int64Value ?? 0
                     )
                 }
-                _ = try VDStateFile.subtractCompletedRanges(done, in: videoStateURL)
+                let snap = try VDStateFile.subtractCompletedRanges(done, in: videoStateURL)
+                if snap.isComplete, let path = done.first?.partFilePath {
+                    completed.append(LiveBackgroundTransfer.finalFilePath(forPartPath: path))
+                }
             }
             let wholeFiles = (args["completed_whole_files"] as? [String]) ?? []
             let resp: [String: Any] = [
                 "ok": true,
                 "data": [
                     "updatedFiles": wholeFiles.count + ((args["done_ranges"] as? [[String: Any]])?.count ?? 0),
-                    "completedFiles": wholeFiles,
+                    "completedFiles": completed,
                     "remainingBytes": 0
                 ]
             ]

@@ -703,7 +703,8 @@ def handoff_export(
                 raw_urls = list(dict.fromkeys(u for u in (f.get("url_candidates") or [f.get("url")]) if u))
                 urls = _apply_ranked_urls(task_id, raw_urls)
                 if not urls:
-                    continue
+                    return {"taskID": task_id, "supportsBackgroundHandoff": False,
+                            "reason": "没有可交接的剩余直链区间", "streams": []}
                 headers = dict(_bridge._headers(info, f))
                 headers.setdefault("Accept-Encoding", "identity")
                 if ydl_ctx is not None:
@@ -735,7 +736,7 @@ def handoff_export(
                 except Exception:  # noqa: BLE001
                     pass
 
-        if non_direct and not stream_plans:
+        if non_direct:
             return {
                 "taskID": task_id,
                 "supportsBackgroundHandoff": False,

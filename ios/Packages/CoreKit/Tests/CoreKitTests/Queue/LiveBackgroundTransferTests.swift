@@ -3,6 +3,16 @@ import XCTest
 @testable import CoreKit
 
 final class LiveBackgroundTransferTests: XCTestCase {
+    private func saveTestPlan(id: String, part: URL, total: Int64, pre: Int64 = 0, paths: StoragePaths) throws {
+        let stream = BackgroundHandoffStreamMeta(
+            streamIndex: 0, urlCandidates: [], partFilePath: part.path, stateFilePath: part.path + ".vdstate",
+            totalBytes: total, preHandoffDownloadedBytes: pre
+        )
+        try BackgroundHandoffPlanStore.save(BackgroundHandoffPlan(
+            taskID: id, totalBytes: total, preHandoffDownloadedBytes: pre, streams: [stream]
+        ), paths: paths)
+    }
+
     func testBackgroundDeadlineIncludesStalledReconciliation() async throws {
         try await exerciseBackgroundDeadline(stallRead: true)
     }
@@ -23,6 +33,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
             let id = UUID().uuidString
             let part = root.appendingPathComponent("video.part")
             try Data(count: 4).write(to: part)
+            try saveTestPlan(id: id, part: part, total: 4, paths: paths)
             try await store.upsertTask(DownloadTaskRecord(
                 id: id, title: "test", platform: "test", optionLabel: "test",
                 status: .backgroundDownloading, workDirectory: root.path, totalBytes: 4
@@ -258,7 +269,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
         let taskProgress = try XCTUnwrap(progressSnapshot[LiveProgressStore.videoKey(for: taskID)])
         XCTAssertEqual(taskProgress.downloadedBytes, Int64(totalSize))
         XCTAssertEqual(taskProgress.totalBytes, Int64(totalSize))
-        XCTAssertEqual(taskProgress.fractionCompleted, 1.0, accuracy: 0.0001)
+        XCTAssertLessThan(taskProgress.fractionCompleted, 1.0)
 
         // `.part` already contains the complete reassembled payload before `reconcilePendingChunks` runs.
         XCTAssertEqual(Self.sha256Hex(of: try Data(contentsOf: partURL)), expectedSHA256)
@@ -278,10 +289,10 @@ final class LiveBackgroundTransferTests: XCTestCase {
         XCTAssertTrue(updatedState.isComplete)
         XCTAssertTrue(updatedState.segments.isEmpty)
 
-        // Verify GRDB `bg_chunks` are marked `.reconciled` and `handoff_plan.json` is cleaned up.
+        // Verify GRDB `bg_chunks` are marked `.reconciled` and the plan remains available to the queue.
         let reconciledRows = try await store.fetchChunks(taskID: taskID, states: [.reconciled])
         XCTAssertEqual(reconciledRows.count, 5)
-        XCTAssertFalse(
+        XCTAssertTrue(
             FileManager.default.fileExists(atPath: BackgroundHandoffPlanStore.planURL(paths: paths, taskID: taskID).path)
         )
     }
@@ -611,6 +622,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
             )
         ])
 
+        try saveTestPlan(id: taskID, part: partURL, total: Int64(totalSize), pre: 16_000, paths: paths)
         let runtime = Tier2EndToEndMockRuntime(
             fullPayload: fullPayload,
             initialDownloadedBytes: 16_000,
@@ -1499,6 +1511,13 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
 }
 
 actor CountingDownloadStore: DownloadStore {
+    var snapshots = 0
+    var allReads = 0
+    func recoverTaskSnapshot() async throws -> [DownloadTaskRecord] {
+        snapshots += 1
+        return try await base.recoverTaskSnapshot()
+    }
+
     var runningGate: QueueTestGate?
     var readGate: QueueTestGate?
     func gateRunning(_ gate: QueueTestGate) { runningGate = gate }
@@ -1520,7 +1539,10 @@ actor CountingDownloadStore: DownloadStore {
 
     func counts() -> Counts { recorded }
 
-    func fetchAllTasks() async throws -> [DownloadTaskRecord] { try await base.fetchAllTasks() }
+    func fetchAllTasks() async throws -> [DownloadTaskRecord] {
+        allReads += 1
+        return try await base.fetchAllTasks()
+    }
     func fetchTask(id: String) async throws -> DownloadTaskRecord? { try await base.fetchTask(id: id) }
     func upsertTask(_ record: DownloadTaskRecord) async throws {
         if record.status == .running { await runningGate?.holdFirst() }
@@ -1655,8 +1677,12 @@ private actor HandoffMockPythonRuntime: PythonRuntime {
                 )
             }
             importedRangesCount += doneRanges.count
-            try VDStateFile.subtractCompletedRanges(doneRanges, in: stateURL)
-            return "{\"ok\":true,\"data\":{\"updated\":true}}"
+            let state = try VDStateFile.subtractCompletedRanges(doneRanges, in: stateURL)
+            let remaining = state.segments.reduce(Int64(0)) { $0 + $1.remainingLength }
+            let final = LiveBackgroundTransfer.finalFilePath(forPartPath: partURL.path)
+            return try BridgeJSONCodec.encodeObject(["ok": true, "data": [
+                "updatedFiles": 1, "completedFiles": state.isComplete ? [final] : [], "remainingBytes": remaining
+            ]])
 
         default:
             return "{\"ok\":true,\"data\":{}}"
@@ -1674,6 +1700,14 @@ private actor UnsupportedHandoffRuntime: PythonRuntime {
     func call(function: String, argsJSON: String) async throws -> String {
         if function == PythonBridgeFunction.handoffExport {
             return "{\"ok\":true,\"data\":{\"task_id\":\"hls-task-1\",\"supports_background_handoff\":false,\"reason\":\"HLS\",\"streams\":[]}}"
+        }
+        if function == PythonBridgeFunction.handoffImport {
+            let args = try JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as! [String: Any]
+            let ranges = args["done_ranges"] as! [[String: Any]]
+            let paths = ranges.map { LiveBackgroundTransfer.finalFilePath(forPartPath: $0["part_file_path"] as! String) }
+            return try BridgeJSONCodec.encodeObject(["ok": true, "data": [
+                "updatedFiles": paths.count, "completedFiles": paths, "remainingBytes": 0
+            ]])
         }
         return "{\"ok\":true,\"data\":{}}"
     }
@@ -1849,7 +1883,7 @@ private actor Tier2EndToEndMockRuntime: PythonRuntime {
                     }
                 }
             }
-            let payload: [String: Any] = ["ok": true, "data": ["completedFiles": completedFiles, "remainingBytes": 0]]
+            let payload: [String: Any] = ["ok": true, "data": ["updatedFiles": grouped.count, "completedFiles": completedFiles, "remainingBytes": 0]]
             let data = try JSONSerialization.data(withJSONObject: payload)
             return String(data: data, encoding: .utf8)!
 

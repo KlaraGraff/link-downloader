@@ -290,6 +290,16 @@ final class LiveNetGuardAndPreferencesTests: XCTestCase {
         XCTAssertTrue(allowsCellular)
     }
 
+    func testZeroGraceExpiresBeforeImmediateCellularReturn() async {
+        let guardService = LiveNetGuard(policy: .ask, initialState: .cellular, startMonitor: false,
+                                        consentForgetDelaySeconds: 0)
+        await guardService.grantTemporaryCellularConsent()
+        await guardService.simulatePathState(.wifi)
+        await guardService.simulatePathState(.cellular)
+        let blocked = await guardService.isBlocked
+        XCTAssertTrue(blocked)
+    }
+
     func testNetGuardPoliciesAndTemporaryConsent() async throws {
         let guardService = LiveNetGuard(
             policy: .ask,
