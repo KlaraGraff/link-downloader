@@ -39,8 +39,21 @@ final class MenuBarCloseTests: XCTestCase {
     private let settingsCloseButtonIdentifier =
         "QApplication.MainWindow.central.SettingsPanel.Card.IconButton"
 
+    /// Each test gets its own data dir (APPDATA) under the temp folder, never the real VideoDownloader data.
+    private var data: TempAppData?
+
     override func setUpWithError() throws {
         continueAfterFailure = false
+        data = try TempAppData()
+    }
+
+    override func tearDownWithError() throws {
+        let app = XCUIApplication(bundleIdentifier: targetBundleID)
+        if app.state != .notRunning {
+            app.terminate()
+            _ = app.wait(for: .notRunning, timeout: 10)
+        }
+        data?.remove()
     }
 
     // MARK: - Test 1: Launch -> Close to menu bar -> Reopen -> Cmd-Q
@@ -270,6 +283,7 @@ final class MenuBarCloseTests: XCTestCase {
         return XCTContext.runActivity(
             named: "Step 1: Launch app and wait for main window"
         ) { activity in
+            self.data?.configure(app)
             app.launch()
 
             let window = self.mainWindow(in: app)
