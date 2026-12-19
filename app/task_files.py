@@ -1,8 +1,11 @@
 """电脑版任务的临时文件清单。只有写入时登记的文件才允许取消清理。"""
 import contextlib
+import errno
 import os
 import re
+import shutil
 import stat
+import sys
 import threading
 import uuid
 
@@ -13,12 +16,55 @@ from .config import FILENAME_TEMPLATES
 _publish_lock = threading.Lock()
 
 
+def _copy_new(source, dest):
+    # 校验失败的目标可能已被用户替换或原地编辑，不能按路径删除。
+    from .fsutil import sha256
+    with open(source, 'rb') as src, open(dest, 'xb') as dst:
+        original = _stamp(os.fstat(src.fileno()))
+        shutil.copyfileobj(src, dst)
+        dst.flush()
+        os.fsync(dst.fileno())
+        copied = _stamp(os.fstat(dst.fileno()))
+        if (signature(dest) != copied or sha256(source) != sha256(dest)
+                or signature(dest) != copied or signature(source) != original):
+            raise OSError('下载文件复制校验失败')
+    os.unlink(source)
+    return copied
+
+
+def _rename_exclusive(source, dest):
+    import ctypes
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    if rename(os.fsencode(source), os.fsencode(dest), 0x00000004):  # RENAME_EXCL
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), dest)
+
+
 def _move_new(source, dest):
+    before = signature(source)
     if os.name == 'nt':
         os.rename(source, dest)  # Windows 不覆盖
     else:
-        os.link(source, dest)
+        if sys.platform == 'darwin':
+            try:
+                _rename_exclusive(source, dest)
+                return before
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+                    raise
+        try:
+            os.link(source, dest)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS):
+                raise
+            return _copy_new(source, dest)
         os.unlink(source)
+    return before
+
+
+def _stamp(s):
+    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns]
 
 
 def output_template(task, s, now_name):
@@ -41,7 +87,7 @@ def signature(path, directory=False):
         s = os.lstat(path)
         if not (stat.S_ISDIR if directory else stat.S_ISREG)(s.st_mode) or not s.st_ino:
             return None
-        return [s.st_dev, s.st_ino] + ([] if directory else [s.st_size, s.st_mtime_ns])
+        return [s.st_dev, s.st_ino] if directory else _stamp(s)
     except (OSError, ValueError):
         return None
 
@@ -264,12 +310,13 @@ class TaskFiles:
                     for p, target in targets.items():
                         if signature(p) != parts[p][2]:
                             raise OSError('下载文件已变化，请重新下载')
-                        _move_new(p, target)
-                        moved.append(p)
+                        moved.append((p, _move_new(p, target)))
                 except OSError as e:
-                    for p in reversed(moved):
-                        if signature(targets[p]) == parts[p][2]:
-                            _move_new(targets[p], p)
+                    for p, published in reversed(moved):
+                        if published and signature(targets[p]) == published:
+                            restored = _move_new(targets[p], p)
+                            self._files[p] = restored
+                            parts[p] = (*parts[p][:2], restored)
                     if isinstance(e, FileExistsError):
                         continue
                     raise

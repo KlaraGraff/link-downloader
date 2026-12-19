@@ -1345,10 +1345,27 @@ func (m *Manager) finalize(t *Task) error {
 			return err
 		}
 	}
-	if err := fsutil.RenameNew(partial, final); err != nil {
+	copied, err := fsutil.PublishNew(partial, final)
+	if err != nil {
 		return engine.Permanent(fmt.Errorf("下载完成但重命名文件失败：%w", err))
 	}
+	outputs := t.Outputs
+	if copied != nil {
+		outputs = slices.Clone(t.Outputs)
+		for i, previous := range outputs {
+			info := copied[previous.Relative]
+			if info == nil || info.Size() != previous.Size {
+				return errOutputChanged
+			}
+			now, err := inspectOutput(final, previous.Relative, false)
+			if err != nil || now.ID != fileID(nil, info) || now.Modified != info.ModTime().UnixNano() || now.Size != info.Size() {
+				return errOutputChanged
+			}
+			outputs[i] = now
+		}
+	}
 	m.mu.Lock()
+	t.Outputs = outputs
 	t.FilePath = final
 	t.Name = filepath.Base(final)
 	m.mu.Unlock()

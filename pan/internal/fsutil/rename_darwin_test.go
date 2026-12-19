@@ -9,7 +9,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// exFAT、FAT 等文件系统不认 RENAME_EXCL。收尾改名要退回先查后改，已有文件仍不能被覆盖。
+// exFAT、FAT 等文件系统不认 RENAME_EXCL。收尾改名要退回独占复制，已有文件仍不能被覆盖。
 func TestRenameNewWithoutNoReplaceSupport(t *testing.T) {
 	for _, code := range []error{unix.EINVAL, unix.ENOSYS, unix.ENOTSUP} {
 		calls := 0
@@ -52,7 +52,7 @@ func TestRenameNewWithoutNoReplaceSupport(t *testing.T) {
 			t.Fatalf("%v 应先试原子改名，实际调用 %d 次", code, calls)
 		}
 	}
-	// 其他错误不退回普通改名。
+	// 其他错误不退回复制。
 	old := renameNoReplace
 	defer func() { renameNoReplace = old }()
 	renameNoReplace = func(src, dst string) error { return unix.EACCES }
@@ -66,5 +66,70 @@ func TestRenameNewWithoutNoReplaceSupport(t *testing.T) {
 	}
 	if _, err := os.Lstat(a); err != nil {
 		t.Fatal("权限错误后原文件应保留")
+	}
+}
+
+func TestRenameNewFallbackDoesNotMoveSymlink(t *testing.T) {
+	old := renameNoReplace
+	defer func() { renameNoReplace = old }()
+	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "partial"), filepath.Join(dir, "final")
+	if err := os.Symlink("foreign", src); err != nil {
+		t.Fatal(err)
+	}
+	if err := RenameNew(src, dst); err == nil {
+		t.Fatal("unexpected symlink publication")
+	}
+	if _, err := os.Lstat(src); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRenameNewFallbackRaceAndInterruptedCopy(t *testing.T) {
+	old, sync := renameNoReplace, syncCopy
+	defer func() { renameNoReplace, syncCopy = old, sync }()
+	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "partial"), filepath.Join(dir, "final")
+	if err := os.Mkdir(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	syncCopy = func(f *os.File) error {
+		if err := os.WriteFile(filepath.Join(dst, "b"), []byte("personal"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return sync(f)
+	}
+	if err := RenameNew(src, dst); !errors.Is(err, os.ErrExist) {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dst, "b")); err != nil || string(got) != "personal" {
+		t.Fatal("overwrote competitor")
+	}
+	syncCopy = func(*os.File) error { return unix.EIO }
+	if err := RenameNew(src, dst+"2"); !errors.Is(err, unix.EIO) {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		if got, err := os.ReadFile(filepath.Join(src, name)); err != nil || string(got) != name {
+			t.Fatal("lost source")
+		}
+	}
+	syncCopy = sync
+	copied, err := PublishNew(src, dst+"3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		st, err := os.Stat(filepath.Join(dst+"3", name))
+		if err != nil || !os.SameFile(st, copied[name]) {
+			t.Fatal("wrong output identity")
+		}
 	}
 }

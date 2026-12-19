@@ -12,7 +12,7 @@ def install() -> None:
     if _installed:
         return
     from PySide6.QtCore import QObject, Signal
-    from app import hotkey
+    from app import gui, hotkey
 
     class MacGlobalHotkey(QObject):
         activated = Signal()
@@ -34,5 +34,5 @@ def install() -> None:
             self.current = ""
 
     hotkey.parse = mac_native.parse_hotkey
-    hotkey.GlobalHotkey = MacGlobalHotkey
+    hotkey.GlobalHotkey = gui.GlobalHotkey = MacGlobalHotkey
     _installed = True

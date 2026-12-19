@@ -1,10 +1,8 @@
 """图文资源与文件下载。"""
-import errno
 import hashlib
 import json
 import os
 import re
-import shutil
 import threading
 from .. import core
 
@@ -201,31 +199,13 @@ class GalleryReservation:
             fsutil.write_json(self.path, data, unique=True)
 
 
-def _copy_new(tmp, dest):
-    """exFAT 等不支持硬链接。独占创建并校验成品，失败时保留可能已被用户原地修改的目标。"""
-    from ..fsutil import sha256
-    with open(tmp, 'rb') as src, open(dest, 'xb') as dst:
-        identity = os.fstat(dst.fileno())
-        shutil.copyfileobj(src, dst)
-        dst.flush()
-        os.fsync(dst.fileno())
-        if sha256(tmp) != sha256(dest) or not os.path.samestat(identity, os.lstat(dest)):
-            raise OSError('图文文件复制校验失败')
-    os.unlink(tmp)
-
-
 def _publish_new(tmp, dest):
     """重新下载也只用空闲名称，检查签名后再替换仍可能覆盖刚换入的文件。"""
     from ..task_files import _move_new
     stem, ext = os.path.splitext(dest)
     for candidate in _numbered(stem):
         try:
-            try:
-                _move_new(tmp, candidate + ext)
-            except OSError as exc:
-                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS):
-                    raise
-                _copy_new(tmp, candidate + ext)
+            _move_new(tmp, candidate + ext)
             return candidate + ext
         except FileExistsError:
             continue

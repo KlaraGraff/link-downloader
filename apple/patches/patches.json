@@ -54,7 +54,7 @@
         "tools/offline/updates.py"
       ],
       "max_changed_lines": 115,
-      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks.",
+      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks, plus P22 audio publication.",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Pure stdlib '.exe' if os.name == 'nt' else '' and module-level DANMAKU_FONT constant; also fixes upstream ubuntu-latest CI skipping ffmpeg tests."
@@ -278,7 +278,7 @@
     },
     {
       "id": "P12",
-      "title": "Go fsutil.RenameNew for darwin/ios (renamex_np RENAME_EXCL with check-then-rename fallback)",
+      "title": "Go fsutil.RenameNew for darwin/ios (renamex_np RENAME_EXCL with exclusive verified copy fallback)",
       "category": "b_upstream_pr",
       "platforms": [
         "macos",
@@ -289,8 +289,8 @@
         "pan/internal/fsutil/rename_darwin.go",
         "pan/internal/fsutil/rename_darwin_test.go"
       ],
-      "max_changed_lines": 110,
-      "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Mirrors rename_linux.go with renamex_np(RENAME_EXCL).",
+      "max_changed_lines": 300,
+      "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Use renamex_np(RENAME_EXCL) or copy and verify with exclusive creation on unsupported volumes (A18).",
       "upstream_pr": {
         "status": "none",
         "pitch": "Same shape as rename_linux.go; fixes pan finishing on macOS/iOS and the darwin test run."
@@ -540,6 +540,19 @@
       "conflict_risk": "medium",
       "verified_by": ["QT_QPA_PLATFORM=offscreen python -m unittest apple.macos.tests.test_task_viewport"],
       "removal_condition": "Equivalent upstream viewport or native macOS Downloads list"
+    },
+    {
+      "id": "P26",
+      "title": "Publish staged files without hard links or overwrites",
+      "category": "b_upstream_pr",
+      "platforms": ["macos", "ios"],
+      "files": ["app/task_files.py", "pan/internal/fsutil/publish_other.go", "pan/internal/queue/manager.go"],
+      "max_changed_lines": 160,
+      "reason": "A18 exclusive publication on unsupported volumes with verified identities and no-overwrite guarantees.",
+      "upstream_pr": {"status": "none", "pitch": "Preserve user files during staged publication on removable volumes."},
+      "conflict_risk": "low",
+      "verified_by": ["python -m unittest apple.macos.tests.test_staged_publish", "cd pan && go test ./internal/fsutil ./internal/queue"],
+      "removal_condition": "Merged upstream"
     }
   ]
 }
