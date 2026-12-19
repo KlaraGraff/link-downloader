@@ -690,15 +690,27 @@ final class TasksViewModel {
         }
     }
 
-    private func handlePanEvent(_ event: PanEngineEvent) {
+    func handlePanEvent(_ event: PanEngineEvent) {
         switch event {
         case .tasksUpdated(let updated, let removedIDs):
             if !removedIDs.isEmpty {
                 let removedSet = Set(removedIDs.map { "pan:\($0)" })
                 rows.removeAll { removedSet.contains($0.id) }
             }
-            for panTask in updated {
-                upsertPanRow(panTask)
+            if updated.count == 1 {
+                upsertPanRow(updated[0])
+            } else if !updated.isEmpty {
+                // Index surviving objects only for this burst. The array owns display order.
+                var byID = Dictionary(rows.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+                for task in updated {
+                    if let row = byID["pan:\(task.id)"] {
+                        row.update(from: task)
+                    } else {
+                        let row = TaskRowModel(panTask: task)
+                        rows.append(row)
+                        byID[row.id] = row
+                    }
+                }
             }
             recomputeTotalSpeed()
         default:
