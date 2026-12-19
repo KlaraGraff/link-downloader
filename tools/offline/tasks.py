@@ -130,6 +130,92 @@ class TaskEventsTest(unittest.TestCase):
         self.assertEqual(h._tasks_save_timer.start.call_count, 5)
 
 
+class RestoreBatchTest(unittest.TestCase):
+    def setUp(self):
+        from app import task_events
+        self.events = []
+        self.host = h = mock.Mock(_prev_status={}, history=None, _batch_done=0)
+        h.settings.notify_done = True
+        h.isActiveWindow.return_value = False
+        h._tray_message.side_effect = lambda *args: self.events.append(args)
+        h._tasks_save_timer.start.side_effect = lambda: self.events.append('timer')
+        h._save_tasks.side_effect = lambda wait: self.events.append(('save', wait))
+        h._check_all_done.side_effect = lambda: self.events.append('check')
+
+        def update(task):
+            self.assertTrue(h.manager.contains(task))
+            self.events.append(task.id)
+            task_events.advance(h._prev_status, task,
+                                lambda t, prev: task_events.on_status_changed(h, t, prev, 'warning'))
+
+        h.manager = core.DownloadManager(None, update, None)
+        h.manager._schedule = mock.Mock(side_effect=lambda: self.events.append('schedule'))
+
+    def task(self, key, status):
+        return types.SimpleNamespace(id=key, status=status, downloaded=1, section=None,
+                                     video=types.SimpleNamespace(title='video'), error='offline')
+
+    def test_restore_then_live_transitions(self):
+        from app import task_events
+        a, b = self.task(1, core.PAUSED), self.task(2, core.FAILED)
+        task_events.restore_batch(self.host, [a, b], 'warning')
+        self.assertEqual(self.host.manager.tasks, [a, b])
+        self.assertEqual(self.host._prev_status, {1: core.PAUSED, 2: core.FAILED})
+        failure = ('下载失败', 'video\noffline', 'warning')
+        self.assertEqual(self.events, [1, 2, failure, ('save', False), 'check'])
+        self.events.clear()
+        for status in (core.FAILED, core.QUEUED, core.PAUSED, core.FAILED):
+            b.status = status
+            self.host.manager.on_update(b)
+        self.assertEqual(self.events, [2, 2, 'timer', 2, 'timer', 'check', 2, 'timer', failure, 'check'])
+
+    def test_delayed_signals_and_muted_failure(self):
+        from app import task_events
+        self.host.isActiveWindow.return_value = True
+        manager = self.host.manager
+        pending = []
+        with mock.patch.object(manager, 'on_update', pending.append):
+            task_events.restore_batch(self.host, [self.task(1, core.FAILED)], 'warning')
+        self.assertEqual(self.events, [('save', False), 'check'])
+        manager.on_update(pending[0])
+        self.assertEqual(self.events, [('save', False), 'check', 1])
+
+    def test_membership_and_late_update_after_removal(self):
+        manager = self.host.manager
+        original = self.task(1, core.QUEUED)
+        other = self.task(1, core.QUEUED)  # Same values and ID, different object.
+        manager.add(original)
+        self.assertEqual(self.events, [1, 'timer', 'schedule'])
+        self.assertFalse(manager.contains(other))
+        self.assertFalse(manager.remove(other))
+        for original.status in (core.RUNNING, core.MERGING):
+            self.assertFalse(manager.remove(original))
+            self.assertTrue(manager.contains(original))
+        original.status = core.PAUSED
+        self.assertTrue(manager.remove(original))
+        self.assertFalse(manager.contains(original))
+        manager.restore(other)
+        self.assertFalse(manager.contains(original))
+        self.assertTrue(manager.contains(other))
+
+    def test_empty_restore(self):
+        from app import task_events
+        task_events.restore_batch(self.host, [], 'warning')
+        self.assertEqual(self.events, [])
+
+    def test_failed_estimate_does_not_register_task(self):
+        from app import task_events
+        task = self.task(1, core.PAUSED)
+        task.downloaded, task.section = 0, (1, 2)
+        task.estimated_size = mock.Mock(side_effect=ValueError('bad size'))
+        with self.assertRaises(ValueError):
+            task_events.restore_batch(self.host, [task], 'warning')
+        self.assertEqual(self.host._prev_status, {})
+        self.assertFalse(self.host.manager.contains(task))
+        self.assertEqual(self.host.manager.tasks, [])
+        self.assertEqual(self.events, [])
+
+
 class UploaderDedupTest(unittest.TestCase):
     def _run(self, remote_md5):
         d = tempfile.mkdtemp(dir=_TMP)

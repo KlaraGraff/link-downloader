@@ -26,7 +26,31 @@ def on_status_changed(host, task, prev, warning):
             if host.settings.notify_done and not host.isActiveWindow():
                 host._tray_message('直播录好了' if task.live else '下载完成', task.video.title)
     elif s == core.FAILED and prev != core.FAILED:
-        if host.settings.notify_done and not host.isActiveWindow():
-            host._tray_message('下载失败', f'{task.video.title}\n{task.error}', warning)
+        _notify_failed(host, task, warning)
     if s in (core.DONE, core.EXISTS, core.FAILED, core.CANCELED, core.PAUSED):
         host._check_all_done()
+
+
+def _notify_failed(host, task, warning):
+    if host.settings.notify_done and not host.isActiveWindow():
+        host._tray_message('下载失败', f'{task.video.title}\n{task.error}', warning)
+
+
+def restore_batch(host, tasks, warning):
+    """恢复的状态是初始值。保留失败提示，整批只存盘、检查完成一次。"""
+    if not tasks:
+        return
+    for task in tasks:
+        status = task.status
+        host._prev_status[task.id] = status
+        try:
+            host.manager.restore(task)
+        except Exception:
+            if not host.manager.contains(task):
+                host._prev_status.pop(task.id, None)
+            raise
+        if status == core.FAILED:
+            _notify_failed(host, task, warning)
+    # 旧版 tasks.json 里可能有明文 Cookie，立即按新格式重写。
+    host._save_tasks(wait=False)
+    host._check_all_done()

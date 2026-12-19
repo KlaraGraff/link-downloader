@@ -1227,8 +1227,7 @@ def download(status, vid='v1', live=False, **k):
         if not hasattr(t, name):
             raise AssertionError(f'下载任务上没有 {name}')
         setattr(t, name, value)
-    WIN.manager.tasks.append(t)
-    WIN._on_task_updated(t)
+    WIN.manager.restore(t)
     spin()
     return t
 

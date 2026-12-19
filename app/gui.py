@@ -685,9 +685,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.task_lines[task.id] = line
 
     def _on_task_updated(self, task):
+        if not self.manager.contains(task):
+            return
         if task.id not in self.task_views:
-            if task not in self.manager.tasks:
-                return
             view = TaskView(self, task, compact=False)
             self.task_list.insertWidget(0, view)          # 新任务放最上面
             self.task_views[task.id] = view
@@ -749,10 +749,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
 
     def _restore_tasks(self):
         tasks = task_store.load()
-        for t in tasks:
-            self.manager.restore(t)
         if tasks:
-            self._save_tasks(wait=False)       # 旧版本留下的 tasks.json 里可能有明文 Cookie：马上按新格式重写
+            task_events.restore_batch(self, tasks, QSystemTrayIcon.Warning)
             failed = sum(t.status == core.FAILED for t in tasks)
             self.notify(f'已恢复 {len(tasks)} 个任务，其中 {failed} 个失败。到「下载」页单独重试失败的任务'
                         if failed else f'已恢复上次未完成的 {len(tasks)} 个任务（已暂停），在「下载」页点「全部继续」')
