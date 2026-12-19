@@ -4,7 +4,7 @@ Machine-checked counterpart: [patches.json](patches.json), enforced by [check_up
 
 Any modification to files that exist in the synced upstream tag (`base_ref` in `patches.json`, now `v2.9.2`; bump it with each sync) **must** be registered here. New files outside `apple/` / `ios/` must be listed under a patch too. All Apple-specific code belongs under `apple/` or `ios/`.
 
-## Registered Patches (31 Upstream Files + 4 added, base v2.9.2)
+## Registered Patches (32 Upstream Files + 4 added, base v2.9.2)
 
 | ID | Category | Upstream Files | Budget (lines) | Conflict Risk | Upstream PR Status | Removal Condition |
 | :-: | :-: | --- | ---: | :-: | :-: | --- |
@@ -17,7 +17,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P07** | `c_local_only` | `app/gui.py`, `app/sidebar.py`, `app/update_mixin.py` | 65 | high | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P08** | `c_local_only` | `app/titlebar.py` | 42 | low | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P09** | `c_local_only` | `app/settings_dialog.py` | 22 | medium | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
-| **P11** | `c_local_only` | `tools/test_app_update.py`, `tools/offline/__init__.py` | 16 | low | none (test isolation guard) | Upstream adopts equivalent isolation |
+| **P11** | `c_local_only` | `tools/test_app_update.py`, `tools/test_consistency.py`, `tools/offline/__init__.py` | 33 | low | none (test isolation guard) | Upstream adopts equivalent isolation |
 | **P12** | `b_upstream_pr` | `pan/internal/fsutil/rename_other.go`, new `rename_darwin.go` + `rename_darwin_test.go` | 110 | low | not prepared yet | Merged upstream |
 | **P13** | `b_upstream_pr` | `app/page_sniff.py`, `app/sniffer.py`, `tools/offline/login.py` | 200 | medium | not prepared yet (upstream PR candidate: platform-neutral sniff fixes) | Merged upstream |
 | **P14** | `b_upstream_pr` | new `app/danmaku_seg.py`, `android/app/src/main/python/bridge_extras.py`, `android/app/build.gradle.kts`, `tools/offline/render.py`, new `tools/offline/fixtures/bili_dm_seg.b64` | 530 | low | not prepared yet (upstream PR candidate: full Bilibili danmaku via seg.so) | Merged upstream |
@@ -25,7 +25,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 
 ### P16 notes
 
-The desktop manager reserves a name before starting gallery workers, checks post identity and file signatures on resume, and publishes exclusively unless overwrite was requested. P01 includes the manager changes because the checker assigns each file to one patch. The offline race probe lives in `apple/macos/tests/test_gallery_collision.py`.
+The desktop manager reserves a name before starting gallery workers, checks post identity and file signatures on resume, and publishes exclusively even on explicit retries. P01 includes the manager changes because the checker assigns each file to one patch. The offline race probe lives in `apple/macos/tests/test_gallery_collision.py`.
 
 ### P14 notes
 

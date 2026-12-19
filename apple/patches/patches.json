@@ -252,7 +252,7 @@
     },
     {
       "id": "P11",
-      "title": "Test isolation bootstrap in tools/test_app_update.py and tools/offline/__init__.py",
+      "title": "Test isolation bootstrap in tools/test_app_update.py, tools/test_consistency.py and tools/offline/__init__.py",
       "category": "c_local_only",
       "platforms": [
         "macos",
@@ -260,10 +260,11 @@
       ],
       "files": [
         "tools/test_app_update.py",
+        "tools/test_consistency.py",
         "tools/offline/__init__.py"
       ],
-      "max_changed_lines": 16,
-      "reason": "Ensures standalone unittest runs (test_app_update.py and the tools/offline core suite) redirect APPDATA/HOME/XDG_* into a temp dir before importing app.* and fail fast on real user data paths.",
+      "max_changed_lines": 33,
+      "reason": "Ensures standalone unittest runs (test_app_update.py, test_consistency.py from #42 and the tools/offline core suite) redirect APPDATA/HOME/XDG_* into a temp dir before importing app.* and fail fast on real user data paths.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Fork test-isolation guard wired to apple/shared/test_isolation.py."
@@ -366,7 +367,7 @@
         "tools/test_audit_281.py"
       ],
       "max_changed_lines": 190,
-      "reason": "A02 also affects upstream v2.9.2. Title-only paths alias unrelated galleries. Verify post and file ownership, and retry exclusive publication after sniffing the extension. The manager call site counts under P01. Budget 190 includes the verified exclusive-copy fallback for volumes without hard links and signature checks for explicit retries.",
+      "reason": "A02 also affects upstream v2.9.2. Title-only paths alias unrelated galleries. Verify post and file ownership, and retry exclusive publication after sniffing the extension. The manager call site counts under P01. Budget 190 includes the verified exclusive-copy fallback for volumes without hard links and exclusive publication on explicit retries.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Upstream PR candidate for both desktop platforms. Preserve same-title galleries and user replacements without changing mobile downloads."

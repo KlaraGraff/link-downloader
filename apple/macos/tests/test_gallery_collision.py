@@ -109,7 +109,9 @@ class GalleryCollisionTest(unittest.TestCase):
         self.assertEqual(self.requests, ['A1'])
         self.before_read = lambda _: None
         again = self.post('A', overwrite=True)
-        self.assertEqual(again.filepath, task.filepath)
+        self.assertNotEqual(again.filepath, task.filepath)
+        self.assertEqual(Path(task.filepath).read_bytes()[-2:], b'A1')
+        self.assertEqual(self.post('A').filepath, again.filepath)
         self.assertEqual(foreign.read_bytes(), b'personal')
         self.assertEqual(Path(again.filepath).read_bytes()[-2:], b'A1')
 
@@ -139,7 +141,8 @@ class GalleryCollisionTest(unittest.TestCase):
         a, b = self.post('A'), self.post('B')
         again = self.post('B', overwrite=True)
         self.assertEqual(self.requests, ['A1', 'B1', 'B1'])
-        self.assertEqual(again.filepath, b.filepath)
+        self.assertNotEqual(again.filepath, b.filepath)
+        self.assertEqual(Path(again.filepath).read_bytes()[-2:], b'B1')
         self.assertEqual(Path(b.filepath).read_bytes()[-2:], b'B1')
         self.assertEqual(Path(a.filepath).read_bytes()[-2:], b'A1')
 
@@ -151,7 +154,34 @@ class GalleryCollisionTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 _copy_new(src, dest)
         self.assertEqual(src.read_bytes(), b'original')
-        self.assertFalse(dest.exists())
+        self.assertEqual(dest.read_bytes(), b'corrupt!')
+
+    def test_retry_collision_at_publication(self):
+        from app import task_files
+        target = Path(self.post('A').filepath)
+
+        def intervene(operation):
+            def publish(src, dest):
+                if Path(dest) == target:
+                    target.unlink()
+                    target.write_bytes(b'personal')
+                return operation(src, dest)
+            return publish
+
+        with patch('os.replace', intervene(os.replace)), patch.object(
+                task_files, '_move_new', intervene(task_files._move_new)):
+            again = self.post('A', overwrite=True)
+        self.assertEqual(target.read_bytes(), b'personal')
+        self.assertEqual(Path(again.filepath).read_bytes()[-2:], b'A1')
+
+    def test_failed_copy_keeps_in_place_edit(self):
+        from app.core.gallery import _copy_new
+        src, dest = self.folder / 'source.part', self.folder / 'image.jpg'
+        src.write_bytes(b'original')
+        with patch('os.fsync', side_effect=lambda _: dest.write_bytes(b'personal')), self.assertRaises(OSError):
+            _copy_new(src, dest)
+        self.assertEqual(src.read_bytes(), b'original')
+        self.assertEqual(dest.read_bytes(), b'personal')
 
     @unittest.skipIf(os.name == 'nt', 'Windows uses exclusive rename')
     def test_failed_copy_keeps_intervening_replacement(self):
