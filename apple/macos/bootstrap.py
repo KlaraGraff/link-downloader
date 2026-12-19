@@ -6,6 +6,7 @@ Must call `prepare_environment()` before importing any `app.*` module so that
 
 from __future__ import annotations
 
+import importlib
 import os
 import platform
 import sys
@@ -13,6 +14,10 @@ import sys
 _env_prepared = False
 _core_installed = False
 _gui_installed = False
+
+# Upstream defines reveal_in_explorer in app/ui_kit.py (Windows `explorer /select`); these modules bind it by
+# name at import time, so each one is patched. library_ui imports it from ui_kit at call time.
+REVEAL_MODULES = ("app.ui_kit", "app.gui", "app.history_page", "app.history_rows", "app.task_views")
 
 
 def prepare_environment() -> None:
@@ -87,7 +92,7 @@ def install_gui_adapters() -> None:
         return
     install_core_adapters()
 
-    from app import gui, pan, settings_dialog, theme
+    from app import gui, pan, settings_dialog, theme, update_mixin
     from apple.macos import mac_native, wording
     from apple.macos.adapters import (
         about_terms as about_terms_adapter,
@@ -123,8 +128,10 @@ def install_gui_adapters() -> None:
 
     # GUI / Settings version display, GitHub link & Finder reveal + dynamic wording adapters.
     gui.APP_VERSION = DISPLAY_VERSION
+    update_mixin.APP_VERSION = DISPLAY_VERSION
     gui.GITHUB_URL = f"https://github.com/{FORK_REPO}"
-    gui.reveal_in_explorer = pan_ui_adapter.mac_reveal
+    for name in REVEAL_MODULES:
+        setattr(importlib.import_module(name), "reveal_in_explorer", pan_ui_adapter.mac_reveal)
     settings_dialog.APP_VERSION = DISPLAY_VERSION
 
     orig_tray_message = gui.MainWindow._tray_message

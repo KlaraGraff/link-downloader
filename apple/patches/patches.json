@@ -1,5 +1,5 @@
 {
-  "base_ref": "upstream/main",
+  "base_ref": "v2.9.2",
   "enforce_budgets": true,
   "apple_owned_prefixes": [
     "apple/",
@@ -38,23 +38,30 @@
       "id": "P01",
       "title": "Cross-platform executable suffix (.exe on Windows only) for ffmpeg/ffprobe and default danmaku font constant",
       "category": "b_upstream_pr",
-      "platforms": ["macos", "ios"],
+      "platforms": [
+        "macos",
+        "ios"
+      ],
       "files": [
         "app/config.py",
+        "app/core/manager.py",
+        "app/core/options.py",
         "app/danmaku.py",
         "app/gif.py",
         "app/library_ui.py",
-        "tools/test_core_offline.py"
+        "tools/testkit.py",
+        "tools/offline/media.py",
+        "tools/offline/updates.py"
       ],
-      "max_changed_lines": 50,
-      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites.",
+      "max_changed_lines": 60,
+      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py).",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Pure stdlib '.exe' if os.name == 'nt' else '' and module-level DANMAKU_FONT constant; also fixes upstream ubuntu-latest CI skipping ffmpeg tests."
       },
       "conflict_risk": "low",
       "verified_by": [
-        "/Users/OA/Creation/link/.venv/bin/python tools/test_core_offline.py"
+        "cd tools && /Users/OA/Creation/link/.venv/bin/python test_core_offline.py"
       ],
       "removal_condition": "Merged upstream"
     },
@@ -62,7 +69,9 @@
       "id": "P02",
       "title": "Go pan engine iOS device label and mobile BT established connection cap",
       "category": "b_upstream_pr",
-      "platforms": ["ios"],
+      "platforms": [
+        "ios"
+      ],
       "files": [
         "pan/internal/provider/telegram/telegram.go",
         "pan/internal/provider/torrent/torrent.go"
@@ -83,7 +92,10 @@
       "id": "P03",
       "title": "Guard R2 release mirror workflow so forks do not fail without R2 secrets",
       "category": "b_upstream_pr",
-      "platforms": ["macos", "ios"],
+      "platforms": [
+        "macos",
+        "ios"
+      ],
       "files": [
         ".github/workflows/r2-release.yml"
       ],
@@ -103,9 +115,11 @@
       "id": "P04",
       "title": "Platform-neutral hooks and constants in core, pan, runtime_update, and theme",
       "category": "b_upstream_pr",
-      "platforms": ["macos"],
+      "platforms": [
+        "macos"
+      ],
       "files": [
-        "app/core.py",
+        "app/core/errors.py",
         "app/pan.py",
         "app/runtime_update.py",
         "app/theme.py"
@@ -118,7 +132,7 @@
       },
       "conflict_risk": "medium",
       "verified_by": [
-        "/Users/OA/Creation/link/.venv/bin/python tools/test_core_offline.py"
+        "cd tools && /Users/OA/Creation/link/.venv/bin/python test_core_offline.py"
       ],
       "removal_condition": "Hooks merged upstream"
     },
@@ -126,7 +140,9 @@
       "id": "P05",
       "title": "Platform backend hook in app/browser.py (macOS implementation lives in apple/macos/adapters/browser.py)",
       "category": "b_upstream_pr",
-      "platforms": ["macos"],
+      "platforms": [
+        "macos"
+      ],
       "files": [
         "app/browser.py"
       ],
@@ -146,7 +162,10 @@
       "id": "P06",
       "title": "Unofficial Apple fork notice and GPL-3.0 attribution banner at top of README.md",
       "category": "c_local_only",
-      "platforms": ["macos", "ios"],
+      "platforms": [
+        "macos",
+        "ios"
+      ],
       "files": [
         "README.md"
       ],
@@ -164,11 +183,15 @@
     },
     {
       "id": "P07",
-      "title": "PySide6 macOS window lifecycle integration in app/gui.py",
+      "title": "PySide6 macOS window lifecycle integration in app/gui.py, app/sidebar.py and app/update_mixin.py",
       "category": "c_local_only",
-      "platforms": ["macos"],
+      "platforms": [
+        "macos"
+      ],
       "files": [
-        "app/gui.py"
+        "app/gui.py",
+        "app/sidebar.py",
+        "app/update_mixin.py"
       ],
       "max_changed_lines": 65,
       "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS.",
@@ -178,7 +201,8 @@
       },
       "conflict_risk": "high",
       "verified_by": [
-        "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_upstream_contracts.py"
+        "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_upstream_contracts.py",
+        "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_mac_port_contracts.py"
       ],
       "removal_condition": "Removed only if macOS moves to native SwiftUI (Stage 2)"
     },
@@ -186,7 +210,9 @@
       "id": "P08",
       "title": "PySide6 macOS expanded client area titlebar and traffic-light spacing in app/titlebar.py",
       "category": "c_local_only",
-      "platforms": ["macos"],
+      "platforms": [
+        "macos"
+      ],
       "files": [
         "app/titlebar.py"
       ],
@@ -206,7 +232,9 @@
       "id": "P09",
       "title": "PySide6 macOS about-page fork notice, display version, and default font filter in app/settings_dialog.py",
       "category": "c_local_only",
-      "platforms": ["macos"],
+      "platforms": [
+        "macos"
+      ],
       "files": [
         "app/settings_dialog.py"
       ],
@@ -224,23 +252,53 @@
     },
     {
       "id": "P11",
-      "title": "Test isolation bootstrap in tools/test_app_update.py",
+      "title": "Test isolation bootstrap in tools/test_app_update.py and tools/offline/__init__.py",
       "category": "c_local_only",
-      "platforms": ["macos", "ios"],
-      "files": [
-        "tools/test_app_update.py"
+      "platforms": [
+        "macos",
+        "ios"
       ],
-      "max_changed_lines": 6,
-      "reason": "Ensures standalone unittest runs redirect APPDATA/HOME/XDG_* into a temp dir before importing app.* and fail fast on real user data paths.",
+      "files": [
+        "tools/test_app_update.py",
+        "tools/offline/__init__.py"
+      ],
+      "max_changed_lines": 16,
+      "reason": "Ensures standalone unittest runs (test_app_update.py and the tools/offline core suite) redirect APPDATA/HOME/XDG_* into a temp dir before importing app.* and fail fast on real user data paths.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Fork test-isolation guard wired to apple/shared/test_isolation.py."
       },
       "conflict_risk": "low",
       "verified_by": [
-        "/Users/OA/Creation/link/.venv/bin/python tools/test_app_update.py"
+        "/Users/OA/Creation/link/.venv/bin/python tools/test_app_update.py",
+        "cd tools && /Users/OA/Creation/link/.venv/bin/python test_core_offline.py"
       ],
       "removal_condition": "Removed if upstream adopts equivalent test isolation"
+    },
+    {
+      "id": "P12",
+      "title": "Go fsutil.RenameNew for darwin/ios (renamex_np RENAME_EXCL with check-then-rename fallback)",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos",
+        "ios"
+      ],
+      "files": [
+        "pan/internal/fsutil/rename_other.go",
+        "pan/internal/fsutil/rename_darwin.go",
+        "pan/internal/fsutil/rename_darwin_test.go"
+      ],
+      "max_changed_lines": 110,
+      "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Mirrors rename_linux.go with renamex_np(RENAME_EXCL).",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Same shape as rename_linux.go; fixes pan finishing on macOS/iOS and the darwin test run."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "cd pan && go test -tags nowebtorrent,purego_utp ./..."
+      ],
+      "removal_condition": "Merged upstream"
     }
   ]
 }

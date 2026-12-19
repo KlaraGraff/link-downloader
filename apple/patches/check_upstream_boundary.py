@@ -88,6 +88,8 @@ def analyze(base_ref: str | None = None, working_tree: bool = False) -> dict[str
         if status == "A":
             if _is_apple_owned(path, registry):
                 apple_added_count += 1
+            elif path in patch_by_file:
+                registered_modified.append(path)        # new file that belongs to a registered patch
             else:
                 unregistered_added.append(path)
             continue

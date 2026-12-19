@@ -20,6 +20,16 @@ Two independent test methods so Cmd-Q termination does not depend on whether a C
 
 Every step records a full-screen screenshot attachment (`lifetime = .keepAlways`) inside `XCTContext.runActivity(named:)` for inspection in the `.xcresult` bundle.
 
+## What `QuitAndRevealTests` and `vm_system_quit_check.sh` verify
+
+Every test launches the app with `APPDATA` pointing at a fresh folder under the runner's temp directory (`TempAppData.swift`), so it never reads or writes `~/Library/Application Support/VideoDownloader`.
+
+- **`testCmdQSavesSettingsAndExits`**: deletes `config.json` while the app runs, presses Cmd-Q, and checks that the app exits within 15 s, writes `config.json` again with `window_geometry` (saved by `_shutdown`), and leaves no `LinkDownloader*` crash report.
+- **`testRevealFromHistoryRowSelectsFileInFinder`**: seeds a download record (`history.db`, schema 0, which the app migrates) and a file. It opens 历史记录 → 已下载的视频, hovers the row and clicks its 打开所在文件夹 button. Finder must open the folder with the file selected.
+- **`vm_system_quit_check.sh dock|logout`** (run in the VM with `vm-ssh`, not XCUITest): sends the Dock "Quit" event (`kAEQuitApplication`), or the logout event (the same, plus `keyAEQuitReason = kAELogOut`; Qt then also emits `commitDataRequest`). It runs the same checks as the Cmd-Q test. The XCUITest runner is sandboxed and cannot send Apple Events, and the Dock menu is not in its AX tree.
+
+Not automatable with XCUITest: anything behind a Qt context menu, such as the cover card's 详细信息… → 打开所在文件夹 (`app/library_ui.py`). `QMenu` is in the AX tree but never posts `AXMenuOpened`. Any XCTest click that opens one fails after about 45 s with "timed out while waiting for menu open notification", even though the menu is open. `XCTExpectFailure` does not cover that system issue. Posting a raw `CGEvent` right click instead needs Accessibility consent for the runner.
+
 ## How Qt widgets and `QSystemTrayIcon` appear in the macOS AX tree
 
 Verified from the Tart VM `R.xcresult` accessibility snapshot:
@@ -95,6 +105,9 @@ xcrun xcresulttool get test-results summary --path /tmp/MenuBarCloseTests.xcresu
 ```
 
 ## Non-deterministic / VM environment notes
+
+- **Notification banners**: the VM shows persistent banners at the top right: Chrome's first-run notification prompts and "Data Access Blocked" (the app reading the runner's container temp folder). They catch hovers and clicks on the right part of the window. Run `killall NotificationCenter` before the suite. The history test also seeds two newer records, so its row sits below the banners.
+- **Do not send Apple Events to System Events from `vm-ssh`**: that opens a TCC consent dialog that nobody can answer, and later UI tests fail behind it.
 
 - **First-run browser / Keychain prompts**: On a fresh macOS VM with Edge, Chrome, or Brave installed, launching the browser for the first time via `browser.open_plain` may trigger a macOS Keychain access dialog (e.g. `Chrome Safe Storage`) or OS notification/TCC prompt until pre-approved in the VM image.
 - **No supported Chromium browser installed**: When none of Edge, Chrome, or Brave is installed, `testCloseToMenuBarReopenAndQuit` still runs in full and passes, while `testCookieLoginWindow` asserts the site login button exists and is disabled, closes cleanly with `Cmd+Q`, and skips the external browser sub-check via `XCTSkip`.

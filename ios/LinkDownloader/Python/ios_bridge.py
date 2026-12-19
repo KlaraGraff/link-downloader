@@ -5,7 +5,7 @@ Keeps upstream `app/*.py` and `android_bridge.py` completely unmodified:
 - Reverse host callbacks via built-in `_ldhost.call(kind, payload_json)` (GIL released in PyHost.c).
 - Pure-Python `threading.Event` cancellation (zero cross-language polling overhead).
 - Level-1 progress throttling (0.25 s, immediate on stage change).
-- Overrides `android_bridge._join_motion` to emit `live_pairs` for iOS Live Photos.
+- Overrides `bridge_download._join_motion` to emit `live_pairs` for iOS Live Photos.
 - Background URLSession handoff (`handoff_export` / `handoff_import`) over `fastdl.py` `.part.vdstate`.
 - Registers `IosJscJCP` YouTube JS Challenge provider backed by Swift JavaScriptCore.
 """
@@ -325,12 +325,15 @@ def _register_ios_jsc_provider(js_engine: _Js) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Live Photo pairing override (replaces android_bridge._join_motion without modifying upstream)
+# Live Photo pairing override (replaces bridge_download._join_motion without modifying upstream)
 # ---------------------------------------------------------------------------
 
 
-def _ios_join_motion(jobs, files):
-    """Records (photo, video) pairs for iOS Live Photos instead of synthesizing Google Motion Photo."""
+def _ios_join_motion(jobs, files, numbers=None):
+    """Records (photo, video) pairs for iOS Live Photos instead of synthesizing Google Motion Photo.
+
+    Same contract as upstream `bridge_download._join_motion`: returns the kept files and, when `numbers`
+    is a list, appends each kept file's gallery item number to it."""
     photo_by_idx: dict[Any, str] = {}
     paired_photo_paths: set[str] = set()
     paired_video_paths: set[str] = set()
@@ -349,11 +352,15 @@ def _ios_join_motion(jobs, files):
             paired_photo_paths.add(photo_path)
             paired_video_paths.add(path)
 
-    standalone = [p for p in files if p and p not in paired_photo_paths and p not in paired_video_paths]
+    kept = [(job[0], p) for job, p in zip(jobs, files) if p]
+    standalone = [(n, p) for n, p in kept if p not in paired_photo_paths and p not in paired_video_paths]
     _tls.live_pairs = live_pairs
-    _tls.standalone_files = standalone
-    # Return non-empty list so android_bridge.download()'s `files[0]` extension inspection succeeds.
-    return [p for p in files if p]
+    _tls.standalone_files = [p for _n, p in standalone]
+    _tls.standalone_numbers = [n for n, _p in standalone]
+    if numbers is not None:
+        numbers.extend(n for n, _p in kept)
+    # Return non-empty list so the bridge's `files[0]` extension inspection succeeds.
+    return [p for _n, p in kept]
 
 
 def _install_motion_patch() -> None:
@@ -361,6 +368,9 @@ def _install_motion_patch() -> None:
     if _motion_patched:
         return
     ab = _ensure_bridge()
+    import bridge_download  # type: ignore[import-not-found]  # upstream 2.9: the gallery download calls its own _join_motion
+
+    bridge_download._join_motion = _ios_join_motion
     ab._join_motion = _ios_join_motion
     _motion_patched = True
 
@@ -609,8 +619,10 @@ def handoff_export(
     info = None
     options = None
     if resolved_key is not None and _bridge is not None:
-        with _bridge._lock:
-            info, options = _bridge._infos.get(resolved_key, (None, None))
+        import parse_results  # type: ignore[import-not-found]  # upstream 2.9 moved _lock/_infos out of android_bridge
+
+        with parse_results._lock:
+            info, options = parse_results._infos.get(resolved_key, (None, None))
 
     if info is not None and options is not None and resolved_index is not None:
         idx = int(resolved_index)
@@ -1110,12 +1122,14 @@ def _fn_download(args: dict[str, Any]) -> Any:
     cb = _Progress(task_id, cancel_ev)
     _tls.live_pairs = None
     _tls.standalone_files = None
+    _tls.standalone_numbers = None
     _tls.download_task_id = task_id
     try:
         res = _parse_json_str(ab.download(key, index, out_dir, cb, want_subs, pick))
         if isinstance(res, dict) and _tls.live_pairs:
             res["live_pairs"] = _tls.live_pairs
             res["files"] = list(_tls.standalone_files or [])
+            res["numbers"] = list(_tls.standalone_numbers or [])
         if (
             task_id
             and not cancel_ev.is_set()
@@ -1128,6 +1142,7 @@ def _fn_download(args: dict[str, Any]) -> Any:
     finally:
         _tls.live_pairs = None
         _tls.standalone_files = None
+        _tls.standalone_numbers = None
         _tls.download_task_id = ""
         if task_id:
             with _state_lock:

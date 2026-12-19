@@ -51,6 +51,8 @@ iconutil -c icns build/icon.iconset -o build/icon.icns
 echo "打包 …"
 "$PY" -m PyInstaller apple/macos/build_mac.spec --workpath build --distpath dist --noconfirm --log-level WARN
 rm -rf dist/LinkDownloader
+# 关于页的「随包许可原文」从 Contents/Frameworks/notices 读，核对包里有且和 notices/ 一致
+LD_MAC_APP="dist/$NAME.app" "$PY" apple/macos/tests/test_mac_bundle.py -q || { echo "包里的 notices 不对"; exit 1; }
 # 本地化的 App 名（InfoPlist.strings），要在签名前放进去
 ditto apple/macos/resources "dist/$NAME.app/Contents/Resources"
 
