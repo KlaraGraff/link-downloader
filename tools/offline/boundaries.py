@@ -31,6 +31,88 @@ class SavedFileTest(unittest.TestCase):
         for p in self.neighbors:
             self.assertEqual(p.read_bytes(), p.name.encode())
 
+    def test_task_array_matches_original_bytes(self):
+        items = [{'id': i, 'title': '字幕 🎞 "\n', 'nested': [None, True, 0.25, Path('片段')]}
+                 for i in range(10000)]
+        for n in (0, 1, 127, 128, 129, 10000):
+            with self.subTest(n=n):
+                expected = io.StringIO()
+                json.dump(items[:n], expected, ensure_ascii=False, default=str)
+                out = io.StringIO()
+                with patch.object(json, 'dumps', wraps=json.dumps) as encode:
+                    task_store._dump_array(out, items[:n])
+                self.assertEqual(out.getvalue().encode(), expected.getvalue().encode())
+                self.assertTrue(all(len(call.args[0]) <= 128 for call in encode.call_args_list))
+        self.tasks.write_bytes(b'[{}]')
+        task_store._write([], task_store._next_seq())
+        self.assertFalse(self.tasks.exists())
+
+    def test_task_chunks_respect_failed_backup(self):
+        self.tasks.write_bytes(b'[broken')
+        with patch.object(config, '_blocked', set()):
+            with patch.object(tempfile, 'NamedTemporaryFile', side_effect=OSError(28, 'full')):
+                self.assertEqual(task_store.load(), [])
+            for items in ([], [{}] * 129):
+                with self.assertRaises(OSError):
+                    task_store._write(items, task_store._next_seq())
+            self.assertEqual(self.tasks.read_bytes(), b'[broken')
+
+    def test_task_chunk_retry_starts_over(self):
+        self.tasks.write_bytes(b'[{"old": true}]')
+        items = [{'id': i} for i in range(129)]
+        original = task_store._dump_array
+        before = task_store._written
+        attempts = []
+
+        def fail_once(out, rows):
+            attempts.append(out.name)
+            self.assertEqual(self.tasks.read_bytes(), b'[{"old": true}]')
+            self.assertEqual(task_store._written, before)
+            if len(attempts) == 1:
+                write = out.write
+
+                def full(text):
+                    if text == ', ':
+                        raise OSError(28, 'full')
+                    return write(text)
+
+                out.write = full
+            original(out, rows)
+
+        with patch.object(task_store, '_dump_array', fail_once):
+            task_store._persist((task_store._next_seq(), items))
+        self.assertEqual(len(attempts), 2)
+        self.assertFalse(any(Path(name).exists() for name in attempts))
+        self.assertEqual(json.loads(self.tasks.read_bytes()), items)
+
+    def test_newer_task_snapshot_wins_during_retry(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        older = task_store._next_seq(), [{'old': True}] * 129
+        newer = task_store._next_seq(), [{'id': i} for i in range(129)]
+        original = task_store._dump_array
+        retrying, resume = threading.Event(), threading.Event()
+
+        def fail_old(out, rows):
+            if rows is older[1]:
+                raise OSError(28, 'full')
+            original(out, rows)
+
+        def wait_for_newer(delay):
+            retrying.set()
+            self.assertTrue(resume.wait(5))
+
+        with patch.object(task_store, '_dump_array', fail_old), patch.object(
+                task_store, 'time', SimpleNamespace(sleep=wait_for_newer)), ThreadPoolExecutor(1) as pool:
+            pending = pool.submit(task_store._persist, older)
+            try:
+                self.assertTrue(retrying.wait(5))
+                task_store._persist(newer)
+            finally:
+                resume.set()
+            pending.result()
+        self.assertEqual(json.loads(self.tasks.read_bytes()), newer[1])
+
     def assert_original_kept(self, path, data):
         self.assertEqual(path.read_bytes(), data)
         self.assertIn(data, [f.read_bytes() for f in path.parent.glob(path.name + '.broken-*')])

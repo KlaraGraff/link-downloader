@@ -6,6 +6,7 @@
 - 只留选中的那几条流、会用到的自动字幕。YouTube 一个视频的完整信息有 1 MB 左右，任务多了每次状态变化都要写一遍。
 写文件在后台线程里做，界面不等它。
 """
+import json
 import logging
 import os
 import math
@@ -13,7 +14,7 @@ import threading
 import time
 from dataclasses import asdict, fields
 
-from . import config, core, logsafe
+from . import config, core, fsutil, logsafe
 from .config import DATA, SUB_LANG_MODES
 
 PATH = os.path.join(DATA, 'tasks.json')
@@ -132,6 +133,18 @@ def _next_seq():
         return _seq
 
 
+def _dump_array(out, items):
+    """分批编码，避免逐个 JSON 符号写入临时文件，也不用一次拼出整份快照。"""
+    batch = 128
+    out.write('[')
+    for start in range(0, len(items), batch):
+        if start:
+            out.write(', ')
+        # 去掉每批的外层方括号，批间沿用 json.dump 的默认分隔符。
+        out.write(json.dumps(items[start:start + batch], ensure_ascii=False, default=str)[1:-1])
+    out.write(']')
+
+
 def _write(items, seq):
     global _written
     with _file_lock:
@@ -142,7 +155,8 @@ def _write(items, seq):
                 return
         config.check_writable(PATH)
         if items:
-            config.write_json(PATH, items, default=str)
+            with fsutil.atomic_writer(PATH, unique=True) as out:
+                _dump_array(out, items)
         else:
             try:
                 os.remove(PATH)
