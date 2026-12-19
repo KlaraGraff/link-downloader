@@ -427,6 +427,22 @@
       "conflict_risk": "low",
       "verified_by": ["python tools/test_core_offline.py RestoreBatchTest TaskEventsTest TaskStoreTest"],
       "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P19",
+      "title": "Encode desktop task snapshots in bounded chunks",
+      "category": "b_upstream_pr",
+      "platforms": ["macos"],
+      "files": ["app/task_store.py", "tools/offline/boundaries.py"],
+      "max_changed_lines": 115,
+      "reason": "Streaming every JSON token through a wrapped temporary file costs millions of writes for large queues. Encode 128 rows per chunk inside the same atomic replacement.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Reduce desktop task save time while preserving the exact recovery file format."
+      },
+      "conflict_risk": "low",
+      "verified_by": ["python tools/test_core_offline.py SavedFileTest TaskStoreTest", "python tools/test_audit_281.py -k R1_ -k R4_"],
+      "removal_condition": "Merged upstream"
     }
   ]
 }
