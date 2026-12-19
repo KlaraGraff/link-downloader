@@ -228,6 +228,9 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         if let liveTransfer = backgroundTransfer as? LiveBackgroundTransfer {
             self.didWireBackgroundTransfer = true
+            liveTransfer.setForegroundReclaimEligibility { [weak self] taskID in
+                await self?.liveHandles[taskID] != nil
+            }
             liveTransfer.setTier3PauseHandler { [weak self] taskID in
                 await self?.pause(taskID: taskID, reason: .backgroundSuspended)
             }
@@ -713,8 +716,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         ensureNetGuardObserverStarted()
 
         // Reconcile any background URLSession chunks that completed while the app was terminated
-        // (auto-resuming fully completed tasks via `onChunksReconciled`), then reclaim any leftover
-        // background tasks so no stale `URLSession` tasks or orphan `bg_chunks` remain.
+        // and reclaim only those the live queue can resume. Unverified tasks keep their pending work.
         _ = try? await backgroundTransfer.reconcilePendingChunks()
         _ = await backgroundTransfer.reclaimAllToForeground()
 
@@ -845,7 +847,10 @@ public actor LiveDownloadQueue: DownloadQueue {
             // Fast-path retry: if a verified merged/post-processed artifact already exists in `workDir`
             // (e.g. a previous `.saving` to Photos failed), skip download & merge and jump straight to `.saving`.
             if let readyArtifact = Self.loadVerifiedReadyArtifact(in: workDir) {
-                if liveHandles[taskID] == nil, readyArtifact.title != activeRecord.title {
+                guard readyArtifact.taskID == taskID,
+                      !activeRecord.mediaKey.isEmpty, readyArtifact.mediaKey == activeRecord.mediaKey,
+                      !activeRecord.sourceURL.isEmpty, readyArtifact.sourceURL == activeRecord.sourceURL,
+                      readyArtifact.title == activeRecord.title else {
                     throw QueueControlError.expiredSelection
                 }
                 failedDuringDownload = false
@@ -1172,6 +1177,9 @@ public actor LiveDownloadQueue: DownloadQueue {
                 if finalSize > 0,
                    outputURL.deletingLastPathComponent().standardizedFileURL == workDir.standardizedFileURL {
                     let readyArtifact = ReadyMergedArtifact(
+                        taskID: taskID,
+                        mediaKey: activeRecord.mediaKey,
+                        sourceURL: activeRecord.sourceURL,
                         filename: outputURL.lastPathComponent,
                         fileSizeBytes: finalSize,
                         title: resolvedTitle,
@@ -1982,6 +1990,10 @@ private enum QueueControlError: Error, LocalizedError {
 }
 
 private struct ReadyMergedArtifact: Codable, Sendable {
+    // Legacy manifests lack these fields and cannot establish ownership after a restart.
+    let taskID: String
+    let mediaKey: String
+    let sourceURL: String
     let filename: String
     let fileSizeBytes: Int64
     let title: String

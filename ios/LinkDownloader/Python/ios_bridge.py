@@ -85,6 +85,8 @@ def _ensure_bridge():
     if _bridge is None:
         import android_bridge  # type: ignore[import-not-found]
 
+        # Enforce identity before the shared URL refresher overlays the old metadata.
+        android_bridge._verify_refresh_identity = True
         _bridge = android_bridge
     return _bridge
 

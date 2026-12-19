@@ -4,7 +4,7 @@ Machine-checked counterpart: [patches.json](patches.json), enforced by [check_up
 
 Any modification to files that exist in the synced upstream tag (`base_ref` in `patches.json`, now `v2.9.2`; bump it with each sync) **must** be registered here. New files outside `apple/` / `ios/` must be listed under a patch too. All Apple-specific code belongs under `apple/` or `ios/`.
 
-## Registered Patches (32 Upstream Files + 4 added, base v2.9.2)
+## Registered Patches (33 Upstream Files + 4 added, base v2.9.2)
 
 | ID | Category | Upstream Files | Budget (lines) | Conflict Risk | Upstream PR Status | Removal Condition |
 | :-: | :-: | --- | ---: | :-: | :-: | --- |
@@ -22,6 +22,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P13** | `b_upstream_pr` | `app/page_sniff.py`, `app/sniffer.py`, `tools/offline/login.py` | 200 | medium | not prepared yet (upstream PR candidate: platform-neutral sniff fixes) | Merged upstream |
 | **P14** | `b_upstream_pr` | new `app/danmaku_seg.py`, `android/app/src/main/python/bridge_extras.py`, `android/app/build.gradle.kts`, `tools/offline/render.py`, new `tools/offline/fixtures/bili_dm_seg.b64` | 530 | low | not prepared yet (upstream PR candidate: full Bilibili danmaku via seg.so) | Merged upstream |
 | **P16** | `b_upstream_pr` | `app/core/gallery.py`, `tools/test_audit_281.py` | 190 | low | upstream PR candidate (A02 desktop gallery collisions) | Merged upstream |
+| **P17** | `b_upstream_pr` | `android/app/src/main/python/bridge_download.py` | 12 | low | upstream PR candidate for media identity checks on URL refresh | Merged upstream |
 
 ### P16 notes
 

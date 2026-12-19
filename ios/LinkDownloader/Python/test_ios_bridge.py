@@ -87,6 +87,27 @@ if label == "A":
     live = json.loads(ios_bridge.dispatch("download", json.dumps(request)))
     assert live["data"]["title"] == "A" and (work / "file.mp4").read_text() == "A", live
     (work / "file.mp4").unlink()
+
+    # A 403 triggers the real refresh path. The title and format ID stay the same.
+    for new_id, new_url in (("B", url), ("A", url + "/other"), ("A", url)):
+        fresh = dict(info, id=new_id, webpage_url=new_url,
+                     formats=[dict(info["formats"][0], url=url + "-fresh.mp4")])
+        core.extract = lambda *args, **kwargs: fresh
+        attempts = []
+        def expired_transfer(selected, *args, **kwargs):
+            attempts.append(selected["formats"][0]["url"])
+            if len(attempts) == 1:
+                raise OSError("HTTP Error 403")
+            return transfer(selected, *args, **kwargs)
+        ab._download_option = expired_transfer
+        response = json.loads(ios_bridge.dispatch("download", json.dumps(request)))
+        if new_id == "A" and new_url == url:
+            assert attempts == [url + ".mp4", url + "-fresh.mp4"] and response["ok"], response
+            (work / "file.mp4").unlink()
+        else:
+            assert attempts == [url + ".mp4"], (attempts, response)
+            assert response.get("code") == "key_error", response
+            assert not (work / "file.mp4").exists()
 else:
     request = json.loads((work / "request").read_text())
     keys = [request["key"], "parse:1"]

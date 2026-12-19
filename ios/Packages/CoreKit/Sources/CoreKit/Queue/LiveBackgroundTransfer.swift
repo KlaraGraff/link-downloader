@@ -65,6 +65,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     #endif
     private var externalContinuedExpirationHandlers: [String: @Sendable (String) async -> Void] = [:]
     private var onTier3PauseTask: (@Sendable (String) async -> Void)?
+    private var canReclaimToForeground: (@Sendable (String) async -> Bool)?
     private var onSuspendForHandoff: (@Sendable (String) async -> Bool)?
     private var onChunksReconciled: (@Sendable (_ taskIDs: [String], _ waitForCompletion: Bool) async -> Void)?
 
@@ -660,6 +661,11 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         return hadBackgroundState
     }
 
+    /// Launch recovery and foreground activation share this destructive handoff.
+    func setForegroundReclaimEligibility(_ handler: @escaping @Sendable (String) async -> Bool) {
+        stateLock.withLock { canReclaimToForeground = handler }
+    }
+
     public func reclaimAllToForeground() async -> [String] {
         var candidateIDs: [String] = []
         var seen: Set<String> = []
@@ -669,8 +675,12 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         }
 
         var reclaimed: [String] = []
-        for taskID in candidateIDs where await cancelAndReclaim(taskID: taskID, flushCompleted: true) {
-            reclaimed.append(taskID)
+        let eligible = stateLock.withLock { canReclaimToForeground }
+        for taskID in candidateIDs {
+            if let eligible, !(await eligible(taskID)) { continue }
+            if await cancelAndReclaim(taskID: taskID, flushCompleted: true) {
+                reclaimed.append(taskID)
+            }
         }
         return reclaimed
     }

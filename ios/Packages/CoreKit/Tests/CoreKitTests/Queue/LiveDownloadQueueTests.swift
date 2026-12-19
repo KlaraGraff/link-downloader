@@ -445,6 +445,51 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertTrue(didRemux)
     }
 
+    func testRelaunchRejectsSameTitleReadyArtifactWithoutMatchingIdentity() async throws {
+        for identity in [
+            [:], ["taskID": "A", "mediaKey": "Fixture:B", "sourceURL": "https://example.invalid/A"],
+            ["taskID": "A", "mediaKey": "Fixture:A", "sourceURL": "https://example.invalid/B"],
+            ["taskID": "B", "mediaKey": "Fixture:A", "sourceURL": "https://example.invalid/A"]
+        ] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = StoragePaths.temporary(root: root)
+            let store = try GRDBDownloadStore(paths: paths)
+            let work = paths.workDirectory(forTaskID: "A")
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            let merged = work.appendingPathComponent("merged.mp4")
+            try Data("B".utf8).write(to: merged)
+            var manifest: [String: Any] = [
+                "filename": "merged.mp4", "fileSizeBytes": 1, "title": "Shared", "tag": "360P",
+                "usedIndex": 0, "fileExtension": "mp4", "subs": [], "burnedDanmaku": false, "notes": []
+            ]
+            for (key, value) in identity { manifest[key] = value }
+            let file = work.appendingPathComponent(".merged_ready.json")
+            let bytes = try JSONSerialization.data(withJSONObject: manifest)
+            try bytes.write(to: file)
+            try await store.upsertTask(DownloadTaskRecord(
+                id: "A", title: "Shared", platform: "Fixture", optionLabel: "360P", status: .failed,
+                mediaKey: "Fixture:A", sourceURL: "https://example.invalid/A", workDirectory: work.path
+            ))
+            let queue = LiveDownloadQueue(
+                store: store, progressStore: LiveProgressStore(), pythonRuntime: FakePythonRuntime(),
+                mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()), library: FakeLibrary(),
+                backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .files)),
+                paths: paths, notifier: NoopNotifier()
+            )
+            await queue.recoverAfterLaunch()
+            await queue.retry(taskID: "A")
+            try await waitUntil(timeout: 5) { await queue.tasks().first?.status.isActive == false }
+            let row = await queue.tasks().first
+            XCTAssertEqual(row?.status, .failed)
+            XCTAssertNil(row?.savedURI)
+            XCTAssertEqual(try Data(contentsOf: merged), Data("B".utf8))
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+        }
+    }
+
     func testRelaunchRefusesLegacyAndStableKeysBeforeDownloadOrClip() async throws {
         for clip in [false, true] {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -467,10 +512,21 @@ final class LiveDownloadQueueTests: XCTestCase {
             )])
             let library = FakeLibrary()
             let runtime = SelectionRuntime(response: #"{"ok":true,"data":{"title":"B","video_key":"Fixture:B"}}"#)
+            let bg = paths.backgroundChunksDirectory(forTaskID: "A")
+            try FileManager.default.createDirectory(at: bg, withIntermediateDirectories: true)
+            let plan = BackgroundHandoffPlanStore.planURL(paths: paths, taskID: "A")
+            try Data("pending-plan".utf8).write(to: plan)
+            let chunk = bg.appendingPathComponent("pending.bin")
+            try Data("chunk".utf8).write(to: chunk)
+            let transfer = LiveBackgroundTransfer(
+                store: store, pythonRuntime: runtime, progressStore: LiveProgressStore(),
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                notifier: NoopNotifier(), paths: paths, sessionConfiguration: .ephemeral
+            )
             let queue = LiveDownloadQueue(
                 store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
                 mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()), library: library,
-                backgroundTransfer: FakeBackgroundTransfer(),
+                backgroundTransfer: transfer,
                 netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
                 preferencesStore: FakePreferencesStore(), paths: paths,
                 postProcessor: MediaPostProcessor(exportClip: { _, _, _, _, _ in
@@ -491,7 +547,9 @@ final class LiveDownloadQueueTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: part), Data("partial-A".utf8))
             XCTAssertEqual(try Data(contentsOf: state), Data("state-A".utf8))
             let chunks = try await store.fetchChunks(taskID: "A", states: nil)
-            XCTAssertEqual(chunks.count, 1)
+            XCTAssertEqual(chunks.map(\.state), [.pending])
+            XCTAssertEqual(try Data(contentsOf: plan), Data("pending-plan".utf8))
+            XCTAssertEqual(try Data(contentsOf: chunk), Data("chunk".utf8))
         }
     }
 
@@ -923,7 +981,8 @@ final class LiveDownloadQueueTests: XCTestCase {
 
         let media = ParsedMedia(
             id: "save-retry-1",
-            key: "BiliBili:BVSaveRetry",
+            key: "ios:live:parse:1",
+            videoKey: "BiliBili:BVSaveRetry",
             title: "保存失败保留成品重试测试",
             platform: "B站",
             sourceURL: "https://www.bilibili.com/video/BVSaveRetry",
@@ -944,10 +1003,17 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("audio.m4a").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("merged.mp4").path))
 
-        // Retry jumps straight to `.saving` without re-downloading or re-merging.
-        await queue.retry(taskID: task.id)
+        // A matching identity permits a save retry even in a new queue with no live parse handle.
+        let restored = LiveDownloadQueue(
+            store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
+            mediaSaver: spySaver, library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: netGuard, preferencesStore: prefsStore, paths: paths,
+            postProcessor: postProcessor, notifier: NoopNotifier()
+        )
+        await restored.recoverAfterLaunch()
+        await restored.retry(taskID: task.id)
         try await waitUntil(timeout: 5.0) {
-            await queue.tasks().first(where: { $0.id == task.id })?.status == .done
+            await restored.tasks().first(where: { $0.id == task.id })?.status == .done
         }
 
         let totalDownloads = await runtime.totalDownloadCalls
@@ -1903,7 +1969,8 @@ private actor SkipExistingDualStreamRuntime: PythonRuntime {
             "data": [
                 "files": [vURL.path, aURL.path],
                 "subs": [],
-                "title": "双流测试视频",
+                "video_key": args["video_key"] ?? "",
+                "title": args["title"] ?? "双流测试视频",
                 "tag": "4K",
                 "index": 0,
                 "ext": "mp4"

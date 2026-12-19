@@ -74,6 +74,9 @@ def download(key, index, out_dir, callback, want_subs=True, pick=''):
                 callback.say('下载地址过期，重新解析')
                 try:
                     new = bridge._refresh_info(key, cand, callback, True)
+                except fastdl.ChangedPart:
+                    # 不可换档重试：换档会清空原来的工作目录。
+                    return json.dumps({'error': '所选格式已失效，请重新解析'}, ensure_ascii=False)
                 except _Cancelled:
                     _halfway[out_dir] = i, frag
                     return json.dumps({'error': '已取消', 'cancelled': True}, ensure_ascii=False)
@@ -245,6 +248,11 @@ def _refresh_info(key, opt, callback, strict=False):
             lambda: core.extract(o, url, again=lambda _text: not callback.is_cancelled()), callback.is_cancelled), True)
         if new.get('_type') == 'playlist' or not new.get('formats'):
             return None
+        # 必须在覆盖原来的标题和 ID 之前核对作品，格式编号可能在不同视频间重复。
+        if getattr(bridge, '_verify_refresh_identity', False):
+            from app.history import video_key
+            if video_key(new) != video_key(old) or (new.get('webpage_url') or new.get('original_url')) != url:
+                raise fastdl.ChangedPart()
         if _fixed_quality(old):
             from app.history import video_key
             from bridge_resume import _signature
