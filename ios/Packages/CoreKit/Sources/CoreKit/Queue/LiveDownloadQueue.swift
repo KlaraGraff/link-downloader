@@ -606,10 +606,12 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         if tasksByID.isEmpty {
             let wakingSet = waitForCompletion ? Set(taskIDs) : []
-            if !waitForCompletion {
-                _ = try? await store.resetInterruptedTasksToPaused()
+            let persisted: [DownloadTaskRecord]
+            if waitForCompletion {
+                persisted = (try? await store.fetchAllTasks()) ?? []
+            } else {
+                persisted = await recoveredTasks()
             }
-            let persisted = (try? await store.fetchAllTasks()) ?? []
             orderedIDs = []
             for record in persisted {
                 if waitForCompletion && !wakingSet.contains(record.id) {
@@ -703,9 +705,17 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
     }
 
+    private func recoveredTasks() async -> [DownloadTaskRecord] {
+        do {
+            return try await store.recoverTaskSnapshot()
+        } catch {
+            // A failed reset can still leave a readable queue.
+            return (try? await store.fetchAllTasks()) ?? []
+        }
+    }
+
     public func recoverAfterLaunch() async {
-        _ = try? await store.resetInterruptedTasksToPaused()
-        let persisted = (try? await store.fetchAllTasks()) ?? []
+        let persisted = await recoveredTasks()
         tasksByID.removeAll(keepingCapacity: true)
         orderedIDs = []
         for record in persisted {
