@@ -250,9 +250,11 @@ def _apply_pending():
     except (OSError, ValueError, RecursionError):
         logging.getLogger(__name__).warning('导入数据不完整，已隔离：%s', _quarantine())
         return
-    import_legacy(PENDING, overwrite=True)
-    os.remove(os.path.join(PENDING, _READY))
-    shutil.rmtree(PENDING, ignore_errors=True)
+    # 先移出自动导入路径。复制中断时保留整份供手动恢复，清理失败也不会重复导入。
+    consumed = os.path.join(os.path.dirname(PENDING), 'import_consumed-' + uuid.uuid4().hex)
+    os.rename(PENDING, consumed)
+    import_legacy(consumed, overwrite=True)
+    shutil.rmtree(consumed, ignore_errors=True)
 
 
 try:

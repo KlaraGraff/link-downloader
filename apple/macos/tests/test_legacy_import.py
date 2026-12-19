@@ -72,6 +72,41 @@ class LegacyImportTest(unittest.TestCase):
     def test_late_failure(self):
         self.fail_copy('avatar')
 
+    def test_cleanup_failure_cannot_replay_import(self):
+        self.stage()
+        self.restart("""
+from unittest.mock import patch
+with patch('os.remove', side_effect=PermissionError), patch('shutil.rmtree', side_effect=PermissionError):
+    import app.config
+""")
+        self.check_store('legacy')
+        settings = self.data / 'config.json'
+        settings.write_text(json.dumps(dict(download_dir='newer')))
+        self.restart()
+        self.assertEqual(json.loads(settings.read_text())['download_dir'], 'newer')
+        self.assertFalse(self.pending.exists())
+
+    def test_failed_claim_leaves_live_store_untouched(self):
+        self.stage()
+        self.restart("""
+from unittest.mock import patch
+with patch('os.rename', side_effect=PermissionError):
+    import app.config
+""")
+        self.check_store('current')
+        self.assertTrue(self.pending.is_dir())
+
+    def test_interrupted_apply_kept_for_manual_recovery(self):
+        self.stage()
+        self.restart("""
+from unittest.mock import patch
+with patch('shutil.copy2', side_effect=OSError):
+    import app.config
+""")
+        self.restart()
+        self.check_store('current')
+        self.assertEqual(len(list(self.data.glob('import_consumed-*/config.json'))), 1)
+
     def test_unmarked_is_quarantined(self):
         shutil.copytree(self.src, self.pending)
         self.restart()
