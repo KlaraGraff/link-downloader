@@ -301,6 +301,7 @@ struct RootView: View {
             }
             ensureRouteViewModelsIfNeeded(for: router.path)
             env.bootstrapInBackgroundIfNeeded()
+            openUITestPlayerIfRequested()
         }
         .onChange(of: router.path) { _, newPath in
             ensureRouteViewModelsIfNeeded(for: newPath)
@@ -332,6 +333,17 @@ struct RootView: View {
                     router.activeSheet = nil
                 }
             }
+        )
+    }
+
+    /// UI-test hook: `-LD_UITEST_ISOLATED -LD_UITEST_OPEN_PLAYER <path>` opens the shared in-app player on a local file.
+    private func openUITestPlayerIfRequested() {
+        let args = ProcessInfo.processInfo.arguments
+        guard LinkDownloaderApp.isUITestIsolated, mediaPresenter.playerTarget == nil,
+              let flag = args.firstIndex(of: "-LD_UITEST_OPEN_PLAYER"), flag + 1 < args.count else { return }
+        mediaPresenter.playerTarget = MediaPlayerTarget(
+            title: "示例已完成视频",
+            source: .localFile(URL(fileURLWithPath: args[flag + 1]))
         )
     }
 
