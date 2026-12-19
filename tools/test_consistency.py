@@ -24,10 +24,19 @@ from kt_reader import Kt
 from testkit import BRIDGE, ROOT, sandbox
 
 sys.path.insert(0, ROOT)
+from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation
+
 APP = os.path.join(ROOT, 'app')
 KOTLIN = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'java', 'com', 'videodl', 'app')
 GRADLE = os.path.join(ROOT, 'android', 'app', 'build.gradle.kts')
 ENGINE = os.path.join(ROOT, 'pan', 'cmd', 'pan-engine', 'main.go')
+
+
+def setUpModule():
+    # sandbox() 会间接导入 app.config，必须先隔离主目录，避免缓存真实下载路径。
+    install_test_isolation()
+    sandbox()
+    assert_runtime_isolated()
 
 
 def read(*path):
@@ -504,10 +513,6 @@ class OfflineLayoutTest(unittest.TestCase):
 
 
 class SharedHelpersTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        sandbox()
-
     def test_shared_file_operations(self):
         for module in ('comments', 'gdrive', 'runtime_update', 'site_login', 'fastdl', 'app_update', 'core_update'):
             with self.subTest(module=module):
@@ -552,10 +557,6 @@ class SharedHelpersTest(unittest.TestCase):
 
 
 class CoreLayoutTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        sandbox()
-
     def test_core_package(self):
         from app import core
         self.assertTrue(hasattr(core, '__path__'))
