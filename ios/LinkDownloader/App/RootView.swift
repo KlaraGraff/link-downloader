@@ -130,16 +130,14 @@ final class RootMediaPresenter {
             quickLookURL = nil
             playerTarget = MediaPlayerTarget(
                 title: item.title,
-                source: .photoLibrary(localIdentifier: localID),
-                historyID: item.id
+                source: .photoLibrary(localIdentifier: localID)
             )
         case .localFile(let url):
             if Self.playableExtensions.contains(url.pathExtension.lowercased()) {
                 quickLookURL = nil
                 playerTarget = MediaPlayerTarget(
                     title: item.title,
-                    source: .localFile(url),
-                    historyID: item.id
+                    source: .localFile(url)
                 )
             } else {
                 playerTarget = nil

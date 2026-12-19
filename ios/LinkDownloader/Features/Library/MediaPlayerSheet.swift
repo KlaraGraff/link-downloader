@@ -13,10 +13,9 @@ struct MediaPlayerTarget: Identifiable, Equatable {
     let id = UUID()
     let title: String
     let source: Source
-    var historyID: Int64?
 
     var positionKey: String {
-        if let historyID { return "history:\(historyID)" }
+        // Tasks and History both resolve to this same asset, even after a title change.
         switch source {
         case .photoLibrary(let id): return "photos://\(id)"
         case .localFile(let url):
@@ -52,8 +51,7 @@ struct MediaPlayerSheet: View {
                     closeButton
                     if let time = resume.hint {
                         ResumeHint(time: time) {
-                            resume.hint = nil
-                            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                            Task { await resume.restart(player) }
                         }
                         .frame(maxWidth: .infinity)
                         .task {
@@ -70,7 +68,7 @@ struct MediaPlayerSheet: View {
             await loadMedia()
         }
         .onChange(of: phase) { _, phase in
-            if phase == .background { resume.save(player) }
+            resume.sceneChanged(phase, player: player)
         }
         .onDisappear {
             resume.stop(player)

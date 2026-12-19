@@ -33,7 +33,11 @@ struct PlaybackPositions {
 @MainActor
 @Observable
 final class PlaybackResume {
-    private let positions = PlaybackPositions(defaults: .standard)
+    private let positions: PlaybackPositions
+
+    init(defaults: UserDefaults = .standard) {
+        positions = PlaybackPositions(defaults: defaults)
+    }
     private var token: Any?
     private var status: NSKeyValueObservation?
     private var control: NSKeyValueObservation?
@@ -67,13 +71,25 @@ final class PlaybackResume {
                                                queue: .main) { [weak self] time in
             MainActor.assumeIsolated { self?.sample = time.seconds }
         }
-        control = player.observe(\.timeControlStatus, options: .new) { [weak self, weak player] _, change in
-            guard change.newValue == .paused else { return }
-            Task { @MainActor in self?.save(player) }
+        control = player.observe(\.timeControlStatus) { [weak self, weak player] _, _ in
+            Task { @MainActor in
+                guard player?.timeControlStatus == .paused else { return }
+                self?.save(player)
+            }
         }
     }
 
-    func save(_ player: AVPlayer?) {
+    func restart(_ player: AVPlayer) async {
+        hint = nil
+        _ = await player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+        save(player)
+    }
+
+    func sceneChanged(_ phase: ScenePhase, player: AVPlayer?) {
+        if phase == .background { save(player) }
+    }
+
+    private func save(_ player: AVPlayer?) {
         guard let key, let player, let duration = player.currentItem?.duration.seconds,
               duration.isFinite, duration > 0 else { return }
         let current = player.currentTime().seconds
