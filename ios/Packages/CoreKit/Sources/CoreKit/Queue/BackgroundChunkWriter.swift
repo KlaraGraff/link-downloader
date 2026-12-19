@@ -54,6 +54,7 @@ public struct BackgroundHandoffStreamMeta: Codable, Equatable, Sendable {
     public let partFilePath: String
     public let stateFilePath: String
     public let totalBytes: Int64
+    public let approximateSize: Bool?
     public let preHandoffDownloadedBytes: Int64
 
     public init(
@@ -63,6 +64,7 @@ public struct BackgroundHandoffStreamMeta: Codable, Equatable, Sendable {
         partFilePath: String,
         stateFilePath: String,
         totalBytes: Int64,
+        approximateSize: Bool? = nil,
         preHandoffDownloadedBytes: Int64 = 0
     ) {
         self.streamIndex = streamIndex
@@ -71,6 +73,7 @@ public struct BackgroundHandoffStreamMeta: Codable, Equatable, Sendable {
         self.partFilePath = partFilePath
         self.stateFilePath = stateFilePath
         self.totalBytes = totalBytes
+        self.approximateSize = approximateSize
         self.preHandoffDownloadedBytes = preHandoffDownloadedBytes
     }
 }

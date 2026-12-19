@@ -241,6 +241,8 @@ class RangeReader:
                     break
                 got.append(block)
                 want -= len(block)
+            if fastdl.STRICT_RANGES and (want != 0 or resp.read(1)):
+                raise fastdl.DownloadFailed('服务器返回的分段长度不对')
         finally:
             resp.close()
         if want > 0 and self.total:

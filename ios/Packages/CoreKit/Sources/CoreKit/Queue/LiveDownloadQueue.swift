@@ -2061,8 +2061,11 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     private func cleanupWorkArtifacts(for record: DownloadTaskRecord) async {
         pendingCheckpoints.removeValue(forKey: record.id)
-        liveHandles.removeValue(forKey: record.id)
         let workPath = record.workDirectory
+        if liveHandles.removeValue(forKey: record.id) != nil,
+           let args = try? BridgeJSONCodec.encodeObject(["task_id": record.id, "work_dir": workPath]) {
+            _ = try? await pythonRuntime.call(function: PythonBridgeFunction.disposeTask, argsJSON: args)
+        }
         if !workPath.isEmpty {
             await Task.detached(priority: .utility) {
                 let url = URL(fileURLWithPath: workPath, isDirectory: true)

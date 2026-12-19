@@ -86,6 +86,7 @@ public enum PythonBridgeFunction {
     public static let noLinkReason = "no_link_reason"
     public static let needsQueue = "needs_queue"
     public static let parse = "parse"
+    public static let disposeTask = "dispose_task"
     public static let releaseResult = "release_result"
     public static let cancelParse = "cancel_parse"
     public static let collectionEntries = "collection_entries"
@@ -959,6 +960,7 @@ public struct HandoffStreamPlan: Sendable, Equatable, Codable {
     public let partFilePath: String
     public let stateFilePath: String
     public let totalBytes: Int64
+    public let approximateSize: Bool?
     public let maxChunkBytes: Int64
     public let remainingRanges: [BackgroundChunkRange]
 
@@ -969,6 +971,7 @@ public struct HandoffStreamPlan: Sendable, Equatable, Codable {
         partFilePath: String,
         stateFilePath: String,
         totalBytes: Int64,
+        approximateSize: Bool? = nil,
         maxChunkBytes: Int64 = 8 * 1024 * 1024,
         remainingRanges: [BackgroundChunkRange]
     ) {
@@ -978,6 +981,7 @@ public struct HandoffStreamPlan: Sendable, Equatable, Codable {
         self.partFilePath = partFilePath
         self.stateFilePath = stateFilePath
         self.totalBytes = totalBytes
+        self.approximateSize = approximateSize
         self.maxChunkBytes = maxChunkBytes
         self.remainingRanges = remainingRanges
     }

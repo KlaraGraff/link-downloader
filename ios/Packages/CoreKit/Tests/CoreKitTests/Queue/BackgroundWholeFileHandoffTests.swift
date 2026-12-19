@@ -113,6 +113,7 @@ final class BackgroundWholeFileHandoffTests: XCTestCase {
                     "stateFilePath": audioPartURL.path + ".vdstate",
                     "finalFilePath": audioFinalURL.path,
                     "totalBytes": audioApproxSize,
+                    "approximateSize": true,
                     "maxChunkBytes": 0,
                     "wholeFile": true,
                     "remainingRanges": [
@@ -324,6 +325,94 @@ final class BackgroundWholeFileHandoffTests: XCTestCase {
         let imports = await runtime.recordedImports
         XCTAssertEqual(imports.count, 1)
         XCTAssertEqual(imports[0]["completed_whole_files"] as? [String], [audioFinalURL.path])
+    }
+
+    func testExactWholeFileRetryRejectsShortBody() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoreKit-WholeFileEmpty-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = StoragePaths(
+            applicationSupport: tempRoot.appendingPathComponent("AppSupport", isDirectory: true),
+            documents: tempRoot.appendingPathComponent("Documents", isDirectory: true),
+            caches: tempRoot.appendingPathComponent("Caches", isDirectory: true)
+        )
+        let store = try GRDBDownloadStore(paths: paths)
+        let progressStore = LiveProgressStore()
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let notifier = NoopNotifier()
+
+        let taskID = "whole-file-short-task"
+        let workDir = paths.workDirectory(forTaskID: taskID)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        let audioFinalURL = workDir.appendingPathComponent("empty.m4s", isDirectory: false)
+        let audioPartURL = workDir.appendingPathComponent("empty.m4s.part", isDirectory: false)
+
+        try await store.upsertTask(DownloadTaskRecord(
+            id: taskID,
+            title: "整文件重试长度检查",
+            platform: "B站",
+            optionLabel: "音频",
+            status: .running,
+            workDirectory: workDir.path
+        ))
+
+        let shortURL = URL(string: "https://cdn-short.test/audio.m4s")!
+        try Data("ABCDxxxx".utf8).write(to: audioPartURL)
+        let firstURL = URL(string: "https://cdn-fail.test/audio.m4s")!
+        WholeFileMockURLProtocol.register(url: firstURL) { _ in (403, Data()) }
+        defer { WholeFileMockURLProtocol.unregister(url: firstURL) }
+        WholeFileMockURLProtocol.register(url: shortURL) { _ in (200, Data("ABCD".utf8)) }
+        defer { WholeFileMockURLProtocol.unregister(url: shortURL) }
+
+        let sessionConfig = URLSessionConfiguration.ephemeral
+        sessionConfig.protocolClasses = [WholeFileMockURLProtocol.self]
+
+        let exportPayload: [String: Any] = [
+            "taskID": taskID,
+            "supportsBackgroundHandoff": true,
+            "streams": [
+                [
+                    "streamIndex": 0,
+                    "urlCandidates": [firstURL.absoluteString, shortURL.absoluteString],
+                    "headers": [:],
+                    "partFilePath": audioPartURL.path,
+                    "stateFilePath": audioPartURL.path + ".vdstate",
+                    "totalBytes": 8, "wholeFile": true,
+                    "maxChunkBytes": 0,
+                    "remainingRanges": [["streamIndex": 0, "startOffset": 0, "endOffset": -1]]
+                ]
+            ]
+        ]
+        let runtime = WholeFileStubPythonRuntime(exportPayload: exportPayload, videoStateURL: nil)
+        let transfer = LiveBackgroundTransfer(
+            store: store,
+            pythonRuntime: runtime,
+            progressStore: progressStore,
+            netGuard: netGuard,
+            notifier: notifier,
+            paths: paths,
+            sessionConfiguration: sessionConfig
+        )
+
+        _ = try await transfer.prepareHandoff(taskID: taskID)
+
+        let deadline = Date().addingTimeInterval(1.5)
+        var failed: [BackgroundChunkRecord] = []
+        while Date() < deadline {
+            failed = try await store.fetchChunks(taskID: taskID, states: [.failed])
+            if failed.count == 1 && !WholeFileMockURLProtocol.recordedRequests(for: shortURL).isEmpty { break }
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(failed.count, 1)
+        XCTAssertEqual(WholeFileMockURLProtocol.recordedRequests(for: shortURL).count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: audioFinalURL.path))
+        XCTAssertEqual(try Data(contentsOf: audioPartURL), Data("ABCDxxxx".utf8))
+        let reconciled = try await transfer.reconcilePendingChunks(forTaskID: taskID)
+        XCTAssertEqual(reconciled, 0)
+        let imports = await runtime.recordedImports
+        XCTAssertTrue(imports.isEmpty)
     }
 
     func testWholeFileRejectsZeroBytePayloadAndDoesNotLeaveFinalFile() async throws {

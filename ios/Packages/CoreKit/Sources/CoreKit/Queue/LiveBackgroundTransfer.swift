@@ -504,6 +504,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 partFilePath: stream.partFilePath,
                 stateFilePath: stream.stateFilePath,
                 totalBytes: stream.totalBytes,
+                approximateSize: stream.approximateSize,
                 preHandoffDownloadedBytes: streamPreHandoffBytes
             ))
 
@@ -603,7 +604,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             let expectedTotal: Int64?
             let headers: [String: String]
             if let stream = streamsByIndex[chunk.streamIndex], !stream.urlCandidates.isEmpty {
-                expectedTotal = stream.totalBytes
+                expectedTotal = chunk.isWholeFile && stream.approximateSize == true ? nil : stream.totalBytes
                 candidates = stream.urlCandidates
                 headers = stream.headers
             } else if let fallbackMeta, fallbackMeta.streamIndex == chunk.streamIndex, !fallbackMeta.urlCandidates.isEmpty {
@@ -1110,7 +1111,9 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             let actualBytes = (attrs[.size] as? NSNumber)?.int64Value ?? -1
 
             if isWholeFile {
-                guard actualBytes > 0, !Self.looksLikeErrorPage(at: destURL) else {
+                let exact = meta.expectedTotal ?? 0
+                guard actualBytes > 0, exact <= 0 || actualBytes == exact,
+                      !Self.looksLikeErrorPage(at: destURL) else {
                     try? fm.removeItem(at: destURL)
                     recordChunkFailureAsync(meta: meta)
                     return
@@ -1711,6 +1714,7 @@ private struct SnakeCaseStreamPlan: Decodable {
     let part_file_path: String?
     let state_file_path: String?
     let total_bytes: Int64?
+    let approximate_size: Bool?
     let max_chunk_bytes: Int64?
     let remaining_ranges: [SnakeCaseChunkRange]?
 
@@ -1723,6 +1727,7 @@ private struct SnakeCaseStreamPlan: Decodable {
             partFilePath: part_file_path ?? "",
             stateFilePath: state_file_path ?? "",
             totalBytes: total_bytes ?? 0,
+            approximateSize: approximate_size,
             maxChunkBytes: max_chunk_bytes ?? LiveBackgroundTransfer.maxDefaultChunkBytes,
             remainingRanges: (remaining_ranges ?? []).map {
                 BackgroundChunkRange(

@@ -671,7 +671,7 @@ def _fast_download(info, f, fid, out_dir, callback, on_prog, known, say):
                               # 与电脑版一致。开局只用实测首选，出错或卡住时仍可切换备用节点。
                               spread=1,
                               on_verify=lambda: say('正在核对已下载部分，可能额外使用流量'),
-                              expected_size=f.get('filesize') if info.get('extractor_key') == 'DouyinShare' else None,
+                              expected_size=f.get('filesize') if fastdl.STRICT_RANGES or info.get('extractor_key') == 'DouyinShare' else None,
                               connections=bridge._connections, max_request=chunk, state_path=part + '.vdstate', adopt_partial=not (bound or restored),
                               on_stall=lambda: say('网络没有反应，正在重新连接'),
                               total_hint=f.get('filesize') or f.get('filesize_approx') or 0)

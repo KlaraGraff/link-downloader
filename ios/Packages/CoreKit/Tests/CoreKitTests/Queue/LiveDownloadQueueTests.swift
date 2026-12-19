@@ -353,8 +353,12 @@ final class LiveDownloadQueueTests: XCTestCase {
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: paths.workDirectory(forTaskID: task.id).path))
 
+        let beforeCancel = await runtime.disposed
+        XCTAssertTrue(beforeCancel.isEmpty)
         // Cancel paused task -> work dir deleted.
         await queue.cancel(taskID: task.id)
+        let disposed = await runtime.disposed
+        XCTAssertEqual(disposed, [task.id: task.workDirectory])
         let cancelled = await queue.tasks().first(where: { $0.id == task.id })
         XCTAssertEqual(cancelled?.status, .cancelled)
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.workDirectory(forTaskID: task.id).path))
@@ -1966,6 +1970,7 @@ private actor TSStreamMockRuntime: PythonRuntime {
 }
 
 private actor GatedDownloadRuntime: PythonRuntime {
+    private(set) var disposed: [String: String] = [:]
     private(set) var startedCount = 0
     private var cancelledIDs: Set<String> = []
 
@@ -1980,6 +1985,11 @@ private actor GatedDownloadRuntime: PythonRuntime {
     }
 
     func call(function: String, argsJSON: String) async throws -> String {
+        if function == "dispose_task",
+           let args = try JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: String],
+           let id = args["task_id"] {
+            disposed[id] = args["work_dir"]
+        }
         guard function == PythonBridgeFunction.download else {
             return "{\"ok\":true,\"data\":{}}"
         }

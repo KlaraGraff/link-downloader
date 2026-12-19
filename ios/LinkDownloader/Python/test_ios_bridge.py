@@ -73,7 +73,144 @@ class IosBridgeUnitTests(unittest.TestCase):
         self.assertEqual(len(closed), 5)
         response.status = 206
         response.headers["Content-Range"] = "bytes 4-7/8"
-        self.assertIs(ydl.urlopen(request), response)
+        self.assertEqual(ydl.urlopen(request).status, 206)
+
+    def test_fast_and_clip_reject_oversized_body_with_and_without_length(self):
+        import io
+        from app import clip, fastdl
+        ios_bridge._ensure_bridge()
+        for length in (None, "8", "4"):
+            def get(*_):
+                r = io.BytesIO(b"ABCDWXYZ")
+                r.status = 206
+                r.headers = {"Content-Range": "bytes 4-7/8"}
+                if length:
+                    r.headers["Content-Length"] = length
+                return r
+
+            with self.subTest(length=length, path="clip"), self.assertRaises(fastdl.DownloadFailed):
+                clip.RangeReader(["url"], {}, get)._get("url", 4, 8)
+            with self.subTest(length=length, path="fast"):
+                dl = fastdl.FastDownloader(["url"], {}, "", get)
+                dl.total, dl.done = 8, 4
+                worker = fastdl._Conn(0)
+                worker.file = io.BytesIO(b"ABCD")
+                with self.assertRaises(fastdl.DownloadFailed):
+                    dl._fetch(fastdl._Seg(4, 8), worker, "url", 1)
+                self.assertEqual((dl.done, worker.file.getvalue()), (4, b"ABCD"))
+
+    def test_fast_download_checks_exact_size_but_allows_missing_length(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        from app import fastdl
+        ab = ios_bridge._ensure_bridge()
+        for body, status, length, valid in [(b"ABCD", 200, True, False), (b"ABCD", 206, True, False),
+                                            (b"ABCD", 200, False, False), (b"ABCDWXYZ", 200, False, True)]:
+            def get(url, headers):
+                r = io.BytesIO(body)
+                r.status, r.headers = status, {"Content-Type": "video/mp4"}
+                if length:
+                    r.headers["Content-Length"] = str(len(body))
+                if status == 206:
+                    r.headers["Content-Range"] = "bytes " + headers["Range"][6:] + "/4"
+                return r
+
+            core = SimpleNamespace(new_ydl=lambda *_: contextlib.nullcontext(None), ydl_opener=lambda _: get,
+                                   _Logger=lambda: None, base_options=lambda *_: {})
+            fmt = dict(url="https://example.invalid/v", format_id="18", ext="mp4", filesize=8)
+            with self.subTest(status=status, length=length, body=body), tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(ab, "_core", core), patch.object(ab, "_settings", lambda: None):
+                def run():
+                    return ab._fast_download({"id": "v"}, fmt, "18", tmp, SimpleNamespace(is_cancelled=lambda: False),
+                                             lambda *_: None, {}, lambda *_: None)
+                if valid:
+                    self.assertEqual(Path(run()[0]).read_bytes(), body)
+                else:
+                    with self.assertRaises((fastdl.DownloadFailed, fastdl.ChangedStream)):
+                        run()
+                    self.assertFalse((Path(tmp) / "v.18.mp4").exists())
+
+    def test_clip_reader_checks_exact_size_on_first_request(self):
+        import io
+        from unittest.mock import patch
+        from app import fastdl, clip
+        ab = ios_bridge._ensure_bridge()
+
+        def get(*_):
+            r = io.BytesIO(b"ABCD")
+            r.status, r.headers = 206, {"Content-Range": "bytes 0-3/4"}
+            return r
+
+        core = SimpleNamespace(new_ydl=lambda *_: None, ydl_opener=lambda _: get,
+                               _Logger=lambda: None, base_options=lambda *_: {})
+        fmt = dict(url="https://example.invalid/v", format_id="18", ext="mp4", filesize=8)
+        with patch.object(ab, "_core", core), patch.object(ab, "_settings", lambda: None), \
+             patch.object(clip.RangeReader, "TRIES", 1), self.assertRaises(fastdl.DownloadFailed):
+            ab._clip_reader("k", None, {}, fmt, SimpleNamespace(is_cancelled=lambda: False))
+
+    def test_httpfd_requires_exact_body_even_without_content_length(self):
+        import io
+        from app import fastdl
+        from yt_dlp import YoutubeDL
+        from yt_dlp.downloader.http import HttpFD
+        from yt_dlp.networking import Response
+        ios_bridge._ensure_bridge()
+        url = "https://example.invalid/v.mp4"
+        fmt = dict(format_id="18", url=url, filesize=8, ext="mp4", protocol="https")
+        for resume, body, length, valid in [(False, b"ABCD", True, False), (False, b"ABCD", False, False),
+                                            (True, b"WX", True, False), (True, b"WX", False, False),
+                                            (True, b"ABCDWXYZ", False, False), (True, b"WXYZ", False, True),
+                                            (False, b"ABCDWXYZ", False, True)]:
+            with self.subTest(resume=resume, body=body, length=length), tempfile.TemporaryDirectory() as tmp, \
+                 YoutubeDL({"quiet": True, "cachedir": False}, auto_init=False) as ydl:
+                path = Path(tmp) / "v.mp4"
+                headers = {"Content-Length": str(len(body))} if length else {}
+                if resume:
+                    Path(str(path) + ".part").write_bytes(b"ABCD")
+                    headers["Content-Range"] = "bytes 4-7/8"
+                ydl.urlopen = lambda _: Response(io.BytesIO(body), url, headers, status=206 if resume else 200)
+                ios_bridge._guard_fallback_ranges(ydl, fmt)
+                fd = HttpFD(ydl, {"noprogress": True, "continuedl": True, "retries": 0})
+                info = dict(fmt, http_headers={"Range": "bytes=0-7"} if valid and not resume else {})
+                if valid:
+                    fd.real_download(str(path), info)
+                    self.assertEqual(path.read_bytes(), b"ABCDWXYZ")
+                else:
+                    with self.assertRaises(fastdl.DownloadFailed):
+                        fd.real_download(str(path), info)
+                    self.assertFalse(path.exists())
+
+    def test_partial_reconciliation_preserves_if_match(self):
+        ab = ios_bridge._ensure_bridge()
+        fmt = dict(format_id="18", url="https://example.invalid/v", filesize=8, ext="mp4", protocol="https")
+        info = {"formats": [fmt], "id": "v"}
+        key = parse_results.remember((info, [SimpleNamespace(kind="video", streams=[("18", 8)])]))
+        self.addCleanup(parse_results.release_result, key)
+        with tempfile.TemporaryDirectory() as tmp:
+            part = ab._fast_path(info, fmt, "18", tmp) + ".part"
+            Path(part).write_bytes(b"ABCDxxxx")
+            Path(part + ".vdstate").write_text(json.dumps(dict(total=8, segments=[[0, 8, 4]], etag='"first"')))
+            for start in (4, 5, 6):
+                stream = ios_bridge.handoff_export("t", tmp, key, 0)["streams"][0]
+                self.assertEqual(stream["headers"].get("If-Match"), '"first"')
+                ios_bridge.handoff_import("t", [dict(partFilePath=part, startOffset=start, endOffset=start+1)])
+
+    def test_dispose_task_releases_resume_and_ranking_only_at_terminal_cleanup(self):
+        ab = ios_bridge._ensure_bridge()
+        baseline = (len(ab._halfway), len(ios_bridge._ranked_urls_cache))
+        with tempfile.TemporaryDirectory() as tmp:
+            for i in range(101):
+                task = "dispose-" + str(i)
+                work = os.path.join(tmp, task)
+                ab._halfway[work] = (0, object())
+                ios_bridge._record_ranked_urls(task, ["url"], ["url"])
+                args = json.dumps({"task_id": task, "work_dir": work})
+                ios_bridge.dispatch("cancel_task", args)
+                self.assertIn(work, ab._halfway)
+                self.assertIn(task, ios_bridge._ranked_task_order)
+                ios_bridge.dispatch("dispose_task", args)
+        self.assertEqual((len(ab._halfway), len(ios_bridge._ranked_urls_cache)), baseline)
 
     def test_parse_and_download_owners_return_to_baseline(self):
         from unittest.mock import patch
@@ -525,7 +662,8 @@ else:
             self.assertTrue(env["ok"], env)
             with open(state_path, encoding="utf-8") as fh:
                 st = json.load(fh)
-            self.assertEqual(st, {"total": 1000, "segments": [[100, 200, 0], [300, 1000, 0]]})
+            self.assertEqual(st, {"total": 1000, "segments": [[100, 200, 0], [300, 1000, 0]],
+                                  "handoff_etag": '"etag-node-a"'})
             self.assertEqual([n for n in os.listdir(tmp) if n.endswith(".tmp")], [])
 
             sampled: list[list[tuple[int, int]]] = []
@@ -683,6 +821,7 @@ else:
                 s1 = res["streams"][1]
                 self.assertEqual(s1["streamIndex"], 1)
                 self.assertTrue(s1["wholeFile"])
+                self.assertTrue(s1["approximateSize"])
                 self.assertEqual(s1["maxChunkBytes"], 0)
                 self.assertEqual(s1["finalFilePath"], audio_final)
                 self.assertEqual(s1["totalBytes"], 2500)
@@ -696,6 +835,7 @@ else:
                 s2 = res["streams"][2]
                 self.assertEqual(s2["streamIndex"], 2)
                 self.assertFalse(s2["wholeFile"])
+                self.assertFalse(s2["approximateSize"])
                 self.assertEqual(s2["maxChunkBytes"], 10 * 1024 * 1024)
                 self.assertEqual(s2["finalFilePath"], yt_final)
                 self.assertEqual(

@@ -85,7 +85,7 @@ _clip_renew_lock = threading.Lock()
 
 
 def _clip_reader(key, opt, info, f, callback):
-    from app import clip
+    from app import clip, fastdl
     core = bridge._core
     ydl = core.new_ydl(core.base_options(bridge._settings(), core._Logger()))
 
@@ -105,6 +105,8 @@ def _clip_reader(key, opt, info, f, callback):
 
     r = clip.RangeReader(urls(f), bridge._headers(info, f), core.ydl_opener(ydl), renew, on_retry, callback.is_cancelled)
     r.info = info
+    if fastdl.STRICT_RANGES and f.get('filesize'):
+        r.total = int(f['filesize'])
     r.open()
     return r
 

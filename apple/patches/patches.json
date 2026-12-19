@@ -482,9 +482,9 @@
       "title": "Opt in to strict byte range checks before accepting media",
       "category": "b_upstream_pr",
       "platforms": ["ios"],
-      "files": ["app/fastdl.py", "app/clip.py"],
-      "max_changed_lines": 35,
-      "reason": "The shared downloader and clip reader know the requested end offset. The iOS adapter cannot check it after bytes have been written. The yt-dlp fallback hook counts under P17.",
+      "files": ["app/fastdl.py", "app/clip.py", "android/app/src/main/python/bridge_clip.py"],
+      "max_changed_lines": 65,
+      "reason": "The shared downloader and clip reader know the requested end offset. The iOS adapter cannot check it after bytes have been written. Budget 65 covers bounded staging until EOF, exact-size checks and clip reads. The yt-dlp fallback hook and exact-size argument count under P17.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Support strict Content-Range checks on clients that require exact chunks."
