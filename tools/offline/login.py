@@ -387,6 +387,145 @@ class SniffReadLimitTest(unittest.TestCase):
             srv.close()
 
 
+class PageSniffScoringAndFixtureTest(unittest.TestCase):
+    """#22 补回的通用嗅探规则（占位视频、JS 转义、Referer 兜底），排序用上游的「优先找正片」（本地 HTTP 夹具，不联网）"""
+
+    M3U8 = '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:10.0,\nseg0.ts\n#EXTINF:10.0,\nseg1.ts\n#EXT-X-ENDLIST\n'
+
+    def _serve(self, routes, seen=None):
+        """routes：{路径前缀: (Content-Type, 正文, Content-Length)}，其余 404。"""
+        def handle(h, n):
+            if seen is not None:
+                seen.append((h.path, h.headers.get('Referer')))
+            for prefix, (ctype, body, length) in routes.items():
+                if h.path.startswith(prefix):
+                    h.send_response(200)
+                    h.send_header('Content-Type', ctype)
+                    h.send_header('Content-Length', str(len(body) if length is None else length))
+                    h.end_headers()
+                    if h.command == 'GET' and body:
+                        h.wfile.write(body)
+                    return
+            h.send_response(404)
+            h.send_header('Content-Length', '0')
+            h.end_headers()
+        srv = _Server(handle)
+        self.addCleanup(srv.close)
+        return f'http://127.0.0.1:{srv.port}'
+
+    def _static(self, url):
+        import requests
+        with mock.patch.object(page_sniff, '_session', lambda: (requests.Session(), False)):
+            return page_sniff.sniff_static(url)
+
+    def test_placeholder_names(self):
+        from app import sniffer
+        for bad in ('/assets/javascript/empty2.mp4', '/static/blank.mp4', '/media/placeholder_01.mp4', '/media/dummy.mp4',
+                    '/clips/preview.mp4'):
+            self.assertTrue(sniffer.minor(bad), bad)
+        for good in ('/s111/chunklist.m3u8', '/movies/empty-house.mp4', '/videos/blank_space_mv.mp4', '/videos/movie.mp4',
+                     '/empty2/movie.mp4'):
+            self.assertFalse(sniffer.minor(good), good)
+
+    def test_js_escapes(self):
+        self.assertEqual(page_sniff._unescape_js(r'https:\x2f\x2fa.test\\/v\u002Fb.m3u8\x3Fk\x3d1\u0026t\u003D2'),
+                         'https://a.test/v/b.m3u8?k=1&t=2')
+        text = ('<script>const a = `https://cdn.test/v/a.m3u8`;'
+                'var b = "https:\\x2f\\x2fcdn.test\\x2fv\\x2fb.mp4\\x3ftoken\\x3d9";</script>')
+        self.assertEqual([u for u, *_ in page_sniff.find_in_html(text, 'https://p.test/')],
+                         ['https://cdn.test/v/a.m3u8', 'https://cdn.test/v/b.mp4?token=9'])
+
+    def test_static_escaped_hls_beats_placeholder(self):
+        seen = []
+        routes = {
+            '/hls/chunklist.m3u8': ('application/vnd.apple.mpegurl', self.M3U8.encode(), None),
+            '/assets/javascript/empty2.mp4': ('video/mp4', b'', None),      # 不说大小：只能靠文件名认出是占位
+        }
+        base = self._serve(routes, seen)
+        esc = base.replace('/', r'\/')
+        routes['/watch/1'] = ('text/html; charset=utf-8', (
+            '<!doctype html><html><head><title>测试电影</title></head><body>'
+            f'<video src="{base}/assets/javascript/empty2.mp4"></video>'
+            f'<script>window.__DATA__ = {{"stream":"{esc}\\/hls\\/chunklist.m3u8?vendtime=999&amp;vhash=abc"}};</script>'
+            '</body></html>').encode(), None)
+        title, found = self._static(f'{base}/watch/1')
+        self.assertEqual(title, '测试电影')
+        ranked = page_sniff.ordered(found)
+        self.assertEqual([r.kind for r in ranked], ['hls', 'file'])
+        self.assertEqual(ranked[0].url, f'{base}/hls/chunklist.m3u8?vendtime=999&vhash=abc')
+        self.assertEqual(ranked[0].duration, 20.0)
+        self.assertEqual(ranked[0].headers['Referer'], f'{base}/watch/1')
+        self.assertTrue(ranked[1].small)
+        self.assertTrue(page_sniff.has_main(found))
+        self.assertFalse(page_sniff.has_main(ranked[1:]))           # 只有占位：不算找到正片，还要去后台浏览器找
+        self.assertIn(('/hls/chunklist.m3u8?vendtime=999&vhash=abc', f'{base}/watch/1'), seen)
+
+    def test_static_large_mp4_only(self):
+        base = self._serve({'/media/movie.mp4': ('video/mp4', b'', 2_500_000),
+                            '/only-mp4': ('text/html', '<title>大视频</title><video src="/media/movie.mp4">'.encode(), None)})
+        title, found = self._static(f'{base}/only-mp4')
+        self.assertEqual((title, len(found), found[0].size, found[0].small), ('大视频', 1, 2_500_000, False))
+        self.assertTrue(page_sniff.has_main(found))
+
+    def _dynamic(self, page_url, timeline, max_wait, quiet=0.5):
+        """用真实的 Sniffer._on_request / _on_response 回放一串网络请求，看 sniff_dynamic 什么时候结束。"""
+        from app import sniffer
+
+        class FakeSniffer(sniffer.Sniffer):
+            def start(self):
+                self.running = True
+
+                def feed():
+                    t0 = time.monotonic()
+                    for delay, rid, url, mime, hdrs, req_hdrs in timeline:
+                        time.sleep(max(0.0, delay - (time.monotonic() - t0)))
+                        if not self.running:
+                            return
+                        self._on_request({'requestId': rid, 'documentURL': page_url,
+                                          'request': {'url': url, 'method': 'GET', 'headers': req_hdrs}}, 's1')
+                        self._on_response({'requestId': rid, 'response': {'url': url, 'status': 200, 'mimeType': mime,
+                                                                          'headers': hdrs}}, 's1')
+                threading.Thread(target=feed, daemon=True).start()
+
+            def autoplay(self):
+                return 0
+
+            def stop(self, close_browser=True):
+                self.running = False
+                return True
+
+            def cookies_for(self, url):
+                return []
+
+        t0 = time.monotonic()
+        with mock.patch.object(sniffer, 'Sniffer', FakeSniffer):
+            sn, _cookies = page_sniff.sniff_dynamic(page_url, max_wait=max_wait, quiet=quiet)
+        return sn, time.monotonic() - t0
+
+    def test_dynamic_placeholder_then_delayed_m3u8_wins(self):
+        page = 'https://site.test/play/movie1'
+        sn, elapsed = self._dynamic(page, [
+            (0.05, 'r1', 'https://site.test/assets/javascript/empty2.mp4', 'video/mp4', {}, {}),
+            (1.6, 'r2', 'https://cdn.other.test/s111/chunklist.m3u8?sig=1', 'application/vnd.apple.mpegurl', {},
+             {'Referer': page, 'User-Agent': page_sniff.UA}),
+        ], max_wait=14)
+        ranked = page_sniff.ordered(sn.resources)
+        self.assertEqual([r.kind for r in ranked], ['hls', 'file'])
+        self.assertEqual(ranked[0].headers['Referer'], page)
+        self.assertTrue(ranked[1].small)
+        self.assertEqual(ranked[1].headers, {'Referer': page})     # 请求头没拿到：用网页地址兜底
+        self.assertLess(elapsed, 12)                                # 找到正片就提前结束，不等满 max_wait
+
+    def test_dynamic_placeholder_only_waits_until_timeout(self):
+        page = 'https://site.test/play/weak'
+        sn, elapsed = self._dynamic(page, [
+            (0.05, 'r1', 'https://site.test/assets/empty2.mp4', 'video/mp4', {}, {'Referer': page}),
+        ], max_wait=10)
+        self.assertGreaterEqual(elapsed, 9.8)                       # 占位视频不算正片：继续等脚本后加载的地址
+        self.assertEqual([r.url for r in sn.resources], ['https://site.test/assets/empty2.mp4'])
+        self.assertTrue(sn.resources[0].small)
+
+
 class LoginCheckTest(unittest.TestCase):
     """登录还有没有效：带着登录信息去问网站。没连上、说不准的不能说成「失效」"""
 
