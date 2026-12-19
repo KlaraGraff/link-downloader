@@ -1,5 +1,7 @@
 """Offline desktop gallery publication and resume tests (audit A02)."""
+import errno
 import io
+import os
 import tempfile
 import threading
 import unittest
@@ -105,11 +107,63 @@ class GalleryCollisionTest(unittest.TestCase):
         self.assertEqual(Path(task.filepath).read_bytes()[-2:], b'A1')
         self.assertEqual(self.post('A').filepath, task.filepath)
         self.assertEqual(self.requests, ['A1'])
+        self.before_read = lambda _: None
+        again = self.post('A', overwrite=True)
+        self.assertEqual(again.filepath, task.filepath)
+        self.assertEqual(foreign.read_bytes(), b'personal')
+        self.assertEqual(Path(again.filepath).read_bytes()[-2:], b'A1')
+
+    def test_numbered_file_replaced_during_retry(self):
+        foreign = self.folder / 'Shared [图文].jpg'
+        self.before_read = lambda _: foreign.write_bytes(b'personal')
+        numbered = Path(self.post('A').filepath)
+        self.before_read = lambda _: numbered.write_bytes(b'edited')
+        again = self.post('A', overwrite=True)
+        self.assertEqual(foreign.read_bytes(), b'personal')
+        self.assertEqual(numbered.read_bytes(), b'edited')
+        self.assertEqual(Path(again.filepath).read_bytes()[-2:], b'A1')
+
+    @unittest.skipIf(os.name == 'nt', 'Windows uses exclusive rename')
+    def test_no_hard_links(self):
+        with patch('os.link', side_effect=OSError(errno.ENOTSUP, 'no hard links')):
+            a = self.post('A')
+            foreign = self.folder / 'Shared [图文] (2).jpg'
+            self.before_read = lambda _: foreign.write_bytes(b'personal')
+            b = self.post('B')
+        self.assertEqual(foreign.read_bytes(), b'personal')
+        self.assertEqual(Path(a.filepath).read_bytes()[-2:], b'A1')
+        self.assertEqual(Path(b.filepath).read_bytes()[-2:], b'B1')
+        self.assertEqual(len(list(self.folder.iterdir())), 3)
 
     def test_explicit_overwrite_keeps_other_post(self):
         a, b = self.post('A'), self.post('B')
-        Path(b.filepath).write_bytes(b'old')
         again = self.post('B', overwrite=True)
+        self.assertEqual(self.requests, ['A1', 'B1', 'B1'])
         self.assertEqual(again.filepath, b.filepath)
         self.assertEqual(Path(b.filepath).read_bytes()[-2:], b'B1')
         self.assertEqual(Path(a.filepath).read_bytes()[-2:], b'A1')
+
+    def test_failed_copy_verification_preserves_source(self):
+        from app.core.gallery import _copy_new
+        src, dest = self.folder / 'source.part', self.folder / 'image.jpg'
+        src.write_bytes(b'original')
+        with patch('shutil.copyfileobj', side_effect=lambda _, dst: dst.write(b'corrupt!')):
+            with self.assertRaises(OSError):
+                _copy_new(src, dest)
+        self.assertEqual(src.read_bytes(), b'original')
+        self.assertFalse(dest.exists())
+
+    @unittest.skipIf(os.name == 'nt', 'Windows uses exclusive rename')
+    def test_failed_copy_keeps_intervening_replacement(self):
+        from app.core.gallery import _copy_new
+        src, dest = self.folder / 'source.part', self.folder / 'image.jpg'
+        src.write_bytes(b'original')
+
+        def replace(_):
+            dest.unlink()
+            dest.write_bytes(b'personal')
+
+        with patch('os.fsync', side_effect=replace), self.assertRaises(OSError):
+            _copy_new(src, dest)
+        self.assertEqual(src.read_bytes(), b'original')
+        self.assertEqual(dest.read_bytes(), b'personal')

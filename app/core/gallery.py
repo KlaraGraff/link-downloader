@@ -1,8 +1,10 @@
 """图文资源与文件下载。"""
+import errno
 import hashlib
 import json
 import os
 import re
+import shutil
 import threading
 from .. import core
 
@@ -124,6 +126,7 @@ class GalleryReservation:
         info = task.video.info
         self.owner = digest(video_key({**info, 'webpage_url': info.get('webpage_url') or task.video.url}))
         self.pending = {}
+        self.overwrites = {}
         single = paths == [target]
         base, ext = os.path.splitext(target) if single else (target, '')
         folder = os.path.join(core.DATA, 'gallery')
@@ -139,7 +142,7 @@ class GalleryReservation:
                     previous = task._expected_name == stem + ext and any(
                         task.files.output(p, '', existing=True) for p in task.files.dump()['files']
                         if (os.path.splitext(p)[0] if single else os.path.dirname(p)) == stem)
-                    if not task.overwrite and not previous:
+                    if not previous:
                         if single and existing_variant(stem + ext):
                             continue
                         if not single and os.path.lexists(stem) and (
@@ -174,10 +177,13 @@ class GalleryReservation:
             if re.fullmatch(r'(?: \(\d+\))?\.[a-zA-Z0-9]+', suffix):
                 candidate = os.path.splitext(path)[0] + suffix
                 if stamp and signature(candidate) == stamp:
+                    if task.overwrite:
+                        self.overwrites[path] = (candidate, stamp)
+                        return ''
                     return candidate
         # 旧版或上次被中断的任务仍可凭任务清单认领，不能只看文件名。
         candidate = existing_variant(path, video=job[4])
-        if candidate and task.files.output(candidate, '', existing=True):
+        if not task.overwrite and candidate and task.files.output(candidate, '', existing=True):
             return candidate
         return ''
 
@@ -199,12 +205,44 @@ class GalleryReservation:
             fsutil.write_json(self.path, data, unique=True)
 
 
-def _publish_new(tmp, dest):
-    from ..task_files import _move_new
+def _copy_new(tmp, dest):
+    """exFAT 等不支持硬链接。独占创建并校验成品，失败只清理自己创建的文件。"""
+    from ..fsutil import sha256
+    identity = None
+    try:
+        with open(tmp, 'rb') as src, open(dest, 'xb') as dst:
+            identity = os.fstat(dst.fileno())
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+        if sha256(tmp) != sha256(dest) or not os.path.samestat(identity, os.lstat(dest)):
+            raise OSError('图文文件复制校验失败')
+    except BaseException:
+        try:
+            if identity and os.path.samestat(identity, os.lstat(dest)):
+                os.unlink(dest)
+        except FileNotFoundError:
+            pass
+        raise
+    os.unlink(tmp)
+
+
+def _publish_new(tmp, dest, owned=None):
+    from ..task_files import _move_new, signature
     stem, ext = os.path.splitext(dest)
+    if owned:
+        path, stamp = owned
+        if os.path.splitext(path)[1].lower() == ext.lower() and signature(path) == stamp:
+            os.replace(tmp, path)
+            return path
     for candidate in _numbered(stem):
         try:
-            _move_new(tmp, candidate + ext)
+            try:
+                _move_new(tmp, candidate + ext)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS):
+                    raise
+                _copy_new(tmp, candidate + ext)
             return candidate + ext
         except FileExistsError:
             continue
@@ -215,6 +253,7 @@ def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=
     扩展名和文件真实格式不符时按真实格式改名。on_bytes(增加的字节数)：失败时会把这个地址已经报过的字节数减回去。
     返回 (文件大小, 最终路径)。"""
     from yt_dlp.networking import Request
+    original = dest
     tmp = dest + '.part'
     if getattr(ydl, 'vd_gallery_files', False) is True:
         import uuid
@@ -249,9 +288,8 @@ def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=
             cur = os.path.splitext(dest)[1].lstrip('.').lower().replace('jpeg', 'jpg')
             if real and real != cur:
                 dest = f'{os.path.splitext(dest)[0]}.{real}'
-            if (getattr(ydl, 'vd_gallery_files', False) is True
-                    and getattr(ydl, 'vd_gallery_overwrite', False) is not True):
-                dest = _publish_new(tmp, dest)
+            if getattr(ydl, 'vd_gallery_files', False) is True:
+                dest = _publish_new(tmp, dest, getattr(ydl, 'vd_gallery_overwrites', {}).get(original))
             else:
                 os.replace(tmp, dest)
             return n, dest

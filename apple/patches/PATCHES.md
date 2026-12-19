@@ -21,9 +21,9 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P12** | `b_upstream_pr` | `pan/internal/fsutil/rename_other.go`, new `rename_darwin.go` + `rename_darwin_test.go` | 110 | low | not prepared yet | Merged upstream |
 | **P13** | `b_upstream_pr` | `app/page_sniff.py`, `app/sniffer.py`, `tools/offline/login.py` | 200 | medium | not prepared yet (upstream PR candidate: platform-neutral sniff fixes) | Merged upstream |
 | **P14** | `b_upstream_pr` | new `app/danmaku_seg.py`, `android/app/src/main/python/bridge_extras.py`, `android/app/build.gradle.kts`, `tools/offline/render.py`, new `tools/offline/fixtures/bili_dm_seg.b64` | 530 | low | not prepared yet (upstream PR candidate: full Bilibili danmaku via seg.so) | Merged upstream |
-| **P15** | `b_upstream_pr` | `app/core/gallery.py`, `tools/test_audit_281.py` | 150 | low | upstream PR candidate (A02 desktop gallery collisions) | Merged upstream |
+| **P16** | `b_upstream_pr` | `app/core/gallery.py`, `tools/test_audit_281.py` | 190 | low | upstream PR candidate (A02 desktop gallery collisions) | Merged upstream |
 
-### P15 notes
+### P16 notes
 
 The desktop manager reserves a name before starting gallery workers, checks post identity and file signatures on resume, and publishes exclusively unless overwrite was requested. P01 includes the manager changes because the checker assigns each file to one patch. The offline race probe lives in `apple/macos/tests/test_gallery_collision.py`.
 

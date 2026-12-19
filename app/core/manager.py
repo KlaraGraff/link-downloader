@@ -636,9 +636,9 @@ class DownloadManager:
                 reservation = GalleryReservation(task, paths, target)
                 paths, task._expected_name = reservation.paths, reservation.target
                 ydl.vd_gallery_files = True
-                ydl.vd_gallery_overwrite = task.overwrite
+                ydl.vd_gallery_overwrites = reservation.overwrites
                 for job, path in zip(jobs, paths):
-                    have = '' if task.overwrite else reservation.existing(job, path, task)
+                    have = reservation.existing(job, path, task)
                     if have:
                         record(job, have, existing=True)
                         got['bytes'] += _file_size(have)
