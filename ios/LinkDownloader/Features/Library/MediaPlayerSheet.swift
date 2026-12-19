@@ -13,6 +13,17 @@ struct MediaPlayerTarget: Identifiable, Equatable {
     let id = UUID()
     let title: String
     let source: Source
+    var historyID: Int64?
+
+    var positionKey: String {
+        if let historyID { return "history:\(historyID)" }
+        switch source {
+        case .photoLibrary(let id): return "photos://\(id)"
+        case .localFile(let url):
+            let prefix = URL.documentsDirectory.path + "/"
+            return url.path.hasPrefix(prefix) ? String(url.path.dropFirst(prefix.count)) : url.absoluteString
+        }
+    }
 }
 
 /// Native full-screen media player: videos play edge to edge in `AVPlayerViewController` with system controls;
@@ -23,6 +34,8 @@ struct MediaPlayerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
 
+    @Environment(\.scenePhase) private var phase
+    @State private var resume = PlaybackResume()
     @State private var player: AVPlayer?
     @State private var photoImage: UIImage?
     @State private var isLoading: Bool = true
@@ -37,6 +50,17 @@ struct MediaPlayerSheet: View {
                         .ignoresSafeArea()
                         .accessibilityIdentifier("mediaPlayer.video")
                     closeButton
+                    if let time = resume.hint {
+                        ResumeHint(time: time) {
+                            resume.hint = nil
+                            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .task {
+                            try? await Task.sleep(for: .seconds(4))
+                            if !Task.isCancelled { resume.hint = nil }
+                        }
+                    }
                 }
             } else {
                 photoOrStatusStack
@@ -45,8 +69,11 @@ struct MediaPlayerSheet: View {
         .task(id: target.id) {
             await loadMedia()
         }
+        .onChange(of: phase) { _, phase in
+            if phase == .background { resume.save(player) }
+        }
         .onDisappear {
-            player?.pause()
+            resume.stop(player)
             player = nil
         }
     }
@@ -117,9 +144,8 @@ struct MediaPlayerSheet: View {
         switch target.source {
         case .localFile(let url):
             let avPlayer = AVPlayer(url: url)
-            avPlayer.isMuted = LinkDownloaderApp.isUITestIsolated // UI tests must stay silent on the host Mac
             player = avPlayer
-            avPlayer.play()
+            resume.start(avPlayer, target: target)
 
         case .photoLibrary(let localIdentifier):
             let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -144,10 +170,11 @@ struct MediaPlayerSheet: View {
 
             if asset.mediaType == .video {
                 let item = await requestPlayerItem(for: asset)
+                if Task.isCancelled { return }
                 if let item {
                     let avPlayer = AVPlayer(playerItem: item)
                     player = avPlayer
-                    avPlayer.play()
+                    resume.start(avPlayer, target: target)
                 } else {
                     errorMessage = "无法从相册加载视频流（可能正在从 iCloud 同步）。"
                 }

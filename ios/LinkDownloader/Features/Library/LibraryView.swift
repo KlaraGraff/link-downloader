@@ -775,7 +775,8 @@ struct LibraryView: View {
             case .photoLibrary(let localIdentifier):
                 playerTarget = MediaPlayerTarget(
                     title: item.title,
-                    source: .photoLibrary(localIdentifier: localIdentifier)
+                    source: .photoLibrary(localIdentifier: localIdentifier),
+                    historyID: item.id
                 )
             case .localFile(let url):
                 quickLookURL = url

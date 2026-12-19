@@ -40,6 +40,24 @@ final class MediaPlayerFullScreenUITests: XCTestCase {
         XCTAssertTrue(video.waitForNonExistence(timeout: Self.uiTimeout), "Player should be dismissed")
     }
 
+    func testResumeAfterDismissal() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["LD_SAMPLE_VIDEO"] != nil,
+                          "Provide a silent sample longer than 15s via TEST_RUNNER_LD_SAMPLE_VIDEO")
+        let app = launchWithPlayer()
+        defer { app.terminate() }
+        let close = app.buttons["mediaPlayer.close"]
+        XCTAssertTrue(close.waitForExistence(timeout: Self.uiTimeout))
+        sleep(7)
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: Self.uiTimeout))
+        app.terminate()
+        app.launch()
+        let restart = app.buttons["mediaPlayer.restart"]
+        XCTAssertTrue(restart.waitForExistence(timeout: Self.uiTimeout))
+        restart.tap()
+        XCTAssertTrue(restart.waitForNonExistence(timeout: 2))
+    }
+
     // MARK: - Helpers
 
     private func launchWithPlayer() -> XCUIApplication {
