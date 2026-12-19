@@ -4,8 +4,9 @@
 
 ## 版本号与产物命名约定
 
-- **唯一递增计数**：`apple/version.json` 中的 `apple_release`（正整数，**全局单调递增，永不回退**；当前已发布 `v2.8.1-mac.2` 与 TestFlight build `2`，下一版从 `3` 开始）。
-  - 即使上游 `app/__init__.py` 的 `APP_VERSION` 升级（例如 `2.8.1` → `2.8.2`），`apple_release` 也继续单调加 1（如 `v2.8.2-apple.4`），确保 iOS `CFBundleVersion`（`CURRENT_PROJECT_VERSION`）对 TestFlight 与 AltStore 始终严格递增。
+- **发布计数**：`apple/version.json` 中的 `apple_release`（正整数）。
+  - 上游基础版本（`app/__init__.py` 的 `APP_VERSION`）**变化时重置为 `1`**（例如 `2.8.1-apple.5` 之后同步到 `2.9.2`，就是 `v2.9.2-apple.1`）；基础版本不变时每次发布加 1，**永不回退**。
+  - 这样仍能保证每个版本都更新：标签 `v<APP_VERSION>-apple.<N>` 是新的；`norm_version()` 先比基础版本再比 `N`，`2.9.2-apple.1` 大于 `2.8.1-apple.5`；iOS 的 `CFBundleVersion`（`CURRENT_PROJECT_VERSION`）只需在同一个 `CFBundleShortVersionString`（`MARKETING_VERSION`）内递增，TestFlight 在新的营销版本下接受从 `1` 开始的 build。
 - **Git 标签**：`v<APP_VERSION>-apple.<apple_release>`（例如 `v2.8.1-apple.3`）。
 - **同一 Release 下的两个附件（共用同一个 `<apple_release>` 编号 `N`）**：
   - macOS（Apple Silicon，已签名公证）：`LinkDownloader-<APP_VERSION>-mac.<apple_release>-macos-arm64.dmg`（例如 `LinkDownloader-2.8.1-mac.3-macos-arm64.dmg`）
@@ -23,7 +24,7 @@
 ## 发布步骤（本地构建 + 草稿 Release + 人工发布）
 
 1. **递增版本号**
-   - 将 `apple/version.json` 的 `apple_release` 加 1（如 `3`）。
+   - 上游基础版本没变：将 `apple/version.json` 的 `apple_release` 加 1（如 `3`）。同步了新的上游版本：改为 `1`（同步 PR 里已经改好）。
    - 同步更新 `ios/project.yml` 的 `CURRENT_PROJECT_VERSION` 为同一数字（构建脚本也会显式传入该值）。
 2. **构建并签名公证 macOS DMG**
    ```bash
