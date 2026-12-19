@@ -74,6 +74,7 @@ final class AppEnvironment {
     private var isIdleTimerDisabledForPostProcessing = false
     private var postProcessingBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var pausedPanForBackground = false
+    private var needsPanLaunchReconciliation = false
     private var systemPausedPanIDs = Set<String>()
     private var declinedCellularPromptLocally = false
     private var queueEventsTask: Task<Void, Never>?
@@ -416,6 +417,7 @@ final class AppEnvironment {
             self.syncPanContinuedProcessing(for: startupOutcome.6)
             self.isEngineReady = true
             self.startBackgroundEventObservers()
+            await self.reconcilePanAfterLaunch()
             await self.checkPendingCaptchas()
             Self.logger.notice("Background bootstrap ready (python=\(startupOutcome.0.pythonVersion, privacy: .public), activeTasks=\(startupOutcome.1, privacy: .public))")
 
@@ -539,7 +541,9 @@ final class AppEnvironment {
                 if !isExpired() {
                     let panTasks = (try? await pan.listTasks()) ?? []
                     let activePanTasks = panTasks.filter(\.isActive)
-                    if !activePanTasks.isEmpty && !isExpired() {
+                    if activePanTasks.isEmpty && panTasks.contains(where: { $0.status == .failed && $0.retryAtMillis > 0 }) && !isExpired() {
+                        pausedPan = (try? await pan.pauseForSystem()) ?? []
+                    } else if !activePanTasks.isEmpty && !isExpired() {
                         let runningPanTasks = activePanTasks.filter { $0.status == .running }
                         let tasksRequiringTier1 = runningPanTasks.isEmpty ? activePanTasks : runningPanTasks
                         var allHostedByTier1 = true
@@ -663,19 +667,32 @@ final class AppEnvironment {
 
     // MARK: - Global Metered Network Guard (#42)
 
+    // A new process has no local IDs. Only the queue knows which saved
+    // pauses can be released. Keep this check pending while offline or held.
+    func reconcilePanAfterLaunch() async {
+        needsPanLaunchReconciliation = true
+        await resumePanIfAllowed()
+    }
+
+    private var hasPanRecoveryWork: Bool {
+        needsPanLaunchReconciliation || !systemPausedPanIDs.isEmpty
+    }
+
     // Background and network holds overlap. The queue has the final say on
     // ownership, including user actions since the pause and cancellation races.
     private func resumePanIfAllowed() async {
-        guard !systemPausedPanIDs.isEmpty, !isInBackground, !pausedPanForBackground else { return }
+        guard hasPanRecoveryWork, !isInBackground, !pausedPanForBackground else { return }
         let state = await core.netGuard.currentState()
         let policy = await core.netGuard.policy
         guard state == .wifi || (state != .offline && policy == .allow),
-              !isInBackground, !pausedPanForBackground, !systemPausedPanIDs.isEmpty else { return }
+              !isInBackground, !pausedPanForBackground, hasPanRecoveryWork else { return }
+        needsPanLaunchReconciliation = false
         let pending = systemPausedPanIDs
         systemPausedPanIDs.removeAll()
         do {
             try await panEngine.resumeSystemPaused()
         } catch {
+            needsPanLaunchReconciliation = true
             systemPausedPanIDs.formUnion(pending)
         }
     }
@@ -699,7 +716,7 @@ final class AppEnvironment {
             if activeVideoCount > 0 {
                 await core.downloadQueue.pauseAll(reason: .meteredNetwork)
             }
-            if activePanCount > 0 {
+            if activePanCount > 0 || panTasks.contains(where: { $0.status == .failed && $0.retryAtMillis > 0 }) {
                 systemPausedPanIDs.formUnion((try? await panEngine.pauseForSystem()) ?? [])
                 await resumePanIfAllowed()
             }
@@ -807,7 +824,7 @@ final class AppEnvironment {
             await core.downloadQueue.pauseAll(reason: .meteredNetwork)
         }
         let panTasks = (try? await panEngine.listTasks()) ?? []
-        if panTasks.contains(where: \.isActive) {
+        if panTasks.contains(where: { $0.isActive || ($0.status == .failed && $0.retryAtMillis > 0) }) {
             systemPausedPanIDs.formUnion((try? await panEngine.pauseForSystem()) ?? [])
             await resumePanIfAllowed()
         }

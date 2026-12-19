@@ -573,19 +573,3 @@ func TestSystemResumeDuringCancellation(t *testing.T) {
 		})
 	}
 }
-
-func TestRemovalCancelsPendingSystemResume(t *testing.T) {
-	ctx, cancel := context.WithCancelCause(context.Background())
-	defer cancel(nil)
-	task := &Task{ID: "active", Status: StatusRunning}
-	j := &job{cancel: cancel}
-	m := &Manager{events: newRecorder(), tasks: map[string]*Task{task.ID: task},
-		jobs: map[string]*job{task.ID: j}, order: []string{task.ID}}
-	m.PauseForSystem()
-	m.ResumeSystemPaused()
-	m.Remove(task.ID, false)
-	m.finishJob(ctx, task, j, context.Canceled)
-	if task.Status == StatusQueued {
-		t.Fatal("removal must cancel pending restart")
-	}
-}

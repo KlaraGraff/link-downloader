@@ -51,7 +51,6 @@ type Options struct {
 
 // Manager 管理所有下载任务。所有方法都可以并发调用。
 type Manager struct {
-	systemPaused   map[string]bool // Session-only ownership, guarded by mu.
 	captchaHandler engine.CaptchaHandler
 	dataDir        string
 	defaults       config.Settings
@@ -98,6 +97,7 @@ type Manager struct {
 }
 
 type job struct {
+	removeRequest *removeCause
 	pausing       bool
 	resumeOnPause bool
 	done          chan struct{} // 等待下载退出和文件清理结束
@@ -432,7 +432,10 @@ func (m *Manager) Pause(id string) error {
 }
 
 func (m *Manager) pauseLocked(t *Task) {
-	delete(m.systemPaused, t.ID)
+	if t.SystemPaused {
+		t.SystemPaused = false
+		m.saveLocked()
+	}
 	if j := m.jobs[t.ID]; j != nil {
 		j.resumeOnPause = false
 	}
@@ -476,7 +479,7 @@ func (m *Manager) Resume(id string) error {
 }
 
 func (m *Manager) resumeLocked(t *Task) bool {
-	delete(m.systemPaused, t.ID)
+	t.SystemPaused = false
 	if t.Status != StatusPaused && t.Status != StatusFailed {
 		return false
 	}
@@ -509,10 +512,15 @@ func (m *Manager) remove(id string, deleteFile bool) (*job, []RemovalItem) {
 		return nil, nil
 	}
 	if j := m.jobs[id]; j != nil {
-		delete(m.systemPaused, id)
+		t.SystemPaused = false
 		j.resumeOnPause = false
 		j.phase = "正在删除"
-		j.cancel(removeCause{deleteFile: deleteFile}) // 下载协程退出后再删文件
+		// Context retains the first cancellation cause, even if removal follows a pause.
+		if j.removeRequest == nil {
+			j.removeRequest = &removeCause{deleteFile: deleteFile}
+		}
+		m.saveLocked()
+		j.cancel(*j.removeRequest) // 下载协程退出后再删文件
 		return j, nil
 	}
 	m.stopTimerLocked(id)
@@ -574,22 +582,27 @@ func (m *Manager) RemoveManyWithReport(ctx context.Context, ids []string, delete
 func (m *Manager) PauseForSystem() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.systemPaused == nil {
-		m.systemPaused = make(map[string]bool)
-	}
 	ids := []string{}
 	for _, id := range m.order {
 		t := m.tasks[id]
+		if t.Status == StatusFailed && t.RetryAt != 0 {
+			// Do not let a pending retry bypass the hold or queue itself on reload.
+			m.stopTimerLocked(id)
+			t.RetryAt = 0
+			m.saveLocked()
+			m.events.TaskUpdated(m.viewLocked(t))
+			continue
+		}
 		if t.Status == StatusRunning {
 			j := m.jobs[id]
-			if j == nil || (j.pausing && !j.resumeOnPause) {
+			if j == nil || j.removeRequest != nil || (j.pausing && !j.resumeOnPause) {
 				continue
 			}
 		} else if t.Status != StatusQueued {
 			continue
 		}
 		m.pauseLocked(t)
-		m.systemPaused[id] = true
+		t.SystemPaused = true
 		ids = append(ids, id)
 	}
 	return ids
@@ -599,12 +612,16 @@ func (m *Manager) PauseForSystem() []string {
 func (m *Manager) ResumeSystemPaused() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for id := range m.systemPaused {
-		delete(m.systemPaused, id)
-		if t := m.tasks[id]; t != nil && t.Status == StatusPaused {
+	for id, t := range m.tasks {
+		if !t.SystemPaused {
+			continue
+		}
+		t.SystemPaused = false
+		if t.Status == StatusPaused {
 			m.resumeLocked(t)
 		} else if j := m.jobs[id]; j != nil && j.pausing {
 			j.resumeOnPause = true
+			m.saveLocked()
 		}
 	}
 	m.scheduleLocked()
@@ -1344,8 +1361,11 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 	delete(m.jobs, t.ID)
 	t.Crashes = 0
 	cause := context.Cause(ctx)
+	if j.removeRequest != nil {
+		cause = *j.removeRequest
+	}
 	if err == nil || !errors.Is(cause, errPause) {
-		delete(m.systemPaused, t.ID)
+		t.SystemPaused = false
 	}
 	var rc removeCause
 	switch {
@@ -1452,7 +1472,7 @@ func (m *Manager) stopTimerLocked(id string) {
 // removeLocked 从列表删除任务，并删除临时文件；completed && deleteFile 时连正式文件也删除。
 func (m *Manager) removeLocked(t *Task, completed, deleteFile bool) []RemovalItem {
 	m.finishInBackgroundLocked(t) // 例如删除临时转存到网盘里的文件
-	delete(m.systemPaused, t.ID)
+	t.SystemPaused = false
 	delete(m.tasks, t.ID)
 	for i, id := range m.order {
 		if id == t.ID {
@@ -1666,7 +1686,16 @@ func (m *Manager) tick(checkpoint bool) {
 func (m *Manager) marshalLocked() []byte {
 	list := make([]*Task, 0, len(m.order))
 	for _, id := range m.order {
-		list = append(list, m.tasks[id])
+		t := m.tasks[id]
+		// A resolver can outlive the pause request. Persist the accepted intent
+		// without changing the running status used for live job accounting.
+		if j := m.jobs[id]; j != nil && j.pausing && !j.resumeOnPause {
+			snapshot := *t
+			snapshot.Status = StatusPaused
+			snapshot.Recheck = t.FilePath != "" && t.Provider != share.Torrent
+			t = &snapshot
+		}
+		list = append(list, t)
 	}
 	data, err := json.Marshal(struct {
 		Tasks    []*Task   `json:"tasks"`

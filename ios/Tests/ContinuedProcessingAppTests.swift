@@ -9,6 +9,26 @@ import XCTest
 @MainActor
 final class ContinuedProcessingAppTests: XCTestCase {
 
+    func testPanLaunchReconcilesSavedPausesOnceNetworkPermits() async throws {
+        let pan = FakePanEngine(initialTasks: [PanTaskStatus.paused, .running, .failed].enumerated().map {
+            PanTask(id: String($0.offset), provider: .baidu, name: "job", status: $0.element, downloadedBytes: 0, totalBytes: 1)
+        })
+        _ = try await pan.pauseForSystem()
+        let network = FakeNetGuard(policy: .wifiOnly, state: .cellular)
+        let env = makeEnvironment(
+            panEngine: pan,
+            backgroundTransfer: ContinuedTestBackgroundTransfer(activeContinuedTaskIDs: []),
+            network: network
+        )
+        await env.reconcilePanAfterLaunch()
+        let held = try await pan.listTasks()
+        XCTAssertEqual(held.map(\.status), [.paused, .paused, .failed])
+        await network.setState(.wifi)
+        await env.handleNetworkStateChange(.wifi)
+        let released = try await pan.listTasks()
+        XCTAssertEqual(released.map(\.status), [.paused, .running, .failed])
+    }
+
     func testPanSystemResumeRequiresForegroundAndPermittedNetwork() async throws {
         for wifiFirst in [true, false] {
             let pan = FakePanEngine(initialTasks: [PanTaskStatus.running, .failed, .queued].enumerated().map {

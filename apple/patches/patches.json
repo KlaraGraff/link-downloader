@@ -477,16 +477,16 @@
       "removal_condition": "Merged upstream"
     },
     {
-      "id": "P22",
+      "id": "P23",
       "title": "Resume only system-paused Pan transfers after mobile interruptions",
       "category": "b_upstream_pr",
       "platforms": ["ios"],
-      "files": ["pan/internal/queue/manager.go", "pan/internal/queue/manager_test.go"],
-      "max_changed_lines": 140,
+      "files": ["pan/internal/queue/manager.go", "pan/internal/queue/manager_test.go", "pan/internal/queue/types.go", "pan/internal/queue/system_pause_test.go"],
+      "max_changed_lines": 310,
       "reason": "Only the queue can atomically distinguish user pauses from running transfers still cancelling and preserve failed jobs.",
       "upstream_pr": {
         "status": "none",
-        "pitch": "Provide session-scoped pause and resume operations for mobile network and lifecycle interruptions."
+        "pitch": "Provide durable system pause and resume operations for mobile network and lifecycle interruptions."
       },
       "conflict_risk": "low",
       "verified_by": ["cd pan && go test ./internal/queue"],
