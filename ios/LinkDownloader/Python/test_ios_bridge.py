@@ -343,89 +343,95 @@ class IosBridgeUnitTests(unittest.TestCase):
             self.assertFalse(os.path.exists(part_path))
             self.assertTrue(os.path.exists(final_path))
 
-    def _fastdl_for_part(self, part_path: str, **kw: object) -> object:
+    def _ios_fastdl(self, part_path: str, etag: str) -> object:
+        """The foreground downloader exactly as `bridge_download._fast_download` builds it on iOS:
+        no `.job-owner`, so `bind_part=False` and `resource=None`."""
         from app import fastdl
 
         fd = fastdl.FastDownloader(
             ["https://cdn.example.invalid/v.mp4"], {}, part_path, None,
-            state_path=part_path + ".vdstate", resource=("BiliBili", "BV1test", "137"), **kw,
+            state_path=part_path + ".vdstate", resource=None, bind_part=False,
         )
         fd.total = 1000
-        fd.etag = '"etag-1"'
+        fd.etag = etag
         return fd
 
-    def _import_range(self, part_path: str, start: int, end: int) -> None:
-        env = json.loads(ios_bridge.dispatch("handoff_import", json.dumps({
-            "task_id": "t-vdstate",
-            "done_ranges": [{"partFilePath": part_path, "startOffset": start, "endOffset": end}],
-        })))
-        self.assertTrue(env["ok"], env)
-
-    def test_handoff_import_keeps_upstream_vdstate_fields_and_fastdl_skips_recheck(self) -> None:
-        """2.9 fastdl writes version/resource/etag/digest; handoff_import must keep them so the foreground
-        resume trusts the part (cheap path) instead of re-reading written ranges via `_matches`."""
+    def test_handoff_import_ios_unbound_resume_survives_etag_change(self) -> None:
+        """After a handoff, a different ETag on the foreground probe (CDN node switch) must still resume
+        from the saved segments via a sampled `_matches`, never restart the part from 0."""
         with tempfile.TemporaryDirectory() as tmp:
             part_path = os.path.join(tmp, "BV1test.137.mp4.part")
+            state_path = part_path + ".vdstate"
             with open(part_path, "wb") as fh:
                 fh.truncate(1000)
-            fd = self._fastdl_for_part(part_path)
-            fd._segs = []
-            state = fd.progress_data(1000, [[0, 500, 100], [500, 1000, 0]])
-            with open(part_path + ".vdstate", "w", encoding="utf-8") as fh:
-                json.dump(state, fh)
+            # State as the iOS foreground fastdl writes it (2.9 v1 format with the old node's ETag).
+            writer = self._ios_fastdl(part_path, '"etag-node-a"')
+            written = writer.progress_data(1000, [[0, 500, 100], [500, 1000, 0]])
+            self.assertEqual(written["etag"], '"etag-node-a"')
+            with open(state_path, "w", encoding="utf-8") as fh:
+                json.dump(written, fh)
 
-            exp = ios_bridge.handoff_export("t-vdstate", work_dir=tmp)
-            self.assertEqual(
-                [(r["startOffset"], r["endOffset"]) for r in exp["streams"][0]["remainingRanges"]],
-                [(100, 500), (500, 1000)],
-            )
-            self._import_range(part_path, 200, 300)
-
-            with open(part_path + ".vdstate", encoding="utf-8") as fh:
+            env = json.loads(ios_bridge.dispatch("handoff_import", json.dumps({
+                "task_id": "t-ios",
+                "done_ranges": [{"partFilePath": part_path, "startOffset": 200, "endOffset": 300}],
+            })))
+            self.assertTrue(env["ok"], env)
+            with open(state_path, encoding="utf-8") as fh:
                 st = json.load(fh)
-            self.assertEqual(st["segments"], [[100, 200, 0], [300, 1000, 0]])
-            for key in ("version", "resource", "etag", "digest", "total"):
-                self.assertEqual(st[key], state[key], key)
+            self.assertEqual(st, {"total": 1000, "segments": [[100, 200, 0], [300, 1000, 0]]})
+            self.assertEqual([n for n in os.listdir(tmp) if n.endswith(".tmp")], [])
 
-            def _no_recheck(_segs: object) -> bool:
-                raise AssertionError("fastdl re-verified the part after handoff")
+            sampled: list[list[tuple[int, int]]] = []
 
-            fd2 = self._fastdl_for_part(part_path)
-            fd2._matches = _no_recheck
-            segs = fd2._load_state()
-            self.assertEqual([(s.pos(), s.end) for s in segs], [(100, 200), (300, 1000)])
+            def _sampled_ok(segs: list) -> bool:
+                sampled.append([(x.pos(), x.end) for x in segs])
+                return True
 
-            # Re-export after import still reads the fastdl format.
-            exp2 = ios_bridge.handoff_export("t-vdstate", work_dir=tmp)
-            self.assertEqual(
-                [(r["startOffset"], r["endOffset"]) for r in exp2["streams"][0]["remainingRanges"]],
-                [(100, 200), (300, 1000)],
-            )
+            reader = self._ios_fastdl(part_path, '"etag-node-b"')
+            reader._matches = _sampled_ok
+            segs = reader._load_state()
+            self.assertIsNotNone(segs, "resume after handoff restarted from 0 on an ETag change")
+            self.assertEqual([(x.pos(), x.end) for x in segs], [(100, 200), (300, 1000)])
+            self.assertEqual(sampled, [[(100, 200), (300, 1000)]])
 
-    def test_handoff_import_refreshes_bound_part_identity_and_mtime(self) -> None:
-        """A bound part (`file` / `mtime_ns`) changed by the background session stays acceptable to fastdl."""
+            # Why the etag is not carried over: with it, the same probe rejects the state (restart from 0).
+            with open(state_path, "w", encoding="utf-8") as fh:
+                json.dump(dict(st, etag='"etag-node-a"'), fh)
+            reader2 = self._ios_fastdl(part_path, '"etag-node-b"')
+            reader2._matches = _sampled_ok
+            self.assertIsNone(reader2._load_state())
+
+    def test_handoff_import_skips_corrupt_vdstate_per_part(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            part_path = os.path.join(tmp, "BV1test.137.mp4.part")
-            with open(part_path, "wb") as fh:
-                fh.truncate(1000)
-            fd = self._fastdl_for_part(part_path, bind_part=True)
-            state = fd.progress_data(1000, [[0, 1000, 0]])
-            with open(part_path + ".vdstate", "w", encoding="utf-8") as fh:
-                json.dump(state, fh)
-            # Background URLSession writes bytes into the part later, changing its mtime.
-            with open(part_path, "r+b") as fh:
-                fh.write(b"x" * 400)
-            os.utime(part_path, ns=(state["mtime_ns"] + 5_000_000_000,) * 2)
-            self._import_range(part_path, 0, 400)
+            parts = {name: os.path.join(tmp, name + ".mp4.part") for name in ("bad", "list", "good")}
+            for path in parts.values():
+                with open(path, "wb") as fh:
+                    fh.truncate(1000)
+            with open(parts["bad"] + ".vdstate", "w", encoding="utf-8") as fh:
+                fh.write('{"total": 1000, "segm')  # truncated write
+            with open(parts["list"] + ".vdstate", "w", encoding="utf-8") as fh:
+                json.dump([1000, [[0, 1000, 0]]], fh)
+            with open(parts["good"] + ".vdstate", "w", encoding="utf-8") as fh:
+                json.dump({"total": 1000, "segments": [[0, 1000, 0]]}, fh)
+            whole = os.path.join(tmp, "audio.m4a")
+            with open(whole, "wb") as fh:
+                fh.write(b"a" * 10)
 
-            with open(part_path + ".vdstate", encoding="utf-8") as fh:
-                st = json.load(fh)
-            self.assertEqual(st["mtime_ns"], os.stat(part_path).st_mtime_ns)
-            self.assertEqual(st["file"], state["file"])
-            fd2 = self._fastdl_for_part(part_path, bind_part=True)
-            fd2._matches = lambda _segs: self.fail("fastdl re-verified the bound part")
-            segs = fd2._load_state()
-            self.assertEqual([(s.pos(), s.end) for s in segs], [(400, 1000)])
+            env = json.loads(ios_bridge.dispatch("handoff_import", json.dumps({
+                "task_id": "t-corrupt",
+                "done_ranges": [
+                    {"partFilePath": p, "startOffset": 0, "endOffset": 400} for p in parts.values()
+                ],
+                "completed_whole_files": [whole],
+            })))
+            self.assertTrue(env["ok"], env)
+            self.assertEqual(env["data"]["completedFiles"], [whole])
+            self.assertEqual(env["data"]["remainingBytes"], 600)
+            with open(parts["good"] + ".vdstate", encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["segments"], [[400, 1000, 0]])
+            # The unreadable states are left untouched for fastdl to judge (it restarts those parts).
+            with open(parts["bad"] + ".vdstate", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), '{"total": 1000, "segm')
 
     def test_handoff_export_rejects_hls_streams(self) -> None:
         ab = ios_bridge._ensure_bridge()
