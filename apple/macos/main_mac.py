@@ -22,7 +22,10 @@ from apple.macos import bootstrap  # noqa: E402
 
 bootstrap.prepare_environment()
 
-if getattr(sys, "frozen", False):
+
+def _prepare_core() -> None:
+    if not getattr(sys, "frozen", False):
+        return
     from app import core_update  # noqa: E402
     from apple.shared import core_policy  # noqa: E402
 
@@ -81,15 +84,16 @@ def selftest(out_path: str, urls: list[str]) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) > 2 and sys.argv[1] == "--selftest":
-        selftest(sys.argv[2], sys.argv[3:])
-        return
-    bootstrap.install_gui_adapters()
     from apple.macos.adapters.single_instance import MacSingleInstance
 
     instance = MacSingleInstance()
     try:
         if instance.primary:
+            _prepare_core()
+            if len(sys.argv) > 2 and sys.argv[1] == "--selftest":
+                selftest(sys.argv[2], sys.argv[3:])
+                return
+            bootstrap.install_gui_adapters()
             from app.gui import run
 
             run(instance)
