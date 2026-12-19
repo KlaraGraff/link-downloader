@@ -810,16 +810,21 @@ def handoff_import(
         state_path = part_path + ".vdstate"
         if not os.path.exists(state_path):
             continue
-        with open(state_path, encoding="utf-8") as fh:
-            st = json.load(fh)
-        total = int(st.get("total") or 0)
-        current_remaining: list[tuple[int, int]] = []
-        for seg in st.get("segments") or []:
-            if len(seg) < 3:
-                continue
-            s, e, d = int(seg[0]), int(seg[1]), int(seg[2])
-            if s + d < e:
-                current_remaining.append((s + d, e))
+        # A truncated or foreign state skips only this part (like a missing one), so the other parts and
+        # whole files of the batch still reconcile and later retries do not fail on it forever.
+        try:
+            with open(state_path, encoding="utf-8") as fh:
+                st = json.load(fh)
+            total = int(st.get("total") or 0)
+            current_remaining: list[tuple[int, int]] = []
+            for seg in st.get("segments") or []:
+                if len(seg) < 3:
+                    continue
+                s, e, d = int(seg[0]), int(seg[1]), int(seg[2])
+                if s + d < e:
+                    current_remaining.append((s + d, e))
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
 
         new_remaining = _subtract_intervals(current_remaining, ranges)
         updated_files += 1
@@ -846,10 +851,11 @@ def handoff_import(
                     pass
             new_segments = [[s, e, 0] for s, e in new_remaining]
             remaining_bytes += sum(e - s for s, e in new_remaining)
-            tmp_path = state_path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as fh:
-                json.dump({"total": total, "segments": new_segments}, fh)
-            os.replace(tmp_path, state_path)
+            # Write only {total, segments}. iOS runs fastdl unbound with resource=None, so carrying fastdl's
+            # etag would make a CDN ETag change restart the part from 0 instead of a sampled `_matches`.
+            from app import fsutil  # type: ignore[import-not-found]
+
+            fsutil.write_json(state_path, {"total": total, "segments": new_segments}, unique=True)
 
     for raw_path in completed_whole_files or []:
         final_path = str(raw_path or "")
