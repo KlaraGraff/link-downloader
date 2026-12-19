@@ -33,6 +33,8 @@
 - [Apple 版] 网盘下载在 macOS 和 iOS 上能正常完成：上游 2.9.1 新加的安全改名只支持 Windows 和 Linux，我们补上了 macOS / iOS 的实现，不会在最后一步提示「下载完成但重命名文件失败」。
 - [Mac 版] 修复网址里带「#」的网页，从历史记录重新解析时落到网站首页、找不到视频的问题。
 - [iOS 版] 后台下载回到前台接手时，某个分片的进度记录损坏只会跳过这一个分片，不再让整个任务都对不上进度。
+- [iOS 版] 应用内播放器现在会铺满屏幕，顶部不再被导航栏遮住。
+- [iOS 版] 保存到「照片」的合并视频会用视频标题作为文件名，不再显示为「merged N」。长文件名会保留扩展名和完整的表情符号，存到「文件」时重名副本从「(2)」开始编号。
 
 ## 已知问题
 
@@ -58,8 +60,8 @@
 
 | 平台 | 文件名 | 大小（字节） | SHA-256 |
 | --- | --- | ---: | --- |
-| macOS (Apple Silicon, macOS 15+) | `LinkDownloader-2.9.2-mac.1-macos-arm64.dmg` | 122321043 | `919078a15a1d6d1fa792a5854a2868d91c61b681f65bf78ce934649a6e98f5a7` |
-| iOS 未签名侧载 IPA (iOS 17+) | `LinkDownloader-2.9.2-ios.1-unsigned.ipa` | 46471675 | `9407759a98333782d2531f0b66e63407b25a86efe0ecd63e832180d58d47d872` |
+| macOS (Apple Silicon, macOS 15+) | `LinkDownloader-2.9.2-mac.1-macos-arm64.dmg` | 122318089 | `fa5b34ccb248a73d2b44f3378a273199506424fc59442200fdb162cdc6b81956` |
+| iOS 未签名侧载 IPA (iOS 17+) | `LinkDownloader-2.9.2-ios.1-unsigned.ipa` | 46479942 | `adec11824c1231a16ebc4a35f973480322a1f80dae1ed4cfdab52cad56468816` |
 
 ---
 
@@ -95,6 +97,8 @@ This release brings in the upstream 2.9.0–2.9.2 changes that apply to Mac and 
 - **[Apple]** Netdisk downloads now finish on macOS and iOS. Upstream 2.9.1 added a safe rename for Windows and Linux only; we added the macOS / iOS version, so the last step no longer fails with "download finished but rename failed".
 - **[macOS]** Fixed pages whose URL uses `#`: re-parsing them from history no longer lands on the site's home page.
 - **[iOS]** When the app takes back a background download, a damaged progress record for one part now skips only that part, instead of blocking the whole task.
+- **[iOS]** The in-app player now fills the screen. The navigation bar no longer covers the top of the video.
+- **[iOS]** Merged videos saved to Photos now use the video title as the file name instead of “merged N”. Long file names keep their extensions and avoid splitting emoji. Duplicate names in Files now start at “(2)”.
 
 ### Known Issues
 
