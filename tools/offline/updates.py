@@ -8,6 +8,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from testkit import _EXE
 from app import core_update as cu, runtime_update as rt
 from . import _TMP
 
@@ -92,7 +93,7 @@ class ComponentUpdateTest(unittest.TestCase):
         self.assertFalse((self.root / 'core.download').exists())
 
     def deno_service(self, corrupt=False):
-        data = archive({'deno.exe': b'only test bytes', 'other.txt': b'skip'})
+        data = archive({'deno' + _EXE: b'only test bytes', 'other.txt': b'skip'})
         digest = hashlib.sha256(data).hexdigest()
         url = 'https://example.invalid/deno.zip'
         api = {'tag_name': 'v2.0.1', 'assets': [{'name': rt._asset_name(), 'browser_download_url': url,
