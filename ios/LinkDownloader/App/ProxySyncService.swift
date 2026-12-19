@@ -35,6 +35,9 @@ enum ProxySyncService {
               supportedSchemes.contains(scheme) else {
             return "仅支持 http://、https:// 或 socks5:// 代理地址"
         }
+        guard components.percentEncodedUser == nil, components.percentEncodedPassword == nil else {
+            return String(localized: "Proxy address cannot contain a username or password", table: "Proxy")
+        }
         guard let host = components.host, !host.isEmpty else {
             return "请输入有效的代理主机名或 IP，例如 http://127.0.0.1:7890"
         }

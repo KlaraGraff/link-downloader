@@ -81,18 +81,49 @@ public final class UserDefaultsPreferencesStore: PreferencesStore, @unchecked Se
         (backing as? UserDefaultsPreferencesBacking)?.suiteName
     }
 
-    public func load() async -> AppPreferences {
-        let data = lock.withLock { backing.data(forKey: key) }
-        guard let data, let decoded = try? JSONDecoder().decode(AppPreferences.self, from: data) else {
-            return AppPreferences()
+    private var didClearProxy = false
+
+    public func consumeProxyResetNotice() -> Bool {
+        lock.withLock {
+            defer { didClearProxy = false }
+            return didClearProxy
         }
-        return decoded
+    }
+
+    public func load() async -> AppPreferences {
+        // Serialize the read and migration so a concurrent save cannot be overwritten.
+        lock.withLock {
+            guard let data = backing.data(forKey: key),
+                  var preferences = try? JSONDecoder().decode(AppPreferences.self, from: data) else {
+                return AppPreferences()
+            }
+            if Self.clearProxyCredentials(in: &preferences) {
+                backing.set(try? JSONEncoder().encode(preferences), forKey: key)
+                didClearProxy = true
+            }
+            return preferences
+        }
     }
 
     public func save(_ preferences: AppPreferences) async {
-        guard let data = try? JSONEncoder().encode(preferences) else { return }
+        var sanitized = preferences
+        Self.clearProxyCredentials(in: &sanitized)
+        guard let data = try? JSONEncoder().encode(sanitized) else { return }
         lock.withLock {
             backing.set(data, forKey: key)
         }
+    }
+
+    @discardableResult
+    private static func clearProxyCredentials(in preferences: inout AppPreferences) -> Bool {
+        let raw = preferences.proxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return false }
+        let url = raw.contains("://") ? raw : "http://\(raw)"
+        if let components = URLComponents(string: url),
+           components.percentEncodedUser == nil, components.percentEncodedPassword == nil {
+            return false
+        }
+        preferences.proxyURL = ""
+        return true
     }
 }

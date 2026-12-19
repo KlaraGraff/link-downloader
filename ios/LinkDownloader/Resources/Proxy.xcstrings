@@ -1,0 +1,40 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "Proxy address cannot contain a username or password": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Proxy address cannot contain a username or password"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代理地址不能包含用户名或密码"
+          }
+        }
+      }
+    },
+    "Proxy cleared. Enter an address without credentials.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Proxy cleared. Enter an address without credentials."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代理已清空，请重新输入不含用户名或密码的地址"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}
