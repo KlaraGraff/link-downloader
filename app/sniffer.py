@@ -421,7 +421,7 @@ class Sniffer:
             page_url = whole_page(req.get('doc') or self._page_url.get(root), self.url) or self.url
             headers = dict(req.get('headers') or {})
             if not headers and page_url.startswith('http'):
-                headers = {'Referer': page_url}     # 没拿到请求头（Service Worker、缓存命中）：至少带上网页地址防盗链
+                headers = {'Referer': page_url.split('#', 1)[0]}    # 没拿到请求头（Service Worker、缓存命中）：带上网页地址防盗链；浏览器不发 #…
             res = Resource(key, kind, url, label, page_url=page_url, page_title=self.title,
                            headers=headers, mime=mime, size=size if kind == 'file' else 0,
                            small=minor(u.path) or kind == 'file' and 0 < size < SMALL, ts=time.time(),

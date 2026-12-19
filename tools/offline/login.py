@@ -430,6 +430,8 @@ class PageSniffScoringAndFixtureTest(unittest.TestCase):
     def test_js_escapes(self):
         self.assertEqual(page_sniff._unescape_js(r'https:\x2f\x2fa.test\\/v\u002Fb.m3u8\x3Fk\x3d1\u0026t\u003D2'),
                          'https://a.test/v/b.m3u8?k=1&t=2')
+
+    def test_find_in_html_js_escapes_and_backticks(self):
         text = ('<script>const a = `https://cdn.test/v/a.m3u8`;'
                 'var b = "https:\\x2f\\x2fcdn.test\\x2fv\\x2fb.mp4\\x3ftoken\\x3d9";</script>')
         self.assertEqual([u for u, *_ in page_sniff.find_in_html(text, 'https://p.test/')],
@@ -515,6 +517,17 @@ class PageSniffScoringAndFixtureTest(unittest.TestCase):
         self.assertTrue(ranked[1].small)
         self.assertEqual(ranked[1].headers, {'Referer': page})     # 请求头没拿到：用网页地址兜底
         self.assertLess(elapsed, 12)                                # 找到正片就提前结束，不等满 max_wait
+
+    def test_referer_fallback_drops_fragment(self):
+        from app import sniffer
+        opened = 'https://spa.test/#/play?id=7'
+        sn = sniffer.Sniffer(opened, headless=True)
+        sn._on_request({'requestId': 'r1', 'documentURL': opened,
+                        'request': {'url': 'https://cdn.test/v/movie.mp4', 'method': 'GET', 'headers': {}}}, 's1')
+        sn._on_response({'requestId': 'r1', 'response': {'url': 'https://cdn.test/v/movie.mp4', 'status': 200,
+                                                         'mimeType': 'video/mp4', 'headers': {}}}, 's1')
+        self.assertEqual(sn.resources[0].page_url, opened)                      # 网页地址保留 #…（下载时找回原页面）
+        self.assertEqual(sn.resources[0].headers, {'Referer': 'https://spa.test/'})
 
     def test_dynamic_placeholder_only_waits_until_timeout(self):
         page = 'https://site.test/play/weak'
