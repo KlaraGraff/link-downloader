@@ -346,6 +346,8 @@ final class LiveDownloadQueueTests: XCTestCase {
             await runtime.startedCount >= 1
         }
 
+        let receipts = NativeMediaSaver.receiptDirectory(paths: paths, taskID: task.id)
+        try FileManager.default.createDirectory(at: receipts, withIntermediateDirectories: true)
         // Pause while running -> work dir preserved.
         await queue.pause(taskID: task.id, reason: .user)
         try await waitUntil(timeout: 3.0) {
@@ -355,12 +357,14 @@ final class LiveDownloadQueueTests: XCTestCase {
 
         let beforeCancel = await runtime.disposed
         XCTAssertTrue(beforeCancel.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: receipts.path))
         // Cancel paused task -> work dir deleted.
         await queue.cancel(taskID: task.id)
         let disposed = await runtime.disposed
         XCTAssertEqual(disposed, [task.id: task.workDirectory])
         let cancelled = await queue.tasks().first(where: { $0.id == task.id })
         XCTAssertEqual(cancelled?.status, .cancelled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receipts.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.workDirectory(forTaskID: task.id).path))
     }
 

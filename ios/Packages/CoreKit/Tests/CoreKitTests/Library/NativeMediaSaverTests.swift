@@ -2,6 +2,124 @@ import XCTest
 @testable import CoreKit
 
 final class NativeMediaSaverTests: XCTestCase {
+    func testReceiptWriteFailureRetriesPersistenceWithoutRecreatingAssets() async throws {
+        for destination: SaveDestination? in [.photos, .both, nil] {
+            let fm = FileManager.default
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let paths = StoragePaths.temporary(root: root)
+            let work = paths.workDirectory(forTaskID: "retry")
+            try fm.createDirectory(at: work, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: root) }
+            let first = work.appendingPathComponent(destination == nil ? "a.jpg" : "a.mp4")
+            let second = work.appendingPathComponent("b.jpg")
+            try Data([1]).write(to: first)
+            try Data([2]).write(to: second)
+            let backend = MockPhotoLibraryBackend()
+            let directory = NativeMediaSaver.receiptDirectory(paths: paths, taskID: work.lastPathComponent)
+            await backend.blockReceiptWrite(in: directory)
+            func save() async throws -> SavedMediaResult {
+                try await NativeMediaSaver.$saveTaskID.withValue(work.lastPathComponent) {
+                    let saver = NativeMediaSaver(paths: paths, photoLibrary: backend, playabilityChecker: { _ in true })
+                    if let destination {
+                        return try await saver.saveVideo(fileURL: first, suggestedFilename: "out.mp4", destination: destination)
+                    }
+                    return try await saver.saveGallery(files: [first, second], livePhotoPairs: [], albumTitle: nil)
+                }
+            }
+            do {
+                _ = try await save()
+                XCTFail("Receipt persistence should fail")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileWriteNoPermission)
+            }
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path)
+            let result = try await save()
+            XCTAssertEqual(result.primaryURI, destination == nil ? "photos://mock-image-1" : "photos://mock-video-1")
+            let count = await backend.originalFilenames.count
+            XCTAssertEqual(count, destination == nil ? 2 : 1)
+        }
+    }
+
+    func testUnresolvedPhotoCommitDoesNotReplayAfterRestart() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let directory = NativeMediaSaver.receiptDirectory(paths: paths, taskID: "interrupted")
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("input.mp4")
+        try Data([1]).write(to: source)
+        let intent = directory.appendingPathComponent("primary")
+        try Data().write(to: intent)
+        let backend = MockPhotoLibraryBackend()
+        do {
+            _ = try await NativeMediaSaver.$saveTaskID.withValue("interrupted") {
+                try await NativeMediaSaver(paths: paths, photoLibrary: backend, playabilityChecker: { _ in true })
+                    .saveVideo(fileURL: source, suggestedFilename: "out.mp4", destination: .photos)
+            }
+            XCTFail("An unresolved intent is not a confirmed commit")
+        } catch MediaSaverError.photoCommitUncertain {}
+        XCTAssertEqual(try Data(contentsOf: intent), Data())
+        let commits = await backend.originalFilenames.count
+        XCTAssertEqual(commits, 0)
+    }
+
+    #if os(macOS)
+    func testQualityFallbackAfterPublishFailureKeepsPhotoReceipt() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let paths = StoragePaths.temporary(root: root)
+        let work = paths.workDirectory(forTaskID: "fallback")
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let backend = MockPhotoLibraryBackend()
+        await backend.interruptPublish(in: paths.documentsCategoryDir(.video))
+        func save() async throws -> SavedMediaResult {
+            // Exercise the shared bridge's real candidate loop and cleanup with offline transfers.
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            let repo = (0..<7).reduce(URL(fileURLWithPath: #filePath)) { url, _ in url.deletingLastPathComponent() }
+            process.arguments = ["python3", "-IB", "-c", """
+                import json, pathlib, sys
+                from types import SimpleNamespace as NS
+                sys.path.insert(0, sys.argv[1])
+                work = pathlib.Path(sys.argv[2])
+                opts = [NS(tag=f'{n}p', res=n, kind='video', preview=False, streams=[n], convert='') for n in (1080, 720)]
+                sys.modules['parse_results'] = NS(selection=lambda *_: ({'title':'test'}, opts, 0), _choice=lambda _: '')
+                sys.modules['app'] = NS(fastdl=NS(ChangedPart=KeyError, ChangedStream=ValueError))
+                def transfer(info, opt, *args, **kwargs):
+                    if opt.res == 1080:
+                        raise RuntimeError('unavailable')
+                    video = work / 'video.mp4'
+                    assert not video.exists()
+                    video.write_bytes(b'video')
+                    return [str(video)], []
+                frag = NS(next_round=lambda: None, can_skip=lambda: False, offline=False, dead=True, note=lambda _: '')
+                sys.modules['android_bridge'] = NS(_core=NS(fragfix=NS(FragState=lambda: frag)), _download_option=transfer)
+                import bridge_download as bridge
+                bridge._answers = lambda *_: True
+                result = json.loads(bridge.download('test', 0, str(work), NS(is_cancelled=lambda: False), False))
+                assert (result['fallback'], result['tag']) == ('1080p', '720p'), result
+                """, repo.appendingPathComponent("android/app/src/main/python").path, work.path]
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+            return try await NativeMediaSaver.$saveTaskID.withValue(work.lastPathComponent) {
+                try await NativeMediaSaver(paths: paths, photoLibrary: backend, playabilityChecker: { _ in true })
+                    .saveVideo(fileURL: work.appendingPathComponent("video.mp4"), suggestedFilename: "out.mp4", destination: .both)
+            }
+        }
+        do {
+            _ = try await save()
+            XCTFail("Publish should fail")
+        } catch {}
+        let result = try await save()
+        XCTAssertEqual(result.primaryURI, "photos://mock-video-1")
+        let commits = await backend.originalFilenames.count
+        XCTAssertEqual(commits, 1)
+    }
+    #endif
+
     func testBothRetryAfterFilesFailureCommitsPhotosOnce() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -37,7 +155,7 @@ final class NativeMediaSaverTests: XCTestCase {
         let backend = MockPhotoLibraryBackend()
         await backend.interruptPublish(in: paths.documentsCategoryDir(.video))
         func save() async throws -> SavedMediaResult {
-            try await NativeMediaSaver.$saveWorkDirectory.withValue(root) {
+            try await NativeMediaSaver.$saveTaskID.withValue("publish") {
                 try await NativeMediaSaver(paths: paths, photoLibrary: backend, playabilityChecker: { _ in true })
                     .saveVideo(fileURL: source, suggestedFilename: "out.mp4", destination: .both)
             }
@@ -274,6 +392,16 @@ final class NativeMediaSaverTests: XCTestCase {
 private actor MockPhotoLibraryBackend: PhotoLibraryBackend {
     private var savedIDs: Set<String> = []
     private var counter = 0
+    private var blockedDirectory: URL?
+
+    func blockReceiptWrite(in directory: URL) { blockedDirectory = directory }
+
+    private func afterCommit() throws {
+        guard let directory = blockedDirectory else { return }
+        blockedDirectory = nil
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
+    }
+
     private var interruptDirectory: URL?
     private(set) var verifiedIDs: [String] = []
 
@@ -294,6 +422,7 @@ private actor MockPhotoLibraryBackend: PhotoLibraryBackend {
         }
         let id = "mock-video-\(counter)"
         savedIDs.insert(id)
+        try afterCommit()
         return id
     }
 
@@ -302,6 +431,7 @@ private actor MockPhotoLibraryBackend: PhotoLibraryBackend {
         counter += 1
         let id = "mock-image-\(counter)"
         savedIDs.insert(id)
+        try afterCommit()
         return id
     }
 

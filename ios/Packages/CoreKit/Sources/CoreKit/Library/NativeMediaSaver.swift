@@ -1,6 +1,7 @@
 import AVFoundation
 import CryptoKit
 import Foundation
+import os
 #if canImport(Photos)
 import Photos
 #endif
@@ -10,6 +11,7 @@ public enum MediaSaverError: Error, Sendable, Equatable, LocalizedError {
     case sourceFileMissing(String)
     case photoLibraryPermissionDenied
     case photoAssetCreationFailed(String)
+    case photoCommitUncertain
     case emptyGallery
 
     public var errorDescription: String? {
@@ -20,6 +22,8 @@ public enum MediaSaverError: Error, Sendable, Equatable, LocalizedError {
             return "没有相册添加权限，请在系统设置中允许访问照片"
         case .photoAssetCreationFailed(let detail):
             return "保存到系统相册失败：\(detail)"
+        case .photoCommitUncertain:
+            return "无法确认上次是否已保存到系统相册，请检查相册以免重复保存"
         case .emptyGallery:
             return "没有可保存的图片或实况照片"
         }
@@ -160,17 +164,32 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
         self.livePhotoSaver = livePhotoSaver
     }
 
-    // Capture before detaching. Queue retries share a work directory until the task finishes.
-    @TaskLocal static var saveWorkDirectory: URL?
+    // Capture before detaching. Quality fallback clears the transfer directory, so the
+    // journal lives separately and is removed by the queue only at terminal cleanup.
+    @TaskLocal static var saveTaskID: String?
+
+    static func receiptDirectory(paths: StoragePaths, taskID: String) -> URL {
+        let key = SHA256.hash(data: Data(taskID.utf8)).map { String(format: "%02x", $0) }.joined()
+        return paths.applicationSupport.appendingPathComponent("PhotosRetries/tasks/\(key)/.photos-receipts")
+    }
+
+    static func clearReceipts(paths: StoragePaths, taskID: String) {
+        let directory = receiptDirectory(paths: paths, taskID: taskID)
+        Receipts.unwritten.withLock { $0[directory.path] = nil }
+        try? FileManager.default.removeItem(at: directory.deletingLastPathComponent())
+    }
 
     private struct Receipts {
+        // Only populated on failed writes. A new saver in the same process can finish
+        // recording the confirmed ID without issuing another PhotoKit change request.
+        static let unwritten = OSAllocatedUnfairLock(initialState: [String: [String: String]]())
         let directory: URL
         let standalone: Bool
 
-        init(paths: StoragePaths, workDirectory: URL?, sources: [String]) throws {
-            standalone = workDirectory == nil
-            if let workDirectory {
-                directory = workDirectory.appendingPathComponent(".photos-receipts")
+        init(paths: StoragePaths, taskID: String?, sources: [String]) throws {
+            standalone = taskID == nil
+            if let taskID {
+                directory = NativeMediaSaver.receiptDirectory(paths: paths, taskID: taskID)
             } else {
                 let key = SHA256.hash(data: try JSONEncoder().encode(sources))
                     .map { String(format: "%02x", $0) }.joined()
@@ -182,16 +201,41 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
         func save(_ item: String, library: any PhotoLibraryBackend,
                   create: () async throws -> String) async throws -> String {
             let url = directory.appendingPathComponent(item)
-            if FileManager.default.fileExists(atPath: url.path) {
-                let id = try String(contentsOf: url, encoding: .utf8)
+            if let id = Self.unwritten.withLock({ $0[directory.path]?[item] }) {
+                try Data(id.utf8).write(to: url, options: .atomic)
+                Self.unwritten.withLock { $0[directory.path] = nil }
+            }
+            let existing: String?
+            do {
+                existing = try String(contentsOf: url, encoding: .utf8)
+            } catch CocoaError.fileReadNoSuchFile {
+                existing = nil
+            }
+            if let id = existing {
+                // An empty file is a durable, unresolved intent. After process death
+                // neither add-only access nor a placeholder proves the commit succeeded.
+                guard !id.isEmpty else { throw MediaSaverError.photoCommitUncertain }
                 if let system = library as? SystemPhotoLibraryBackend {
                     if await system.canReuseReceipt(id) { return id }
                 } else if await library.assetExists(localIdentifier: id) {
                     return id
                 }
             }
-            let id = try await create()
-            try Data(id.utf8).write(to: url, options: .atomic)
+            try Data().write(to: url, options: .atomic)
+            let id: String
+            do {
+                id = try await create()
+            } catch {
+                try? FileManager.default.removeItem(at: url)
+                throw error
+            }
+            guard !id.isEmpty else { throw MediaSaverError.photoCommitUncertain }
+            do {
+                try Data(id.utf8).write(to: url, options: .atomic)
+            } catch {
+                Self.unwritten.withLock { $0[directory.path, default: [:]][item] = id }
+                throw error
+            }
             return id
         }
 
@@ -240,7 +284,7 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
         suggestedFilename: String,
         destination: SaveDestination
     ) async throws -> SavedMediaResult {
-        try await Task.detached(priority: .utility) { [self, workDirectory = Self.saveWorkDirectory] in
+        try await Task.detached(priority: .utility) { [self, taskID = Self.saveTaskID] in
             let fm = FileManager.default
             guard fm.fileExists(atPath: fileURL.path) else {
                 throw MediaSaverError.sourceFileMissing(fileURL.path)
@@ -290,7 +334,7 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                 )
 
             case .photos, .both:
-                let receipts = try Receipts(paths: paths, workDirectory: workDirectory,
+                let receipts = try Receipts(paths: paths, taskID: taskID,
                                             sources: ["video", fileURL.path, safeFile])
                 let directory = paths.documentsCategoryDir(.video)
                 let staged = effectiveDestination == .both
@@ -318,13 +362,13 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
         livePhotoPairs: [LivePhotoPairPath],
         albumTitle: String?
     ) async throws -> SavedMediaResult {
-        try await Task.detached(priority: .utility) { [self, workDirectory = Self.saveWorkDirectory] in
+        try await Task.detached(priority: .utility) { [self, taskID = Self.saveTaskID] in
             guard !files.isEmpty || !livePhotoPairs.isEmpty else {
                 throw MediaSaverError.emptyGallery
             }
 
             let sources = ["gallery"] + files.map(\.path) + livePhotoPairs.flatMap { [$0.photoURL.path, $0.videoURL.path] }
-            let receipts = try Receipts(paths: paths, workDirectory: workDirectory, sources: sources)
+            let receipts = try Receipts(paths: paths, taskID: taskID, sources: sources)
             var firstURI: String?
             var totalBytes: Int64 = 0
 

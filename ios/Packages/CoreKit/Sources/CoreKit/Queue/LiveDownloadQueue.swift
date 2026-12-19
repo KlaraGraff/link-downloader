@@ -1406,7 +1406,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         let suggestedFilename = "\(baseName).\(fileExtension)"
 
         let prefs = await preferencesStore.load()
-        let saved = try await NativeMediaSaver.$saveWorkDirectory.withValue(workDir) {
+        let saved = try await NativeMediaSaver.$saveTaskID.withValue(taskID) {
             try await mediaSaver.saveVideo(
                 fileURL: outputURL,
                 suggestedFilename: suggestedFilename,
@@ -1541,7 +1541,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         updateStageProgress(taskID: taskID, fraction: 1.0, stage: "正在保存")
 
         let safeTitle = mediaSaver.safeFilename(title, maxLength: 40)
-        let saved = try await NativeMediaSaver.$saveWorkDirectory.withValue(URL(fileURLWithPath: record.workDirectory, isDirectory: true)) {
+        let saved = try await NativeMediaSaver.$saveTaskID.withValue(taskID) {
             try await mediaSaver.saveGallery(
                 files: files,
                 livePhotoPairs: livePairs,
@@ -2071,13 +2071,14 @@ public actor LiveDownloadQueue: DownloadQueue {
             _ = try? await pythonRuntime.call(function: PythonBridgeFunction.disposeTask, argsJSON: args)
         }
         if !workPath.isEmpty {
-            await Task.detached(priority: .utility) {
+        await Task.detached(priority: .utility) { [paths] in
+            NativeMediaSaver.clearReceipts(paths: paths, taskID: record.id)
                 let url = URL(fileURLWithPath: workPath, isDirectory: true)
                 if FileManager.default.fileExists(atPath: url.path) {
                     try? FileManager.default.removeItem(at: url)
                 }
-            }.value
-        }
+            }
+        }.value
         try? await store.deleteChunks(taskID: record.id)
     }
 
