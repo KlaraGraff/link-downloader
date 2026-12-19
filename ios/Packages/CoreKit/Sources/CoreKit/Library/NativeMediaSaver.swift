@@ -391,8 +391,10 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
         let stemRaw = pathExt.isEmpty ? rawName : String(rawName.dropLast(pathExt.count + 1))
         let cleanExt = ext.trimmingCharacters(in: CharacterSet.alphanumerics.inverted).lowercased()
         let suffix = cleanExt.isEmpty ? "" : ".\(cleanExt)"
-        let stem = Self.truncated(safeFilename(stemRaw, maxLength: 100), maxUTF8Bytes: Self.maxFilenameBytes - suffix.utf8.count)
-        return stem + suffix
+        let marker = stemRaw.hasSuffix(" [弹幕版]") ? " [弹幕版]" : ""
+        let clean = safeFilename(String(stemRaw.dropLast(marker.count)), maxLength: 100 - marker.count)
+        let stem = Self.truncated(clean, maxUTF8Bytes: Self.maxFilenameBytes - (marker + suffix).utf8.count)
+        return stem + marker + suffix
     }
 
     /// Cuts on a Character (grapheme) boundary so CJK and emoji are never split.

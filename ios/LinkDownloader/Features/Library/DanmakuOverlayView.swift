@@ -42,20 +42,22 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
         sourceTask = Task { [weak self] in
             let xml = await Task.detached(priority: .utility) { () -> Data? in
                 let name: String
-                var files = lookup
+                let uri: String
                 switch target.source {
                 case .localFile(let url):
                     if isolated {
-                        files = DanmakuFileLookup(directory: url.deletingLastPathComponent()) { name, _ in name }
+                        return try? Data(contentsOf: url.deletingPathExtension().appendingPathExtension("xml"))
                     }
+                    uri = url.absoluteString
                     name = url.deletingPathExtension().lastPathComponent
                 case .photoLibrary(let id):
+                    uri = "photos://" + id
                     guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject,
                           let file = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .video })
                     else { return nil }
                     name = (file.originalFilename as NSString).deletingPathExtension
                 }
-                guard let url = files.liveURL(stem: name, history: target.history, title: target.title) else { return nil }
+                guard let url = lookup.liveURL(stem: name, history: target.history, assetURI: uri) else { return nil }
                 return try? Data(contentsOf: url)
             }.value
             guard !Task.isCancelled, let self, let xml else { return }
