@@ -201,7 +201,9 @@ final class LivePanEngineTests: XCTestCase {
                 reply(#"{"provider":"baidu","loggedIn":true,"checked":true,"nickname":"TokenUser"}"#)
             case "refreshAccount":
                 reply(#"{"provider":"quark","loggedIn":true,"expired":false,"checked":true,"nickname":"Maple"}"#)
-            case "logout", "pause", "resume", "pauseMany", "resumeMany", "removeMany",
+            case "pauseForSystem":
+                reply(#"["task-1"]"#)
+            case "resumeSystemPaused", "logout", "pause", "resume", "pauseMany", "resumeMany", "removeMany",
                  "pauseAll", "resumeAll", "clearCompleted",
                  "submitCaptcha", "cancelCaptcha", "refreshCaptcha",
                  "tgConfig", "tgCancelLogin", "tgLogout", "tgClose":
@@ -326,6 +328,9 @@ final class LivePanEngineTests: XCTestCase {
         try await engine.pauseMany(taskIDs: ["task-1"])
         try await engine.resumeMany(taskIDs: ["task-1"])
         try await engine.removeMany(taskIDs: ["task-1"], deleteFile: true)
+        let systemIDs = try await engine.pauseForSystem()
+        XCTAssertEqual(systemIDs, ["task-1"])
+        try await engine.resumeSystemPaused()
         try await engine.pauseAll()
         try await engine.resumeAll()
         try await engine.clearCompleted()

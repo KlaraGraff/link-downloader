@@ -112,6 +112,21 @@ private actor GroupBTestPanEngine: PanEngine {
     func resumeMany(taskIDs: [String]) async throws {}
     func removeMany(taskIDs: [String], deleteFile: Bool) async throws {}
 
+    private var systemPaused = Set<String>()
+    func pauseForSystem() async throws -> [String] {
+        let ids = tasks.filter(\.isActive).map(\.id)
+        systemPaused.formUnion(ids)
+        try await pauseAll()
+        return ids
+    }
+
+    func resumeSystemPaused() async throws {
+        let original = tasks
+        try await resumeAll()
+        tasks = zip(original, tasks).map { systemPaused.contains($0.0.id) ? $0.1 : $0.0 }
+        systemPaused.removeAll()
+    }
+
     func pauseAll() async throws {
         pauseAllCallCount += 1
         tasks = tasks.map { task in

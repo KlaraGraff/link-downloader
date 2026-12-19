@@ -616,7 +616,7 @@ final class TasksViewModel {
         await netGuard.recordCellularDeclined()
         if activeCount > 0 {
             await downloadQueue.pauseAll(reason: .meteredNetwork)
-            try? await panEngine.pauseAll()
+            if !didBindEnvironment { _ = try? await panEngine.pauseForSystem() }
             await reload()
         }
     }
@@ -649,7 +649,7 @@ final class TasksViewModel {
             let pausableCount = rows.filter(\.isPausable).count
             if pausableCount > 0 {
                 await downloadQueue.pauseAll(reason: .meteredNetwork)
-                try? await panEngine.pauseAll()
+                if !didBindEnvironment { _ = try? await panEngine.pauseForSystem() }
                 await reload()
             }
             let guardDeclined = await netGuard.hasDeclinedCellularPrompt
@@ -665,7 +665,11 @@ final class TasksViewModel {
             isMeteredPromptForced = false
             if heldByNetworkCount > 0 {
                 await downloadQueue.resumeHeldByNetwork()
-                try? await panEngine.resumeAll()
+                await reload()
+            }
+            // The bound app checks both background and network holds centrally.
+            if !didBindEnvironment, await netGuard.currentState() == .wifi {
+                try? await panEngine.resumeSystemPaused()
                 await reload()
             }
         case .offline:

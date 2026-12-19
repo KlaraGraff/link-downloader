@@ -533,6 +533,15 @@ public actor LivePanEngine: PanEngine {
         )
     }
 
+    public func pauseForSystem() async throws -> [String] {
+        let data = try await callRPC(method: "pauseForSystem", params: WireEmptyParams(), timeout: config.defaultRequestTimeout)
+        return try PanWireParser.decodeResult([String].self, from: data, method: "pauseForSystem")
+    }
+
+    public func resumeSystemPaused() async throws {
+        _ = try await callRPC(method: "resumeSystemPaused", params: WireEmptyParams(), timeout: config.defaultRequestTimeout)
+    }
+
     public func pauseAll() async throws {
         _ = try await callRPC(method: "pauseAll", params: WireEmptyParams(), timeout: config.defaultRequestTimeout)
     }

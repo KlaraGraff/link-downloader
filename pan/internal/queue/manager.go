@@ -51,6 +51,7 @@ type Options struct {
 
 // Manager 管理所有下载任务。所有方法都可以并发调用。
 type Manager struct {
+	systemPaused   map[string]bool // Session-only ownership, guarded by mu.
 	captchaHandler engine.CaptchaHandler
 	dataDir        string
 	defaults       config.Settings
@@ -97,6 +98,8 @@ type Manager struct {
 }
 
 type job struct {
+	pausing       bool
+	resumeOnPause bool
 	done          chan struct{} // 等待下载退出和文件清理结束
 	removal       []RemovalItem // 只在 done 关闭后读取
 	cancel        context.CancelCauseFunc
@@ -429,9 +432,14 @@ func (m *Manager) Pause(id string) error {
 }
 
 func (m *Manager) pauseLocked(t *Task) {
+	delete(m.systemPaused, t.ID)
+	if j := m.jobs[t.ID]; j != nil {
+		j.resumeOnPause = false
+	}
 	switch t.Status {
 	case StatusRunning:
 		if j := m.jobs[t.ID]; j != nil {
+			j.pausing = true
 			j.phase = "正在暂停"
 			j.cancel(errPause) // 状态在下载协程退出后变为“已暂停”
 		}
@@ -468,6 +476,7 @@ func (m *Manager) Resume(id string) error {
 }
 
 func (m *Manager) resumeLocked(t *Task) bool {
+	delete(m.systemPaused, t.ID)
 	if t.Status != StatusPaused && t.Status != StatusFailed {
 		return false
 	}
@@ -500,6 +509,8 @@ func (m *Manager) remove(id string, deleteFile bool) (*job, []RemovalItem) {
 		return nil, nil
 	}
 	if j := m.jobs[id]; j != nil {
+		delete(m.systemPaused, id)
+		j.resumeOnPause = false
 		j.phase = "正在删除"
 		j.cancel(removeCause{deleteFile: deleteFile}) // 下载协程退出后再删文件
 		return j, nil
@@ -556,6 +567,47 @@ func (m *Manager) RemoveManyWithReport(ctx context.Context, ids []string, delete
 		return report, errors.New("未能保存任务列表，请检查剩余空间后重试")
 	}
 	return report, nil
+}
+
+// PauseForSystem claims only active tasks. A user cancellation can still
+// look running until finishJob takes the lock.
+func (m *Manager) PauseForSystem() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.systemPaused == nil {
+		m.systemPaused = make(map[string]bool)
+	}
+	ids := []string{}
+	for _, id := range m.order {
+		t := m.tasks[id]
+		if t.Status == StatusRunning {
+			j := m.jobs[id]
+			if j == nil || (j.pausing && !j.resumeOnPause) {
+				continue
+			}
+		} else if t.Status != StatusQueued {
+			continue
+		}
+		m.pauseLocked(t)
+		m.systemPaused[id] = true
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// ResumeSystemPaused releases only pauses still owned by the system.
+func (m *Manager) ResumeSystemPaused() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id := range m.systemPaused {
+		delete(m.systemPaused, id)
+		if t := m.tasks[id]; t != nil && t.Status == StatusPaused {
+			m.resumeLocked(t)
+		} else if j := m.jobs[id]; j != nil && j.pausing {
+			j.resumeOnPause = true
+		}
+	}
+	m.scheduleLocked()
 }
 
 // PauseAll 暂停所有任务。
@@ -1292,6 +1344,9 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 	delete(m.jobs, t.ID)
 	t.Crashes = 0
 	cause := context.Cause(ctx)
+	if err == nil || !errors.Is(cause, errPause) {
+		delete(m.systemPaused, t.ID)
+	}
 	var rc removeCause
 	switch {
 	case errors.As(cause, &rc):
@@ -1310,6 +1365,11 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 		m.finishInBackgroundLocked(t)
 	case errors.Is(cause, errPause):
 		t.Status = StatusPaused
+		if j.resumeOnPause {
+			m.resumeLocked(t)
+			m.scheduleLocked()
+			return
+		}
 	case errors.Is(cause, errShutdown):
 		t.Status = StatusQueued // 下次启动继续
 	case engine.NetworkTimeout(err) && !account.NeedsLogin(err) && !m.closed &&
@@ -1392,6 +1452,7 @@ func (m *Manager) stopTimerLocked(id string) {
 // removeLocked 从列表删除任务，并删除临时文件；completed && deleteFile 时连正式文件也删除。
 func (m *Manager) removeLocked(t *Task, completed, deleteFile bool) []RemovalItem {
 	m.finishInBackgroundLocked(t) // 例如删除临时转存到网盘里的文件
+	delete(m.systemPaused, t.ID)
 	delete(m.tasks, t.ID)
 	for i, id := range m.order {
 		if id == t.ID {

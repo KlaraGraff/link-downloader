@@ -56,6 +56,8 @@ public protocol PanEngine: Sendable {
     func pauseMany(taskIDs: [String]) async throws
     func resumeMany(taskIDs: [String]) async throws
     func removeMany(taskIDs: [String], deleteFile: Bool) async throws
+    func pauseForSystem() async throws -> [String]
+    func resumeSystemPaused() async throws
     func pauseAll() async throws
     func resumeAll() async throws
     func clearCompleted() async throws
@@ -135,6 +137,7 @@ public final class FakePanBinaryTransport: PanBinaryTransport, @unchecked Sendab
 
 public actor FakePanEngine: PanEngine {
     private var running = false
+    private var systemPaused = Set<String>()
     private var tasks: [PanTask]
     private var settings = PanEngineSettings()
     private var tgUserStatus = TelegramStatus()
@@ -316,6 +319,7 @@ public actor FakePanEngine: PanEngine {
     }
 
     public func pauseMany(taskIDs: [String]) async throws {
+        systemPaused.subtract(taskIDs)
         let set = Set(taskIDs)
         tasks = tasks.map { task in
             guard set.contains(task.id), task.isActive else { return task }
@@ -325,6 +329,7 @@ public actor FakePanEngine: PanEngine {
     }
 
     public func resumeMany(taskIDs: [String]) async throws {
+        systemPaused.subtract(taskIDs)
         let set = Set(taskIDs)
         tasks = tasks.map { task in
             guard set.contains(task.id), task.status == .paused || task.status == .failed else { return task }
@@ -334,17 +339,33 @@ public actor FakePanEngine: PanEngine {
     }
 
     public func removeMany(taskIDs: [String], deleteFile: Bool) async throws {
+        systemPaused.subtract(taskIDs)
         let set = Set(taskIDs)
         tasks.removeAll { set.contains($0.id) }
         broadcast(.tasksUpdated(updated: [], removedIDs: taskIDs))
     }
 
+    public func pauseForSystem() async throws -> [String] {
+        let ids = tasks.filter(\.isActive).map(\.id)
+        try await pauseMany(taskIDs: ids)
+        systemPaused.formUnion(ids)
+        return ids
+    }
+
+    public func resumeSystemPaused() async throws {
+        let ids = tasks.filter { systemPaused.contains($0.id) && $0.status == .paused }.map(\.id)
+        systemPaused.removeAll()
+        try await resumeMany(taskIDs: ids)
+    }
+
     public func pauseAll() async throws {
+        systemPaused.removeAll()
         tasks = tasks.map { $0.isActive ? clone($0, status: .paused) : $0 }
         broadcast(.tasksUpdated(updated: tasks, removedIDs: []))
     }
 
     public func resumeAll() async throws {
+        systemPaused.removeAll()
         tasks = tasks.map { $0.status == .paused ? clone($0, status: .running) : $0 }
         broadcast(.tasksUpdated(updated: tasks, removedIDs: []))
     }

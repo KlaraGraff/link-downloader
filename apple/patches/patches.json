@@ -477,6 +477,22 @@
       "removal_condition": "Merged upstream"
     },
     {
+      "id": "P22",
+      "title": "Resume only system-paused Pan transfers after mobile interruptions",
+      "category": "b_upstream_pr",
+      "platforms": ["ios"],
+      "files": ["pan/internal/queue/manager.go", "pan/internal/queue/manager_test.go"],
+      "max_changed_lines": 140,
+      "reason": "Only the queue can atomically distinguish user pauses from running transfers still cancelling and preserve failed jobs.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Provide session-scoped pause and resume operations for mobile network and lifecycle interruptions."
+      },
+      "conflict_risk": "low",
+      "verified_by": ["cd pan && go test ./internal/queue"],
+      "removal_condition": "Merged upstream"
+    },
+    {
       "id": "P24",
       "title": "Defer hidden download cards behind a macOS opt-in",
       "category": "c_local_only",
