@@ -379,7 +379,7 @@ final class MP4MergerWiringTests: XCTestCase {
 
     // MARK: - Synthetic Media Generators (Self-Contained, Zero Network)
 
-    private static func writeSyntheticH264Video(to url: URL, durationSeconds: Double) async throws {
+    static func writeSyntheticH264Video(to url: URL, durationSeconds: Double) async throws {
         try? FileManager.default.removeItem(at: url)
         let width = 160
         let height = 96
