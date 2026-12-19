@@ -55,7 +55,24 @@ def _parse_req_versions(text: str) -> dict[str, str]:
     return out
 
 
-def _top_level_funcs(source: str) -> dict[str, list[str]]:
+def _func_args(node: ast.FunctionDef) -> list[str]:
+    """Parameter names; a trailing "=" marks a parameter with a default."""
+    pos = node.args.posonlyargs + node.args.args
+    first_default = len(pos) - len(node.args.defaults)
+    args = [a.arg + ("=" if i >= first_default else "") for i, a in enumerate(pos)]
+    if node.args.vararg:
+        args.append("*" + node.args.vararg.arg)
+    args.extend(a.arg + ("" if d is None else "=") for a, d in zip(node.args.kwonlyargs, node.args.kw_defaults))
+    if node.args.kwarg:
+        args.append("**" + node.args.kwarg.arg)
+    return args
+
+
+def _top_level_funcs(source: str, read_module: Any = None) -> dict[str, list[str]]:
+    """Public top-level functions and their parameters.
+
+    With `read_module(name) -> source`, also follows re-exports such as `download = _part_download.download`
+    (upstream 2.9 split android_bridge.py into bridge_*.py and re-exports the API this way)."""
     if not source.strip():
         return {}
     try:
@@ -63,15 +80,31 @@ def _top_level_funcs(source: str) -> dict[str, list[str]]:
     except SyntaxError:
         return {}
     funcs: dict[str, list[str]] = {}
+    aliases: dict[str, str] = {}
+    sibling_cache: dict[str, dict[str, list[str]]] = {}
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
-            args = [a.arg for a in node.args.posonlyargs + node.args.args]
-            if node.args.vararg:
-                args.append("*" + node.args.vararg.arg)
-            args.extend(a.arg for a in node.args.kwonlyargs)
-            if node.args.kwarg:
-                args.append("**" + node.args.kwarg.arg)
-            funcs[node.name] = args
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                aliases[a.asname or a.name] = a.name
+        elif isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+            funcs[node.name] = _func_args(node)
+        elif (read_module is not None and isinstance(node, ast.Assign) and len(node.targets) == 1
+              and isinstance(node.targets[0], ast.Name) and not node.targets[0].id.startswith("_")
+              and isinstance(node.value, ast.Attribute) and isinstance(node.value.value, ast.Name)
+              and node.value.value.id in aliases):
+            mod = aliases[node.value.value.id]
+            if mod not in sibling_cache:
+                sibling_cache[mod] = {}
+                try:
+                    sib_tree = ast.parse(read_module(mod) or "")
+                except SyntaxError:
+                    sib_tree = ast.Module(body=[], type_ignores=[])
+                for sub in sib_tree.body:
+                    if isinstance(sub, ast.FunctionDef):
+                        sibling_cache[mod][sub.name] = _func_args(sub)
+            target = sibling_cache[mod].get(node.value.attr)
+            if target is not None:
+                funcs[node.targets[0].id] = target
     return funcs
 
 
@@ -131,23 +164,41 @@ def _check_prepare_pan_anchors(repo: pathlib.Path) -> dict[str, Any]:
 
 
 def _check_android_bridge_drift(repo: pathlib.Path, old_ref: str, new_ref: str) -> dict[str, Any]:
-    rel = "android/app/src/main/python/android_bridge.py"
-    old_funcs = _top_level_funcs(_git_show(old_ref, rel, repo))
+    base = "android/app/src/main/python"
+    rel = f"{base}/android_bridge.py"
+    old_funcs = _top_level_funcs(_git_show(old_ref, rel, repo), lambda m: _git_show(old_ref, f"{base}/{m}.py", repo))
     cur_path = repo / rel
-    new_src = cur_path.read_text(encoding="utf-8") if cur_path.is_file() else _git_show(new_ref, rel, repo)
-    new_funcs = _top_level_funcs(new_src)
+    if cur_path.is_file():
+        new_src = cur_path.read_text(encoding="utf-8")
+
+        def read_new(m: str) -> str:
+            p = repo / base / f"{m}.py"
+            return p.read_text(encoding="utf-8") if p.is_file() else ""
+    else:
+        new_src = _git_show(new_ref, rel, repo)
+
+        def read_new(m: str) -> str:
+            return _git_show(new_ref, f"{base}/{m}.py", repo)
+    new_funcs = _top_level_funcs(new_src, read_new)
+
+    def names(args: list[str]) -> list[str]:
+        return [a.rstrip("=") for a in args]
+
+    def compatible(old: list[str], new: list[str]) -> bool:
+        # Old callers keep working when the old parameters stay in place and every new one is optional.
+        kept = names(new[: len(old)]) == names(old) and all(n.endswith("=") or not o.endswith("=") for o, n in zip(old, new))
+        return kept and all(a.endswith("=") or a.startswith("*") for a in new[len(old):])
 
     added = sorted(set(new_funcs) - set(old_funcs))
     removed = sorted(set(old_funcs) - set(new_funcs))
-    sig_changed = sorted(
-        f"{name}: {old_funcs[name]} -> {new_funcs[name]}"
-        for name in (set(old_funcs) & set(new_funcs))
-        if old_funcs[name] != new_funcs[name]
-    )
+    changed = [name for name in sorted(set(old_funcs) & set(new_funcs)) if old_funcs[name] != new_funcs[name]]
+    sig_changed = [f"{n}: {old_funcs[n]} -> {new_funcs[n]}" for n in changed if not compatible(old_funcs[n], new_funcs[n])]
+    extended = [f"{n}: {old_funcs[n]} -> {new_funcs[n]}" for n in changed if compatible(old_funcs[n], new_funcs[n])]
     return {
         "added": added,
         "removed": removed,
         "signature_changed": sig_changed,
+        "signature_extended": extended,
         "breaking": bool(removed or sig_changed),
     }
 
@@ -291,6 +342,8 @@ def render_markdown(analysis: dict[str, Any]) -> str:
         lines.append("  - 移除：" + ", ".join(f"`{x}`" for x in drift["removed"]))
     if drift["signature_changed"]:
         lines.append("  - 签名变更：" + "; ".join(f"`{x}`" for x in drift["signature_changed"]))
+    if drift.get("signature_extended"):
+        lines.append("  - 只加了可选参数（兼容）：" + "; ".join(f"`{x}`" for x in drift["signature_extended"]))
 
     lines.append(
         f"- `syncPythonCore` 清单比对：缺失 {len(manifest['missing_in_manifest'])} 项，"
