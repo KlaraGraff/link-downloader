@@ -3,7 +3,9 @@
 import json
 import os
 import re
+import sys
 from importlib import metadata
+from pathlib import Path
 
 import yt_dlp.version
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
@@ -26,6 +28,13 @@ for name in ('curl-cffi', 'websockets', 'requests', 'urllib3', 'certifi', 'brotl
 with open(os.path.join(build_dir, 'bundled_deps.json'), 'w', encoding='utf-8') as f:
     json.dump(deps, f)
 
+# 关于页「随包许可原文」读 _MEIPASS/notices 下的 windows.txt 和 common.txt（app/settings_dialog.py），
+# 和 build.spec（Windows）带同样两份；打包前先核对它们和 notices/manifest.json 一致
+NOTICE_FILES = ('common', 'windows')
+sys.path.insert(0, os.path.join(REPO, 'tools'))
+import notices  # noqa: E402
+notices.check_texts(Path(REPO) / 'notices')
+
 a = Analysis(
     [os.path.join(REPO, 'apple', 'macos', 'main_mac.py')],
     pathex=[REPO],
@@ -38,6 +47,7 @@ a = Analysis(
         (os.path.join(REPO, 'apple', 'version.json'), 'apple'),
         (os.path.join(REPO, '使用文档', 'Apple版使用条款与免责声明.md'), '使用文档'),
         (os.path.join(REPO, 'LICENSE'), '.'),
+        *[(os.path.join(REPO, 'notices', name + '.txt'), 'notices') for name in NOTICE_FILES],
         (os.path.join(build_dir, 'ytdlp_version.txt'), '.'),
         (os.path.join(build_dir, 'bundled_deps.json'), '.'),
     ] + collect_data_files('yt_dlp_ejs') + collect_data_files('certifi'),
