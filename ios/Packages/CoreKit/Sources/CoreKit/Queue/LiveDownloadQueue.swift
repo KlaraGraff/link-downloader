@@ -1406,11 +1406,13 @@ public actor LiveDownloadQueue: DownloadQueue {
         let suggestedFilename = "\(baseName).\(fileExtension)"
 
         let prefs = await preferencesStore.load()
-        let saved = try await mediaSaver.saveVideo(
-            fileURL: outputURL,
-            suggestedFilename: suggestedFilename,
-            destination: prefs.saveDestination
-        )
+        let saved = try await NativeMediaSaver.$saveWorkDirectory.withValue(workDir) {
+            try await mediaSaver.saveVideo(
+                fileURL: outputURL,
+                suggestedFilename: suggestedFilename,
+                destination: prefs.saveDestination
+            )
+        }
 
         // POINT OF NO RETURN: `.finishing` cannot be cancelled or paused.
         await persistTransition(
@@ -1539,11 +1541,13 @@ public actor LiveDownloadQueue: DownloadQueue {
         updateStageProgress(taskID: taskID, fraction: 1.0, stage: "正在保存")
 
         let safeTitle = mediaSaver.safeFilename(title, maxLength: 40)
-        let saved = try await mediaSaver.saveGallery(
-            files: files,
-            livePhotoPairs: livePairs,
-            albumTitle: imageCount > 1 ? safeTitle : nil
-        )
+        let saved = try await NativeMediaSaver.$saveWorkDirectory.withValue(URL(fileURLWithPath: record.workDirectory, isDirectory: true)) {
+            try await mediaSaver.saveGallery(
+                files: files,
+                livePhotoPairs: livePairs,
+                albumTitle: imageCount > 1 ? safeTitle : nil
+            )
+        }
 
         // POINT OF NO RETURN: `.finishing` cannot be cancelled.
         await persistTransition(

@@ -2,6 +2,82 @@ import XCTest
 @testable import CoreKit
 
 final class NativeMediaSaverTests: XCTestCase {
+    func testBothRetryAfterFilesFailureCommitsPhotosOnce() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let source = root.appendingPathComponent("input.mp4")
+        try Data([1]).write(to: source)
+        try Data([2]).write(to: paths.documents)
+        let backend = MockPhotoLibraryBackend()
+        func save() async throws -> SavedMediaResult {
+            try await NativeMediaSaver(paths: paths, photoLibrary: backend, playabilityChecker: { _ in true })
+                .saveVideo(fileURL: source, suggestedFilename: "out.mp4", destination: .both)
+        }
+        do {
+            _ = try await save()
+            XCTFail("Documents is blocked")
+        } catch {}
+        try FileManager.default.removeItem(at: paths.documents)
+        let result = try await save()
+        XCTAssertEqual(result.primaryURI, "photos://mock-video-1")
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(result.secondaryFileURL)), Data([1]))
+        let commits = await backend.originalFilenames.count
+        XCTAssertEqual(commits, 1)
+    }
+
+    func testBothRetryAfterPublishFailureVerifiesExistingAsset() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let source = root.appendingPathComponent("input.mp4")
+        try Data([1]).write(to: source)
+        let backend = MockPhotoLibraryBackend()
+        await backend.interruptPublish(in: paths.documentsCategoryDir(.video))
+        func save() async throws -> SavedMediaResult {
+            try await NativeMediaSaver.$saveWorkDirectory.withValue(root) {
+                try await NativeMediaSaver(paths: paths, photoLibrary: backend, playabilityChecker: { _ in true })
+                    .saveVideo(fileURL: source, suggestedFilename: "out.mp4", destination: .both)
+            }
+        }
+        do {
+            _ = try await save()
+            XCTFail("Publish should fail after the staged file disappears")
+        } catch {}
+        let result = try await save()
+        XCTAssertEqual(result.primaryURI, "photos://mock-video-1")
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(result.secondaryFileURL)), Data([1]))
+        let verified = await backend.verifiedIDs
+        XCTAssertEqual(verified, ["mock-video-1"])
+        let commits = await backend.originalFilenames.count
+        XCTAssertEqual(commits, 1)
+    }
+
+    func testGalleryRetryReusesCommittedItemsAcrossSaverInstances() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = root.appendingPathComponent("first.jpg")
+        let second = root.appendingPathComponent("second.jpg")
+        try Data([1]).write(to: first)
+        let backend = MockPhotoLibraryBackend()
+        func save() async throws -> SavedMediaResult {
+            try await NativeMediaSaver(paths: .temporary(root: root), photoLibrary: backend)
+                .saveGallery(files: [first, second], livePhotoPairs: [], albumTitle: nil)
+        }
+        do {
+            _ = try await save()
+            XCTFail("Second image is missing")
+        } catch MediaSaverError.sourceFileMissing {}
+        try Data([2]).write(to: second)
+        let result = try await save()
+        XCTAssertEqual(result.primaryURI, "photos://mock-image-1")
+        let commits = await backend.originalFilenames.count
+        XCTAssertEqual(commits, 2)
+    }
+
     func testSafeFilenameSanitizesForbiddenCharactersAndPreservesEmoji() {
         let saver = NativeMediaSaver(photoLibrary: MockPhotoLibraryBackend())
 
@@ -198,12 +274,24 @@ final class NativeMediaSaverTests: XCTestCase {
 private actor MockPhotoLibraryBackend: PhotoLibraryBackend {
     private var savedIDs: Set<String> = []
     private var counter = 0
+    private var interruptDirectory: URL?
+    private(set) var verifiedIDs: [String] = []
+
+    func interruptPublish(in directory: URL) {
+        interruptDirectory = directory
+    }
 
     private(set) var originalFilenames: [String?] = []
 
     func saveVideo(at fileURL: URL, originalFilename: String?) async throws -> String {
         originalFilenames.append(originalFilename)
         counter += 1
+        if let directory = interruptDirectory {
+            interruptDirectory = nil
+            let staged = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                .first { $0.lastPathComponent.hasPrefix(".staging-") }
+            try FileManager.default.removeItem(at: XCTUnwrap(staged))
+        }
         let id = "mock-video-\(counter)"
         savedIDs.insert(id)
         return id
@@ -218,6 +306,7 @@ private actor MockPhotoLibraryBackend: PhotoLibraryBackend {
     }
 
     func assetExists(localIdentifier: String) async -> Bool {
-        savedIDs.contains(localIdentifier)
+        verifiedIDs.append(localIdentifier)
+        return savedIDs.contains(localIdentifier)
     }
 }

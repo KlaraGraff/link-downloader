@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Foundation
 #if canImport(Photos)
 import Photos
@@ -73,6 +74,14 @@ public struct SystemPhotoLibraryBackend: PhotoLibraryBackend {
         #else
         return false
         #endif
+    }
+
+    fileprivate func canReuseReceipt(_ id: String) async -> Bool {
+        #if canImport(Photos)
+        // Limited visibility cannot establish that an earlier commit was deleted.
+        if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited { return !id.isEmpty }
+        #endif
+        return await assetExists(localIdentifier: id)
     }
 
     #if canImport(Photos)
@@ -151,6 +160,46 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
         self.livePhotoSaver = livePhotoSaver
     }
 
+    // Capture before detaching. Queue retries share a work directory until the task finishes.
+    @TaskLocal static var saveWorkDirectory: URL?
+
+    private struct Receipts {
+        let directory: URL
+        let standalone: Bool
+
+        init(paths: StoragePaths, workDirectory: URL?, sources: [String]) throws {
+            standalone = workDirectory == nil
+            if let workDirectory {
+                directory = workDirectory.appendingPathComponent(".photos-receipts")
+            } else {
+                let key = SHA256.hash(data: try JSONEncoder().encode(sources))
+                    .map { String(format: "%02x", $0) }.joined()
+                directory = paths.applicationSupport.appendingPathComponent("PhotosRetries/\(key)")
+            }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+
+        func save(_ item: String, library: any PhotoLibraryBackend,
+                  create: () async throws -> String) async throws -> String {
+            let url = directory.appendingPathComponent(item)
+            if FileManager.default.fileExists(atPath: url.path) {
+                let id = try String(contentsOf: url, encoding: .utf8)
+                if let system = library as? SystemPhotoLibraryBackend {
+                    if await system.canReuseReceipt(id) { return id }
+                } else if await library.assetExists(localIdentifier: id) {
+                    return id
+                }
+            }
+            let id = try await create()
+            try Data(id.utf8).write(to: url, options: .atomic)
+            return id
+        }
+
+        func finish() {
+            if standalone { try? FileManager.default.removeItem(at: directory) }
+        }
+    }
+
     // MARK: - MediaSaver Protocol
 
     /// Sanitizes raw titles into safe filenames matching Android `Storage.safeName` & PLAN.md §15.4.
@@ -191,7 +240,7 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
         suggestedFilename: String,
         destination: SaveDestination
     ) async throws -> SavedMediaResult {
-        try await Task.detached(priority: .utility) { [self] in
+        try await Task.detached(priority: .utility) { [self, workDirectory = Self.saveWorkDirectory] in
             let fm = FileManager.default
             guard fm.fileExists(atPath: fileURL.path) else {
                 throw MediaSaverError.sourceFileMissing(fileURL.path)
@@ -240,30 +289,24 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                     fileSizeBytes: fileSize
                 )
 
-            case .photos:
-                let localID = isImage
-                    ? try await photoLibrary.saveImage(at: fileURL, originalFilename: safeFile)
-                    : try await photoLibrary.saveVideo(at: fileURL, originalFilename: safeFile)
-                return SavedMediaResult(
-                    primaryURI: "photos://\(localID)",
-                    secondaryFileURL: nil,
-                    locationDescription: "系统相册",
-                    fileSizeBytes: fileSize
-                )
-
-            case .both:
-                let localID = isImage
-                    ? try await photoLibrary.saveImage(at: fileURL, originalFilename: safeFile)
-                    : try await photoLibrary.saveVideo(at: fileURL, originalFilename: safeFile)
-                let secondaryURL = try Self.copyToCategoryDir(
-                    sourceURL: fileURL,
-                    directory: paths.documentsCategoryDir(.video),
-                    filename: safeFile
-                )
+            case .photos, .both:
+                let receipts = try Receipts(paths: paths, workDirectory: workDirectory,
+                                            sources: ["video", fileURL.path, safeFile])
+                let directory = paths.documentsCategoryDir(.video)
+                let staged = effectiveDestination == .both
+                    ? try Self.stageCopy(sourceURL: fileURL, directory: directory) : nil
+                defer { if let staged { try? fm.removeItem(at: staged) } }
+                let localID = try await receipts.save("primary", library: photoLibrary) {
+                    isImage
+                        ? try await photoLibrary.saveImage(at: fileURL, originalFilename: safeFile)
+                        : try await photoLibrary.saveVideo(at: fileURL, originalFilename: safeFile)
+                }
+                let secondaryURL = try staged.map { try Self.publish($0, directory: directory, filename: safeFile) }
+                receipts.finish()
                 return SavedMediaResult(
                     primaryURI: "photos://\(localID)",
                     secondaryFileURL: secondaryURL,
-                    locationDescription: "系统相册 与 「文件」App",
+                    locationDescription: secondaryURL == nil ? "系统相册" : "系统相册 与 「文件」App",
                     fileSizeBytes: fileSize
                 )
             }
@@ -275,24 +318,26 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
         livePhotoPairs: [LivePhotoPairPath],
         albumTitle: String?
     ) async throws -> SavedMediaResult {
-        try await Task.detached(priority: .utility) { [photoLibrary, livePhotoSaver] in
+        try await Task.detached(priority: .utility) { [self, workDirectory = Self.saveWorkDirectory] in
             guard !files.isEmpty || !livePhotoPairs.isEmpty else {
                 throw MediaSaverError.emptyGallery
             }
 
+            let sources = ["gallery"] + files.map(\.path) + livePhotoPairs.flatMap { [$0.photoURL.path, $0.videoURL.path] }
+            let receipts = try Receipts(paths: paths, workDirectory: workDirectory, sources: sources)
             var firstURI: String?
             var totalBytes: Int64 = 0
 
-            for fileURL in files {
+            for (index, fileURL) in files.enumerated() {
                 guard FileManager.default.fileExists(atPath: fileURL.path) else {
                     throw MediaSaverError.sourceFileMissing(fileURL.path)
                 }
                 let ext = fileURL.pathExtension.lowercased()
-                let localID: String
-                if Self.imageExtensions.contains(ext) || ext.isEmpty {
-                    localID = try await photoLibrary.saveImage(at: fileURL, originalFilename: nil)
-                } else {
-                    localID = try await photoLibrary.saveVideo(at: fileURL, originalFilename: nil)
+                let localID = try await receipts.save("file-\(index)", library: photoLibrary) {
+                    if Self.imageExtensions.contains(ext) || ext.isEmpty {
+                        return try await photoLibrary.saveImage(at: fileURL, originalFilename: nil)
+                    }
+                    return try await photoLibrary.saveVideo(at: fileURL, originalFilename: nil)
                 }
                 if firstURI == nil {
                     firstURI = "photos://\(localID)"
@@ -300,19 +345,19 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                 totalBytes += Self.fileSize(at: fileURL)
             }
 
-            for pair in livePhotoPairs {
+            for (index, pair) in livePhotoPairs.enumerated() {
                 guard FileManager.default.fileExists(atPath: pair.photoURL.path) else {
                     throw MediaSaverError.sourceFileMissing(pair.photoURL.path)
                 }
-                let uri: String
-                if let livePhotoSaver, FileManager.default.fileExists(atPath: pair.videoURL.path) {
-                    uri = try await livePhotoSaver(pair)
-                } else {
-                    let localID = try await photoLibrary.saveImage(at: pair.photoURL, originalFilename: nil)
-                    uri = "photos://\(localID)"
+                let localID = try await receipts.save("live-\(index)", library: photoLibrary) {
+                    if let livePhotoSaver, FileManager.default.fileExists(atPath: pair.videoURL.path) {
+                        let uri = try await livePhotoSaver(pair)
+                        return uri.hasPrefix("photos://") ? String(uri.dropFirst("photos://".count)) : uri
+                    }
+                    return try await photoLibrary.saveImage(at: pair.photoURL, originalFilename: nil)
                 }
                 if firstURI == nil {
-                    firstURI = uri
+                    firstURI = "photos://\(localID)"
                 }
                 totalBytes += Self.fileSize(at: pair.photoURL)
                 if FileManager.default.fileExists(atPath: pair.videoURL.path) {
@@ -320,6 +365,7 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                 }
             }
 
+            receipts.finish()
             let location: String
             if let albumTitle, !albumTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 location = "系统相册「\(albumTitle)」"
@@ -420,22 +466,24 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
     private static let fileMoveLock = NSLock()
 
     private static func copyToCategoryDir(sourceURL: URL, directory: URL, filename: String) throws -> URL {
+        let staged = try stageCopy(sourceURL: sourceURL, directory: directory)
+        defer { try? FileManager.default.removeItem(at: staged) }
+        return try publish(staged, directory: directory, filename: filename)
+    }
+
+    private static func stageCopy(sourceURL: URL, directory: URL) throws -> URL {
         let fm = FileManager.default
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let staged = directory.appendingPathComponent(".staging-\(UUID().uuidString).tmp")
+        try fm.copyItem(at: sourceURL, to: staged)
+        return staged
+    }
 
-        // Stage the copy to a hidden temp file in the destination directory first (parallel, no partial file visible),
-        // then atomically claim a unique final name under lock via instant same-directory rename.
-        let stagingURL = directory.appendingPathComponent(".staging-\(UUID().uuidString).tmp", isDirectory: false)
-        try fm.copyItem(at: sourceURL, to: stagingURL)
-        do {
-            return try fileMoveLock.withLock {
-                let destination = uniqueURL(in: directory, filename: filename, fileManager: fm)
-                try fm.moveItem(at: stagingURL, to: destination)
-                return destination
-            }
-        } catch {
-            try? fm.removeItem(at: stagingURL)
-            throw error
+    private static func publish(_ staged: URL, directory: URL, filename: String) throws -> URL {
+        try fileMoveLock.withLock {
+            let destination = uniqueURL(in: directory, filename: filename, fileManager: .default)
+            try FileManager.default.moveItem(at: staged, to: destination)
+            return destination
         }
     }
 
