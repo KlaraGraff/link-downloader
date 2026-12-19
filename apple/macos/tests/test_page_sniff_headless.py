@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import glob
 import http.server
 import importlib.util
 import os
@@ -18,6 +19,18 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
+
+def _headless_shell():  # 在换掉 HOME 之前找
+    """Playwright 自带的 chromium_headless_shell（VD_TEST_CHROMIUM 可指定）。不用 /Applications 里的浏览器，免得影响正在用的 Chrome。"""
+    path = os.environ.get('VD_TEST_CHROMIUM')
+    if path:
+        return path if os.path.isfile(path) else ''
+    found = sorted(glob.glob(os.path.expanduser(
+        '~/Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell')))
+    return found[-1] if found else ''
+
+
+_SHELL = _headless_shell()
 _TMP = tempfile.mkdtemp(prefix='vd-headless-sniff-test-')
 atexit.register(shutil.rmtree, _TMP, True)
 
@@ -31,7 +44,7 @@ assert_runtime_isolated()
 
 
 class PageSniffHeadlessFixtureTest(unittest.TestCase):
-    """使用本机无头 Chromium（Edge/Chrome/Brave）验证动态嗅探早退、超时与候选排序。"""
+    """用无头 Chromium（Playwright 的 chromium_headless_shell）验证动态嗅探早退、超时与候选排序。"""
 
     M3U8 = '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:12.0,\nseg0.ts\n#EXT-X-ENDLIST\n'
 
@@ -39,12 +52,18 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
     def setUpClass(cls):
         if not importlib.util.find_spec('websockets'):
             raise unittest.SkipTest('无头浏览器测试需要安装 websockets')
-        if sys.platform == 'darwin' and not browser.available():
+        shell = _SHELL
+        if not shell:
+            raise unittest.SkipTest('无头浏览器测试需要 Playwright 的 chromium_headless_shell（或设置 VD_TEST_CHROMIUM）')
+        if sys.platform == 'darwin':
             from apple.macos.adapters import browser as mac_browser
 
             mac_browser.install()
+        patch = mock.patch.object(browser, 'installed', lambda: [('Chrome', shell)])
+        patch.start()
+        cls.addClassCleanup(patch.stop)
         if not browser.available():
-            raise unittest.SkipTest('无头浏览器测试需要本机安装 Chrome/Edge/Brave')
+            raise unittest.SkipTest('当前平台没有浏览器后端')
 
     def _sniff_headless(self, url, **kwargs):
         orig_cls = browser.Browser
@@ -142,24 +161,28 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
 
     def test_headless_placeholder_then_delayed_hls(self):
         sn, _ = self._sniff_headless(f'{self.base}/placeholder-then-hls', max_wait=16, quiet=1.5)
-        self.assertTrue(sn.resources)
-        self.assertEqual(sn.resources[0].kind, 'hls')
-        self.assertIn('/stream/chunklist.m3u8?token=abc', sn.resources[0].url)
+        ranked = page_sniff.ordered(sn.resources)
+        self.assertTrue(ranked)
+        self.assertEqual(ranked[0].kind, 'hls')
+        self.assertIn('/stream/chunklist.m3u8?token=abc', ranked[0].url)
+        self.assertTrue(all(r.small for r in ranked[1:]))
 
     def test_headless_js_only_hls(self):
         sn, _ = self._sniff_headless(f'{self.base}/js-only-hls', max_wait=14, quiet=1.5)
-        self.assertTrue(sn.resources)
-        self.assertEqual(sn.resources[0].kind, 'hls')
-        self.assertIn('/stream/ep.m3u8?id=7', sn.resources[0].url)
+        ranked = page_sniff.ordered(sn.resources)
+        self.assertTrue(ranked)
+        self.assertEqual(ranked[0].kind, 'hls')
+        self.assertIn('/stream/ep.m3u8?id=7', ranked[0].url)
 
     def test_headless_large_mp4_early_exit(self):
         t0 = time.monotonic()
         sn, _ = self._sniff_headless(f'{self.base}/large-mp4', max_wait=16, quiet=1.5)
         elapsed = time.monotonic() - t0
-        self.assertTrue(sn.resources)
-        self.assertEqual(sn.resources[0].kind, 'file')
-        self.assertIn('/media/movie.mp4', sn.resources[0].url)
-        self.assertGreaterEqual(sn.resources[0].size, 1_500_000)
+        ranked = page_sniff.ordered(sn.resources)
+        self.assertTrue(ranked)
+        self.assertEqual(ranked[0].kind, 'file')
+        self.assertIn('/media/movie.mp4', ranked[0].url)
+        self.assertGreaterEqual(ranked[0].size, 1_500_000)
         self.assertLess(elapsed, 13.0)
 
     def test_headless_timeout_returns_best_weak_candidate(self):
@@ -167,9 +190,10 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
         sn, _ = self._sniff_headless(f'{self.base}/timeout-weak', max_wait=5.0, quiet=1.0)
         elapsed = time.monotonic() - t0
         self.assertGreaterEqual(elapsed, 4.8)
-        self.assertGreaterEqual(len(sn.resources), 2)
-        self.assertIn('/media/clip.mp4', sn.resources[0].url)
-        self.assertIn('/assets/javascript/empty2.mp4', sn.resources[-1].url)
+        urls = ' '.join(r.url for r in sn.resources)
+        self.assertIn('/media/clip.mp4', urls)
+        self.assertIn('/assets/javascript/empty2.mp4', urls)
+        self.assertFalse(page_sniff.has_main(sn.resources))         # 只有小文件和占位：等满 max_wait
 
 
 if __name__ == '__main__':

@@ -299,6 +299,32 @@
         "cd pan && go test -tags nowebtorrent,purego_utp ./..."
       ],
       "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P13",
+      "title": "Sniff extras on upstream's main-video ranking: placeholder file names, JS-escaped URLs, Referer fallback",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos",
+        "ios"
+      ],
+      "files": [
+        "app/page_sniff.py",
+        "app/sniffer.py",
+        "tools/offline/login.py"
+      ],
+      "max_changed_lines": 200,
+      "reason": "Re-applies the parts of fork PR #22 that upstream 2.9.2 lacks, without a second ranking: sniffer.minor() marks placeholder files (empty2.mp4, blank.mp4...) small like _PREVIEW; page_sniff._unescape_js() reads \\x2f/\\u002f/\\\\/ and backtick-quoted URLs; the CDP sniffer falls back to the page URL (without #fragment) as Referer. Platform-neutral; tests in PageSniffScoringAndFixtureTest.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Generic sniff fixes, no site-specific code: placeholder videos no longer end the browser sniff early, JS-escaped media URLs are found, Referer is set when CDP gives no headers."
+      },
+      "conflict_risk": "medium",
+      "verified_by": [
+        "python tools/test_core_offline.py PageSniffScoringAndFixtureTest SniffCookieTest PageWatchTest SniffPageAddressTest SniffReadLimitTest",
+        "python -m unittest apple.macos.tests.test_page_sniff_headless (Playwright chromium_headless_shell)"
+      ],
+      "removal_condition": "Merged upstream"
     }
   ]
 }

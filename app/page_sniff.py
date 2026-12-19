@@ -19,7 +19,7 @@ import time
 from urllib.parse import urljoin, urlparse
 
 from .login_check import main_domain
-from .sniffer import AD, SMALL, Resource, _PREVIEW, _addr, _ext, parse_m3u8, parse_mpd, whole_page
+from .sniffer import AD, SMALL, Resource, _addr, _ext, minor, parse_m3u8, parse_mpd, whole_page
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) '
       'Chrome/131.0.0.0 Safari/537.36')
@@ -32,7 +32,8 @@ _TYPE_KIND = {'hls': ('hls', 'HLS'), 'm3u8': ('hls', 'HLS'), 'application/x-mpeg
               'flv': ('file', 'FLV'), 'video/x-flv': ('file', 'FLV'), 'webm': ('file', 'WebM'),
               'video/webm': ('file', 'WebM')}
 # 网页里的绝对地址（后缀是媒体格式的）
-_ABS = re.compile(r'''https?://[^\s"'<>()\\]+?\.(?:m3u8|mpd|mp4|m4v|webm|flv|mov|mkv)(?:\?[^\s"'<>\\]*)?(?=["'\s<>\\)]|$)''', re.I)
+_ABS = re.compile(r'''https?://[^\s"'`<>()\\]+?\.(?:m3u8|mpd|mp4|m4v|webm|flv|mov|mkv)(?:\?[^\s"'`<>\\]*)?(?=["'\s`<>\\)]|$)''',
+                  re.I)                  # 反引号：JS 模板字符串里的地址
 # <video src> / <source src> 的相对地址
 _TAG_SRC = re.compile(r'''<(?:video|audio|source)\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']''', re.I)
 # 播放器配置里的 {"url": "…", "type": "hls"}（地址可能没有后缀）
@@ -42,6 +43,9 @@ _IFRAME = re.compile(r'''<iframe\b[^>]*?\bsrc\s*=\s*["']([^"']+)["']''', re.I)
 _TITLE = re.compile(r'''<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)''', re.I)
 _TITLE2 = re.compile(r'<title[^>]*>([^<]+)</title>', re.I)
 AUDIO_NOTE = '只找到了音频，没有找到视频画面'
+# 脚本里转义过的 / & = ?（\/、\\/、\u002f、\x2f…）
+_JS_ESC = re.compile(r'\\\\/|\\/|\\u002f|\\x2f|\\u0026|\\x26|\\u003d|\\x3d|\\u003f|\\x3f', re.I)
+_JS_CHAR = {'2f': '/', '26': '&', '3d': '=', '3f': '?'}
 
 
 class SniffError(Exception):
@@ -69,11 +73,14 @@ def _variants(text):
     t = html.unescape(text)
     if t != text:
         out.append(t)
-    t2 = t.replace('\\/', '/').replace('\\u002F', '/').replace('\\u002f', '/').replace('\\u0026', '&') \
-        .replace('\\x2F', '/').replace('\\x26', '&')
+    t2 = _unescape_js(t)
     if t2 != t:
         out.append(t2)
     return out
+
+
+def _unescape_js(text):
+    return _JS_ESC.sub(lambda m: '/' if m.group(0).endswith('/') else _JS_CHAR[m.group(0)[-2:].lower()], text)
 
 
 def page_title(text):
@@ -88,7 +95,7 @@ def find_in_html(text, base):
 
     def add(u, kind, label, hint=''):
         # 原文里 JSON 转义过的地址（https:\/\/…）先还原，不然会被当成相对地址拼到网页地址后面
-        u = html.unescape(u.strip()).replace('\\/', '/').replace('\\u002F', '/').replace('\\u0026', '&')
+        u = _unescape_js(html.unescape(u.strip()))
         if not u or u.startswith(('data:', 'blob:', 'javascript:')) or '\\' in u:
             return
         u = urljoin(base, u)
@@ -334,7 +341,7 @@ def _probe(session, res, timeout=12, *, deadline=None, stopped=None):
 def _secondary(item):
     url, _, label, _ = item
     path = urlparse(url).path
-    return label == '音频' or bool(AD.search(path) or _PREVIEW.search(path))
+    return label == '音频' or bool(AD.search(path)) or minor(path)
 
 
 def sniff_static(url, cookies=None, log=None, timeout=20, stopped=None):
@@ -394,7 +401,7 @@ def _resources(session, found, page, title, ua=UA, referer=None, stopped=None, o
                        headers={'Referer': ref, 'Origin': f'{urlparse(ref).scheme}://{urlparse(ref).netloc}', 'User-Agent': ua},
                        codec=_codec_of_hint(hint))
         if _probe(session, res, deadline=deadline, stopped=stopped):
-            res.small = res.small or bool(_PREVIEW.search(urlparse(u).path))
+            res.small = res.small or minor(urlparse(u).path)
             out.append(res)
     return out
 

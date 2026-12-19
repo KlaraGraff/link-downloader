@@ -42,6 +42,15 @@ def _browser_for(url):
 
 AD = re.compile(r'(?:^|[/._-])(?:ads?|advert|promo|preroll|pre-roll|trailer)(?:[/._-]|$)', re.I)
 _PREVIEW = re.compile(r'(?:^|[/._-])(?:preview|teaser|sample|thumb)(?:[/._-]|$)', re.I)
+# 播放器先放的占位小视频：empty2.mp4、blank.mp4、placeholder_01.mp4（empty-house.mp4 这种正片名不算）
+_PLACEHOLDER = re.compile(r'(?:^|/)(?:empty|blank|placeholder|dummy|noop|spacer)(?:[_-]?\d+)?\.\w+$', re.I)
+
+
+def minor(path):
+    """地址路径像预览、片段或占位视频：不是正片，排在后面，也不算「找到正片了」。"""
+    return bool(_PREVIEW.search(path) or _PLACEHOLDER.search(path))
+
+
 _QUALITY = {'quality', 'resolution', 'height', 'width', 'bitrate', 'br', 'definition', 'qn', 'res', 'codec'}
 _IDENTITY = {'id', 'v', 'vid', 'video_id', 'videoid', 'file_id', 'media_id', 'episode', 'asset'}
 _HEIGHT = re.compile(r'(?:^|[/._-])(144|240|360|480|540|576|720|1080|1440|2160|4320)p(?:[/._-]|$)', re.I)
@@ -409,11 +418,13 @@ class Sniffer:
             elif (hdrs.get('content-length') or '').isdigit():
                 size = int(hdrs['content-length'])
             root = self._root.get(session, session)
-            res = Resource(key, kind, url, label,
-                           page_url=whole_page(req.get('doc') or self._page_url.get(root), self.url) or self.url,
-                           page_title=self.title,
-                           headers=dict(req.get('headers') or {}), mime=mime, size=size if kind == 'file' else 0,
-                           small=bool(_PREVIEW.search(u.path)) or kind == 'file' and 0 < size < SMALL, ts=time.time(),
+            page_url = whole_page(req.get('doc') or self._page_url.get(root), self.url) or self.url
+            headers = dict(req.get('headers') or {})
+            if not headers and page_url.startswith('http'):
+                headers = {'Referer': page_url.split('#', 1)[0]}    # 没拿到请求头（Service Worker、缓存命中）：带上网页地址防盗链；浏览器不发 #…
+            res = Resource(key, kind, url, label, page_url=page_url, page_title=self.title,
+                           headers=headers, mime=mime, size=size if kind == 'file' else 0,
+                           small=minor(u.path) or kind == 'file' and 0 < size < SMALL, ts=time.time(),
                            live=label == 'FLV' and not size,          # 服务器不说有多大的 FLV：正在播的直播
                            protected=self.drm and kind != 'file')
             if kind in ('hls', 'dash'):
