@@ -540,6 +540,29 @@ final class LoginSettingsQRHelpTests: XCTestCase {
         }
     }
 
+    func testProxyCredentialsRejectedAndMigrationNoticeShown() async throws {
+        let raw = "http://test:FAKE_ONLY@proxy.invalid:8888"
+        for address in [raw, "test@proxy.invalid:8888", "socks://:pass@proxy.invalid:1080",
+                        "https://@proxy.invalid:8080", "socks5h://%FF@proxy.invalid:1080"] {
+            let error = try XCTUnwrap(ProxySyncService.validateManualProxy(address))
+            XCTAssertFalse(error.contains("FAKE_ONLY"))
+        }
+
+        let memory = InMemoryPreferencesBacking()
+        memory.set(try JSONEncoder().encode(AppPreferences(proxyURL: raw)),
+                   forKey: UserDefaultsPreferencesStore.defaultKey)
+        let store = UserDefaultsPreferencesStore(backing: memory)
+        _ = await store.load() // Launch sync may run before Settings opens.
+        let vm = SettingsViewModel(preferencesStore: store)
+        await vm.load()
+        XCTAssertEqual(vm.preferences.proxyURL, "")
+        XCTAssertNotNil(vm.proxyErrorMessage)
+        let saved = await vm.saveProxy(raw)
+        XCTAssertFalse(saved)
+        XCTAssertEqual(vm.preferences.proxyURL, "")
+        XCTAssertFalse(try XCTUnwrap(vm.proxyErrorMessage).contains("FAKE_ONLY"))
+    }
+
     func testProxySyncServiceParsingValidationAndDualEnginePush() async throws {
         // Normalization & validation
         XCTAssertEqual(ProxySyncService.normalizeManualProxy("  127.0.0.1:7890 "), "http://127.0.0.1:7890")

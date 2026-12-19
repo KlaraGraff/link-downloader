@@ -318,6 +318,28 @@ final class LiveNetGuardAndPreferencesTests: XCTestCase {
         XCTAssertEqual(received, [.wifi, .cellular, .offline])
     }
 
+    func testProxyCredentialsRemovedBeforeLoadAndSave() async throws {
+        let memory = InMemoryPreferencesBacking()
+        let store = UserDefaultsPreferencesStore(backing: memory)
+        let key = UserDefaultsPreferencesStore.defaultKey
+        let legacy = AppPreferences(nickname: "keep", proxyURL: "http://test:FAKE_ONLY@proxy.invalid:8888")
+        memory.set(try JSONEncoder().encode(legacy), forKey: key)
+
+        let loaded = await store.load()
+        XCTAssertEqual(loaded, AppPreferences(nickname: "keep"))
+        let rewritten = try XCTUnwrap(memory.data(forKey: key))
+        XCTAssertFalse(String(decoding: rewritten, as: UTF8.self).contains("FAKE_ONLY"))
+        XCTAssertEqual(try JSONDecoder().decode(AppPreferences.self, from: rewritten), loaded)
+        XCTAssertTrue(store.consumeProxyResetNotice())
+        _ = await store.load()
+        XCTAssertFalse(store.consumeProxyResetNotice())
+
+        await store.save(legacy)
+        let saved = try XCTUnwrap(memory.data(forKey: key))
+        XCTAssertFalse(String(decoding: saved, as: UTF8.self).contains("FAKE_ONLY"))
+        XCTAssertEqual(try JSONDecoder().decode(AppPreferences.self, from: saved), loaded)
+    }
+
     func testUserDefaultsPreferencesStoreRoundTrip() async {
         // Use an in-memory backing so macOS `swift test` never writes a plist into ~/Library/Preferences/.
         let store = UserDefaultsPreferencesStore.inMemory()
