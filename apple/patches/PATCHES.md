@@ -24,7 +24,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P15** | `b_upstream_pr` | `app/config.py`, `tools/test_gui_smoke.py` | 100 | low | upstream PR candidate (A03, publish only complete desktop imports) | Merged upstream |
 | **P16** | `b_upstream_pr` | `app/core/gallery.py`, `tools/test_audit_281.py` | 190 | low | upstream PR candidate (A02 desktop gallery collisions) | Merged upstream |
 | **P17** | `b_upstream_pr` | `android/app/src/main/python/bridge_download.py` | 12 | low | upstream PR candidate for media identity checks on URL refresh | Merged upstream |
-| **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 125 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
+| **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 150 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
 
 ### P16 notes
 

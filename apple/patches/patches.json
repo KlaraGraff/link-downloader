@@ -418,7 +418,7 @@
       "category": "b_upstream_pr",
       "platforms": ["macos", "windows"],
       "files": ["app/task_events.py", "tools/guikit.py", "tools/offline/tasks.py"],
-      "max_changed_lines": 125,
+      "max_changed_lines": 150,
       "reason": "Restoring paused tasks repeatedly scans the growing queue. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07.",
       "upstream_pr": {
         "status": "none",

@@ -71,8 +71,12 @@ class DownloadManager:
         self._returning = {}      # 合并后需再联网，按顺序优先于新任务
 
     # 队列控制 ----------------------------------------------------------
-    def _register(self, task):
+    def _register(self, task, previous=None):
         with self._lock:
+            if task.id in self._tasks_by_id:
+                raise ValueError(f'任务 ID 已在队列中: {task.id}')
+            if previous is not None:
+                previous[task.id] = task.status
             self.tasks.append(task)
             self._tasks_by_id[task.id] = task
 
@@ -87,11 +91,11 @@ class DownloadManager:
         self.on_update(task)
         self._schedule()
 
-    def restore(self, task):
+    def restore(self, task, *, previous=None):
         """恢复上次未完成的任务（已暂停，不自动开始）。"""
         if task.section and not task.downloaded:
             task.total = task.estimated_size()
-        self._register(task)
+        self._register(task, previous)
         self.on_update(task)
 
     def _transition(self, task, status=None, **changes):

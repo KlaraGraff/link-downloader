@@ -42,13 +42,7 @@ def restore_batch(host, tasks, warning):
         return
     for task in tasks:
         status = task.status
-        host._prev_status[task.id] = status
-        try:
-            host.manager.restore(task)
-        except Exception:
-            if not host.manager.contains(task):
-                host._prev_status.pop(task.id, None)
-            raise
+        host.manager.restore(task, previous=host._prev_status)
         if status == core.FAILED:
             _notify_failed(host, task, warning)
     # 旧版 tasks.json 里可能有明文 Cookie，立即按新格式重写。

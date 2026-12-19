@@ -198,6 +198,40 @@ class RestoreBatchTest(unittest.TestCase):
         self.assertFalse(manager.contains(original))
         self.assertTrue(manager.contains(other))
 
+    def test_repeated_restore_rejected_before_second_update(self):
+        manager = self.host.manager
+        task = self.task(1, core.PAUSED)
+        manager.restore(task)
+        self.events.clear()
+        with self.assertRaises(ValueError):
+            manager.restore(task)
+        self.assertEqual(self.events, [])
+        self.assertEqual(manager.tasks, [task])
+        self.assertTrue(manager.contains(task))
+        self.assertTrue(manager.remove(task))
+        self.assertFalse(manager.contains(task))
+        self.assertEqual(manager.tasks, [])
+
+    def test_duplicate_id_preserves_original_status_and_updates(self):
+        from app import task_events
+        manager = self.host.manager
+        original = self.task(1, core.PAUSED)
+        other = self.task(1, core.FAILED)
+        task_events.restore_batch(self.host, [original], 'warning')
+        self.events.clear()
+        with self.assertRaises(ValueError):
+            manager.add(other)
+        with self.assertRaises(ValueError):
+            task_events.restore_batch(self.host, [other], 'warning')
+        self.assertEqual(self.events, [])
+        self.assertEqual(self.host._prev_status, {1: core.PAUSED})
+        self.assertEqual(manager.tasks, [original])
+        self.assertTrue(manager.contains(original))
+        self.assertFalse(manager.contains(other))
+        original.status = core.QUEUED
+        manager.on_update(original)
+        self.assertEqual(self.events, [1, 'timer'])
+
     def test_empty_restore(self):
         from app import task_events
         task_events.restore_batch(self.host, [], 'warning')
