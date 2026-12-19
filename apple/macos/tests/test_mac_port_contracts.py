@@ -66,6 +66,7 @@ class MacPortContractTests(unittest.TestCase):
         self.enterContext(mock.patch.object(task_store, 'PATH', os.path.join(directory.name, 'tasks.json')))
         host = self._window(system_quit=False)
         host.tray = mock.Mock()
+        host._tasks_registered = False
         host.isActiveWindow.return_value = host.isVisible.return_value = False
         host._prev_status, host.task_views, host.task_lines = {}, {}, {}
         host.task_row, host.rows, host._stale_views = {}, {}, set()
@@ -117,6 +118,81 @@ class MacPortContractTests(unittest.TestCase):
         host.manager.on_update(task)
         host.tray.showMessage.assert_called_once_with('下载失败', 'clip\noffline', gui.QSystemTrayIcon.Warning, 5000)
         host._check_all_done.assert_called_once_with()
+
+    def test_quit_before_restore_preserves_unread_queue(self):
+        from app import core, task_store
+
+        host = self.task_host()
+        host._system_quit = True
+        self.assertEqual(task_store.save([self.download(core.PAUSED) for _ in range(2)]), 2)
+        with mock.patch.object(task_store, 'save_async') as deferred:
+            host._save_tasks(wait=False)
+            self._run_shutdown(host, real_save=True)
+            self.assertEqual(len(task_store.load()), 2)
+            deferred.assert_not_called()
+
+    def test_partial_registration_does_not_enable_saves(self):
+        from app import core, task_store
+
+        host = self.task_host()
+        task_store.save([self.download(core.PAUSED) for _ in range(2)])
+        task = self.download(core.PAUSED)
+        with mock.patch.object(task_store, 'load', return_value=[task, task]), self.assertRaises(ValueError):
+            host._restore_tasks()
+        host._save_tasks()
+        self.assertEqual(len(task_store.load()), 2)
+
+    def test_empty_restore_enables_saving_and_clearing(self):
+        from app import core, task_store
+
+        host = self.task_host()
+        host._restore_tasks()
+        task = self.download(core.PAUSED)
+        host.manager.restore(task)
+        host._save_tasks()
+        self.assertEqual(len(task_store.load()), 1)
+        host.manager.remove(task)
+        host._save_tasks()
+        self.assertEqual(task_store.load(), [])
+
+    def test_live_mount_error_still_saves_warns_and_checks(self):
+        from app import core, gui, task_store
+
+        host = self.task_host()
+        host._restore_tasks()
+        task = self.download(core.RUNNING)
+        task.video.info['thumbnails'] = [None]
+        gui.TaskView.side_effect = AttributeError('invalid thumbnail')
+        with mock.patch.object(sys, 'excepthook'):
+            host.manager.restore(task)
+            task.status = core.FAILED
+            host.manager.on_update(task)
+        self.assertEqual(host._tasks_save_timer.start.call_count, 2)
+        host.tray.showMessage.assert_called_once()
+        host._check_all_done.assert_called_once_with()
+        host._save_tasks()
+        self.assertEqual([t.status for t in task_store.load()], [core.FAILED])
+
+    def test_reentrant_resume_does_not_repeat_live_warning(self):
+        from app import core, gui, task_store
+
+        host = self.task_host()
+        task_store.save([self.download(core.FAILED), self.download(core.PAUSED)])
+        host._pan_counts.return_value = {'paused': 0}
+        host.manager._schedule = mock.Mock()
+
+        def resume_during_warning(*args):
+            if host.tray.showMessage.call_count == 1:
+                gui.MainWindow._resume_all(host)
+                later = host.manager.tasks[1]
+                later.status, later.error = core.FAILED, 'live failure'
+                host.manager.on_update(later)
+
+        host.tray.showMessage.side_effect = resume_during_warning
+        host._restore_tasks()
+        host._save_tasks()
+        self.assertEqual([c.args[1] for c in host.tray.showMessage.call_args_list],
+                         ['clip\noffline', 'clip\nlive failure'])
 
     def test_restore_survives_ui_errors_and_reentrant_save(self):
         from app import core, task_store

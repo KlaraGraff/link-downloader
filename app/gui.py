@@ -344,6 +344,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._tick_timer.timeout.connect(self._minute_tick)
         self._tick_timer.start()
         self._setup_tray()
+        self._tasks_registered = False
         self._tasks_save_timer = QTimer(self)
         self._tasks_save_timer.setSingleShot(True)
         self._tasks_save_timer.setInterval(1500)
@@ -687,15 +688,18 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
     def _on_task_updated(self, task):
         if not self.manager.contains(task):
             return
-        if task.id not in self.task_views:
-            view = TaskView(self, task, compact=False)
-            self.task_list.insertWidget(0, view)          # 新任务放最上面
-            self.task_views[task.id] = view
-            self.tasks_empty.hide()
-            token = self.task_row.get(task.id)
-            if token in self.rows and task.id not in self.task_lines:
-                self._add_task_line(task, self.rows[token])
-        task_events.advance(self._prev_status, task, self._on_status_changed)
+        try:
+            if task.id not in self.task_views:
+                view = TaskView(self, task, compact=False)
+                self.task_list.insertWidget(0, view)          # 新任务放最上面
+                self.task_views[task.id] = view
+                self.tasks_empty.hide()
+                token = self.task_row.get(task.id)
+                if token in self.rows and task.id not in self.task_lines:
+                    self._add_task_line(task, self.rows[token])
+        finally:
+            # 卡片创建失败也要处理状态变化，尤其是启动存盘计时器。
+            task_events.advance(self._prev_status, task, self._on_status_changed)
         # 看不见的不刷新（下载页的卡片只在「下载」页可见，卡片里的进度条只在解析结果页可见）：切回来时补一次
         shown = self.isVisible() and not self.isMinimized()
         for views, page in ((self.task_views, 'tasks'), (self.task_lines, 'parse')):
@@ -742,6 +746,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
 
     def _save_tasks(self, wait=True):
         """wait=False：只在界面线程里收集内容，写文件放到后台（任务状态变化时）；退出时用 wait=True 等它写完。"""
+        if self._tasks_registered is not True:  # 退出可能早于首次事件循环里的恢复
+            return
         try:
             (task_store.save if wait else task_store.save_async)(self.manager.tasks)
         except Exception as e:  # noqa: BLE001
@@ -749,8 +755,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
 
     def _restore_tasks(self):
         tasks = task_store.load()
+        task_events.restore_batch(self, tasks, QSystemTrayIcon.Warning)
         if tasks:
-            task_events.restore_batch(self, tasks, QSystemTrayIcon.Warning)
             failed = sum(t.status == core.FAILED for t in tasks)
             self.notify(f'已恢复 {len(tasks)} 个任务，其中 {failed} 个失败。到「下载」页单独重试失败的任务'
                         if failed else f'已恢复上次未完成的 {len(tasks)} 个任务（已暂停），在「下载」页点「全部继续」')
