@@ -7,10 +7,18 @@ log = logging.getLogger(__name__)
 
 
 def update(host, task):
-    """旧任务的延迟通知不应影响同 ID 的新任务。先处理状态，再按需显示。"""
+    """旧任务的延迟通知不应影响同 ID 的新任务。"""
     if host.manager.contains(task):
-        advance(host._prev_status, task, host._on_status_changed)
-        host._task_cards.update(task)
+        cards = host._task_cards
+        try:
+            if not cards.defer:
+                cards.ensure(task)  # 旧路径先插卡片，状态回调（含存盘定时器）才能看到它们
+        finally:
+            # 卡片创建失败也要处理状态变化，尤其是启动存盘计时器。
+            advance(host._prev_status, task, host._on_status_changed)
+        if cards.defer:
+            cards.ensure(task)
+        cards.refresh(task)
 
 
 def remove(host, task):

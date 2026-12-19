@@ -27,12 +27,12 @@ assert Path(config.DATA).resolve().parent == root
 def trial(n, enabled):
     os.environ['LD_DEFER_TASK_CARDS'] = str(int(enabled))
     layout = []
-    h = NS(page='parse', fresh=False, task_views={}, task_lines={}, task_row={}, rows={}, _prev_status={},
+    h = NS(page='parse', settings=config.Settings(), fresh=False, task_views={}, task_lines={}, task_row={}, rows={}, _prev_status={},
            _stale_views=set(), isVisible=lambda: True, isMinimized=lambda: False,
            task_list=NS(insertWidget=layout.insert), tasks_empty=NS(hide=lambda: None),
            _on_status_changed=None)
     h.manager = core.DownloadManager(config.Settings, lambda t: task_events.update(h, t), None)
-    h._task_cards = TaskCards(h, lambda _, task, compact: NS(task=task), lambda _: True, defer=defer_hidden(True))
+    h._task_cards = TaskCards(h, lambda _, task, compact, **kw: NS(task=task), lambda _: True, defer=defer_hidden(True))
     h._save_tasks = lambda wait: task_store._snapshot(h.manager.tasks)
     h._check_all_done = lambda: any(t.status in (core.QUEUED, core.RUNNING, core.MERGING) for t in h.manager.tasks)
     gc.collect()

@@ -1,5 +1,14 @@
 """任务状态跟随下载队列。下载卡片和解析页进度行可以分别延迟到页面显示时创建。"""
+import logging
 import os
+from typing import NamedTuple
+
+
+class TagSettings(NamedTuple):
+    save_subs: bool
+    sub_langs: str
+    save_danmaku: bool
+    burn_danmaku: bool
 
 
 def defer_hidden(mac):
@@ -14,6 +23,8 @@ class TaskCards:
         self.defer = defer
         self.pending = {}  # 按首次通知顺序；网盘批次也在同一布局的最上方插入
         self.lines = {}
+        self.tags = {}
+        self.needs_flush = False
 
     def visible_page(self):
         h = self.host
@@ -28,9 +39,14 @@ class TaskCards:
     def pan_removed(self, batch_id):
         self.pending.pop(('pan', batch_id), None)
 
+    def new_view(self, task, compact):
+        if not self.defer:
+            return self.make_view(self.host, task, compact=compact)
+        return self.make_view(self.host, task, compact=compact, tag_settings=self.tags.get(task.id))
+
     def mount(self, task, index):
         h = self.host
-        view = self.make_view(h, task, compact=False)
+        view = self.new_view(task, compact=False)
         h.task_list.insertWidget(index, view)
         h.task_views[task.id] = view
 
@@ -42,25 +58,39 @@ class TaskCards:
         self.lines.pop(task.id, None)
         if row.card is None or not self.valid(row.card):
             return
-        line = self.make_view(h, task, compact=True)
+        line = self.new_view(task, compact=True)
         row.card.tasks.addWidget(line)
         h.task_lines[task.id] = line
 
-    def update(self, task):
+    def ensure(self, task):
+        h = self.host
+        tid = task.id
+        if self.defer:
+            if self.needs_flush and self.visible_page() == 'tasks':
+                self.flush()  # 从最小化恢复后，定时器触发前可能先收到新任务
+            if tid in self.pending:
+                return
+        if tid in h.task_views:
+            return
+        if self.defer:
+            s = h.settings
+            self.tags[tid] = TagSettings(s.save_subs, s.sub_langs, s.save_danmaku, s.burn_danmaku)
+        if self.defer and self.visible_page() != 'tasks':
+            self.pending[tid] = task
+            self.needs_flush = True
+        else:
+            self.mount(task, 0)
+            if self.pending:  # 为重试失败行保留新卡片的位置
+                self.pending[tid] = task
+        h.tasks_empty.hide()
+        token = h.task_row.get(tid)
+        if token in h.rows and tid not in h.task_lines:
+            self.add_line(task, h.rows[token])
+
+    def refresh(self, task):
         h = self.host
         page = self.visible_page()
         tid = task.id
-        if page == 'tasks' and self.pending:
-            self.flush()  # 从最小化恢复后，定时器触发前可能先收到新任务
-        if tid not in h.task_views and tid not in self.pending:
-            h.tasks_empty.hide()
-            if self.defer and page != 'tasks':
-                self.pending[tid] = task
-            else:
-                self.mount(task, 0)
-            token = h.task_row.get(tid)
-            if token in h.rows and tid not in h.task_lines:
-                self.add_line(task, h.rows[token])
         for views, name in ((h.task_views, 'tasks'), (h.task_lines, 'parse')):
             view = views.get(tid)
             if view is not None:
@@ -76,15 +106,24 @@ class TaskCards:
         page = self.visible_page()
         if page == 'tasks':
             # 从最新的开始，跳过已经插入的网盘卡片，避免反复在布局头部插入。
+            self.needs_flush = False
+            failed = False
             index = 0
             for task in reversed(self.pending.values()):
                 if task is None:
                     index += 1
                 elif h.manager.contains(task):
                     if task.id not in h.task_views:
-                        self.mount(task, index)
+                        try:
+                            self.mount(task, index)
+                        except Exception as exc:
+                            # 单行出错不阻塞其余任务；下次进页面时按原顺序重试。
+                            logging.getLogger(__name__).warning('任务 %s 卡片加载失败：%s', task.id, type(exc).__name__)
+                            failed = True
+                            continue
                     index += 1
-            self.pending.clear()
+            if not failed:
+                self.pending.clear()
             views = h.task_views
         elif page == 'parse':
             for tid, task in list(self.lines.items()):
@@ -106,6 +145,7 @@ class TaskCards:
         tid = task.id
         self.pending.pop(tid, None)
         self.lines.pop(tid, None)
+        self.tags.pop(tid, None)
         h.task_row.pop(tid, None)
         for views, name in ((h.task_views, 'tasks'), (h.task_lines, 'parse')):
             h._stale_views.discard((name, tid))

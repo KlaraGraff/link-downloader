@@ -17,16 +17,17 @@ assert_runtime_isolated()
 class TaskCardsTest(unittest.TestCase):
     def setUp(self):
         self.layout = []
+        # This host represents a running window after startup registration.
         self.h = h = NS(page='history', fresh=False, task_views={}, task_lines={}, task_row={}, rows={}, pan_views={},
                         isVisible=Mock(return_value=True), isMinimized=Mock(return_value=False),
                         task_list=NS(insertWidget=self.layout.insert), tasks_empty=Mock(),
-                        _stale_views=set(), _prev_status={}, _tasks_save_timer=Mock(),
+                        _tasks_registered=True, _stale_views=set(), _prev_status={}, _tasks_save_timer=Mock(),
                         _check_all_done=Mock(), _first_time_hint=Mock(), _tray_message=Mock(),
-                        isActiveWindow=lambda: False, settings=NS(notify_done=True), _batch_done=0,
+                        isActiveWindow=lambda: False, settings=config.Settings(notify_done=True), _batch_done=0,
                         history=Mock(), _bg=lambda work, *_: work(), _download_recorded=Mock())
         h._on_status_changed = lambda task, prev: task_events.on_status_changed(h, task, prev, 'warning')
         h.manager = core.DownloadManager(config.Settings, lambda t: task_events.update(h, t), None)
-        self.factory = Mock(side_effect=lambda _, task, compact: Mock(task=task, compact=compact))
+        self.factory = Mock(side_effect=lambda _, task, compact, **kw: Mock(task=task, compact=compact, **kw))
         self.cards = h._task_cards = TaskCards(h, self.factory, lambda v: True, defer=True)
 
     def task(self):
@@ -140,17 +141,64 @@ class TaskCardsTest(unittest.TestCase):
         self.assertEqual(self.factory.call_count, 2)
         self.assertIs(h.task_views[t.id].task, t)
 
-    def test_failed_mount_does_not_repeat_notifications_or_duplicate_cards(self):
-        h, a, b = self.h, self.task(), self.task()
-        a.status = core.FAILED
-        h.manager.restore(a)
-        h.manager.restore(b)
+    def test_eager_update_order(self):
+        h, t = self.h, self.task()
+        self.cards.defer = False
+        h.page = 'parse'
+        h.task_row[t.id] = 1
+        h.rows[1] = NS(card=Mock())
+        events = []
+        h.task_list.insertWidget = lambda *_: events.append('insert')
+        h.tasks_empty.hide.side_effect = lambda: events.append(('hide', t.id in h.task_views))
+        h.rows[1].card.tasks.addWidget.side_effect = lambda _: events.append('compact')
+        h._tasks_save_timer.start.side_effect = lambda: events.append(('save', t.id in h.task_lines))
+        line = Mock()
+        line.refresh.side_effect = lambda: events.append('refresh')
+        self.factory.side_effect = [Mock(), line]
+        h.manager.restore(t)
+        self.assertEqual(events, ['insert', ('hide', True), 'compact', ('save', True), 'refresh'])
+
+    def test_deferred_tag_keeps_initial_settings(self):
+        h, t = self.h, self.task()
+        h.page = 'parse'
+        h.settings.save_subs = t.save_subs = True
+        h.task_row[t.id] = 1
+        h.rows[1] = NS(card=Mock())
+        h.manager.restore(t)
+        h.settings.save_subs = False
         h.page = 'tasks'
-        self.factory.side_effect = [Mock(task=b), RuntimeError('mount'), Mock(task=a)]
-        with self.assertRaisesRegex(RuntimeError, 'mount'):
-            self.cards.flush()
         self.cards.flush()
-        self.assertEqual([v.task for v in self.layout], [b, a])
+        self.assertTrue(h.task_views[t.id].tag_settings.save_subs)
+        self.assertEqual(h.task_views[t.id].tag_settings, h.task_lines[t.id].tag_settings)
+        task_events.remove(h, t)
+        self.assertNotIn(t.id, self.cards.tags)
+
+    def test_saved_null_thumbnail_uses_placeholder_or_valid_sibling(self):
+        from app.widgets import cover_url
+
+        t = self.task()
+        t.video.info['thumbnails'] = [None]
+        self.assertEqual(task_store.save([t]), 1)
+        restored, = task_store.load()
+        self.assertEqual(cover_url(restored.video.info), '')
+        url = 'https://example.invalid/cover'
+        self.assertEqual(cover_url({'thumbnails': [{'url': url}, None]}), url)
+
+    def test_failed_mount_keeps_siblings_and_new_tasks_in_order(self):
+        h = self.h
+        a, b, c, d = [self.task() for _ in range(4)]
+        b.status = core.FAILED
+        for task in (a, b, c):
+            h.manager.restore(task)
+        h.page = 'tasks'
+        self.factory.side_effect = [Mock(task=c), RuntimeError('mount'), Mock(task=a), Mock(task=d), Mock(task=b)]
+        with self.assertLogs('app.task_cards', 'WARNING'):
+            self.cards.flush()
+        h.manager.on_update(a)
+        h.manager.restore(d)
+        self.assertEqual([v.task for v in self.layout], [d, c, a])
+        self.cards.flush()
+        self.assertEqual([v.task for v in self.layout], [d, c, b, a])
         h._tray_message.assert_called_once()
 
     def test_mixed_order_before_show_timer(self):
