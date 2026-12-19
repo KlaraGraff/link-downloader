@@ -119,6 +119,15 @@ enum MediaPostProcessorFactory {
                     let end: Double
                     if let range { end = range.end } else { end = try await asset.load(.duration).seconds }
                     let clip = ClipRange(startSeconds: range?.start ?? 0, endSeconds: end)
+                    // Preserve valid direct M4A bytes and metadata. Combined or mislabeled
+                    // inputs still go through the audio-only writer.
+                    if range == nil, target.pathExtension == "m4a", source.pathExtension.lowercased() == "m4a",
+                       (try? await MediaExportContract(duration: end, video: false, audio: true).verify(source)) != nil {
+                        try Task.checkCancellation()
+                        try? FileManager.default.removeItem(at: target)
+                        try FileManager.default.copyItem(at: source, to: target)
+                        return MediaPostProcessor.ExportPlan(range: nil, duration: end, video: false, audio: true)
+                    }
                     let exported = try await media.clipReader.exportClip(from: source, range: clip, outputURL: target)
                     guard exported == target else { throw MediaKitError.writerFailed("导出文件路径错误") }
                     return MediaPostProcessor.ExportPlan(range: range, duration: clip.durationSeconds,

@@ -171,7 +171,11 @@ public struct AVAssetClipReader: ClipReader, Sendable {
             }
             let before = selected.count
             for mediaType in source.allowedTypes where !audioOnly || mediaType == .audio {
-                if let track = try await source.asset.loadTracks(withMediaType: mediaType).first {
+                let tracks = try await source.asset.loadTracks(withMediaType: mediaType)
+                guard tracks.count <= 1 else {
+                    throw MediaKitError.unsupportedFormat("无法完整保留多个 \(mediaType.rawValue) 轨道")
+                }
+                if let track = tracks.first {
                     let drivesProgress: Bool
                     if mediaType == .video && !hasVideo {
                         hasVideo = true
