@@ -53,8 +53,8 @@
         "tools/offline/media.py",
         "tools/offline/updates.py"
       ],
-      "max_changed_lines": 75,
-      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch).",
+      "max_changed_lines": 95,
+      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py.",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Pure stdlib '.exe' if os.name == 'nt' else '' and module-level DANMAKU_FONT constant; also fixes upstream ubuntu-latest CI skipping ffmpeg tests."
@@ -252,7 +252,7 @@
     },
     {
       "id": "P11",
-      "title": "Test isolation bootstrap in tools/test_app_update.py and tools/offline/__init__.py",
+      "title": "Test isolation bootstrap in tools/test_app_update.py, tools/test_consistency.py and tools/offline/__init__.py",
       "category": "c_local_only",
       "platforms": [
         "macos",
@@ -260,10 +260,11 @@
       ],
       "files": [
         "tools/test_app_update.py",
+        "tools/test_consistency.py",
         "tools/offline/__init__.py"
       ],
-      "max_changed_lines": 16,
-      "reason": "Ensures standalone unittest runs (test_app_update.py and the tools/offline core suite) redirect APPDATA/HOME/XDG_* into a temp dir before importing app.* and fail fast on real user data paths.",
+      "max_changed_lines": 33,
+      "reason": "Ensures standalone unittest runs (test_app_update.py, test_consistency.py from #42 and the tools/offline core suite) redirect APPDATA/HOME/XDG_* into a temp dir before importing app.* and fail fast on real user data paths.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Fork test-isolation guard wired to apple/shared/test_isolation.py."
@@ -350,6 +351,31 @@
       "conflict_risk": "low",
       "verified_by": [
         "cd tools && /Users/OA/Creation/link/.venv/bin/python test_core_offline.py DanmakuSegmentTest DanmakuAreaTest"
+      ],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P16",
+      "title": "Reserve desktop gallery names and publish without clobbering other posts",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos",
+        "windows"
+      ],
+      "files": [
+        "app/core/gallery.py",
+        "tools/test_audit_281.py"
+      ],
+      "max_changed_lines": 190,
+      "reason": "A02 also affects upstream v2.9.2. Title-only paths alias unrelated galleries. Verify post and file ownership, and retry exclusive publication after sniffing the extension. The manager call site counts under P01. Budget 190 includes the verified exclusive-copy fallback for volumes without hard links and exclusive publication on explicit retries.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Upstream PR candidate for both desktop platforms. Preserve same-title galleries and user replacements without changing mobile downloads."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python -m unittest apple.macos.tests.test_gallery_collision",
+        "python tools/test_audit_281.py -k gallery"
       ],
       "removal_condition": "Merged upstream"
     }

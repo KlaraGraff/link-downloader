@@ -610,6 +610,7 @@ class DownloadManager:
     def _download_gallery(self, task):
         """图文：几张图同时下（不经过 yt-dlp 的格式选择），存进以标题命名的文件夹（只有一张图时直接存成一个文件）。
         已经下好的跳过：暂停后继续 = 接着下还没下的；取消 = 删掉这次下的。"""
+        from .gallery import GalleryReservation
         info = task.video.info
         s = self.get_settings()
         logger = core._Logger(self.log, f'[任务{task.id}] ')
@@ -620,21 +621,23 @@ class DownloadManager:
         core.site_cookies_fresh(info.get('webpage_url') or task.video.url, self.log)
         lock = threading.Lock()
         got = {'bytes': 0, 'done': 0, 'new': 0, 'last': 0.0}
-        created, errors, pending = [], [], []
+        completed, errors, pending = [], [], []
         outputs = {}
 
         def record(job, path, existing=False):
             index, live = job[0], job[4]
+            completed.append(path)
             outputs[index, live] = task.files.output(path, 'live' if live else 'image', index, existing)
 
         t0 = time.monotonic()
         try:
             with core.new_ydl(core.base_options(s, logger)) as ydl:
                 paths, target = core.gallery_paths(ydl, info, task.video.title, self._outtmpl(task, s), jobs)
-                task._expected_name = target
+                reservation = GalleryReservation(task, paths, target)
+                paths, task._expected_name = reservation.paths, reservation.target
                 ydl.vd_gallery_files = True
                 for job, path in zip(jobs, paths):
-                    have = '' if task.overwrite else core.existing_variant(path, video=job[4])
+                    have = '' if task.overwrite else reservation.existing(job, path, task)
                     if have:
                         record(job, have, existing=True)
                         got['bytes'] += _file_size(have)
@@ -673,9 +676,9 @@ class DownloadManager:
                     _n, final = core.fetch_file(ydl, urls, headers, path, on_bytes, lambda: bool(task._stop))
                     with lock:
                         got['done'] += 1
-                        created.append(final)
                         record(job, final)
                         task.files.remember(final)
+                        reservation.remember(job, path, outputs[_i, _live])
                     report()
 
                 report(force=True)
@@ -689,6 +692,7 @@ class DownloadManager:
                                 pass
                             except Exception as e:  # noqa: BLE001 - 一张失败不影响别的，最后一起报
                                 errors.append(e)
+                    reservation.save()
         except Exception as e:  # noqa: BLE001
             errors.append(e)
         task.speed, task.eta = 0, None
@@ -709,8 +713,7 @@ class DownloadManager:
         task.outputs = [outputs[k] for k in sorted(outputs) if outputs[k]]
         task.filepath = task._expected_name
         if len(jobs) == 1:      # 只有一个文件：扩展名可能按真实格式改过
-            task.filepath = (created[0] if created else core.existing_variant(task.filepath, video=jobs[0][4])) \
-                or task.filepath
+            task.filepath = completed[0]
         task.progress, task.stage = 1.0, ''
         task.downloaded = task.total = got['bytes']
         self._transition(task, core.DONE if got['new'] or not got['done'] else core.EXISTS)

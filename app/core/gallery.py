@@ -1,6 +1,11 @@
 """图文资源与文件下载。"""
+import errno
+import hashlib
+import json
 import os
 import re
+import shutil
+import threading
 from .. import core
 
 
@@ -100,6 +105,132 @@ def existing_variant(path, video=False):
     return ''
 
 
+_gallery_lock = threading.Lock()
+
+
+def _numbered(stem):
+    yield stem
+    for i in range(2, 10001):
+        yield f'{stem} ({i})'
+    raise OSError('同名文件太多，请更换下载目录')
+
+
+class GalleryReservation:
+    """按输出位置登记帖子和成品签名。只保存摘要，不把网址、标题或登录参数写进数据目录。"""
+    def __init__(self, task, paths, target):
+        from ..history import video_key
+
+        def digest(value):
+            return hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+        info = task.video.info
+        self.owner = digest(video_key({**info, 'webpage_url': info.get('webpage_url') or task.video.url}))
+        self.pending = {}
+        single = paths == [target]
+        base, ext = os.path.splitext(target) if single else (target, '')
+        folder = os.path.join(core.DATA, 'gallery')
+        os.makedirs(folder, exist_ok=True)
+        with _gallery_lock:
+            for stem in _numbered(base):
+                key = digest(os.path.realpath(stem).casefold())
+                self.path = os.path.join(folder, key + '.json')
+                try:
+                    data = self._read()
+                except FileNotFoundError:
+                    # 旧任务没有登记表，只有同一任务保存的签名能证明目录归属。
+                    previous = task._expected_name == stem + ext and any(
+                        task.files.output(p, '', existing=True) for p in task.files.dump()['files']
+                        if (os.path.splitext(p)[0] if single else os.path.dirname(p)) == stem)
+                    if not previous:
+                        if single and existing_variant(stem + ext):
+                            continue
+                        if not single and os.path.lexists(stem) and (
+                                not os.path.isdir(stem) or os.path.islink(stem) or
+                                any(os.path.splitext(p)[1][1:].lower() in IMAGE_EXTS + VIDEO_EXTS
+                                    for p in os.listdir(stem))):
+                            continue
+                    data = {'owner': self.owner, 'files': {}}
+                    try:
+                        with open(self.path, 'x', encoding='utf-8') as f:
+                            json.dump(data, f)
+                    except FileExistsError:
+                        continue
+                if data['owner'] == self.owner:
+                    self.files = data['files']
+                    self.target = stem + ext
+                    self.paths = [self.target] if single else [os.path.join(stem, os.path.basename(p)) for p in paths]
+                    break
+
+    def _read(self):
+        with open(self.path, encoding='utf-8') as f:
+            try:
+                return json.load(f)
+            except json.JSONDecodeError:
+                return {'owner': None}  # 其它进程仍在登记，或上次写入被中断
+
+    def existing(self, job, path, task):
+        from ..task_files import signature
+        entry = self.files.get(f'{job[0]}:{job[4]}')
+        if entry:
+            suffix, stamp = entry
+            if re.fullmatch(r'(?: \(\d+\))?\.[a-zA-Z0-9]+', suffix):
+                candidate = os.path.splitext(path)[0] + suffix
+                if stamp and signature(candidate) == stamp:
+                    return candidate
+        # 旧版或上次被中断的任务仍可凭任务清单认领，不能只看文件名。
+        candidate = existing_variant(path, video=job[4])
+        if candidate and task.files.output(candidate, '', existing=True):
+            return candidate
+        return ''
+
+    def remember(self, job, path, output):
+        if output:
+            suffix = output['path'][len(os.path.splitext(path)[0]):]
+            self.pending[f'{job[0]}:{job[4]}'] = [suffix, output['stamp']]
+
+    def save(self):
+        """一次合并本轮的成品，保留并发任务补下的其它序号。"""
+        from .. import fsutil
+        if not self.pending:
+            return
+        with _gallery_lock:
+            data = self._read()
+            if data['owner'] != self.owner:
+                raise OSError('图文保存位置已变化，请重试')
+            data['files'].update(self.pending)
+            fsutil.write_json(self.path, data, unique=True)
+
+
+def _copy_new(tmp, dest):
+    """exFAT 等不支持硬链接。独占创建并校验成品，失败时保留可能已被用户原地修改的目标。"""
+    from ..fsutil import sha256
+    with open(tmp, 'rb') as src, open(dest, 'xb') as dst:
+        identity = os.fstat(dst.fileno())
+        shutil.copyfileobj(src, dst)
+        dst.flush()
+        os.fsync(dst.fileno())
+        if sha256(tmp) != sha256(dest) or not os.path.samestat(identity, os.lstat(dest)):
+            raise OSError('图文文件复制校验失败')
+    os.unlink(tmp)
+
+
+def _publish_new(tmp, dest):
+    """重新下载也只用空闲名称，检查签名后再替换仍可能覆盖刚换入的文件。"""
+    from ..task_files import _move_new
+    stem, ext = os.path.splitext(dest)
+    for candidate in _numbered(stem):
+        try:
+            try:
+                _move_new(tmp, candidate + ext)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS):
+                    raise
+                _copy_new(tmp, candidate + ext)
+            return candidate + ext
+        except FileExistsError:
+            continue
+
+
 def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=256 * 1024):
     """下载一个小文件（图片 / 实况视频）：先写 dest.part，下完改名。地址依次试，网站返回网页（不是图片 / 视频）也算失败。
     扩展名和文件真实格式不符时按真实格式改名。on_bytes(增加的字节数)：失败时会把这个地址已经报过的字节数减回去。
@@ -139,7 +270,10 @@ def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=
             cur = os.path.splitext(dest)[1].lstrip('.').lower().replace('jpeg', 'jpg')
             if real and real != cur:
                 dest = f'{os.path.splitext(dest)[0]}.{real}'
-            os.replace(tmp, dest)
+            if getattr(ydl, 'vd_gallery_files', False) is True:
+                dest = _publish_new(tmp, dest)
+            else:
+                os.replace(tmp, dest)
             return n, dest
         except core._Stopped:
             if getattr(ydl, "vd_gallery_files", False) is True:
