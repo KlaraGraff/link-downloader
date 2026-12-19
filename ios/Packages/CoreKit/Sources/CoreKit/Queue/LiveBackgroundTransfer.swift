@@ -70,6 +70,13 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private var externalContinuedExpirationHandlers: [String: @Sendable (String) async -> Void] = [:]
     private var onTier3PauseTask: (@Sendable (String) async -> Void)?
     private var canReclaimToForeground: (@Sendable (String) async -> Bool)?
+    typealias HandoffSelection = (key: String, index: Int, workDirectory: String)
+    private var selectionProvider: (@Sendable (String) async -> HandoffSelection?)?
+
+    func setHandoffSelectionProvider(_ provider: @escaping @Sendable (String) async -> HandoffSelection?) {
+        stateLock.withLock { selectionProvider = provider }
+    }
+
     private var onSuspendForHandoff: (@Sendable (String) async -> Bool)?
     private var onChunksReconciled: (@Sendable (_ taskIDs: [String], _ waitForCompletion: Bool) async -> Void)?
 
@@ -443,7 +450,16 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         }
 
         // 3. Export remaining direct-URL stream plans from Python `ios_bridge.handoff_export`.
-        let argsJSON = try BridgeJSONCodec.encodeObject(["task_id": taskID])
+        // The worker has exited and Python no longer owns the selection.
+        let provider = stateLock.withLock { selectionProvider }
+        var arguments: [String: Any] = ["task_id": taskID]
+        if let provider {
+            guard let selection = await provider(taskID) else { return (true, []) }
+            arguments["key"] = selection.key
+            arguments["index"] = selection.index
+            arguments["work_dir"] = selection.workDirectory
+        }
+        let argsJSON = try BridgeJSONCodec.encodeObject(arguments)
         let raw = try await pythonRuntime.call(function: PythonBridgeFunction.handoffExport, argsJSON: argsJSON)
         let payload = try Self.decodeHandoffExport(from: raw)
         guard payload.supportsBackgroundHandoff, !payload.streams.isEmpty else {
@@ -466,6 +482,11 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             guard stream.remainingRanges.isEmpty || !stream.urlCandidates.isEmpty else { return (true, []) }
             let sliced = Self.sliceRanges(stream.remainingRanges, maxChunkBytes: stream.maxChunkBytes)
             let isWholeFileStream = sliced.contains { $0.isWholeFile }
+            if !isWholeFileStream && !sliced.isEmpty {
+                guard stream.totalBytes > 0, sliced.allSatisfy({
+                    $0.startOffset >= 0 && $0.endOffset <= stream.totalBytes
+                }) else { return (true, []) }
+            }
             let streamRemainingBytes = isWholeFileStream
                 ? max(0, stream.totalBytes)
                 : sliced.reduce(Int64(0)) { partial, range in partial + range.length }
@@ -482,7 +503,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 headers: stream.headers,
                 partFilePath: stream.partFilePath,
                 stateFilePath: stream.stateFilePath,
-                totalBytes: streamTotalBytes,
+                totalBytes: stream.totalBytes,
                 preHandoffDownloadedBytes: streamPreHandoffBytes
             ))
 
@@ -579,11 +600,14 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
         for chunk in pendingRows where tasksToResume.count < slots {
             let candidates: [String]
+            let expectedTotal: Int64?
             let headers: [String: String]
             if let stream = streamsByIndex[chunk.streamIndex], !stream.urlCandidates.isEmpty {
+                expectedTotal = stream.totalBytes
                 candidates = stream.urlCandidates
                 headers = stream.headers
             } else if let fallbackMeta, fallbackMeta.streamIndex == chunk.streamIndex, !fallbackMeta.urlCandidates.isEmpty {
+                expectedTotal = fallbackMeta.expectedTotal
                 candidates = fallbackMeta.urlCandidates
                 headers = fallbackMeta.headers
             } else {
@@ -596,6 +620,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 url: firstURL,
                 headers: headers,
                 chunk: chunk,
+                expectedTotal: expectedTotal,
                 urlCandidates: candidates,
                 urlIndex: 0,
                 allowsCellular: allowsCellular
@@ -1011,6 +1036,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         url: URL,
         headers: [String: String],
         chunk: BackgroundChunkRecord,
+        expectedTotal: Int64?,
         urlCandidates: [String],
         urlIndex: Int,
         allowsCellular: Bool
@@ -1037,6 +1063,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             streamIndex: chunk.streamIndex,
             startOffset: chunk.startOffset,
             endOffset: chunk.endOffset,
+            expectedTotal: expectedTotal,
             partFilePath: chunk.partFilePath,
             headers: headers,
             urlCandidates: urlCandidates,
@@ -1060,18 +1087,9 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         guard !isDiscarding(meta.taskID) else { return }
 
         let isWholeFile = meta.endOffset < 0
-        if let httpResponse = downloadTask.response as? HTTPURLResponse {
-            let validStatus: Bool
-            if isWholeFile {
-                validStatus = httpResponse.statusCode == 200
-            } else {
-                validStatus = httpResponse.statusCode == 206
-                    || (httpResponse.statusCode == 200 && meta.startOffset == 0)
-            }
-            guard validStatus else {
-                recordChunkFailureAsync(meta: meta)
-                return
-            }
+        guard meta.accepts(downloadTask.response) else {
+            recordChunkFailureAsync(meta: meta)
+            return
         }
 
         let fm = FileManager.default
@@ -1255,6 +1273,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                         url: nextURL,
                         headers: meta.headers,
                         chunk: chunkRecord,
+                        expectedTotal: meta.expectedTotal,
                         urlCandidates: meta.urlCandidates,
                         urlIndex: nextIndex,
                         allowsCellular: allowsCellular
@@ -1643,10 +1662,30 @@ internal struct ChunkTaskMetadata: Codable, Sendable {
     let streamIndex: Int
     let startOffset: Int64
     let endOffset: Int64
+    let expectedTotal: Int64?
     let partFilePath: String
     let headers: [String: String]
     let urlCandidates: [String]
     let urlIndex: Int
+
+    func accepts(_ response: URLResponse?) -> Bool {
+        guard let http = response as? HTTPURLResponse else { return false }
+        if let tag = headers["If-Match"], let returned = http.value(forHTTPHeaderField: "ETag"),
+           tag != returned { return false }
+        let range = http.value(forHTTPHeaderField: "Content-Range")
+        if endOffset < 0 {
+            return startOffset == 0 && http.statusCode == 200 && range == nil
+        }
+        guard let expectedTotal, startOffset >= 0, startOffset < endOffset,
+              endOffset <= expectedTotal else { return false }
+        if http.statusCode == 200 {
+            return startOffset == 0 && endOffset == expectedTotal && range == nil
+        }
+        guard http.statusCode == 206, let range else { return false }
+        let fields = range.split(separator: " ", maxSplits: 1)
+        guard fields.count == 2, fields[0].lowercased() == "bytes" else { return false }
+        return fields[1] == "\(startOffset)-\(endOffset - 1)/\(expectedTotal)"
+    }
 }
 
 private struct SnakeCaseHandoffExport: Decodable {

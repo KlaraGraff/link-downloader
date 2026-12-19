@@ -561,11 +561,15 @@ private final class WholeFileMockURLProtocol: URLProtocol {
             return
         }
         let (statusCode, body) = handler(request)
+        var headers = ["Content-Length": "\(body.count)"]
+        if statusCode == 206, let range = request.value(forHTTPHeaderField: "Range") {
+            headers["Content-Range"] = "bytes \(range.dropFirst(6))/1000000"
+        }
         let response = HTTPURLResponse(
             url: url,
             statusCode: statusCode,
             httpVersion: "HTTP/1.1",
-            headerFields: ["Content-Length": "\(body.count)"]
+            headerFields: headers
         )!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         if !body.isEmpty {

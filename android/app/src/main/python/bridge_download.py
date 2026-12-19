@@ -534,6 +534,8 @@ def _download_option(info, opt, out_dir, callback, frag=None, plain=True):
                   'vd_cancel_http': callback.is_cancelled})
         try:
             with core.new_ydl(o) as ydl:
+                if getattr(bridge, '_guard_fallback_ranges', None):
+                    bridge._guard_fallback_ranges(ydl, f)
                 r = ydl.process_ie_result(dict(info), download=True)
         except (core.yt().DownloadCancelled, fastdl.Cancelled):
             raise _Cancelled() from None

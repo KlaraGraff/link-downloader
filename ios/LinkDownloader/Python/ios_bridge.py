@@ -1,6 +1,6 @@
 """iOS Python adapter layer (PLAN.md §5.1 / §5.3 / §8 / §15.1).
 
-Keeps upstream `app/*.py` and `android_bridge.py` completely unmodified:
+Bridge responsibilities:
 - Single JSON entrypoint `dispatch(fn, args_json)` with strict whitelist.
 - Reverse host callbacks via built-in `_ldhost.call(kind, payload_json)` (GIL released in PyHost.c).
 - Pure-Python `threading.Event` cancellation (zero cross-language polling overhead).
@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -86,9 +87,60 @@ def _ensure_bridge():
         import android_bridge  # type: ignore[import-not-found]
 
         # Enforce identity before the shared URL refresher overlays the old metadata.
+        from app import fastdl
+        fastdl.STRICT_RANGES = True
         android_bridge._verify_refresh_identity = True
+        android_bridge._guard_fallback_ranges = _guard_fallback_ranges
         _bridge = android_bridge
     return _bridge
+
+
+def _guard_fallback_ranges(ydl: Any, fmt: dict[str, Any]) -> None:
+    """Check requests from yt-dlp's single-connection and fragment downloaders before they read."""
+    from app import fastdl
+
+    send = ydl.urlopen
+    totals = {}
+    tags = {}
+    if fmt.get("url") and fmt.get("filesize"):
+        totals[fmt["url"]] = int(fmt["filesize"])
+    lock = threading.Lock()
+
+    def checked(request):
+        requested = getattr(request, "headers", {}).get("Range")
+        response = send(request)
+        try:
+            status = fastdl._status(response)
+            content_range = fastdl._header(response, "Content-Range")
+            if not requested and status == 200 and not content_range:
+                return response
+            bounds = re.fullmatch(r"bytes=([0-9]+)-([0-9]*)", requested or "bytes=0-", re.I)
+            if not bounds:
+                raise fastdl.DownloadFailed("无效的分段请求")
+            start = int(bounds[1])
+            end = int(bounds[2]) + 1 if bounds[2] else None
+            url = getattr(request, "url", request)
+            with lock:
+                known = totals.get(url)
+                if status == 200 and not content_range and start == 0 and (end is None or end == known):
+                    if known and int(fastdl._header(response, "Content-Length") or 0) != known:
+                        raise fastdl.DownloadFailed("服务器返回的文件大小不对")
+                    return response
+                span = fastdl._CONTENT_RANGE.fullmatch(content_range.strip())
+                if status != 206 or not span or span[3] == "*":
+                    raise fastdl.DownloadFailed("服务器没有按分段返回")
+                total = int(span[3])
+                fastdl._check_range(response, start, known, end if end is not None else total)
+                tag = fastdl._strong_tag(response)
+                if tag and not fastdl._same_tag(tags.setdefault(url, tag), tag):
+                    raise fastdl.DownloadFailed("服务器上的文件和刚才的不一样")
+                totals[url] = total
+            return response
+        except Exception:
+            response.close()
+            raise
+
+    ydl.urlopen = checked
 
 
 def _ok(data: Any) -> str:
@@ -553,7 +605,7 @@ def _subtract_intervals(
     return merged
 
 
-def _read_vdstate_remaining(state_path: str, stream_index: int) -> tuple[int, list[dict[str, Any]]]:
+def _read_vdstate_remaining(state_path: str, stream_index: int) -> tuple[int, list[dict[str, Any]], str]:
     with open(state_path, encoding="utf-8") as fh:
         st = json.load(fh)
     total = int(st.get("total") or 0)
@@ -571,7 +623,7 @@ def _read_vdstate_remaining(state_path: str, stream_index: int) -> tuple[int, li
                     "endOffset": end,
                 }
             )
-    return total, ranges
+    return total, ranges, str(st.get('etag') or '')
 
 
 def _cookie_header_for_url(ydl: Any, url: str) -> str:
@@ -670,6 +722,7 @@ def handoff_export(
                 state_path = part_path + ".vdstate"
 
                 total = 0
+                etag = ''
                 remaining: list[dict[str, Any]] = []
                 whole_file = False
                 exact_size = int(f.get("filesize") or 0)
@@ -677,7 +730,7 @@ def handoff_export(
 
                 if os.path.exists(state_path):
                     try:
-                        total, remaining = _read_vdstate_remaining(state_path, stream_idx)
+                        total, remaining, etag = _read_vdstate_remaining(state_path, stream_idx)
                         if not remaining:
                             continue
                     except (OSError, ValueError, TypeError):
@@ -707,6 +760,8 @@ def handoff_export(
                             "reason": "没有可交接的剩余直链区间", "streams": []}
                 headers = dict(_bridge._headers(info, f))
                 headers.setdefault("Accept-Encoding", "identity")
+                if len(etag) >= 2 and etag.startswith('"') and etag.endswith('"'):
+                    headers["If-Match"] = etag
                 if ydl_ctx is not None:
                     cookie_val = _cookie_header_for_url(ydl_ctx, urls[0])
                     if cookie_val:
@@ -765,7 +820,7 @@ def handoff_export(
         state_path = os.path.join(resolved_work_dir, name)
         part_path = state_path[: -len(".vdstate")]
         try:
-            total, remaining = _read_vdstate_remaining(state_path, stream_idx)
+            total, remaining, _ = _read_vdstate_remaining(state_path, stream_idx)
         except (OSError, ValueError, TypeError):
             continue
         if not remaining:
@@ -1094,6 +1149,12 @@ def _fn_parse(args: dict[str, Any]) -> Any:
                     _parse_cancels.pop(card_id, None)
 
 
+def _fn_release_result(args: dict[str, Any]) -> None:
+    import parse_results
+
+    parse_results.release_result(str(args.get("key") or ""))
+
+
 def _fn_cancel_parse(args: dict[str, Any]) -> Any:
     card_id = str(args.get("card_id") or "")
     with _state_lock:
@@ -1164,6 +1225,7 @@ def _fn_download(args: dict[str, Any]) -> Any:
             with _state_lock:
                 if _task_cancels.get(task_id) is cancel_ev:
                     _task_cancels.pop(task_id, None)
+                    _active_downloads.pop(task_id, None)
 
 
 def _fn_cancel_task(args: dict[str, Any]) -> Any:
@@ -1645,6 +1707,7 @@ DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
     "needs_queue": _fn_needs_queue,
     "parse": _fn_parse,
     "cancel_parse": _fn_cancel_parse,
+    "release_result": _fn_release_result,
     "collection_entries": _fn_collection_entries,
     "collection_switch": _fn_collection_switch,
     "bili_favorites": _fn_bili_favorites,

@@ -4,7 +4,7 @@ Machine-checked counterpart: [patches.json](patches.json), enforced by [check_up
 
 Any modification to files that exist in the synced upstream tag (`base_ref` in `patches.json`, now `v2.9.2`; bump it with each sync) **must** be registered here. New files outside `apple/` / `ios/` must be listed under a patch too. All Apple-specific code belongs under `apple/` or `ios/`.
 
-## Registered Patches (50 Upstream Files + 6 added, base v2.9.2)
+## Registered Patches (52 Upstream Files + 6 added, base v2.9.2)
 
 | ID | Category | Upstream Files | Budget (lines) | Conflict Risk | Upstream PR Status | Removal Condition |
 | :-: | :-: | --- | ---: | :-: | :-: | --- |
@@ -28,6 +28,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P19** | `b_upstream_pr` | `app/task_store.py`, `tools/offline/boundaries.py` | 115 | low | desktop task snapshot batching | Merged upstream |
 | **P20** | `c_local_only` | `.github/workflows/ci.yml` | 21 | low | none (CoreKit PR job, #51, and P25 offscreen tests) | Equivalent Apple-owned workflow |
 | **P21** | `b_upstream_pr` | `pan/internal/queue/transfer_test.go` | 18 | low | upstream PR candidate (Windows transfer lifecycle test, #52) | Merged upstream |
+| **P22** | `b_upstream_pr` | `app/fastdl.py`, `app/clip.py` | 35 | low | upstream PR candidate for strict iOS range validation | Merged upstream |
 | **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 310 | low | system-owned mobile pauses (A14) | Merged upstream |
 | **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py` | 195 | medium | macOS opt-in `LD_DEFER_TASK_CARDS=1` (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
 | **P25** | `c_local_only` | new `app/task_viewport.py` | 205 | medium | macOS viewport behind P24 flag (integration in P07 and P24) | Native macOS list or upstream equivalent |

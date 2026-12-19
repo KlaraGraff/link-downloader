@@ -41,6 +41,60 @@ class IosBridgeUnitTests(unittest.TestCase):
         ios_bridge._set_host_call_for_test(None)
         assert_runtime_isolated()
 
+    def test_ios_range_rejects_missing_or_mismatched_bounds_before_read(self):
+        from app import fastdl
+        ios_bridge._ensure_bridge()
+        for header in ("", "bytes 0-3/8", "bytes 4-6/8", "bytes 4-7/9", "bytes 4-7/*", "bytes 4-7/8 junk"):
+            with self.subTest(header=header):
+                response = SimpleNamespace(status=206, headers={"Content-Range": header},
+                                           close=lambda: None, read=lambda _: self.fail("read invalid range"))
+                dl = fastdl.FastDownloader(["url"], {}, "", lambda *_: response)
+                dl.total = 8
+                with self.assertRaises(fastdl.DownloadFailed):
+                    dl._fetch(fastdl._Seg(4, 8), fastdl._Conn(0), "url", [])
+
+    def test_clip_and_fallback_reject_wrong_range_before_read(self):
+        from app import clip, fastdl
+        ios_bridge._ensure_bridge()
+        closed = []
+        response = SimpleNamespace(status=206, headers={"Content-Range": "bytes 0-3/8"},
+                                   close=lambda: closed.append(True), read=lambda _: self.fail("invalid read"))
+        reader = clip.RangeReader(["url"], {}, lambda *_: response)
+        with self.assertRaises(fastdl.DownloadFailed):
+            reader._get("url", 4, 8)
+        ydl = SimpleNamespace(urlopen=lambda _: response)
+        ios_bridge._guard_fallback_ranges(ydl, {"url": "url", "filesize": 8})
+        request = SimpleNamespace(url="url", headers={"Range": "bytes=4-7"})
+        for status, header in [(206, "bytes 0-3/8"), (206, "bytes 4-7/9"), (200, ""), (206, "")]:
+            response.status = status
+            response.headers["Content-Range"] = header
+            with self.assertRaises(fastdl.DownloadFailed):
+                ydl.urlopen(request)
+        self.assertEqual(len(closed), 5)
+        response.status = 206
+        response.headers["Content-Range"] = "bytes 4-7/8"
+        self.assertIs(ydl.urlopen(request), response)
+
+    def test_parse_and_download_owners_return_to_baseline(self):
+        from unittest.mock import patch
+        stores = (parse_results._users, parse_results._infos, parse_results._cols,
+                  ios_bridge._active_downloads, ios_bridge._task_cancels)
+        baseline = list(map(len, stores))
+
+        def download(key, index, directory, cb, *args):
+            if index == 1:
+                ios_bridge._fn_cancel_task({"task_id": key})
+                return '{"cancelled":true}'
+            return '{}' if index == 0 else '{"error":"expired"}'
+
+        with patch.object(ios_bridge, "_bridge", SimpleNamespace(download=download)), \
+             patch.object(ios_bridge, "_ensure_jsc_registered"), patch.object(ios_bridge, "_install_motion_patch"):
+            for i in range(1001):
+                key = parse_results.remember(({"title": str(i)}, []), {"title": str(i)})
+                ios_bridge._fn_download({"key": key, "task_id": key, "index": i % 3})
+                ios_bridge.dispatch("release_result", json.dumps({"key": ios_bridge._VIDEO_PREFIX + key}))
+        self.assertEqual(list(map(len, stores)), baseline)
+
     def test_dispatch_rejects_unknown_function(self) -> None:
         raw = ios_bridge.dispatch("not_in_whitelist", "{}")
         env = json.loads(raw)
@@ -606,7 +660,7 @@ else:
                 with open(video_part, "wb") as fh:
                     fh.truncate(10000)
                 with open(video_state, "w", encoding="utf-8") as fh:
-                    json.dump({"total": 10000, "segments": [[0, 10000, 1000]]}, fh)
+                    json.dump({"total": 10000, "segments": [[0, 10000, 1000]], "etag": '"original"'}, fh)
 
                 res = ios_bridge.handoff_export("t-bili-dual", work_dir=tmp, key=key, index=0)
                 self.assertTrue(res["supportsBackgroundHandoff"])
@@ -614,6 +668,7 @@ else:
 
                 # Stream 0: ranged video with .vdstate -> wholeFile=False, maxChunkBytes=0
                 s0 = res["streams"][0]
+                self.assertEqual(s0["headers"]["If-Match"], '"original"')
                 self.assertEqual(s0["streamIndex"], 0)
                 self.assertFalse(s0["wholeFile"])
                 self.assertEqual(s0["maxChunkBytes"], 0)

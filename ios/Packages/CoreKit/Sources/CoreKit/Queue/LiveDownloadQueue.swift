@@ -207,7 +207,12 @@ public actor LiveDownloadQueue: DownloadQueue {
     // If disk pressure prevents committing the manifest, keep the exact fallback
     // selection in this process. Re-entering Python with the original index can erase it.
     private var pendingCheckpoints: [String: (artifact: ReadyMergedArtifact, inputs: [URL])] = [:]
-    private var liveHandles: [String: (key: String, option: MediaOption?)] = [:]
+    private var liveHandles: [String: (key: String, option: MediaOption?, owner: ParseResultOwner)] = [:]
+
+    private func handoffSelection(_ id: String) -> LiveBackgroundTransfer.HandoffSelection? {
+        guard let handle = liveHandles[id], let record = tasksByID[id] else { return nil }
+        return (handle.key, record.optionIndex, record.workDirectory)
+    }
     private var tasksByID: [String: DownloadTaskRecord] = [:]
     private var orderedIDs: [String] = [] // newest first
     // A slot covers both launch preflight and the worker, including all actor suspensions.
@@ -264,6 +269,9 @@ public actor LiveDownloadQueue: DownloadQueue {
             }
             liveTransfer.setTier3PauseHandler { [weak self] taskID in
                 await self?.pause(taskID: taskID, reason: .backgroundSuspended)
+            }
+            liveTransfer.setHandoffSelectionProvider { [weak self] id in
+                await self?.handoffSelection(id)
             }
             liveTransfer.setHandoffSuspendHandler { [weak self] taskID in
                 await self?.suspendForBackgroundHandoff(taskID: taskID) ?? true
@@ -336,7 +344,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         )
 
         try await store.upsertTask(record)
-        liveHandles[id] = (media.key, opt)
+        liveHandles[id] = (media.key, opt, media.parseOwner)
         tasksByID[record.id] = record
         orderedIDs.insert(record.id, at: 0)
         broadcast(.taskUpdated(record))
@@ -1662,6 +1670,9 @@ public actor LiveDownloadQueue: DownloadQueue {
         didWireBackgroundTransfer = true
         liveTransfer.setTier3PauseHandler { [weak self] taskID in
             await self?.pause(taskID: taskID, reason: .backgroundSuspended)
+        }
+        liveTransfer.setHandoffSelectionProvider { [weak self] id in
+            await self?.handoffSelection(id)
         }
         liveTransfer.setHandoffSuspendHandler { [weak self] taskID in
             await self?.suspendForBackgroundHandoff(taskID: taskID) ?? true
