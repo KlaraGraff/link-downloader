@@ -1,5 +1,5 @@
 {
-  "base_ref": "upstream/main",
+  "base_ref": "v2.9.2",
   "enforce_budgets": true,
   "apple_owned_prefixes": [
     "apple/",
