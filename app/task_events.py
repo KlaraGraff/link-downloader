@@ -6,6 +6,20 @@ from . import core
 log = logging.getLogger(__name__)
 
 
+def update(host, task):
+    """旧任务的延迟通知不应影响同 ID 的新任务。先处理状态，再按需显示。"""
+    if host.manager.contains(task):
+        advance(host._prev_status, task, host._on_status_changed)
+        host._task_cards.update(task)
+
+
+def remove(host, task):
+    if host.manager.remove(task):
+        host._prev_status.pop(task.id, None)
+        host._tasks_save_timer.start()
+        host._task_cards.remove(task)
+
+
 def advance(previous, task, on_change):
     s = task.status
     prev = previous.get(task.id)
