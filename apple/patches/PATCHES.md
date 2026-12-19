@@ -4,11 +4,11 @@ Machine-checked counterpart: [patches.json](patches.json), enforced by [check_up
 
 Any modification to files that exist in the synced upstream tag (`base_ref` in `patches.json`, now `v2.9.2`; bump it with each sync) **must** be registered here. New files outside `apple/` / `ios/` must be listed under a patch too. All Apple-specific code belongs under `apple/` or `ios/`.
 
-## Registered Patches (33 Upstream Files + 4 added, base v2.9.2)
+## Registered Patches (37 Upstream Files + 4 added, base v2.9.2)
 
 | ID | Category | Upstream Files | Budget (lines) | Conflict Risk | Upstream PR Status | Removal Condition |
 | :-: | :-: | --- | ---: | :-: | :-: | --- |
-| **P01** | `b_upstream_pr` | `app/config.py`, `app/core/manager.py`, `app/core/options.py`, `app/danmaku.py`, `app/gif.py`, `app/library_ui.py`, `tools/testkit.py`, `tools/offline/media.py`, `tools/offline/updates.py` | 95 | low | prepared locally (`upstream-prs/`) | Merged upstream |
+| **P01** | `b_upstream_pr` | `app/core/manager.py`, `app/core/options.py`, `app/danmaku.py`, `app/gif.py`, `app/library_ui.py`, `tools/testkit.py`, `tools/offline/media.py`, `tools/offline/updates.py` | 95 | low | prepared locally (`upstream-prs/`) | Merged upstream |
 | **P02** | `b_upstream_pr` | `pan/internal/provider/telegram/telegram.go`, `pan/internal/provider/torrent/torrent.go` | 6 | low | prepared locally (`upstream-prs/`) | Merged upstream (`pan/` → 0 diff) |
 | **P03** | `b_upstream_pr` | `.github/workflows/r2-release.yml` | 5 | low | prepared locally (`upstream-prs/`) | Merged upstream |
 | **P04** | `b_upstream_pr` | `app/core/errors.py`, `app/pan.py`, `app/runtime_update.py`, `app/theme.py` | 52 | medium | prepared locally (`upstream-prs/`) | Hooks merged upstream |
@@ -21,12 +21,17 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P12** | `b_upstream_pr` | `pan/internal/fsutil/rename_other.go`, new `rename_darwin.go` + `rename_darwin_test.go` | 110 | low | not prepared yet | Merged upstream |
 | **P13** | `b_upstream_pr` | `app/page_sniff.py`, `app/sniffer.py`, `tools/offline/login.py` | 200 | medium | not prepared yet (upstream PR candidate: platform-neutral sniff fixes) | Merged upstream |
 | **P14** | `b_upstream_pr` | new `app/danmaku_seg.py`, `android/app/src/main/python/bridge_extras.py`, `android/app/build.gradle.kts`, `tools/offline/render.py`, new `tools/offline/fixtures/bili_dm_seg.b64` | 530 | low | not prepared yet (upstream PR candidate: full Bilibili danmaku via seg.so) | Merged upstream |
+| **P15** | `b_upstream_pr` | `app/config.py`, `tools/test_gui_smoke.py` | 100 | low | upstream PR candidate (A03, publish only complete desktop imports) | Merged upstream |
 | **P16** | `b_upstream_pr` | `app/core/gallery.py`, `tools/test_audit_281.py` | 190 | low | upstream PR candidate (A02 desktop gallery collisions) | Merged upstream |
 | **P17** | `b_upstream_pr` | `android/app/src/main/python/bridge_download.py` | 12 | low | upstream PR candidate for media identity checks on URL refresh | Merged upstream |
 
 ### P16 notes
 
 The desktop manager reserves a name before starting gallery workers, checks post identity and file signatures on resume, and publishes exclusively even on explicit retries. P01 includes the manager changes because the checker assigns each file to one patch. The offline race probe lives in `apple/macos/tests/test_gallery_collision.py`.
+
+### P15 notes
+
+- The checker assigns each file to one patch. P15 includes the existing P01 executable suffix in `app/config.py`. Return that file to P01 if the import fix lands first.
 
 ### P14 notes
 

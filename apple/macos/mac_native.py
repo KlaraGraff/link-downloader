@@ -15,7 +15,10 @@ import os
 import subprocess
 import threading
 
-from app.config import DATA
+from apple.macos.wording import data_base
+
+# Importing app.config applies pending data. Resolve the lock path before that import.
+DATA = os.path.join(data_base(), 'VideoDownloader')
 
 # ---------------------------------------------------------------- 钥匙串里的密钥
 # 登录信息本身还是一个个加密文件，钥匙串里只放一把 32 字节的随机密钥。

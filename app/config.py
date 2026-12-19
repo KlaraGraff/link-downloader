@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import uuid
 from dataclasses import asdict, dataclass, field, fields
 
 from . import secure_store, fsutil
@@ -111,10 +112,82 @@ def has_legacy_data(folder):
 
 
 PENDING = os.path.join(DATA, 'import_pending')
+_READY = '.ready.json'
+
+
+def _inventory(folder, *, legacy_only=False):
+    files = {}
+    for entry in os.scandir(folder):
+        if legacy_only and entry.name not in LEGACY_ITEMS:
+            continue
+        if entry.is_dir(follow_symlinks=False):
+            files[entry.name] = _inventory(entry.path)
+        elif entry.is_file(follow_symlinks=False):
+            files[entry.name] = entry.stat().st_size
+        else:
+            raise OSError('不支持的导入文件：' + entry.path)
+    return files
+
+
+def _validate_import(folder, items):
+    if not has_legacy_data(folder) or any(isinstance(items.get(n), dict) for n in ('history.db-wal', 'history.db-shm')):
+        raise OSError('没有找到旧版的数据')
+    for name, kind in (('config.json', dict), ('tasks.json', list)):
+        if name in items:
+            try:
+                with open(os.path.join(folder, name), encoding='utf-8') as f:
+                    if not isinstance(json.load(f), kind):
+                        raise ValueError
+            except (ValueError, RecursionError) as exc:
+                raise OSError('导入文件格式错误：' + name) from exc
+    if 'history.db' in items:
+        with open(os.path.join(folder, 'history.db'), 'rb') as f:
+            if f.read(16) != b'SQLite format 3\x00':
+                raise OSError('导入文件格式错误：history.db')
+
+
+def _quarantine():
+    path = os.path.join(os.path.dirname(PENDING), 'import_quarantine-' + uuid.uuid4().hex)
+    os.rename(PENDING, path)
+    return path
+
+
+def _stage_import(src):
+    parent = os.path.dirname(PENDING)
+    os.makedirs(parent, exist_ok=True)
+    stage = tempfile.mkdtemp(dir=parent, prefix='import_stage-')
+    try:
+        expected = _inventory(src, legacy_only=True)
+        done = import_legacy(src, dest=stage)
+        files = _inventory(stage)
+        if set(done) != expected.keys() or files != expected:
+            raise OSError('旧版数据不完整')
+        _validate_import(stage, files)
+        with open(os.path.join(stage, _READY), 'x', encoding='utf-8') as f:
+            json.dump(files, f)
+        # 非空目录不能直接替换。保留未标记的旧版暂存，绝不合并两次导入。
+        previous = None
+        marked = False
+        if os.path.isdir(PENDING):
+            marked = os.path.isfile(os.path.join(PENDING, _READY))
+            previous = _quarantine()
+        try:
+            os.rename(stage, PENDING)
+        except OSError:
+            if previous and marked:
+                os.rename(previous, PENDING)
+            raise
+        if previous and marked:
+            shutil.rmtree(previous, ignore_errors=True)
+        return done
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def import_legacy(src, overwrite=True, dest=DATA):
     """把旧版程序文件夹里的数据复制到数据目录（原文件保留）。返回复制了哪些。"""
+    if os.fspath(dest) == PENDING:
+        return _stage_import(src)
     os.makedirs(dest, exist_ok=True)
     done = []
     for name in LEGACY_ITEMS:
@@ -164,7 +237,21 @@ def _apply_pending():
     """设置里「导入旧版数据」放进来的文件：启动时（还没打开数据库）换上。"""
     if not os.path.isdir(PENDING):
         return
+    try:
+        if os.path.islink(PENDING):
+            raise ValueError
+        files = _inventory(PENDING)
+        if files.pop(_READY, None) is None or not files.keys() <= set(LEGACY_ITEMS):
+            raise ValueError
+        with open(os.path.join(PENDING, _READY), encoding='utf-8') as f:
+            if files != json.load(f):
+                raise ValueError
+        _validate_import(PENDING, files)
+    except (OSError, ValueError, RecursionError):
+        logging.getLogger(__name__).warning('导入数据不完整，已隔离：%s', _quarantine())
+        return
     import_legacy(PENDING, overwrite=True)
+    os.remove(os.path.join(PENDING, _READY))
     shutil.rmtree(PENDING, ignore_errors=True)
 
 

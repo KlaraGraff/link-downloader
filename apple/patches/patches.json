@@ -43,7 +43,6 @@
         "ios"
       ],
       "files": [
-        "app/config.py",
         "app/core/manager.py",
         "app/core/options.py",
         "app/danmaku.py",
@@ -353,6 +352,24 @@
         "cd tools && /Users/OA/Creation/link/.venv/bin/python test_core_offline.py DanmakuSegmentTest DanmakuAreaTest"
       ],
       "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P15",
+      "title": "Publish only complete legacy imports (A03)",
+      "category": "b_upstream_pr",
+      "platforms": ["macos"],
+      "files": ["app/config.py", "tools/test_gui_smoke.py"],
+      "max_changed_lines": 100,
+      "reason": "A failed copy left a partial import that startup silently applied. Stage in a sibling directory, verify a ready manifest and quarantine unmarked or incomplete generations. Includes the P01 executable suffix in config.py because each file maps to one patch.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Upstream PR candidate: a failed desktop import must never replace live data on restart."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python -m unittest apple.macos.tests.test_legacy_import"
+      ],
+      "removal_condition": "Merged upstream, retaining P01 until its executable suffix change also lands"
     },
     {
       "id": "P16",

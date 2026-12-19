@@ -838,7 +838,8 @@ class PageTest(kit.Smoke):
         with open(os.path.join(old, 'config.json'), 'w', encoding='utf-8') as f:
             f.write('{}')
         kit.step(panel._import_legacy, (ui.Dialog, kit.agree), ui.Dialog)            # 第二次问「现在退出吗」：先不退
-        self.assertEqual(os.listdir(config.PENDING), ['config.json'])
+        self.assertCountEqual(os.listdir(config.PENDING), ['config.json', '.ready.json'])
+        os.remove(os.path.join(config.PENDING, '.ready.json'))
         os.remove(os.path.join(config.PENDING, 'config.json'))
         os.rmdir(config.PENDING)
 
