@@ -8,7 +8,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from .. import danmaku, fastdl, ffprog, fragfix, core
+from .. import danmaku, danmaku_seg, fastdl, ffprog, fragfix, core
 from ..config import ffmpeg_dir
 from .redaction import redact
 
@@ -869,7 +869,7 @@ class DownloadManager:
             'format': task.option.format,
             'outtmpl': {'default': base.replace('%', '%%') + '.%(ext)s'},
         })
-        source = None
+        source = full_dm = None
         try:
             with core.new_ydl(opts) as ydl:
                 if task.recovery:
@@ -893,6 +893,8 @@ class DownloadManager:
                         if sub.get('filepath') and lang in opts['subtitleslangs']:
                             task.files.finished(sub['filepath'], changed=sub['filepath'] not in task.attachments)
                             task.attachments[sub['filepath']] = 'subtitle'
+                if want_dm:   # 旧 XML 有条数上限：按段取全部弹幕，下面合并进去
+                    full_dm = danmaku_seg.fetch(ydl, info, lambda lv, m: self.log(lv, f'[任务{task.id}] {m}'))
         except Exception as e:  # noqa: BLE001
             if not task._stop:
                 reason = '等待超时' if stop() else str(e)
@@ -913,6 +915,9 @@ class DownloadManager:
                        info) if task.option.streams else info
             try:
                 task.files.check(xml)
+                if full_dm:
+                    danmaku_seg.write(xml, full_dm)
+                    task.files.finished(xml, changed=True)
                 if task.recovery and os.path.lexists(base + '.danmaku.ass'):
                     task.files.check(base + '.danmaku.ass')
                 n = danmaku.convert_file(xml, base + '.danmaku.ass', fmt.get('width'), fmt.get('height'),

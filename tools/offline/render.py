@@ -1,4 +1,5 @@
 """弹幕、动图和动态照片。"""
+import base64
 import contextlib
 import io
 import json
@@ -358,6 +359,146 @@ class DanmakuAreaTest(unittest.TestCase):
             r = json.loads(b.danmaku_prepare('dm', 0, folder, area=25))
         with open(r['layout'], encoding='utf-8') as f:
             self.assertEqual({row for *_, row, _ in json.load(f)['items']}, set(range(5)))
+
+
+@needs('yt_dlp')
+class DanmakuSegmentTest(unittest.TestCase):
+    """B站完整弹幕：旧 XML 接口有条数上限，改用 protobuf 分段接口取全，写回同一种 XML；接口失败时保留旧 XML"""
+    FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fixtures', 'bili_dm_seg.b64')  # 真实一段里的 32 条（base64）
+    CID = '44556552012'
+    INFO = {'duration': 400, 'webpage_url': 'https://www.bilibili.com/video/BV1kcUvzuEuW',
+            'subtitles': {'danmaku': [{'ext': 'xml', 'url': f'https://comment.bilibili.com/{CID}.xml'}]},
+            'formats': [{'format_id': '80', 'width': 1920, 'height': 1080}]}
+    # 旧接口：一条和分段接口重复（同一个弹幕 id），一条只有旧接口有
+    LEGACY = ('<?xml version="1.0" encoding="UTF-8"?><i><maxlimit>500</maxlimit>'
+              '<d p="7.71500,1,25,16777215,1797590322,0,81da9c94,2269111106662865152,11">真快啊，又一年了</d>'
+              '<d p="1.50000,4,25,255,1797590000,0,abcd,1,10">只在旧接口</d></i>')
+
+    def setUp(self):
+        from app import danmaku_seg
+        self.seg = danmaku_seg
+        with open(self.FIXTURE, 'rb') as f:
+            self.data = base64.b64decode(f.read())
+        self.folder = tempfile.mkdtemp(dir=_TMP)
+
+    def ydl(self, fail=None, legacy=True, base=None):
+        test, asked = self, []
+
+        class Ydl:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                pass
+
+            def process_ie_result(self, info, download):
+                if legacy:
+                    with open(base + '.danmaku.xml', 'w', encoding='utf-8') as f:
+                        f.write(test.LEGACY)
+
+            def urlopen(self, req):
+                asked.append(req)
+                if fail:
+                    raise fail
+                return io.BytesIO(test.data if req.url.endswith('segment_index=1') else b'')
+        return Ydl(), asked
+
+    def test_decode_recorded_segment(self):
+        elems = self.seg.parse_segment(self.data)
+        self.assertEqual(len(elems), 32)
+        self.assertEqual(elems[0], {'id': 2269111106662865152, 'progress': 7715, 'mode': 1, 'fontsize': 25, 'color': 16777215,
+                                    'midHash': '81da9c94', 'content': '真快啊，又一年了', 'ctime': 1797590322, 'weight': 11,
+                                    'idStr': '2269111106662865152'})
+        self.assertEqual({e['mode'] for e in elems}, {1, 4, 5})
+
+    def test_decoder_edges(self):
+        # 负数 varint（10 字节补码）、fixed32/fixed64 跳过、外层未知字段忽略；数据截断时报错，不会死循环
+        elem = b'\x10' + b'\xff' * 9 + b'\x01' + b'\x3a\x02hi' + b'\x45\x00\x00\x00\x00' + b'\x49' + b'\x00' * 8
+        data = b'\x0a' + bytes([len(elem)]) + elem + b'\x10\x01' + b'\x22\x00'
+        self.assertEqual(self.seg.parse_segment(data), [{'progress': -1, 'content': 'hi'}])
+        for bad in (b'\x0a\x05ab', b'\x08\xff', b'\x0b'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.seg.parse_segment(bad)
+
+    def test_xml_round_trip(self):
+        from app import danmaku
+        elems = self.seg.parse_segment(self.data) + [{'id': 9, 'progress': 1000, 'mode': 1, 'fontsize': 25, 'color': 0xFF0000,
+                                                      'content': 'a<b & "c"\x01', 'midHash': 'x'}]
+        data, count = self.seg.to_xml(elems + elems[:3], self.CID)    # 重复的段只留一份
+        self.assertEqual(count, 33)
+        items = danmaku.parse_xml(data)
+        self.assertEqual(len(items), 33)
+        self.assertIn((1.0, 1, 25, 0xFF0000, 'a<b & "c"'), items)
+        self.assertIn((7.715, 1, 25, 16777215, '真快啊，又一年了'), items)
+        self.assertEqual([t for t, *_ in items], sorted(t for t, *_ in items))
+        p = re.search(rb'<d p="([^"]*)">\xe7\x9c\x9f', data).group(1).decode().split(',')
+        self.assertEqual(p, ['7.71500', '1', '25', '16777215', '1797590322', '0', '81da9c94', '2269111106662865152', '11'])
+        self.assertTrue(danmaku.layout(data, 1920, 1080, 75)['items'])
+
+    def test_fetch_and_merge(self):
+        ydl, asked = self.ydl()
+        fetched = self.seg.fetch(ydl, self.INFO)
+        self.assertEqual([r.url.rsplit('=', 1)[1] for r in asked], ['1', '2'])        # 400 秒 = 2 段
+        self.assertIn(f'oid={self.CID}', asked[0].url)
+        self.assertEqual(asked[0].headers['Referer'], self.INFO['webpage_url'])
+        path = os.path.join(self.folder, 'a.xml')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(self.LEGACY)
+        self.assertEqual(self.seg.write(path, fetched), 33)
+        from app import danmaku
+        with open(path, 'rb') as f:
+            texts = [i[4] for i in danmaku.parse_xml(f.read())]
+        self.assertEqual(texts.count('真快啊，又一年了'), 1)
+        self.assertIn('只在旧接口', texts)
+        self.assertEqual([n for n in os.listdir(self.folder)], ['a.xml'])
+
+    def test_not_bilibili_or_failed(self):
+        ydl, asked = self.ydl()
+        for info in ({'subtitles': {'danmaku': [{'url': 'http://127.0.0.1/dm.xml'}]}}, {'subtitles': {'danmaku': [1]}}, {}):
+            self.assertIsNone(self.seg.fetch(ydl, info))
+        self.assertEqual(asked, [])
+        logged = []
+        ydl, asked = self.ydl(fail=OSError('HTTP Error 412'))
+        self.assertIsNone(self.seg.fetch(ydl, self.INFO, lambda *a: logged.append(a)))
+        self.assertIn('412', logged[0][1])
+
+    def run_manager(self, ydl, base):
+        from app import config
+        from app.task_files import TaskFiles
+        s = config.Settings(save_danmaku=True, burn_danmaku=False, save_subs=False)
+        logs = []
+        dl = core.DownloadManager(lambda: s, lambda t: None, lambda *a: None)
+        dl.log = lambda level, msg: logs.append(msg)
+        task = types.SimpleNamespace(id=1, video=types.SimpleNamespace(info=self.INFO), filepath=base + '.mp4', section=None,
+                                     files=TaskFiles(self.folder), save_subs=False, save_danmaku=True, danmaku_xml='', extras=[],
+                                     attachments={}, recovery={}, stage='', status='', _stop=None,
+                                     option=types.SimpleNamespace(kind='video', format='80', streams=[('80', '')]))
+        with mock.patch.object(core, 'new_ydl', lambda opts: ydl), mock.patch.object(core, 'fix_hls_subs', lambda y, i, *a: i):
+            core.DownloadManager._download_extras(dl, task, None)
+        with open(task.danmaku_xml, 'rb') as f:
+            return len(re.findall(rb'<d p=', f.read())), logs
+
+    def test_desktop_and_phone(self):
+        """电脑版存的「弹幕数据」XML 和手机版 danmaku_prepare 的 XML 都是合并后的全部弹幕；分段接口失败就用旧 XML"""
+        base = os.path.join(self.folder, 'v')
+        self.assertEqual(self.run_manager(self.ydl(base=base)[0], base)[0], 33)
+        base = os.path.join(self.folder, 'w')
+        count, logs = self.run_manager(self.ydl(fail=OSError('timed out'), base=base)[0], base)
+        self.assertEqual(count, 2)
+        self.assertTrue(any('改用旧接口' in m and 'timed out' in m for m in logs))
+
+        sys.path.insert(0, BRIDGE)
+        import android_bridge as b
+        option = core.QualityOption('1080p', '1080p', '80', 'video', res=1080, streams=[('80', 0)])
+        for fail, legacy, want in ((None, True, 33), (OSError('x'), True, 2), (None, False, 32)):
+            with self.subTest(fail=fail, legacy=legacy):
+                folder = tempfile.mkdtemp(dir=_TMP)
+                ydl, _ = self.ydl(fail=fail, legacy=legacy, base=os.path.join(folder, 'dm'))
+                with mock.patch.object(b, '_core', core), mock.patch.dict(b._infos, {'dm': (self.INFO, [option])}), \
+                        mock.patch.object(core, 'new_ydl', lambda opts: ydl):
+                    r = json.loads(b.danmaku_prepare('dm', 0, folder))
+                with open(r['xml'], 'rb') as f:
+                    self.assertEqual(len(re.findall(rb'<d p=', f.read())), want)
 
 
 @needs('PySide6')
