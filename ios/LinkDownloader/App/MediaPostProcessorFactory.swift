@@ -95,12 +95,11 @@ enum MediaPostProcessorFactory {
                     return (url: result.outputURL, note: result.note)
                 }
             },
-            exportClip: { taskID, mediaKey, optionIndex, range, workDir, onProgress in
+            exportClip: { record, handle, range, workDir, onProgress in
                 try await mapCancellation {
                     try await exportClipViaPythonAndMediaKit(
-                        taskID: taskID,
-                        mediaKey: mediaKey,
-                        optionIndex: optionIndex,
+                        record: record,
+                        handle: handle,
                         range: range,
                         workDir: workDir,
                         runtime: pythonRuntime,
@@ -205,9 +204,8 @@ enum MediaPostProcessorFactory {
     }
 
     private static func exportClipViaPythonAndMediaKit(
-        taskID: String,
-        mediaKey: String,
-        optionIndex: Int,
+        record: DownloadTaskRecord,
+        handle: String,
         range: TimeRangeSeconds,
         workDir: URL,
         runtime: any PythonRuntime,
@@ -215,9 +213,12 @@ enum MediaPostProcessorFactory {
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> MediaPostProcessor.ClipPostProcessOutput? {
         let args = try encodeJSON([
-            "task_id": taskID,
-            "key": mediaKey,
-            "index": optionIndex,
+            "task_id": record.id,
+            "key": handle,
+            "video_key": record.mediaKey,
+            "source_url": record.sourceURL,
+            "title": record.title,
+            "index": record.optionIndex,
             "start": range.start,
             "end": range.end,
             "out_dir": workDir.path
@@ -233,12 +234,16 @@ enum MediaPostProcessorFactory {
             return nil
         }
         if let errorText = dict["error"] as? String, !errorText.isEmpty {
-            throw PythonBridgeError.remoteError(code: "clip_prepare", message: errorText)
+            let code = errorText == "所选格式已失效，请重新解析" ? "key_error" : "clip_prepare"
+            throw PythonBridgeError.remoteError(code: code, message: errorText)
         }
 
         let title = (dict["title"] as? String) ?? "clip"
+        guard dict["video_key"] as? String == record.mediaKey, title == record.title else {
+            throw PythonBridgeError.remoteError(code: "key_error", message: "下载选项已失效")
+        }
         let tag = (dict["tag"] as? String) ?? "片段"
-        let usedIndex = intValue(dict["index"]) ?? optionIndex
+        let usedIndex = intValue(dict["index"]) ?? record.optionIndex
         let ext = ((dict["ext"] as? String)?.isEmpty == false ? (dict["ext"] as? String) : nil) ?? "mp4"
         let note = (dict["note"] as? String) ?? ""
         let streams = (dict["streams"] as? [[String: Any]]) ?? []

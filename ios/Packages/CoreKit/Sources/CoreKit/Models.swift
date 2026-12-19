@@ -354,7 +354,9 @@ public struct PlaylistSheet: Sendable, Equatable, Codable {
 
 public struct ParsedMedia: Identifiable, Sendable, Equatable, Codable {
     public let id: String
+    /// Process-local bridge handle. Only videoKey identifies the media across launches.
     public let key: String
+    public let videoKey: String?
     public let title: String
     public let platform: String
     public let uploader: String
@@ -374,6 +376,7 @@ public struct ParsedMedia: Identifiable, Sendable, Equatable, Codable {
     public init(
         id: String,
         key: String,
+        videoKey: String? = nil,
         title: String,
         platform: String,
         sourceURL: String,
@@ -392,6 +395,7 @@ public struct ParsedMedia: Identifiable, Sendable, Equatable, Codable {
     ) {
         self.id = id
         self.key = key
+        self.videoKey = videoKey
         self.title = title
         self.platform = platform
         self.uploader = uploader

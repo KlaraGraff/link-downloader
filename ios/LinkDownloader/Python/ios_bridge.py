@@ -26,6 +26,9 @@ try:
 except ImportError:
     _ldhost = None
 
+# Upstream restarts its parse:N counter at 1. Expose only process-scoped
+# video handles to iOS and unwrap them before calling the shared bridge.
+_VIDEO_PREFIX = f"ios:{os.urandom(16).hex()}:"
 _bridge = None
 _state_lock = threading.Lock()
 _task_cancels: dict[str, threading.Event] = {}
@@ -1076,7 +1079,11 @@ def _fn_parse(args: dict[str, Any]) -> Any:
     note = _Note(card_id, cancel_ev) if card_id else None
     try:
         raw = ab.parse(url, probe, note)
-        return _parse_json_str(raw)
+        result = _parse_json_str(raw)
+        for video in result.get("videos", [result]):
+            if video.get("video_key") and video.get("key"):
+                video["key"] = _VIDEO_PREFIX + video["key"]
+        return result
     finally:
         if card_id:
             with _state_lock:
@@ -1692,6 +1699,27 @@ DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
 }
 
 
+def _dispatch_transfer(handler: Callable, args: dict[str, Any]) -> str:
+    """Check the selection before the shared bridge can write into an existing work directory."""
+    import parse_results
+    from app.history import video_key
+
+    info, _ = parse_results.video(args["key"])
+    if (not info or not args.get("video_key") or video_key(info) != args["video_key"]
+            or (info.get("title") or info.get("id") or args.get("source_url")) != args.get("title")
+            or (info.get("webpage_url") and info["webpage_url"] != args.get("source_url"))):
+        return _err("key_error", "下载选项已失效，请重新解析并选择格式")
+    result = handler(args)
+    if result.get("error") == "所选格式已失效，请重新解析":
+        return _err("key_error", result["error"])
+    if not result.get("error") and not result.get("cancelled"):
+        current, _ = parse_results.video(args["key"])
+        if not current:
+            return _err("key_error", "下载选项已失效，请重新解析并选择格式")
+        result["video_key"] = video_key(current)
+    return _ok(result)
+
+
 def dispatch(fn: str, args_json: str = "{}") -> str:
     handler = DISPATCH.get(fn)
     if handler is None:
@@ -1704,6 +1732,14 @@ def dispatch(fn: str, args_json: str = "{}") -> str:
         return _err("invalid_json", f"Invalid args_json: {exc}")
 
     try:
+        key = args.get("key")
+        if isinstance(key, str) and key.startswith(_VIDEO_PREFIX):
+            args["key"] = key.removeprefix(_VIDEO_PREFIX)
+        elif fn in ("download", "clip_prepare", "history_add"):
+            # Includes legacy bare parse:N keys and handles from earlier processes.
+            return _err("key_error", "下载选项已失效，请重新解析并选择格式")
+        if fn in ("download", "clip_prepare"):
+            return _dispatch_transfer(handler, args)
         result = handler(args)
         return _ok(result)
     except KeyError as exc:

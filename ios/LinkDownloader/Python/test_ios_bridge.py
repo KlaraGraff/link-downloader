@@ -47,6 +47,71 @@ class IosBridgeUnitTests(unittest.TestCase):
         self.assertFalse(env["ok"])
         self.assertEqual(env["code"], "unknown_function")
 
+    def test_download_and_clip_reject_recycled_parse_handles(self) -> None:
+        """Repeat the audit probe in three fresh interpreters, with only extraction and I/O stubbed."""
+        import subprocess
+
+        probe = """
+import json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from test_ios_bridge import assert_runtime_isolated, ios_bridge
+from app import config, core
+import android_bridge as ab
+
+assert_runtime_isolated()
+label, work = sys.argv[1], Path(sys.argv[2])
+ab._core = core
+if label != "empty":
+    url = "https://example.invalid/" + label
+    info = dict(extractor_key="Fixture", id=label, title=label, webpage_url=url,
+                formats=[dict(format_id="18", url=url + ".mp4", ext="mp4", width=640,
+                              height=360, vcodec="avc1.4d401e", acodec="mp4a.40.2",
+                              filesize=1024, protocol="https")])
+    result = ab._video_result(info, url, config.Settings(), SimpleNamespace(locked_formats=""), probe=False)
+    assert result["key"] == "parse:1"
+    ab.parse = lambda *args: json.dumps(result)
+    video = json.loads(ios_bridge.dispatch("parse", json.dumps({"url": url})))["data"]
+    assert video["video_key"] == "Fixture:" + label
+
+def transfer(info, opt, out_dir, *args, **kwargs):
+    path = Path(out_dir) / "file.mp4"
+    path.write_text(info["id"])
+    return [str(path)], []
+ab._download_option = transfer
+
+if label == "A":
+    request = dict(task_id="taskA", key=video["key"], index=0, out_dir=str(work), want_subs=False,
+                   video_key=video["video_key"], title=video["title"], source_url=video["url"])
+    (work / "request").write_text(json.dumps(request))
+    live = json.loads(ios_bridge.dispatch("download", json.dumps(request)))
+    assert live["data"]["title"] == "A" and (work / "file.mp4").read_text() == "A", live
+    (work / "file.mp4").unlink()
+else:
+    request = json.loads((work / "request").read_text())
+    keys = [request["key"], "parse:1"]
+    if label == "B":
+        keys.append(video["key"])  # Current generation, wrong media.
+    for key in keys:
+        for fn in ("download", "clip_prepare"):
+            response = json.loads(ios_bridge.dispatch(fn, json.dumps(dict(request, key=key))))
+            assert not (work / "file.mp4").exists(), response
+            assert response.get("code") == "key_error", response
+    if label == "B":
+        for fn in ("download", "clip_prepare"):
+            # Same generation and matching identity, but no longer a valid option.
+            invalid = dict(request, key=video["key"], title=label, source_url=url,
+                           video_key=video["video_key"], index=99)
+            expired = json.loads(ios_bridge.dispatch(fn, json.dumps(invalid)))
+            assert expired.get("code") == "key_error", expired
+"""
+        with tempfile.TemporaryDirectory() as work:
+            for label in ("A", "empty", "B"):
+                with self.subTest(label=label):
+                    run = subprocess.run([sys.executable, "-c", probe, label, work],
+                                         cwd=Path(__file__).parent, capture_output=True, text=True, timeout=30)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+
     def test_progress_throttling_stage_change_and_local_cancel(self) -> None:
         calls: list[tuple[str, dict]] = []
 
