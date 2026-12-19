@@ -1359,6 +1359,20 @@ public actor LiveDownloadQueue: DownloadQueue {
                 }
             }
         }
+        if record.flags.cover {
+            // Description sidecar (title, uploader, URL, date, text) next to the cover; best-effort.
+            let descDir = workDir.appendingPathComponent("description", isDirectory: true)
+            if let descArgs = try? BridgeJSONCodec.encodeObject(["key": record.mediaKey, "out_dir": descDir.path]),
+               let descRaw = try? await pythonRuntime.call(function: PythonBridgeFunction.description, argsJSON: descArgs),
+               let descResp = try? BridgeJSONCodec.decodePayload(RawCoverResult.self, from: descRaw),
+               let descPath = descResp.path {
+                _ = try? await mediaSaver.saveExtra(
+                    fileURL: URL(fileURLWithPath: descPath),
+                    category: .covers,
+                    filename: "\(safeTitle) [简介].txt"
+                )
+            }
+        }
 
         let qualitySuffix = burnedDanmaku ? " 弹幕版" : ""
         try? await library.recordDownload(
