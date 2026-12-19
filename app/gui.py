@@ -1322,6 +1322,10 @@ def _arm_exit_timeout():
         timer = threading.Timer(9, terminate, args=(ctypes.c_void_p(-1), 0))
         timer.daemon = True
         timer.start()
+    elif MAC:   # macOS 同样限时：菜单退出时 Python 会等还在跑的线程；系统退出时收尾出错了也要能退
+        timer = threading.Timer(9, os._exit, args=(0,))
+        timer.daemon = True
+        timer.start()
 
 
 def _setup_logging():
@@ -1387,6 +1391,8 @@ class _QuitFilter(QObject):
     def eventFilter(self, obj, ev):
         if ev.type() != QEvent.Quit or obj is not QApplication.instance():
             return False
+        if getattr(self.win, '_shutting_down', False):    # 收尾已经跑过（出错停在了半路）：不再拦，直接结束
+            os._exit(0)
         self.win._really_quit = self.win._system_quit = True
         self.win.close()                # 真的退出时不会返回
         self.win._system_quit = False

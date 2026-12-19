@@ -105,9 +105,10 @@ class MacPortContractTests(unittest.TestCase):
         win.saveGeometry.return_value.toBase64.return_value = b"geom"
         return win
 
-    def _run_shutdown(self, win):
+    def _run_shutdown(self, win, timer=None):
         from app import gui
 
+        timer = timer or mock.MagicMock()
         order = []
         win._save_tasks.side_effect = lambda: order.append("save_tasks")
         win._save_settings.side_effect = lambda: order.append("save_settings")
@@ -117,6 +118,7 @@ class MacPortContractTests(unittest.TestCase):
         with mock.patch.object(gui.os, "_exit", side_effect=lambda code: order.append(("os._exit", code))), \
                 mock.patch.object(gui.logging, "shutdown"), \
                 mock.patch.object(gui.QApplication, "instance", return_value=qapp), \
+                mock.patch.object(gui.threading, "Timer", timer), \
                 mock.patch.dict(sys.modules, browser_mods):
             gui.MainWindow._shutdown(win)
         return order, qapp
@@ -140,6 +142,44 @@ class MacPortContractTests(unittest.TestCase):
         self.assertNotIn(("os._exit", 0), order)
         qapp.exit.assert_called_once_with(0)
         qapp.quit.assert_not_called()
+
+    def test_shutdown_arms_exit_deadline_first(self):
+        # Without a deadline a menu quit can hang in Python finalisation on a running worker thread, and a
+        # system quit whose shutdown work raised could never end the process.
+        from app import gui
+
+        for system_quit in (True, False):
+            with self.subTest(system_quit=system_quit):
+                timer = mock.MagicMock()
+                win = self._window(system_quit)
+                win.saveGeometry.side_effect = lambda: self.assertTrue(timer.return_value.start.called) or mock.DEFAULT
+                win.saveGeometry.return_value.toBase64.return_value = b"geom"
+                self._run_shutdown(win, timer)
+                timer.assert_called_once_with(9, mock.ANY, args=(0,))          # os._exit (patched in _run_shutdown)
+                self.assertTrue(timer.return_value.daemon)
+                timer.return_value.start.assert_called_once()
+        with mock.patch.object(gui.threading, "Timer") as timer:
+            gui._arm_exit_timeout()
+        timer.assert_called_once_with(9, os._exit, args=(0,))
+
+    def test_quit_after_failed_shutdown_ends_process(self):
+        # _shutdown() raised during a system quit: close() returned with _shutting_down set. The next
+        # Cmd+Q / logout must end the process instead of being cancelled again.
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QApplication
+
+        from app import gui
+
+        app = QApplication.instance() or QApplication([])
+        win = mock.MagicMock()
+        win._shutting_down = True
+        flt = gui._QuitFilter.__new__(gui._QuitFilter)
+        flt.win = win
+        with mock.patch.object(gui.os, "_exit", side_effect=SystemExit) as exit_:
+            with self.assertRaises(SystemExit):
+                flt.eventFilter(app, QEvent(QEvent.Quit))
+        exit_.assert_called_once_with(0)
+        win.close.assert_not_called()
 
     def test_shutdown_runs_once(self):
         win = self._window(system_quit=True)
