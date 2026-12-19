@@ -29,6 +29,7 @@ final class DanmakuOverlayUITests: XCTestCase {
         let toggle = app.buttons["danmaku.toggle"]
         XCTAssertTrue(toggle.waitForExistence(timeout: 10))
         func expect(_ value: String) {
+            print("AX query \(Date().timeIntervalSince1970)")
             let match = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: toggle)
             XCTAssertEqual(XCTWaiter.wait(for: [match], timeout: 5), .completed)
         }
@@ -42,12 +43,17 @@ final class DanmakuOverlayUITests: XCTestCase {
         expect("visible")
         sleep(9)
         for orientation in ["portrait", "landscape"] {
-            if orientation == "landscape" { XCUIDevice.shared.orientation = .landscapeLeft }
+            if orientation == "landscape" {
+                print("Rotate \(Date().timeIntervalSince1970)")
+                XCUIDevice.shared.orientation = .landscapeLeft
+            }
             capture(orientation)
+            print("Open sheet \(Date().timeIntervalSince1970)")
             app.buttons["danmaku.settings"].tap()
             let done = app.buttons["danmaku.done"]
             XCTAssertTrue(done.waitForExistence(timeout: 4))
             capture(orientation + "-settings")
+            print("Close sheet \(Date().timeIntervalSince1970)")
             done.tap()
         }
         toggle.tap()

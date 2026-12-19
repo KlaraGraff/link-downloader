@@ -44,6 +44,15 @@ public struct DanmakuFileLookup: Sendable {
         return newest { $0.hasSuffix(".xml") && $0.hasPrefix(prefix) }
     }
 
+    /// Never fall back from a burned movie to a clean copy with the same title.
+    public func liveURL(stem: String, history: HistoryItem?, title: String) -> URL? {
+        let base = Self.droppingCopySuffix(stem)
+        guard !base.contains("[弹幕版]"), history?.quality.hasSuffix("弹幕版") != true else { return nil }
+        if let exact = url(baseName: stem) ?? url(baseName: base) { return exact }
+        if let history { return url(for: history) }
+        return url(title: title)
+    }
+
     /// History row: first the saved file's own name (Files destination), then the title + quality.
     public func url(for item: HistoryItem) -> URL? {
         if let saved = URL(string: item.savedURI), saved.isFileURL {

@@ -270,6 +270,8 @@ public actor LiveDownloadQueue: DownloadQueue {
         wireBackgroundTransferIfNeeded()
 
         let opt = media.options.indices.contains(optionIndex) ? media.options[optionIndex] : nil
+        var flags = flags
+        flags.hasDanmakuSource = media.hasDanmaku && opt?.kind == .video ? true : nil
         let baseLabel = opt?.label ?? "默认清晰度"
         let id = UUID().uuidString
         let workDirURL = paths.workDirectory(forTaskID: id)
@@ -1149,7 +1151,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                     if let err = dmResult.error, !err.isEmpty {
                         throw QueueControlError.downloadFailed(err)
                     }
-                    if let layoutPath = dmResult.layout, let xmlPath = dmResult.xml {
+                    if let xml = dmResult.xml { danmakuXML = URL(fileURLWithPath: xml) }
+                    if let layoutPath = dmResult.layout, danmakuXML != nil {
                         let burnedOut = workDir.appendingPathComponent("danmaku.mp4", isDirectory: false)
                         let burned = try await burnHandler(
                             outputURL,
@@ -1164,7 +1167,6 @@ public actor LiveDownloadQueue: DownloadQueue {
                             }
                         }
                         outputURL = burned.url
-                        danmakuXML = URL(fileURLWithPath: xmlPath)
                         ext = "mp4"
                         burnedDanmaku = true
                         if !burned.note.isEmpty {
@@ -1315,7 +1317,22 @@ public actor LiveDownloadQueue: DownloadQueue {
         updateStageProgress(taskID: taskID, fraction: 1.0, stage: "收尾处理")
 
         // Save extra files (subtitles, danmaku XML, cover) best-effort without failing the saved video.
-        if let danmakuXML {
+        // Clean videos (including the clip fast path) need the XML even without a burn request.
+        var sidecar = danmakuXML
+        if sidecar == nil, !burnedDanmaku, record.flags.hasDanmakuSource == true,
+           fileExtension.lowercased() != "gif",
+           let args = try? BridgeJSONCodec.encodeObject([
+               "key": record.mediaKey, "index": usedIndex,
+               "out_dir": workDir.appendingPathComponent("dm").path,
+               "start": record.clipRange?.start ?? 0, "end": record.clipRange?.end ?? 0,
+               "area": record.flags.danmakuAreaPercent
+           ]),
+           let raw = try? await pythonRuntime.call(function: PythonBridgeFunction.danmakuPrepare, argsJSON: args),
+           let result = try? BridgeJSONCodec.decodePayload(RawDanmakuPrepare.self, from: raw),
+           let path = result.xml {
+            sidecar = URL(fileURLWithPath: path)
+        }
+        if let danmakuXML = sidecar {
             _ = try? await mediaSaver.saveExtra(
                 fileURL: danmakuXML,
                 category: .danmaku,

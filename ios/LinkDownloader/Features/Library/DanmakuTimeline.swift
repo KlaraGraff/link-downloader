@@ -41,6 +41,7 @@ actor DanmakuTimeline {
     }
 
     func sprites(at time: Double) -> [Int: LiveSprite] {
+        dispatchPrecondition(condition: .notOnQueue(.main))
         var next: [Int: LiveSprite] = [:]
         for index in layout.visibleIndices(at: time, ahead: 1) {
             if Task.isCancelled { return [:] }

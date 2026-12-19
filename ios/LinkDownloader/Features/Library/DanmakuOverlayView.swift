@@ -1,4 +1,5 @@
 import AVKit
+import CoreKit
 import MediaKit
 import Photos
 
@@ -32,7 +33,7 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
 
     required init?(coder: NSCoder) { nil }
 
-    func install(on controller: AVPlayerViewController, target: MediaPlayerTarget, directory: URL) {
+    func install(on controller: AVPlayerViewController, target: MediaPlayerTarget, lookup: DanmakuFileLookup) {
         guard let host = controller.contentOverlayView, let player = controller.player else { return }
         self.controller = controller
         controller.delegate = self
@@ -41,9 +42,12 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
         sourceTask = Task { [weak self] in
             let xml = await Task.detached(priority: .utility) { () -> Data? in
                 let name: String
+                var files = lookup
                 switch target.source {
                 case .localFile(let url):
-                    if isolated { return try? Data(contentsOf: url.deletingPathExtension().appendingPathExtension("xml")) }
+                    if isolated {
+                        files = DanmakuFileLookup(directory: url.deletingLastPathComponent()) { name, _ in name }
+                    }
                     name = url.deletingPathExtension().lastPathComponent
                 case .photoLibrary(let id):
                     guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject,
@@ -51,7 +55,8 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
                     else { return nil }
                     name = (file.originalFilename as NSString).deletingPathExtension
                 }
-                return try? Data(contentsOf: directory.appendingPathComponent(name).appendingPathExtension("xml"))
+                guard let url = files.liveURL(stem: name, history: target.history, title: target.title) else { return nil }
+                return try? Data(contentsOf: url)
             }.value
             guard !Task.isCancelled, let self, let xml else { return }
             self.data = xml
@@ -145,10 +150,10 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
     }
 
     @objc private func tick() {
-        guard !isHidden, let timeline, let time = controller?.player?.currentTime().seconds, time.isFinite else { return }
         #if DEBUG
         let began = CACurrentMediaTime()
         #endif
+        guard !isHidden, let timeline, let time = controller?.player?.currentTime().seconds, time.isFinite else { return }
         if spriteTask == nil, time < loadedAt || time >= loadedAt + 0.5 {
             spriteTask = Task { [weak self] in
                 let result = await timeline.sprites(at: time)
@@ -185,7 +190,11 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
         #if DEBUG
         if let link, LinkDownloaderApp.isUITestIsolated, link.timestamp != previous {
             maxWork = max(maxWork, (CACurrentMediaTime() - began) * 1000)
-            if previous > 0 { intervals.append((link.timestamp - previous) * 1000) }
+            if previous > 0 {
+                let gap = (link.timestamp - previous) * 1000
+                if gap > 50 { print("Danmaku gap \(gap) ms at \(Date().timeIntervalSince1970)") }
+                intervals.append(gap)
+            }
             previous = link.timestamp
             if intervals.count == 240 {
                 let sorted = intervals.sorted()

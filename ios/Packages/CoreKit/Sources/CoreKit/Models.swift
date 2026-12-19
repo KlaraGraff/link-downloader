@@ -711,6 +711,8 @@ public struct DownloadFlags: Sendable, Equatable, Codable {
     public var cover: Bool
     public var danmaku: Bool
     public var uploadToCloud: Bool
+    // Persist source availability in flags_json for resumed queue jobs.
+    var hasDanmakuSource: Bool?
     public var danmakuFPS: Int
     public var danmakuAreaPercent: Int
 

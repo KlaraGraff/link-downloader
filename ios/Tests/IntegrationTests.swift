@@ -439,7 +439,8 @@ final class IntegrationTests: XCTestCase {
             platform: "B站",
             sourceURL: "https://www.bilibili.com/video/BV1GJ411x7h7",
             durationSeconds: 1.0,
-            options: [MediaOption(id: 0, label: "1080P", container: "mp4", sizeBytes: 120_000, tag: "1080P")]
+            options: [MediaOption(id: 0, label: "1080P", container: "mp4", sizeBytes: 120_000, tag: "1080P")],
+            hasDanmaku: true
         )
 
         let enqueued = try await queue.enqueue(
@@ -474,6 +475,19 @@ final class IntegrationTests: XCTestCase {
 
         let savedURL = try XCTUnwrap(URL(string: savedURI))
         XCTAssertTrue(FileManager.default.fileExists(atPath: savedURL.path))
+
+        let lookup = DanmakuFileLookup(paths: paths, saver: mediaSaver)
+        let stem = savedURL.deletingPathExtension().lastPathComponent
+        let xml = try XCTUnwrap(lookup.liveURL(stem: stem, history: nil, title: media.title))
+        XCTAssertEqual(try Data(contentsOf: xml), Data("<i/>".utf8))
+        XCTAssertEqual(lookup.liveURL(stem: stem + " (2)", history: nil, title: "Renamed"), xml)
+        let burned = stem + " [弹幕版]"
+        try Data("<i/>".utf8).write(to: lookup.directory.appendingPathComponent(burned + ".xml"))
+        XCTAssertNil(lookup.liveURL(stem: burned, history: nil, title: media.title))
+        XCTAssertNil(lookup.liveURL(stem: burned + " (2)", history: nil, title: media.title))
+        let history = HistoryItem(id: 1, title: media.title, platform: "B站", sourceURL: media.sourceURL,
+                                  savedURI: "photos://sample", sizeBytes: 1, quality: "1080P 弹幕版")
+        XCTAssertNil(lookup.liveURL(stem: stem, history: history, title: media.title))
 
         // Verify merged MP4 has both video and audio tracks and is playable.
         let info = try await muxer.inspectMedia(at: savedURL)
@@ -705,7 +719,7 @@ private actor SyntheticDownloadPythonRuntime: PythonRuntime {
     }
 
     func call(function: String, argsJSON: String) async throws -> String {
-        guard function == PythonBridgeFunction.download,
+        guard [PythonBridgeFunction.download, PythonBridgeFunction.danmakuPrepare].contains(function),
               let data = argsJSON.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let outDirPath = obj["out_dir"] as? String else {
@@ -715,6 +729,12 @@ private actor SyntheticDownloadPythonRuntime: PythonRuntime {
         let outDir = URL(fileURLWithPath: outDirPath, isDirectory: true)
         try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
+        if function == PythonBridgeFunction.danmakuPrepare {
+            let xml = outDir.appendingPathComponent("dm.xml")
+            try Data("<i/>".utf8).write(to: xml)
+            let result = try JSONSerialization.data(withJSONObject: ["ok": true, "data": ["xml": xml.path]])
+            return String(decoding: result, as: UTF8.self)
+        }
         let videoURL = outDir.appendingPathComponent("video.mp4")
         let audioURL = outDir.appendingPathComponent("audio.m4a")
         try await Self.writeSyntheticH264Video(to: videoURL, width: 160, height: 96, durationSeconds: 1.0, fps: 15)

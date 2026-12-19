@@ -1,4 +1,5 @@
 import AVKit
+import CoreKit
 import Photos
 import SwiftUI
 import UIKit
@@ -13,6 +14,7 @@ struct MediaPlayerTarget: Identifiable, Equatable {
     let id = UUID()
     let title: String
     let source: Source
+    var history: HistoryItem?
 
     var positionKey: String {
         // Tasks and History both resolve to this same asset, even after a title change.
@@ -48,7 +50,7 @@ struct MediaPlayerSheet: View {
                 // Video gets the whole screen: no navigation bar, no safe-area inset.
                 ZStack(alignment: .topLeading) {
                     SystemVideoPlayer(player: player, target: target, controls: danmaku,
-                                      directory: environment.core.paths.documentsCategoryDir(.danmaku),
+                                      lookup: DanmakuFileLookup(paths: environment.core.paths, saver: environment.core.mediaSaver),
                                       options: danmaku.options)
                         .ignoresSafeArea()
                         .accessibilityIdentifier("mediaPlayer.video")
@@ -229,7 +231,7 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
     let player: AVPlayer
     let target: MediaPlayerTarget
     let controls: DanmakuControls
-    let directory: URL
+    let lookup: DanmakuFileLookup
     let options: DanmakuOptions
 
     func makeCoordinator() -> DanmakuOverlayView { DanmakuOverlayView(controls: controls) }
@@ -244,7 +246,7 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
         controller.videoGravity = .resizeAspect
         controller.allowsPictureInPicturePlayback = true
         controller.view.backgroundColor = .black
-        context.coordinator.install(on: controller, target: target, directory: directory)
+        context.coordinator.install(on: controller, target: target, lookup: lookup)
         return controller
     }
 
