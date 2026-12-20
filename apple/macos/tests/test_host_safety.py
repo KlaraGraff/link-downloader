@@ -122,10 +122,11 @@ mac_native.ctypes.CDLL.return_value.RegisterEventHotKey.assert_called()
             stack.enter_context(mock.patch.object(pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=guest)))
             with mock.patch.dict(os.environ, HOME=guest):
                 guard = host_browser.HostBrowserTests()
-            with mock.patch.object(subprocess, 'check_output', return_value='Mac16,1'):
-                with self.assertRaisesRegex(unittest.SkipTest, 'virtual Mac'):
-                    guard.require(stack.callback, root)
-            with mock.patch.object(subprocess, 'check_output', return_value='VirtualMac2,1'):
+            for output in ('Mac16,1\n0', 'VirtualMac2,1\n0', 'Mac16,1\n1', ''):
+                with mock.patch.object(subprocess, 'check_output', return_value=output):
+                    with self.assertRaisesRegex(unittest.SkipTest, 'virtual Mac'):
+                        guard.require(stack.callback, root)
+            with mock.patch.object(subprocess, 'check_output', return_value='VirtualMac2,1\n1'):
                 guard.require(stack.callback, root)
             launcher = stack.enter_context(mock.patch.object(subprocess, 'Popen'))
             stack.enter_context(browser_children())

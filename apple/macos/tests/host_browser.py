@@ -10,10 +10,12 @@ def _mac_guest():
     if sys.platform != 'darwin':
         return False
     try:
-        model = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'hw.model'], text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
+        model, guest = subprocess.check_output(
+            ['/usr/sbin/sysctl', '-n', 'hw.model', 'kern.hv_vmm_present'], text=True, timeout=5
+        ).splitlines()
+    except (OSError, ValueError, subprocess.SubprocessError):
         return False
-    return model.strip().startswith('VirtualMac')
+    return model.startswith('VirtualMac') and guest == '1'
 
 
 class HostBrowserTests:
