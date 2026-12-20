@@ -1,4 +1,3 @@
-import Darwin
 import XCTest
 
 /// macOS GUI regression tests for the already-installed PySide6 LinkDownloader app
@@ -129,23 +128,11 @@ final class MenuBarCloseTests: XCTestCase {
     // MARK: - Test 2: Browser Cookie login window -> Cmd-Q
 
     func testCookieLoginWindow() throws {
-        let env = ProcessInfo.processInfo.environment
-        guard env["LD_HOST_BROWSER_TESTS"] == "1" else {
-            throw XCTSkip("Real browser tests require LD_HOST_BROWSER_TESTS=1")
-        }
-        guard let account = getpwuid(getuid()), let directory = account.pointee.pw_dir else {
-            throw XCTSkip("Cannot verify the account home for browser tests")
-        }
-        let home = URL(fileURLWithPath: String(cString: directory)).resolvingSymlinksInPath()
-        for key in ["HOME", "CFFIXED_USER_HOME"] {
-            if key == "CFFIXED_USER_HOME" && env[key] == nil { continue }
-            guard let path = env[key], path.hasPrefix("/"),
-                  URL(fileURLWithPath: path).resolvingSymlinksInPath().path == home.path else {
-                throw XCTSkip("\(key) must match the account home to avoid Keychain prompts")
-            }
-        }
+        let home = try CookieLoginGuard.verifiedHome()
 
         let app = XCUIApplication(bundleIdentifier: targetBundleID)
+        app.launchEnvironment["HOME"] = home.path
+        app.launchEnvironment["CFFIXED_USER_HOME"] = home.path
         let activeMainWindow = launchAppAndWaitForMainWindow(app, screenshotPrefix: "cookie-login")
 
         // Step 4 — Open Settings -> 网络与登录 -> site login button.
