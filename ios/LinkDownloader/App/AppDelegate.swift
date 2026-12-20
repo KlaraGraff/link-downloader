@@ -116,9 +116,14 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         handleEventsForBackgroundURLSession identifier: String,
         completionHandler: @escaping () -> Void
     ) {
+        let deadline = ContinuousClock.now + .seconds(25)
         Self.logger.notice("Background URLSession wake for identifier: \(identifier, privacy: .public)")
         let transfer = backgroundTransfer ?? AppEnvironment.sharedLive.core.backgroundTransfer
         let box = SendableCompletionBox(completionHandler)
+        if let live = transfer as? LiveBackgroundTransfer {
+            live.registerBackgroundSessionEvents(identifier: identifier, deadline: deadline) { box.call() }
+            return
+        }
         Task.detached(priority: .utility) {
             await transfer.handleBackgroundSessionEvents(identifier: identifier) {
                 box.call()

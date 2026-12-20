@@ -2,6 +2,42 @@ import XCTest
 @testable import CoreKit
 
 final class LiveDownloadQueueTests: XCTestCase {
+    func testSchedulerReservesSlotAcrossGuardAndRunningWrite() async throws {
+        for blockGuard in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = StoragePaths(applicationSupport: root, documents: root, caches: root)
+            let store = CountingDownloadStore(wrapping: try GRDBDownloadStore(paths: paths))
+            let gate = QueueTestGate()
+            if !blockGuard { await store.gateRunning(gate) }
+            let runtime = ControllableDownloadRuntime(delayNanoseconds: 150_000_000)
+            let queue = LiveDownloadQueue(
+                store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
+                mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()),
+                library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: GatedGuard(gate: blockGuard ? gate : nil), preferencesStore: FakePreferencesStore(),
+                paths: paths, notifier: NoopNotifier(), maxConcurrentDownloads: 1
+            )
+            func enqueue(_ id: String) async throws -> DownloadTaskRecord {
+                try await queue.enqueue(media: ParsedMedia(
+                    id: id, key: id, title: id, platform: "test", sourceURL: "https://example.invalid/" + id,
+                    options: [MediaOption(id: 0, label: "1080P", container: "mp4", tag: "1080P")]
+                ), optionIndex: 0, flags: DownloadFlags())
+            }
+            let first = Task { try await enqueue("first") }
+            try await waitUntil(timeout: 2) { await gate.waiting }
+            let second = try await enqueue("second")
+            XCTAssertEqual(second.status, .queued)
+            let checks = await gate.calls
+            XCTAssertEqual(checks, 1)
+            await gate.release()
+            _ = try await first.value
+            try await waitUntil(timeout: 4) { await queue.tasks().allSatisfy { $0.status == .done } }
+            let peak = await runtime.peakConcurrentDownloads
+            XCTAssertEqual(peak, 1)
+        }
+    }
+
     func testConcurrencyLimitRespectsMaxConcurrentDownloads() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreKit-Queue-Conc-\(UUID().uuidString)", isDirectory: true)
@@ -970,6 +1006,18 @@ final class LiveDownloadQueueTests: XCTestCase {
     }
 
     func testSaveFailureDeletesConsumedSourcesPreservesMergedAndRetrySkipsDownloadAndMerge() async throws {
+        try await exerciseSaveRetry(failCheckpoint: false)
+    }
+
+    func testCheckpointFailureKeepsInputsThroughSubsequentSaveFailure() async throws {
+        try await exerciseSaveRetry(failCheckpoint: true)
+    }
+
+    func testCheckpointRetryDoesNotRestartOriginalQualityAfterFallback() async throws {
+        try await exerciseSaveRetry(failCheckpoint: true, fallback: true)
+    }
+
+    private func exerciseSaveRetry(failCheckpoint: Bool, fallback: Bool = false) async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreKit-Queue-SaveRetry-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
@@ -982,7 +1030,7 @@ final class LiveDownloadQueueTests: XCTestCase {
         let store = try GRDBDownloadStore(paths: paths)
         let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
         let prefsStore = FakePreferencesStore(initial: AppPreferences(saveDestination: .photos))
-        let runtime = SkipExistingDualStreamRuntime()
+        let runtime = SkipExistingDualStreamRuntime(fallback: fallback)
         let mergeCalls = ActorBox<Int>(0)
 
         let baseSaver = NativeMediaSaver(
@@ -995,6 +1043,12 @@ final class LiveDownloadQueueTests: XCTestCase {
         let postProcessor = MediaPostProcessor(
             merge: { _, _, outputURL, onProgress in
                 await mergeCalls.mutate { $0 += 1 }
+                if failCheckpoint, await mergeCalls.value == 1 {
+                    try FileManager.default.createDirectory(
+                        at: outputURL.deletingLastPathComponent().appendingPathComponent(".merged_ready.json"),
+                        withIntermediateDirectories: false
+                    )
+                }
                 try Data("complete-merged-video-data".utf8).write(to: outputURL)
                 onProgress(1.0)
                 return outputURL
@@ -1031,6 +1085,20 @@ final class LiveDownloadQueueTests: XCTestCase {
             await queue.tasks().first(where: { $0.id == task.id })?.status == .failed
         }
 
+        if failCheckpoint {
+            let saves = await spySaver.saveVideoCalls
+            XCTAssertEqual(saves, 0)
+            for name in ["video.mp4", "audio.m4a"] {
+                XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent(name).path))
+            }
+            guard saves == 0 else { return }
+            try FileManager.default.removeItem(at: workDir.appendingPathComponent(".merged_ready.json"))
+            await queue.retry(taskID: task.id)
+            try await waitUntil(timeout: 5) {
+                await queue.tasks().first(where: { $0.id == task.id })?.status == .failed
+            }
+        }
+
         // Consumed source streams MUST have been deleted BEFORE `saveVideo` was called (3x -> 2x peak disk),
         // while `merged.mp4` MUST remain on disk after `.photos` save failure for zero-remerge retry.
         let sawSourcesDeleted = await spySaver.sawSourceStreamsDeletedBeforeFirstSave
@@ -1055,6 +1123,8 @@ final class LiveDownloadQueueTests: XCTestCase {
         let totalDownloads = await runtime.totalDownloadCalls
         let totalMerges = await mergeCalls.value
         let totalSaves = await spySaver.saveVideoCalls
+        let fresh = await runtime.freshDownloadCount
+        XCTAssertEqual(fresh, 1)
         XCTAssertEqual(totalDownloads, 1, "Retry with verified merged.mp4 must not re-invoke Python download")
         XCTAssertEqual(totalMerges, 1, "Retry with verified merged.mp4 must not re-run merge")
         XCTAssertEqual(totalSaves, 2)
@@ -1565,6 +1635,16 @@ final class LiveDownloadQueueTests: XCTestCase {
             try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
             try Data(repeating: 0xAA, count: videoBytes).write(to: work.appendingPathComponent("video.mp4"))
             try Data(repeating: 0xBB, count: audioBytes).write(to: work.appendingPathComponent("audio.m4a"))
+            let bytes = Int64(videoBytes + audioBytes)
+            let stream = BackgroundHandoffStreamMeta(streamIndex: 0, urlCandidates: [], partFilePath: work.path,
+                                                      stateFilePath: "", totalBytes: bytes)
+            try BackgroundHandoffPlanStore.save(BackgroundHandoffPlan(
+                taskID: task.id, totalBytes: bytes, streams: [stream]
+            ), paths: paths)
+            _ = try await store.replaceChunks(taskID: task.id, with: [
+                BackgroundChunkRecord(id: 0, taskID: task.id, streamIndex: 0, partFilePath: work.path,
+                    startOffset: 0, endOffset: Int64(videoBytes + audioBytes), state: .reconciled)
+            ])
             return task.id
         }
         let smallID = try await handoff("small", videoBytes: 384, audioBytes: 128, total: 512)
@@ -1580,6 +1660,24 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertEqual(mergesAfterSmall, 1)
         let readyAfterSmall = await spyNotifier.readyToMergeTaskIDs
         XCTAssertTrue(readyAfterSmall.isEmpty)
+
+        for state in [BackgroundChunkState.failed, .completed] {
+            let rows = [BackgroundChunkState.reconciled, state].enumerated().map { index, state in
+                BackgroundChunkRecord(id: 0, taskID: largeID, streamIndex: index,
+                    partFilePath: largeWorkDir.appendingPathComponent(String(index)).path,
+                    startOffset: 0, endOffset: 1024, state: state)
+            }
+            _ = try await store.replaceChunks(taskID: largeID, with: rows)
+            await queue.resumeAfterBackgroundReconciliation(taskIDs: [largeID], waitForCompletion: true)
+            let premature = await spyNotifier.readyToMergeTaskIDs
+            XCTAssertTrue(premature.isEmpty)
+            let record = await queue.tasks().first { $0.id == largeID }
+            XCTAssertEqual(record?.downloadedBytes, 0)
+        }
+        _ = try await store.replaceChunks(taskID: largeID, with: [
+            BackgroundChunkRecord(id: 0, taskID: largeID, streamIndex: 0, partFilePath: largeWorkDir.path,
+                startOffset: 0, endOffset: 4096, state: .reconciled)
+        ])
 
         // 2. Background wake for large task MUST NOT merge inline; stays `.backgroundDownloading` + notifies user.
         await queue.resumeAfterBackgroundReconciliation(taskIDs: [largeID], waitForCompletion: true)
@@ -1727,6 +1825,7 @@ struct StubPhotoBackend: PhotoLibraryBackend {
 }
 
 private actor ControllableDownloadRuntime: PythonRuntime {
+    private(set) var startedTaskIDs: [String] = []
     let delayNanoseconds: UInt64
     private var activeCount = 0
     private(set) var peakConcurrentDownloads = 0
@@ -1745,13 +1844,14 @@ private actor ControllableDownloadRuntime: PythonRuntime {
         guard function == PythonBridgeFunction.download else {
             return "{\"ok\":true,\"data\":{}}"
         }
+        let args = try JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as! [String: Any]
+        startedTaskIDs.append(try XCTUnwrap(args["task_id"] as? String))
         activeCount += 1
         peakConcurrentDownloads = max(peakConcurrentDownloads, activeCount)
         defer { activeCount -= 1 }
 
         try? await Task.sleep(nanoseconds: delayNanoseconds)
 
-        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
         let outDir = (args["out_dir"] as? String) ?? NSTemporaryDirectory()
         let filePath = URL(fileURLWithPath: outDir).appendingPathComponent("video.mp4").path
         try Data("mp4-content".utf8).write(to: URL(fileURLWithPath: filePath))
@@ -1963,11 +2063,13 @@ private actor SkipExistingDualStreamRuntime: PythonRuntime {
     private(set) var freshDownloadCount = 0
     private(set) var skippedExistingCount = 0
 
+    private let fallback: Bool
     private var waitForHandoff: Bool
 
     func finishHandoff() { waitForHandoff = false }
 
-    init(videoSize: Int = 64, audioSize: Int = 32, waitForHandoff: Bool = false) {
+    init(videoSize: Int = 64, audioSize: Int = 32, waitForHandoff: Bool = false, fallback: Bool = false) {
+        self.fallback = fallback
         self.waitForHandoff = waitForHandoff
         self.videoSize = videoSize
         self.audioSize = audioSize
@@ -1992,6 +2094,10 @@ private actor SkipExistingDualStreamRuntime: PythonRuntime {
         let vURL = URL(fileURLWithPath: outDir).appendingPathComponent("video.mp4", isDirectory: false)
         let aURL = URL(fileURLWithPath: outDir).appendingPathComponent("audio.m4a", isDirectory: false)
 
+        // The bridge clears prior inputs when switching from the requested option to B.
+        if fallback, args["index"] as? Int == 0 {
+            for url in [vURL, aURL] { try? FileManager.default.removeItem(at: url) }
+        }
         // Mirror `android_bridge.py:1193`: skip downloading if final stream files already exist.
         if FileManager.default.fileExists(atPath: vURL.path),
            FileManager.default.fileExists(atPath: aURL.path) {
@@ -2010,7 +2116,7 @@ private actor SkipExistingDualStreamRuntime: PythonRuntime {
                 "video_key": args["video_key"] ?? "",
                 "title": args["title"] ?? "双流测试视频",
                 "tag": "4K",
-                "index": 0,
+                "index": fallback ? 1 : 0,
                 "ext": "mp4"
             ]
         ]
@@ -2328,6 +2434,7 @@ private actor RoundTripHandoffMockRuntime: PythonRuntime {
                     HandoffDoneRange(partFilePath: partPath, startOffset: start, endOffset: end)
                 )
             }
+            var completed: [String] = []
             for (partPath, ranges) in rangesByPartPath {
                 let stateURL = URL(fileURLWithPath: partPath + ".vdstate", isDirectory: false)
                 let snap = try VDStateFile.subtractCompletedRanges(ranges, in: stateURL)
@@ -2336,10 +2443,13 @@ private actor RoundTripHandoffMockRuntime: PythonRuntime {
                     let fm = FileManager.default
                     if fm.fileExists(atPath: finalPath) { try? fm.removeItem(atPath: finalPath) }
                     try fm.moveItem(atPath: partPath, toPath: finalPath)
+                    completed.append(finalPath)
                     try? fm.removeItem(at: stateURL)
                 }
             }
-            return "{\"ok\":true,\"data\":{\"imported\":\(doneRanges.count)}}"
+            return try BridgeJSONCodec.encodeObject(["ok": true, "data": [
+                "updatedFiles": rangesByPartPath.count, "completedFiles": completed, "remainingBytes": 0
+            ]])
 
         default:
             return "{\"ok\":true,\"data\":{}}"
@@ -2439,5 +2549,296 @@ private final class QueueRangeMockURLProtocol: URLProtocol, @unchecked Sendable 
         instanceLock.lock()
         finished = true
         instanceLock.unlock()
+    }
+}
+
+actor QueueTestGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var calls = 0
+    var waiting: Bool { continuation != nil }
+    func holdFirst() async {
+        calls += 1
+        if calls == 1 { await withCheckedContinuation { continuation = $0 } }
+    }
+    func release() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
+private struct GatedGuard: NetGuard {
+    let gate: QueueTestGate?
+    let policy = MeteredNetworkPolicy.allow
+    var isBlocked: Bool { get async { await gate?.holdFirst(); return false } }
+    func currentState() async -> NetworkPathState { .wifi }
+    func setPolicy(_ policy: MeteredNetworkPolicy) async {}
+    func stateStream() async -> AsyncStream<NetworkPathState> { AsyncStream { $0.finish() } }
+}
+
+extension LiveDownloadQueueTests {
+    func testConcurrentEnqueuesAndCancellationsRespectEveryLimit() async throws {
+        for limit in 1...3 {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = StoragePaths.temporary(root: root)
+            let store = try GRDBDownloadStore(paths: paths)
+            let runtime = ControllableDownloadRuntime(delayNanoseconds: 12_000_000)
+            let queue = LiveDownloadQueue(
+                store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
+                mediaSaver: FakeMediaSaver(), library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: GatedGuard(gate: nil), preferencesStore: FakePreferencesStore(), paths: paths,
+                notifier: NoopNotifier(),
+                maxConcurrentDownloads: limit)
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for i in 0..<120 {
+                    group.addTask {
+                        let key = "\(i)"
+                        let item = try await queue.enqueue(
+                            media: ParsedMedia(
+                                id: key, key: key, title: key, platform: "test",
+                                sourceURL: "https://example.invalid/" + key,
+                                options: [MediaOption(id: 0, label: "1080P", container: "mp4", tag: "1080P")]),
+                            optionIndex: 0, flags: DownloadFlags())
+                        if i % 2 == 0 { await queue.cancel(taskID: item.id) }
+                    }
+                }
+                try await group.waitForAll()
+            }
+            try await waitUntil(timeout: 20) {
+                await queue.tasks().allSatisfy { $0.status == .done || $0.status == .cancelled }
+            }
+            let peak = await runtime.peakConcurrentDownloads
+            let starts = await runtime.startedTaskIDs
+            let tasks = await queue.tasks()
+
+            XCTAssertEqual(starts.count, Set(starts).count)
+            XCTAssertLessThanOrEqual(peak, limit)
+            XCTAssertEqual(tasks.count, 120)
+        }
+    }
+
+    func testCancelDuringRunningWritePersistsCancellation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let store = CountingDownloadStore(wrapping: try GRDBDownloadStore(paths: paths))
+        let gate = QueueTestGate()
+        await store.gateRunning(gate)
+        let runtime = ControllableDownloadRuntime(delayNanoseconds: 10_000_000)
+        let queue = LiveDownloadQueue(
+            store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
+            mediaSaver: FakeMediaSaver(), library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: GatedGuard(gate: nil), preferencesStore: FakePreferencesStore(), paths: paths,
+            notifier: NoopNotifier(), maxConcurrentDownloads: 1)
+        let first = Task {
+            try await queue.enqueue(
+                media: ParsedMedia(
+                    id: "A", key: "A", title: "A", platform: "test",
+                    sourceURL: "https://example.invalid/A",
+                    options: [MediaOption(id: 0, label: "1080P", container: "mp4", tag: "1080P")]),
+                optionIndex: 0, flags: DownloadFlags())
+        }
+        try await waitUntil(timeout: 2) { await gate.waiting }
+        let id = await queue.tasks()[0].id
+        await queue.cancel(taskID: id)
+        await gate.release()
+        let item = try await first.value
+        let persisted = try await store.fetchTask(id: id)
+        let peak = await runtime.peakConcurrentDownloads
+        XCTAssertEqual(item.status, .cancelled)
+        XCTAssertEqual(peak, 0)
+        XCTAssertEqual(persisted?.status, .cancelled)
+    }
+
+    func testPartialImportWithoutPlanNeverNotifies() async throws { try await checkIncompleteWake(missingPlan: true) }
+    func testSkippedImportWithPlanNeverNotifies() async throws { try await checkIncompleteWake(missingPlan: false) }
+    func testCompletedImportWithoutPlanNeverNotifies() async throws {
+        try await checkIncompleteWake(missingPlan: true, complete: true)
+    }
+
+    private func checkIncompleteWake(missingPlan: Bool, complete: Bool = false) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let store = try GRDBDownloadStore(paths: paths)
+        let progress = LiveProgressStore()
+        let notifier = BackgroundWakeSpyNotifier()
+        let net = GatedGuard(gate: nil)
+        let id = "review"
+        let work = paths.workDirectory(forTaskID: id)
+        let part = work.appendingPathComponent("video.mp4.part")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        try await store.upsertTask(
+            DownloadTaskRecord(
+                id: id, title: id, platform: "test", optionLabel: "test",
+                status: .backgroundDownloading, workDirectory: work.path, totalBytes: 8))
+        let response: String
+        if complete {
+            try Data(count: 8).write(to: part)
+            response = try BridgeJSONCodec.encodeObject([
+                "ok": true,
+                "data": [
+                    "taskID": id, "updatedFiles": 1, "completedFiles": [part.deletingPathExtension().path],
+                    "remainingBytes": 0,
+                ],
+            ])
+        } else if missingPlan {
+            try Data(count: 4).write(to: part)
+            response =
+                #"{"ok":true,"data":{"taskID":"review","updatedFiles":1,"completedFiles":[],"remainingBytes":4}}"#
+        } else {
+            try Data(count: 8).write(to: part)
+            let stream = BackgroundHandoffStreamMeta(
+                streamIndex: 0, urlCandidates: ["https://example.invalid/"], partFilePath: part.path,
+                stateFilePath: part.path + ".vdstate", totalBytes: 8)
+            try BackgroundHandoffPlanStore.save(
+                BackgroundHandoffPlan(taskID: id, totalBytes: 8, streams: [stream]), paths: paths)
+            response =
+                #"{"ok":true,"data":{"taskID":"review","updatedFiles":0,"completedFiles":[],"remainingBytes":0}}"#
+        }
+        _ = try await store.replaceChunks(
+            taskID: id,
+            with: [
+                BackgroundChunkRecord(
+                    id: 0, taskID: id, streamIndex: 0,
+                    partFilePath: part.path, startOffset: 0, endOffset: missingPlan && !complete ? 4 : 8,
+                    state: .completed)
+            ])
+        let runtime = SelectionRuntime(response: response)
+        let transfer = LiveBackgroundTransfer(
+            store: store, pythonRuntime: runtime, progressStore: progress, netGuard: net, paths: paths,
+            sessionConfiguration: .ephemeral)
+        let queue = LiveDownloadQueue(
+            store: store, progressStore: progress, pythonRuntime: runtime,
+            mediaSaver: FakeMediaSaver(), library: FakeLibrary(), backgroundTransfer: transfer,
+            netGuard: net, preferencesStore: FakePreferencesStore(), paths: paths, notifier: notifier,
+            maxInlineBackgroundFinishBytes: 1)
+        let fired = expectation(description: "callback")
+        let identifier = LiveBackgroundTransfer.defaultSessionIdentifier
+        await transfer.handleBackgroundSessionEvents(identifier: identifier) { fired.fulfill() }
+        transfer.handleBackgroundSessionFinished(identifier: identifier)
+        await fulfillment(of: [fired], timeout: 2)
+        let ids = await notifier.readyToMergeTaskIDs
+        let item = await queue.tasks().first
+        XCTAssertLessThan(progress.snapshotSync()[LiveProgressStore.videoKey(for: id)]?.fractionCompleted ?? 0, 1)
+        let persisted = try await store.fetchTask(id: id)
+        XCTAssertEqual(persisted?.downloadedBytes, 0)
+        XCTAssertTrue(ids.isEmpty)
+        XCTAssertNotEqual(item?.downloadedBytes, 8)
+    }
+
+    func testSessionFinishBeforeRegistrationCompletesLateHandler() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let store = CountingDownloadStore(wrapping: try GRDBDownloadStore(paths: paths))
+        let gate = QueueTestGate()
+        await store.gateRead(gate)
+        let transfer = LiveBackgroundTransfer(
+            store: store, pythonRuntime: FakePythonRuntime(), progressStore: LiveProgressStore(),
+            netGuard: GatedGuard(gate: nil), paths: paths, sessionConfiguration: .ephemeral)
+        let identifier = LiveBackgroundTransfer.defaultSessionIdentifier
+        let fired = expectation(description: "late registered callback")
+        transfer.handleBackgroundSessionFinished(identifier: identifier, timeout: .milliseconds(100))
+        try await waitUntil(timeout: 1) { await gate.waiting }
+        await transfer.handleBackgroundSessionEvents(identifier: identifier) { fired.fulfill() }
+        await gate.release()
+        await fulfillment(of: [fired], timeout: 2)
+    }
+}
+
+extension LiveDownloadQueueTests {
+    func testRecoveryReadsOneSnapshotAndKeepsPendingChunks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let store = CountingDownloadStore(wrapping: try GRDBDownloadStore(paths: paths))
+        try await store.upsertTask(
+            DownloadTaskRecord(
+                id: "A", title: "A", platform: "test", optionLabel: "test", status: .backgroundDownloading,
+                workDirectory: root.path))
+        _ = try await store.replaceChunks(
+            taskID: "A",
+            with: [
+                BackgroundChunkRecord(
+                    taskID: "A", streamIndex: 0, partFilePath: root.appendingPathComponent("video.part").path,
+                    startOffset: 0, endOffset: 4, state: .pending)
+            ])
+        let transfer = LiveBackgroundTransfer(
+            store: store, pythonRuntime: FakePythonRuntime(), progressStore: LiveProgressStore(),
+            netGuard: GatedGuard(gate: nil), paths: paths, sessionConfiguration: .ephemeral)
+        let queue = LiveDownloadQueue(
+            store: store, progressStore: LiveProgressStore(), pythonRuntime: FakePythonRuntime(),
+            mediaSaver: FakeMediaSaver(), library: FakeLibrary(), backgroundTransfer: transfer,
+            netGuard: GatedGuard(gate: nil), preferencesStore: FakePreferencesStore(), paths: paths,
+            notifier: NoopNotifier())
+        await queue.recoverAfterLaunch()
+        let snapshots = await store.snapshots
+        let all = await store.allReads
+        let chunks = try await store.fetchChunks(taskID: "A", states: nil)
+        XCTAssertEqual(snapshots, 1)
+        XCTAssertEqual(all, 0)
+        XCTAssertEqual(chunks.map(\.state), [.pending])
+    }
+
+    func testRegistrationDeadlineDoesNotRequireFinishEvent() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let store = try GRDBDownloadStore(paths: paths)
+        let transfer = LiveBackgroundTransfer(
+            store: store, pythonRuntime: FakePythonRuntime(), progressStore: LiveProgressStore(),
+            netGuard: GatedGuard(gate: nil), paths: paths, sessionConfiguration: .ephemeral)
+        let fired = expectation(description: "registration deadline")
+        fired.assertForOverFulfill = true
+        let id = LiveBackgroundTransfer.defaultSessionIdentifier
+        transfer.registerBackgroundSessionEvents(identifier: id, deadline: .now + .milliseconds(40)) { fired.fulfill() }
+        await fulfillment(of: [fired], timeout: 2)
+        transfer.handleBackgroundSessionFinished(identifier: id)
+    }
+
+    func testLateFinishAfterDeadlineCannotCompleteNextWake() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let store = try GRDBDownloadStore(paths: paths)
+        let transfer = LiveBackgroundTransfer(
+            store: store, pythonRuntime: FakePythonRuntime(), progressStore: LiveProgressStore(),
+            netGuard: GatedGuard(gate: nil), paths: paths, sessionConfiguration: .ephemeral)
+        let first = expectation(description: "first wake deadline")
+        let second = ActorBox(false)
+        let id = LiveBackgroundTransfer.defaultSessionIdentifier
+
+        transfer.registerBackgroundSessionEvents(identifier: id, deadline: .now + .milliseconds(40)) { first.fulfill() }
+        await fulfillment(of: [first], timeout: 2)
+        transfer.handleBackgroundSessionFinished(identifier: id)
+
+        transfer.registerBackgroundSessionEvents(identifier: id, deadline: .now + .seconds(2)) {
+            Task { await second.mutate { $0 = true } }
+        }
+        try await Task.sleep(for: .milliseconds(180))
+        let firedEarly = await second.value
+        XCTAssertFalse(firedEarly)
+
+        transfer.handleBackgroundSessionFinished(identifier: id, timeout: .milliseconds(40))
+        try await waitUntil(timeout: 2) { await second.value }
+    }
+
+    func testOverlappingSessionRegistrationsBothComplete() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let store = try GRDBDownloadStore(paths: paths)
+        let transfer = LiveBackgroundTransfer(
+            store: store, pythonRuntime: FakePythonRuntime(), progressStore: LiveProgressStore(),
+            netGuard: GatedGuard(gate: nil), paths: paths, sessionConfiguration: .ephemeral)
+        let identifier = LiveBackgroundTransfer.defaultSessionIdentifier
+        let first = expectation(description: "first callback")
+        let second = expectation(description: "second callback")
+        await transfer.handleBackgroundSessionEvents(identifier: identifier) { first.fulfill() }
+        await transfer.handleBackgroundSessionEvents(identifier: identifier) { second.fulfill() }
+        transfer.handleBackgroundSessionFinished(identifier: identifier, timeout: .milliseconds(100))
+        transfer.handleBackgroundSessionFinished(identifier: identifier, timeout: .milliseconds(100))
+        await fulfillment(of: [first, second], timeout: 2)
     }
 }
