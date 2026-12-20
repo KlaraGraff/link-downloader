@@ -1,4 +1,3 @@
-import Darwin
 import XCTest
 
 /// macOS GUI regression tests for the already-installed PySide6 LinkDownloader app
@@ -129,29 +128,7 @@ final class MenuBarCloseTests: XCTestCase {
     // MARK: - Test 2: Browser Cookie login window -> Cmd-Q
 
     func testCookieLoginWindow() throws {
-        let env = ProcessInfo.processInfo.environment
-        guard env["LD_HOST_BROWSER_TESTS"] == "1" else {
-            throw XCTSkip("Real browser tests require LD_HOST_BROWSER_TESTS=1")
-        }
-        guard let account = getpwuid(getuid()), let directory = account.pointee.pw_dir else {
-            throw XCTSkip("Cannot verify the account home for browser tests")
-        }
-        let home = URL(fileURLWithPath: String(cString: directory)).resolvingSymlinksInPath()
-        // macOS redirects the sandboxed XCTest runner's home to its own container.
-        // The external app and browser must use the account home, never the runner's.
-        let runnerHome = home.appendingPathComponent(
-            "Library/Containers/io.github.linkdownloader.mac.uitests.xctrunner/Data"
-        )
-        for key in ["HOME", "CFFIXED_USER_HOME"] {
-            if key == "CFFIXED_USER_HOME" && env[key] == nil { continue }
-            guard let path = env[key], path.hasPrefix("/") else {
-                throw XCTSkip("\(key) must be an absolute path for browser tests")
-            }
-            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath()
-            guard resolved.path == home.path || resolved.path == runnerHome.path else {
-                throw XCTSkip("\(key) must match the account or XCTest runner home to avoid Keychain prompts")
-            }
-        }
+        let home = try CookieLoginGuard.verifiedHome()
 
         let app = XCUIApplication(bundleIdentifier: targetBundleID)
         app.launchEnvironment["HOME"] = home.path
