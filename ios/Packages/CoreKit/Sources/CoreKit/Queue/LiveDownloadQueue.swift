@@ -513,6 +513,25 @@ public actor LiveDownloadQueue: DownloadQueue {
         await scheduleNextIfNeeded()
     }
 
+    private var approvedPhotoRetries: Set<String> = []
+
+    public func resolvePhotosSave(taskID: String, choice: PhotosSaveChoice) async {
+        guard let current = tasksByID[taskID], current.needsPhotoConfirmation else { return }
+        switch choice {
+        case .saveAgain:
+            approvedPhotoRetries.insert(taskID)
+            await retry(taskID: taskID)
+        case .alreadySaved:
+            let completed = current.updating(status: .done, clearError: true, savedWhere: "系统相册")
+            tasksByID[taskID] = completed
+            await persistCurrent(completed)
+            guard tasksByID[taskID] == completed else { return }
+            broadcast(.taskUpdated(completed))
+            await cleanupWorkArtifacts(for: completed)
+            await progressStore.remove(taskID: taskID)
+        }
+    }
+
     public func remove(taskID: String) async {
         guard let current = tasksByID[taskID], !current.status.isActive else { return }
         _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: false)
@@ -854,9 +873,12 @@ public actor LiveDownloadQueue: DownloadQueue {
             guard workerSlots[nextID] == generation, tasksByID[nextID]?.status == .running,
                   !hasStopRequest(nextID) else { continue }
 
+            let approved = approvedPhotoRetries.remove(nextID) != nil
             let worker = Task.detached(priority: .utility) { [weak self] in
                 guard let self else { return }
-                let suppressReschedule = await self.runTaskPipeline(taskID: nextID)
+                let suppressReschedule = await NativeMediaSaver.$approvedRetry.withValue(approved) {
+                    await self.runTaskPipeline(taskID: nextID)
+                }
                 await self.finishWorkerSlot(taskID: nextID, generation: generation, suppressReschedule: suppressReschedule)
             }
             runningHandles[nextID] = worker
@@ -942,6 +964,15 @@ public actor LiveDownloadQueue: DownloadQueue {
                 pausingIDs.remove(taskID)
                 cancellingIDs.remove(taskID)
                 backgroundHandingOffIDs.remove(taskID)
+                return false
+            }
+
+            if NativeMediaSaver.approvedRetry, let gallery = try GallerySave.load(for: activeRecord, in: workDir) {
+                failedDuringDownload = false
+                try await completeGalleryPipeline(taskID: taskID, record: activeRecord, handle: nil,
+                    files: gallery.files, livePairs: gallery.pairs, title: gallery.title,
+                    tag: gallery.tag, usedIndex: gallery.index, imageCount: gallery.count)
+                await progressStore.remove(taskID: taskID)
                 return false
             }
 
@@ -1533,7 +1564,7 @@ public actor LiveDownloadQueue: DownloadQueue {
     private func completeGalleryPipeline(
         taskID: String,
         record: DownloadTaskRecord,
-        handle: String,
+        handle: String?,
         files: [URL],
         livePairs: [LivePhotoPairPath],
         title: String,
@@ -1545,6 +1576,13 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         await persistTransition(taskID: taskID, to: .saving)
         updateStageProgress(taskID: taskID, fraction: 1.0, stage: "正在保存")
+
+        let workDir = URL(fileURLWithPath: record.workDirectory, isDirectory: true)
+
+        let gallery = GallerySave(taskID: taskID, mediaKey: record.mediaKey, source: record.sourceURL,
+                                  title: title, tag: tag, index: usedIndex, count: imageCount,
+                                  files: files, pairs: livePairs)
+        try JSONEncoder().encode(gallery).write(to: workDir.appendingPathComponent(".gallery-save.json"), options: .atomic)
 
         let safeTitle = mediaSaver.safeFilename(title, maxLength: 40)
         let saved = try await NativeMediaSaver.$saveTaskID.withValue(taskID) {
@@ -1568,13 +1606,10 @@ public actor LiveDownloadQueue: DownloadQueue {
         pausingIDs.remove(taskID)
         cancellingIDs.remove(taskID)
 
-        try? await library.recordDownload(
-            mediaKey: handle,
-            optionIndex: usedIndex,
-            savedURI: saved.primaryURI,
-            sizeBytes: saved.fileSizeBytes,
-            qualitySuffix: ""
-        )
+        if let handle {
+            try? await library.recordDownload(mediaKey: handle, optionIndex: usedIndex,
+                                              savedURI: saved.primaryURI, sizeBytes: saved.fileSizeBytes, qualitySuffix: "")
+        }
 
         await cleanupWorkArtifacts(for: record)
         await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: true)
@@ -2070,6 +2105,7 @@ public actor LiveDownloadQueue: DownloadQueue {
     }
 
     private func cleanupWorkArtifacts(for record: DownloadTaskRecord) async {
+        approvedPhotoRetries.remove(record.id)
         pendingCheckpoints.removeValue(forKey: record.id)
         let workPath = record.workDirectory
         if liveHandles.removeValue(forKey: record.id) != nil,
@@ -2142,6 +2178,31 @@ private final class PostProcessProgressThrottle: @unchecked Sendable {
             return true
         }
         return false
+    }
+}
+
+private struct GallerySave: Codable {
+    let taskID: String
+    let mediaKey: String
+    let source: String
+    let title: String
+    let tag: String
+    let index: Int
+    let count: Int
+    let files: [URL]
+    let pairs: [LivePhotoPairPath]
+
+    static func load(for record: DownloadTaskRecord, in directory: URL) throws -> Self? {
+        let url = directory.appendingPathComponent(".gallery-save.json")
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let saved = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        let inputs = saved.files + saved.pairs.flatMap { [$0.photoURL, $0.videoURL] }
+        let root = directory.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        guard saved.taskID == record.id, saved.mediaKey == record.mediaKey, !saved.mediaKey.isEmpty,
+              saved.source == record.sourceURL, !saved.source.isEmpty, saved.title == record.title,
+              inputs.allSatisfy({ $0.isFileURL && $0.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(root) })
+        else { throw QueueControlError.expiredSelection }
+        return saved
     }
 }
 

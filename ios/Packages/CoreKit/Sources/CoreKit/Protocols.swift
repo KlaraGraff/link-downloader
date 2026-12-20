@@ -160,6 +160,7 @@ public protocol DownloadQueue: Sendable {
     func resume(taskID: String, bypassMeteredGuard: Bool) async
     func cancel(taskID: String) async
     func retry(taskID: String) async
+    func resolvePhotosSave(taskID: String, choice: PhotosSaveChoice) async
     func remove(taskID: String) async
     func clearFinished() async
     func recoverAfterLaunch() async
@@ -169,7 +170,10 @@ public protocol DownloadQueue: Sendable {
     func events() async -> AsyncStream<DownloadQueueEvent>
 }
 
+public enum PhotosSaveChoice: Sendable, Equatable { case alreadySaved, saveAgain }
+
 public extension DownloadQueue {
+    func resolvePhotosSave(taskID: String, choice: PhotosSaveChoice) async {}
     func enqueue(media: ParsedMedia, optionIndex: Int, flags: DownloadFlags) async throws -> DownloadTaskRecord {
         try await enqueue(media: media, optionIndex: optionIndex, flags: flags, clipRange: nil, pickedImageIndices: nil)
     }

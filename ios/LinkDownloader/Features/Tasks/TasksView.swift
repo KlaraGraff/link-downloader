@@ -14,6 +14,7 @@ struct TasksView: View {
     @State private var viewModel = TasksViewModel()
     @State private var quickLookURL: URL?
     @State private var playerTarget: MediaPlayerTarget?
+    @State private var uncertainPhotoCommitRow: TaskRowModel?
 
     private static let playableExtensions: Set<String> = ["mp4", "mov", "m4v", "m4a", "mp3", "aac", "wav"]
 
@@ -59,7 +60,11 @@ struct TasksView: View {
                                     Task { await viewModel.cancel(row: row) }
                                 },
                                 onRetry: {
-                                    Task { await viewModel.retry(row: row) }
+                                    if row.needsPhotoConfirmation {
+                                        uncertainPhotoCommitRow = row
+                                    } else {
+                                        Task { await viewModel.retry(row: row) }
+                                    }
                                 },
                                 onRemove: {
                                     Task { await viewModel.remove(row: row) }
@@ -154,9 +159,23 @@ struct TasksView: View {
             .fullScreenCover(item: $playerTarget) { target in
                 MediaPlayerSheet(target: target)
             }
+            .alert("Was this saved to Photos?", isPresented: Binding(
+                get: { uncertainPhotoCommitRow != nil },
+                set: { if !$0 { uncertainPhotoCommitRow = nil } }
+            ), presenting: uncertainPhotoCommitRow) { row in
+                Button("Already in Photos") {
+                    Task { await viewModel.resolvePhotosSave(row: row, choice: .alreadySaved) }
+                }
+                Button("Save Again") {
+                    Task { await viewModel.resolvePhotosSave(row: row, choice: .saveAgain) }
+                }
+            } message: { row in
+                Text("Check Photos for “\(row.title)” before saving again to avoid duplicates.")
+            }
             .task {
                 viewModel.bindIfNeeded(core: env.core, panEngine: env.panEngine)
                 await viewModel.reload()
+                uncertainPhotoCommitRow = viewModel.uncertainPhotoCommitRow
                 env.activeTaskCount = viewModel.activeCount
                 viewModel.startObserving()
                 viewModel.startProgressTicker()
@@ -167,6 +186,11 @@ struct TasksView: View {
             }
             .onChange(of: viewModel.activeCount) { _, newCount in
                 env.activeTaskCount = newCount
+            }
+            .onChange(of: viewModel.uncertainPhotoCommitRowID) { _, _ in
+                if uncertainPhotoCommitRow == nil {
+                    uncertainPhotoCommitRow = viewModel.uncertainPhotoCommitRow
+                }
             }
             .onChange(of: viewModel.lastToastMessage) { _, newMessage in
                 guard let newMessage, !newMessage.isEmpty else { return }

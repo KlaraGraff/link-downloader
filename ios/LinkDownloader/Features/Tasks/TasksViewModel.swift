@@ -109,6 +109,10 @@ final class TaskRowModel: Identifiable {
         self.errorMessage = panTask.errorMessage.isEmpty ? nil : panTask.errorMessage
     }
 
+    var needsPhotoConfirmation: Bool {
+        source == .video && isFailed && errorMessage == MediaSaverError.photoCommitUncertain.localizedDescription
+    }
+
     var isCancelled: Bool {
         downloadStatus == .cancelled
     }
@@ -319,6 +323,12 @@ final class TasksViewModel {
     var meteredPausedCount: Int = 0
     var networkState: NetworkPathState = .wifi
     var lastToastMessage: String?
+
+    var uncertainPhotoCommitRow: TaskRowModel? {
+        rows.first(where: \.needsPhotoConfirmation)
+    }
+
+    var uncertainPhotoCommitRowID: String? { uncertainPhotoCommitRow?.id }
 
     private var declinedCellularPromptLocally: Bool = false
     private(set) var progressTickCount: Int = 0
@@ -547,6 +557,12 @@ final class TasksViewModel {
             try? await panEngine.resume(taskID: row.rawTaskID)
             await reloadPanOnly()
         }
+    }
+
+    func resolvePhotosSave(row: TaskRowModel, choice: PhotosSaveChoice) async {
+        guard row.needsPhotoConfirmation else { return }
+        await downloadQueue.resolvePhotosSave(taskID: row.rawTaskID, choice: choice)
+        await reloadVideoOnly()
     }
 
     func remove(row: TaskRowModel) async {

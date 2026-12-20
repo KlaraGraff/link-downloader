@@ -479,6 +479,14 @@ public actor FakeDownloadQueue: DownloadQueue {
         updateStatus(taskID: taskID, to: .queued)
     }
 
+    public func resolvePhotosSave(taskID: String, choice: PhotosSaveChoice) async {
+        guard let index = items.firstIndex(where: { $0.id == taskID }), items[index].needsPhotoConfirmation else { return }
+        let updated = items[index].updating(status: choice == .alreadySaved ? .done : .queued,
+                                            clearError: true, savedWhere: choice == .alreadySaved ? "系统相册" : nil)
+        items[index] = updated
+        broadcast(.taskUpdated(updated))
+    }
+
     public func remove(taskID: String) async {
         guard let idx = items.firstIndex(where: { $0.id == taskID }), !items[idx].status.isActive else { return }
         items.remove(at: idx)

@@ -883,8 +883,13 @@ public struct DownloadTaskRecord: Identifiable, Sendable, Equatable, Codable {
         self.updatedAt = updatedAt ?? createdAt
     }
 
+    public var needsPhotoConfirmation: Bool {
+        status == .failed && errorMessage == MediaSaverError.photoCommitUncertain.localizedDescription
+    }
+
     public func updating(
         status: DownloadStatus? = nil,
+        clearError: Bool = false,
         mediaKey: String? = nil,
         optionIndex: Int? = nil,
         savedTag: String? = nil,
@@ -906,7 +911,7 @@ public struct DownloadTaskRecord: Identifiable, Sendable, Equatable, Codable {
             optionLabel: optionLabel,
             status: status ?? self.status,
             flags: flags,
-            errorMessage: errorMessage ?? self.errorMessage,
+            errorMessage: clearError ? nil : errorMessage ?? self.errorMessage,
             createdAt: createdAt,
             mediaKey: mediaKey ?? self.mediaKey,
             sourceURL: sourceURL,
