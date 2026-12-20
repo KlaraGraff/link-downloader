@@ -22,10 +22,12 @@ meta = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
 rel = meta.get("apple_release", meta.get("mac_release", 1))
 print(m.group(1))
 print(int(rel))
+print(int(meta.get("ios_build", rel)))
 PY
 )"
 APP_VER="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '1p')"
 APPLE_REL="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '2p')"
+IOS_BUILD="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '3p')"
 IPA_PATH="$BUILD_DIR/LinkDownloader-${APP_VER}-ios.${APPLE_REL}-unsigned.ipa"
 
 SKIP_TESTS="${SKIP_TESTS:-0}"
@@ -292,7 +294,7 @@ if [[ "$SKIP_ARCHIVE" != "1" ]]; then
     -packageFingerprintPolicy warn \
     LD_DISTRIBUTION="$DISTRIBUTION" \
     MARKETING_VERSION="$APP_VER" \
-    CURRENT_PROJECT_VERSION="$APPLE_REL" \
+    CURRENT_PROJECT_VERSION="$IOS_BUILD" \
     CODE_SIGNING_ALLOWED=NO \
     CODE_SIGNING_REQUIRED=NO \
     CODE_SIGN_IDENTITY="" \

@@ -86,11 +86,13 @@ repo = str(meta.get("fork_repo") or "KlaraGraff/link-downloader")
 print(ver)
 print(int(rel))
 print(repo)
+print(int(meta.get("ios_build", rel)))
 PY
 )"
 
 VER="$(printf '%s\n' "$META_OUT" | sed -n '1p')"
 APPLE_REL="$(printf '%s\n' "$META_OUT" | sed -n '2p')"
+IOS_BUILD="$(printf '%s\n' "$META_OUT" | sed -n '4p')"
 FORK_REPO="$(printf '%s\n' "$META_OUT" | sed -n '3p')"
 
 TAG="v${VER}-apple.${APPLE_REL}"
@@ -137,8 +139,8 @@ IPA_BYTES="$(stat -f%z "$IPA_PATH")"
 # Non-fatal sanity checks so maintainers catch drift before publishing.
 if [[ -f "$ROOT_DIR/ios/project.yml" ]]; then
   PROJ_BUILD="$(sed -n 's/^[[:space:]]*CURRENT_PROJECT_VERSION:[[:space:]]*"\{0,1\}\([0-9]*\)"\{0,1\}/\1/p' "$ROOT_DIR/ios/project.yml" | head -n 1 || true)"
-  if [[ -n "$PROJ_BUILD" && "$PROJ_BUILD" != "$APPLE_REL" ]]; then
-    echo "Warning: ios/project.yml CURRENT_PROJECT_VERSION=$PROJ_BUILD differs from apple/version.json apple_release=$APPLE_REL" >&2
+  if [[ -n "$PROJ_BUILD" && "$PROJ_BUILD" != "$IOS_BUILD" ]]; then
+    echo "Warning: ios/project.yml CURRENT_PROJECT_VERSION=$PROJ_BUILD differs from apple/version.json ios_build=$IOS_BUILD" >&2
   fi
 fi
 

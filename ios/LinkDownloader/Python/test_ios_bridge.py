@@ -969,6 +969,13 @@ else:
                 ios_bridge.dispatch("app_check", json.dumps({"current": app_update_apple.APP_VERSION}))
             m_fallback.assert_called_once_with("ios", current=app_update_apple.current_version("ios"))
 
+            self.assertEqual(
+                ios_bridge._resolve_ios_current_version(
+                    app_update_apple.APP_VERSION, str(app_update_apple.IOS_BUILD), app_update_apple
+                ),
+                app_update_apple.current_version("ios"),
+            )
+
             # Explicit build overrides apple/version.json even when current == APP_VERSION
             with mock.patch.object(app_update_apple, "check", return_value=None) as m_override:
                 ios_bridge.dispatch("app_check", json.dumps({"current": app_update_apple.APP_VERSION, "build": "99"}))

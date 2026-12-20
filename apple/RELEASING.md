@@ -25,7 +25,7 @@
 
 1. **递增版本号**
    - 上游基础版本没变：将 `apple/version.json` 的 `apple_release` 加 1（如 `3`）。同步了新的上游版本：改为 `1`（同步 PR 里已经改好）。
-   - 同步更新 `ios/project.yml` 的 `CURRENT_PROJECT_VERSION` 为同一数字（构建脚本也会显式传入该值）。
+   - 将 `apple/version.json` 的 `ios_build` 和 `ios/project.yml` 的 `CURRENT_PROJECT_VERSION` 设为当前营销版本的下一个可用构建号。TestFlight 可能已占用较大的构建号。标签和附件名仍使用 `apple_release`，AltStore 的 `buildVersion` 使用 IPA 内的构建号。
 2. **构建并签名公证 macOS DMG**
    ```bash
    apple/macos/package.sh
