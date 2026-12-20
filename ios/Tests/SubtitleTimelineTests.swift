@@ -3,7 +3,7 @@ import XCTest
 
 final class SubtitleTimelineTests: XCTestCase {
     func testParsesSRTAndVTTTimingAndMarkup() {
-        let text = """\
+        let text = """
         WEBVTT
 
         cue-1
