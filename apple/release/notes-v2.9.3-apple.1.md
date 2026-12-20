@@ -6,9 +6,6 @@
 
 自 `v2.9.2-apple.2` 起的变化如下。
 
-### 改进
-
-
 ### 新功能
 
 - [iOS 版] 播放视频时，可以在已下载的字幕之间切换，也可以关闭字幕。
@@ -56,9 +53,6 @@
 > **Disclaimer**: Before using the Apple builds, please read the [Terms of Use and Disclaimer for the Apple Builds](https://github.com/KlaraGraff/link-downloader/blob/apple/使用文档/Apple版使用条款与免责声明.md#terms-of-use-and-disclaimer-for-the-apple-builds-macos--ios) (unofficial GPL-3.0 port based on [MoyerZhang-Claude/link-downloader](https://github.com/MoyerZhang-Claude/link-downloader) 2.9.2). **Strictly for lawful, reasonable personal use; copyright infringement and any other illegal use are prohibited.**
 
 ### What's New (since `v2.9.2-apple.2`)
-
-#### Improvements
-
 
 #### New Features
 
