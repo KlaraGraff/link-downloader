@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from PySide6.QtCore import QObject, Qt
+from PySide6.QtGui import QAccessible
 from PySide6.QtWidgets import QApplication, QListView, QMainWindow, QHBoxLayout, QLabel, QVBoxLayout
 
 from app.history import History
@@ -82,6 +83,38 @@ class BoundedHistoryTest(unittest.TestCase):
         self.addCleanup(self.view.close)
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(self.db.conn.close)
+
+    def test_native_list_item_name_follows_record_changes(self):
+        interface = QAccessible.queryAccessibleInterface(self.view)
+        self.assertEqual(interface.role(), QAccessible.Role.List)
+        self.model.set_rows([dict(id=1, title='视频'), dict(id=2, url='https://example.test')])
+        for i, title in enumerate(('视频', 'https://example.test')):
+            item = interface.child(i)
+            self.assertEqual(item.role(), QAccessible.Role.ListItem)
+            self.assertEqual(item.text(QAccessible.Text.Name), title)
+            self.assertEqual(self.model.index(i, 0).data(), title)
+        self.model.set_rows([dict(id=1, title='重命名'), dict(id=2, filepath='/tmp/video.mp4')])
+        self.assertEqual(interface.child(0).text(QAccessible.Text.Name), '重命名')
+        self.assertEqual(interface.child(1).text(QAccessible.Text.Name), 'video.mp4')
+
+    @patch('app.history_page.reveal_in_explorer')
+    def test_reveal_only_selected_existing_download(self, reveal):
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        path = os.path.join(self.tmp.name, 'history.db')
+        page.hist_bounded_model.set_rows([dict(id=1, filepath=path), dict(id=2, filepath=path + '.missing')])
+        view = page.hist_bounded_view
+        view.setCurrentIndex(view.model().index(0, 0))
+        page._reveal_bounded_download()  # Parse history.
+        page.hist_mode = 'downloads'
+        view.clearSelection()
+        page._reveal_bounded_download()
+        view.setCurrentIndex(view.model().index(1, 0))
+        page._reveal_bounded_download()
+        reveal.assert_not_called()
+        view.setCurrentIndex(view.model().index(0, 0))
+        page._reveal_bounded_download()
+        reveal.assert_called_once_with(path)
 
     def test_flag_on_page_search_accessibility_context_and_batch(self):
         page = HistoryHarness(self.db)
