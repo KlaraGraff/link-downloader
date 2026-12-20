@@ -22,6 +22,9 @@ class HistoryHarness(QMainWindow, HistoryPage):
         self.hist_mode, self.hist_kind, self.hist_section = 'parses', None, None
         self.hist_scope, self.hist_picking, self.hist_submitting = None, False, False
         self.hist_rows, self.sections, self._hist_limit, self._hist_gen = [], {}, 150, 0
+        self._hist_bounded_cursor = None
+        self._hist_bounded_has_more = False
+        self._hist_bounded_loading = False
         self.page, self.applied, self.jobs = 'history', [], []
         self.library_covers = None
         self.page_widget = self._build_history_page()
@@ -144,37 +147,85 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertIs(QApplication.focusWidget(), self.view)
         self.assertEqual(self.view.currentIndex().data(Qt.ItemDataRole.UserRole)['id'], ident)
 
-    def test_refresh_generation_guard_calls_page_callback(self):
-        class Harness:
-            _refresh_history = HistoryPage._refresh_history
-            _history_scope = lambda self: ('parses', None, None, self.search)
-            _pick_history = lambda self, _active: None
-            _nav_push = lambda self: None
-            _apply_history = lambda self, result: self.applied.append(result)
-            page = 'parse'
-            hist_scope = None
-            hist_mode, hist_kind, hist_section = 'parses', None, None
-            _hist_limit = 150
-            _hist_gen = 0
-            history = None
-            def __init__(self):
-                from PySide6.QtWidgets import QLineEdit
-                self.hist_search = QLineEdit()
-                self.search = ''
-                self.jobs, self.applied = [], []
-            def _bg(self, work, done, _what):
-                self.jobs.append((work, done))
-        h = Harness()
-        h.history = self.db
-        h._refresh_history()
-        old_work, old_done = h.jobs[-1]
-        h.search = 'new'; h.hist_search.setText('new')
-        h._refresh_history()
-        new_work, new_done = h.jobs[-1]
+    def _load_first_page(self, page):
+        page._refresh_history(reset=True)
+        work, done = page.jobs[-1]
+        done(work())
+        self.app.processEvents()
+
+    def _load_next_page(self, page):
+        page._load_more_bounded_history()
+        work, done = page.jobs[-1]
+        done(work())
+        self.app.processEvents()
+
+    def test_insert_at_top_during_paging_keeps_complete_unique_ids(self):
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        self._load_first_page(page)
+        anchor = page.hist_bounded_model.rows[40]['id']
+        page.hist_bounded_view.setCurrentIndex(page.hist_bounded_model.index(40, 0))
+        self.db.add_parse('new-top', 'Inserted at top', 'test', 'author', 'https://example.test/top', 'fixture')
+        self._load_next_page(page)
+        ids = [row['id'] for row in page.hist_bounded_model.rows]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertIn(anchor, ids)
+        self.assertIn(self.db.parses(limit=1)[0]['id'], ids)
+        visible = page.hist_bounded_view.currentIndex().data(Qt.ItemDataRole.UserRole)
+        self.assertEqual(visible['id'], anchor)
+
+    def test_delete_during_paging_uses_database_cursor(self):
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        self._load_first_page(page)
+        deleted = self.db.parses(limit=151)[-1]['id']
+        self.db.delete_parse(deleted)
+        self._load_next_page(page)
+        ids = [row['id'] for row in page.hist_bounded_model.rows]
+        self.assertNotIn(deleted, ids)
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_stale_next_page_is_dropped_after_search(self):
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        self._load_first_page(page)
+        page._load_more_bounded_history()
+        old_work, old_done = page.jobs[-1]
+        page.hist_search.setText('row 7')
+        page._refresh_history(reset=True)
+        new_work, new_done = page.jobs[-1]
         new_done(new_work())
+        current_ids = [row['id'] for row in page.hist_bounded_model.rows]
         old_done(old_work())
-        self.assertEqual(len(h.applied), 1)
-        self.assertEqual(h.applied[0]['search'], 'new')
+        self.assertEqual(current_ids, [row['id'] for row in page.hist_bounded_model.rows])
+
+    def test_selection_and_send_across_loaded_pages(self):
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        self._load_first_page(page)
+        page.hist_scope = page._history_scope()
+        page._pick_history(True)
+        selection = page.hist_bounded_view.selectionModel()
+        selection.select(page.hist_bounded_model.index(2, 0), selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
+        self._load_next_page(page)
+        selection.select(page.hist_bounded_model.index(152, 0), selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
+        page._pick_count()
+        self.assertEqual(page.hist_send.text(), '重新解析（2）')
+        page._send_history()
+        self.assertEqual(len(page.submitted.splitlines()), 2)
+
+    def test_equal_timestamp_cursor_has_no_duplicates_or_gaps(self):
+        rows = self.db.parses(limit=20)
+        stamp = rows[0]['ts']
+        with self.db._lock:
+            self.db.conn.execute('UPDATE parses SET ts=? WHERE id IN (%s)' % ','.join('?' * len(rows)),
+                                 [stamp, *[row['id'] for row in rows]])
+            self.db.conn.commit()
+        first = self.db.parses(limit=7)
+        second = self.db.parses(limit=13, cursor=(first[-1]['ts'], first[-1]['id']))
+        ids = [row['id'] for row in first + second]
+        self.assertEqual(len(ids), len(set(ids)))
+        self.assertEqual(set(ids), {row['id'] for row in rows})
 
     def test_refresh_generation_guard_calls_page_callback(self):
         class Harness:

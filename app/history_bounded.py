@@ -68,6 +68,13 @@ class HistoryModel(QAbstractListModel):
         self.endInsertRows()
         return len(rows)
 
+    def merge_head(self, rows):
+        """Merge a freshly read head while retaining already loaded tail rows."""
+        head = list(rows)
+        ids = {row.get('id') for row in head}
+        merged = head + [row for row in self.rows if row.get('id') not in ids]
+        self.set_rows(merged)
+
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)
 

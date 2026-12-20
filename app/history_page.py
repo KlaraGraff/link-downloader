@@ -543,7 +543,7 @@ class HistoryPage:
         selected = self.hist_bounded_view.currentIndex().data(Qt.ItemDataRole.UserRole)
         selected_id = selected.get('id') if selected else None
         selected_ids = set(self.hist_bounded_selected) if getattr(self, 'hist_picking', False) else set()
-        scroll = self.hist_bounded_view.verticalScrollBar().value()
+        anchor = self._bounded_anchor()
         self.hist_bounded_model.set_rows(recs)
         self._hist_bounded_cursor = m.get('cursor')
         self._hist_bounded_has_more = bool(m.get('has_more'))
@@ -553,7 +553,7 @@ class HistoryPage:
         row = next((i for i, item in enumerate(recs) if item.get('id') == selected_id), -1)
         if row >= 0:
             self.hist_bounded_view.setCurrentIndex(self.hist_bounded_model.index(row, 0))
-        self.hist_bounded_view.verticalScrollBar().setValue(scroll)
+        self._restore_bounded_anchor(anchor)
         if self.hist_picking:
             selection = self.hist_bounded_view.selectionModel()
             selection.clearSelection()
@@ -569,6 +569,30 @@ class HistoryPage:
         if bar.maximum() - value < 3 * self.hist_bounded_view.sizeHintForRow(0):
             self._load_more_bounded_history()
 
+    def _bounded_anchor(self):
+        """Capture the first visible row and its pixel offset before a diff."""
+        view = self.hist_bounded_view
+        index = view.indexAt(view.viewport().rect().topLeft() + view.rect().topLeft())
+        if not index.isValid():
+            index = view.indexAt(view.viewport().rect().center())
+        if not index.isValid():
+            return None
+        row = index.data(Qt.ItemDataRole.UserRole) or {}
+        return row.get('id'), view.visualRect(index).top() - view.viewport().rect().top()
+
+    def _restore_bounded_anchor(self, anchor):
+        if not anchor:
+            return
+        row_id, offset = anchor
+        index = next((self.hist_bounded_model.index(i, 0) for i, row in enumerate(self.hist_bounded_model.rows)
+                      if row.get('id') == row_id), None)
+        if index is None:
+            return
+        self.hist_bounded_view.scrollTo(index, QListView.ScrollHint.PositionAtTop)
+        rect = self.hist_bounded_view.visualRect(index)
+        self.hist_bounded_view.verticalScrollBar().setValue(
+            self.hist_bounded_view.verticalScrollBar().value() + rect.top() - self.hist_bounded_view.viewport().rect().top() - offset)
+
     def _load_more_bounded_history(self):
         if (not self._hist_bounded_has_more or self._hist_bounded_loading or
                 self._hist_bounded_cursor is None or not self.history):
@@ -582,6 +606,11 @@ class HistoryPage:
         def work():
             sec_id = section
             if mode == 'downloads':
+                head = h.recent(search, limit=151, section=sec_id, kind=VIDEO)
+            else:
+                kind = None if sec_id else kind_sel
+                head = h.parses(search, limit=151, kind=kind, section=sec_id)
+            if mode == 'downloads':
                 recs = h.recent(search, limit=151, section=sec_id, kind=VIDEO, cursor=cursor)
                 for r in recs[:150]:
                     r['exists'] = bool(r['filepath']) and os.path.exists(r['filepath'])
@@ -589,15 +618,18 @@ class HistoryPage:
                 kind = None if sec_id else kind_sel
                 recs = h.parses(search, limit=151, kind=kind, section=sec_id, cursor=cursor)
             visible = recs[:150]
-            return visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor, len(recs) > 150
+            return head[:150], visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor, len(recs) > 150
 
         def done(result):
             self._hist_bounded_loading = False
             if gen != self._hist_gen or self._history_scope() != (mode, kind_sel, section, search):
                 return
-            recs, cursor_next, more = result
+            head, recs, cursor_next, more = result
+            anchor = self._bounded_anchor()
+            self.hist_bounded_model.merge_head(head)
             self.hist_bounded_model.append_rows(recs)
             self._hist_bounded_cursor, self._hist_bounded_has_more = cursor_next, more
+            self._restore_bounded_anchor(anchor)
             self._pick_count()
 
         self._bg(work, done, '读取下一页历史记录')
