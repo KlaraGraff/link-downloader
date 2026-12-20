@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import pathlib
@@ -334,7 +335,12 @@ class MacUpdateTests(unittest.TestCase):
         self.assertEqual(irel["version"], "2.8.2-ios.1")
         self.assertEqual(irel["name"], "LinkDownloader-2.8.2-ios.1.ipa")
 
-        with mock.patch.object(app_update, "_opener", return_value=_FakeOpener(win_release(), seen)):
+        # Discovery may have installed the Mac adapter, which redirects "windows"
+        # to macOS. Exercise the original upstream checker without resetting it globally.
+        upstream = importlib.util.module_from_spec(app_update.__spec__)
+        app_update.__spec__.loader.exec_module(upstream)
+        with mock.patch.object(app_update_apple, "app_update", upstream), \
+                mock.patch.object(upstream, "_opener", return_value=_FakeOpener(win_release(), seen)):
             wrel = app_update_apple.check("windows", current="2.4.1")
         self.assertEqual(wrel["version"], "9.9.9")
 

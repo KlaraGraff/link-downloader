@@ -25,6 +25,13 @@ class TestIsolationError(AssertionError):
     """Raised when a test resolves a data path or keychain service to real user data."""
 
 
+class _DeniedSecurity:
+    """Tests that need Keychain semantics must supply their own in-memory backend."""
+
+    def __getattr__(self, name):
+        raise TestIsolationError(f"Unexpected Security.{name} in an isolated test")
+
+
 _ISOLATION_ENV_KEY = "LD_TEST_ISOLATION_ROOT"
 _PROD_KEYCHAIN_SERVICE = "LinkDownloader"
 
@@ -300,6 +307,24 @@ def install_test_isolation(
         os.environ["HOMEPATH"] = home_tail
     os.environ[_ISOLATION_ENV_KEY] = root
     _ACTIVE_ROOT = root
+
+    if sys.platform == "darwin":
+        # Direct scripts and unittest don't load conftest. Keep the denial in
+        # place through class cleanups, even after a per-test fake is restored.
+        sys.modules["Security"] = None
+        from apple.macos import mac_native
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        if mac_native._keychain_api is None:
+            mac_native._keychain_api = _DeniedSecurity()
+        # GUI adapter installation can precede creation of a smoke-test window
+        # with default settings. Replace only mac_native's Carbon loader.
+        carbon = Mock()
+        carbon.InstallEventHandler.return_value = 0
+        carbon.RegisterEventHotKey.return_value = 0
+        mac_native.ctypes = SimpleNamespace(**vars(mac_native.ctypes))
+        mac_native.ctypes.CDLL = Mock(return_value=carbon)
 
     if enable_qt:
         enable_qt_test_mode()
