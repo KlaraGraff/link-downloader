@@ -193,8 +193,8 @@
         "app/sidebar.py",
         "app/update_mixin.py"
       ],
-      "max_changed_lines": 140,
-      "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS. Budget 140 includes the P18 startup save guard and P24/P25 card delegation in gui.py.",
+      "max_changed_lines": 147,
+      "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS. Includes the P18 startup save guard and P24/P25 card delegation. P28 adds seven lines of bounded history state in gui.py.",
       "upstream_pr": {
         "status": "none",
         "pitch": "PySide6 macOS desktop UI only."
@@ -666,6 +666,31 @@
         "bash apple/macos/tests/test_pan_publish.sh"
       ],
       "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P28",
+      "title": "Bound the macOS history list and load pages incrementally",
+      "category": "c_local_only",
+      "platforms": [
+        "macos"
+      ],
+      "files": [
+        "app/history.py",
+        "app/history_page.py",
+        "app/history_bounded.py",
+        "tools/test_history_bounded.py"
+      ],
+      "max_changed_lines": 720,
+      "reason": "Use a Qt list model and cursor-based paging to avoid rebuilding the history list on each load. Includes offscreen tests for selection, paging and concurrent changes. Window state counts under P07.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Opt-in macOS history view enabled with LD_BOUNDED_HISTORY=1."
+      },
+      "conflict_risk": "medium",
+      "verified_by": [
+        "QT_QPA_PLATFORM=offscreen python -m unittest tools.test_history_bounded"
+      ],
+      "removal_condition": "Native macOS history list or equivalent upstream support"
     }
   ]
 }

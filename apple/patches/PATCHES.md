@@ -4,7 +4,7 @@ Machine-checked counterpart: [patches.json](patches.json), enforced by [check_up
 
 Any modification to files that exist in the synced upstream tag (`base_ref` in `patches.json`, now `v2.9.2`; bump it with each sync) **must** be registered here. New files outside `apple/` / `ios/` must be listed under a patch too. All Apple-specific code belongs under `apple/` or `ios/`.
 
-## Registered Patches (53 Upstream Files + 6 added, base v2.9.2)
+## Registered Patches (60 Upstream Files + 10 added, base v2.9.2)
 
 | ID | Category | Upstream Files | Budget (lines) | Conflict Risk | Upstream PR Status | Removal Condition |
 | :-: | :-: | --- | ---: | :-: | :-: | --- |
@@ -14,7 +14,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P04** | `b_upstream_pr` | `app/core/errors.py`, `app/pan.py`, `app/runtime_update.py`, `app/theme.py` | 52 | medium | prepared locally (`upstream-prs/`) | Hooks merged upstream |
 | **P05** | `b_upstream_pr` | `app/browser.py` | 38 | medium | prepared locally (`upstream-prs/`) | Hook merged upstream |
 | **P06** | `c_local_only` | `README.md` | 10 | low | none (fork notice) | Permanent |
-| **P07** | `c_local_only` | `app/gui.py`, `app/sidebar.py`, `app/update_mixin.py` | 140 | high | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
+| **P07** | `c_local_only` | `app/gui.py`, `app/sidebar.py`, `app/update_mixin.py` | 147 | high | none (PySide6 macOS UI, including seven lines of P28 window state in `app/gui.py`) | Stage 2 native SwiftUI macOS |
 | **P08** | `c_local_only` | `app/titlebar.py` | 42 | low | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P09** | `c_local_only` | `app/settings_dialog.py` | 22 | medium | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P11** | `c_local_only` | `tools/test_app_update.py`, `tools/test_consistency.py`, `tools/offline/__init__.py` | 33 | low | none (test isolation guard) | Upstream adopts equivalent isolation |
@@ -32,6 +32,9 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 325 | low | system-owned mobile pauses (A14, plus A18 publication retries) | Merged upstream |
 | **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py` | 195 | medium | macOS default-on, disable with `LD_DEFER_TASK_CARDS=0` (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
 | **P25** | `c_local_only` | new `app/task_viewport.py` | 205 | medium | macOS viewport behind P24 flag (integration in P07 and P24) | Native macOS list or upstream equivalent |
+| **P26** | `b_upstream_pr` | `app/task_files.py`, `pan/internal/fsutil/publish_other.go` | 160 | low | A18 exclusive publication on unsupported volumes | Merged upstream |
+| **P27** | `b_upstream_pr` | `pan/internal/engine/types.go`, `pan/internal/provider/torrent/workfiles.go`, `pan/internal/queue/torrent_files.go`, `pan/internal/queue/torrent_legacy_test.go` | 130 | low | A18 verified torrent identities | Merged upstream |
+| **P28** | `c_local_only` | `app/history.py`, `app/history_page.py`, new `app/history_bounded.py`, new `tools/test_history_bounded.py` | 720 | medium | macOS bounded history and incremental paging behind `LD_BOUNDED_HISTORY=1` (window state in P07) | Native macOS history list or equivalent upstream support |
 
 ### P16 notes
 
@@ -56,6 +59,3 @@ The desktop manager reserves a name before starting gallery workers, checks post
 - Upstream split `app/core.py` into `app/core/`: P01 `_EXE` lives in `core/options.py` and `core/manager.py`, P04 `DESKTOP` in `core/errors.py`.
 - Upstream split `app/gui.py`: the sidebar margins and collapsed width (P07) are in `app/sidebar.py`, the `.app` relaunch in `app/update_mixin.py`. The macOS quit handling (`_QuitFilter`, `os._exit(0)` after `_shutdown()` for a system quit) stays in `app/gui.py`.
 - `apple/macos/bootstrap.py` patches `APP_VERSION` in `app/update_mixin.py` and `reveal_in_explorer` in every module listed in `REVEAL_MODULES`; `apple/macos/tests/test_mac_port_contracts.py` fails if upstream binds either name somewhere new.
-
-| **P26** | `b_upstream_pr` | `app/task_files.py`, `pan/internal/fsutil/publish_other.go` | 160 | low | A18 exclusive publication on unsupported volumes | Merged upstream |
-| **P27** | `b_upstream_pr` | `pan/internal/engine/types.go`, `pan/internal/provider/torrent/workfiles.go`, `pan/internal/queue/torrent_files.go`, `pan/internal/queue/torrent_legacy_test.go` | 130 | low | A18 verified torrent identities | Merged upstream |
