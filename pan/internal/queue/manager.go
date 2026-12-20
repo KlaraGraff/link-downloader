@@ -1349,10 +1349,18 @@ func (m *Manager) finalize(t *Task) error {
 	for _, f := range t.Outputs {
 		expected[f.Relative] = f
 	}
-	copied, err := fsutil.PublishChecked(partial, final, func(rel string, h *os.File) bool {
+	accept := func(rel string, h *os.File) bool {
 		f, ok := expected[rel]
 		return ok && f.matchesHandle(h)
-	})
+	}
+	copied, err := fsutil.PublishChecked(partial, final, accept)
+	for retry := 0; errors.Is(err, os.ErrExist) && retry < 100; retry++ {
+		final, err = fsutil.UniquePath(filepath.Dir(t.FilePath), filepath.Base(t.FilePath), m.pathTaken(t.ID))
+		if err != nil {
+			break
+		}
+		copied, err = fsutil.PublishChecked(partial, final, accept)
+	}
 	if err != nil {
 		return engine.Permanent(fmt.Errorf("下载完成但重命名文件失败：%w", err))
 	}

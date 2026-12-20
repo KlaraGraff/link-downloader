@@ -210,3 +210,42 @@ func TestCopyRetryUsesOriginalName(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLateDestinationWinsWithoutExclusiveRename(t *testing.T) {
+	oldRename, oldLink := renameNoReplace, linkNew
+	defer func() { renameNoReplace, linkNew = oldRename, oldLink }()
+	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
+	for _, code := range []error{nil, unix.EXDEV, unix.ENOTSUP, unix.EPERM} {
+		dir := t.TempDir()
+		src, dst := filepath.Join(dir, "stage"), filepath.Join(dir, "film")
+		if err := os.WriteFile(src, []byte("owned"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		linkNew = func(from, to string) error {
+			if to == dst {
+				if err := os.WriteFile(to, []byte("personal"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if code != nil {
+				return code
+			}
+			return os.Link(from, to)
+		}
+		if err := RenameNew(src, dst); !errors.Is(err, os.ErrExist) {
+			t.Fatalf("%v: %v", code, err)
+		}
+		if got, err := os.ReadFile(dst); err != nil || string(got) != "personal" {
+			t.Fatal("lost competitor")
+		}
+		if err := RenameNew(src, dst+"2"); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(dst + "2"); err != nil || string(got) != "owned" {
+			t.Fatal("lost source")
+		}
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 2 {
+			t.Fatal("left staging files")
+		}
+	}
+}

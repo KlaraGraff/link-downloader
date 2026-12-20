@@ -75,3 +75,28 @@ func TestFinalizeShortCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFinalizeLateCollision(t *testing.T) {
+	defer fsutil.SetSyncForTest((*os.File).Sync)
+	final := filepath.Join(t.TempDir(), "movie.mp4")
+	task := &Task{FilePath: final, Tracking: true}
+	put(t, task.workingPath(), []byte("owned"))
+	f, ok := identify(task.workingPath(), "", false)
+	if !ok {
+		t.Fatal("identity")
+	}
+	task.Outputs = []OutputFile{f}
+	fsutil.SetSyncForTest(func(h *os.File) error {
+		fsutil.SetSyncForTest((*os.File).Sync)
+		put(t, final, []byte("personal"))
+		return h.Sync()
+	})
+	if err := new(Manager).finalize(task); err != nil {
+		t.Fatal(err)
+	}
+	sameFile(t, final, []byte("personal"))
+	sameFile(t, task.FilePath, []byte("owned"))
+	if task.FilePath != filepath.Join(filepath.Dir(final), "movie (1).mp4") {
+		t.Fatal(task.FilePath)
+	}
+}

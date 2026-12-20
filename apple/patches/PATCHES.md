@@ -18,7 +18,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P08** | `c_local_only` | `app/titlebar.py` | 42 | low | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P09** | `c_local_only` | `app/settings_dialog.py` | 22 | medium | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P11** | `c_local_only` | `tools/test_app_update.py`, `tools/test_consistency.py`, `tools/offline/__init__.py` | 33 | low | none (test isolation guard) | Upstream adopts equivalent isolation |
-| **P12** | `b_upstream_pr` | `pan/internal/fsutil/rename_other.go`, new `rename_darwin.go` + `rename_darwin_test.go` | 500 | low | not prepared yet | Merged upstream |
+| **P12** | `b_upstream_pr` | `pan/internal/fsutil/rename_other.go`, new `rename_darwin.go` + `rename_darwin_test.go` | 550 | low | not prepared yet | Merged upstream |
 | **P13** | `b_upstream_pr` | `app/page_sniff.py`, `app/sniffer.py`, `tools/offline/login.py` | 200 | medium | not prepared yet (upstream PR candidate: platform-neutral sniff fixes) | Merged upstream |
 | **P14** | `b_upstream_pr` | new `app/danmaku_seg.py`, `android/app/src/main/python/bridge_extras.py`, `android/app/build.gradle.kts`, `tools/offline/render.py`, new `tools/offline/fixtures/bili_dm_seg.b64` | 530 | low | not prepared yet (upstream PR candidate: full Bilibili danmaku via seg.so) | Merged upstream |
 | **P15** | `b_upstream_pr` | `app/config.py`, `tools/test_gui_smoke.py` | 100 | low | upstream PR candidate (A03, publish only complete desktop imports) | Merged upstream |
@@ -35,6 +35,8 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py` | 185 | medium | macOS opt-in `LD_DEFER_TASK_CARDS=1` (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
 | **P26** | `b_upstream_pr` | `app/task_files.py`, `pan/internal/fsutil/publish_other.go`, `pan/internal/queue/manager.go` | 160 | low | A18 exclusive publication on unsupported volumes | Merged upstream |
 | **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 315 | low | system-owned mobile pauses (A14) | Merged upstream |
+| **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py` | 185 | medium | macOS opt-in `LD_DEFER_TASK_CARDS=1` (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
+| **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 325 | low | system-owned mobile pauses (A14) | Merged upstream |
 | **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py` | 185 | medium | macOS opt-in `LD_DEFER_TASK_CARDS=1` (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
 | **P25** | `b_upstream_pr` | `pan/internal/engine/types.go`, `pan/internal/provider/torrent/workfiles.go`, `pan/internal/queue/torrent_files.go`, `pan/internal/queue/torrent_legacy_test.go` | 130 | low | A18 verified torrent identities | Merged upstream |
 

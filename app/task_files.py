@@ -16,6 +16,7 @@ from .config import FILENAME_TEMPLATES
 
 
 _publish_lock = threading.Lock()
+_NO_LINK = (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS)
 
 
 def _content_hash(path):
@@ -38,58 +39,56 @@ def _require(path, expected):
     _require_content(path, expected)
 
 
+def _publish_hidden(hidden, dest, stamp, digest):
+    try:
+        _rename_exclusive(hidden, dest)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+            raise
+        try:
+            os.link(hidden, dest)
+        except OSError as link_error:
+            if link_error.errno not in _NO_LINK:
+                raise
+            # Reserve the name in the same operation that opens the writer.
+            with open(hidden, 'rb') as src, open(dest, 'xb') as dst:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
+                stamp = _stamp(os.fstat(dst.fileno()))
+    _require(dest, (stamp, digest))
+    return stamp
+
+
 def _copy_new(source, dest, expected=None):
-    from .fsutil import sha256
     expected = expected or (signature(source), _content_hash(source))
     _require(source, expected)
     with open(source, 'rb') as src:
         if _stamp(os.fstat(src.fileno())) != (expected[0] if isinstance(expected, tuple) else expected):
             raise OSError('下载文件已变化，请重新下载')
-        # 先在私有临时文件里完成复制和校验。失败不会占用成品名。
-        with tempfile.TemporaryFile(dir=os.path.dirname(dest)) as stage:
-            shutil.copyfileobj(src, stage)
-            stage.flush()
-            os.fsync(stage.fileno())
-            stage.seek(0)
-            digest = hashlib.file_digest(stage, 'sha256').hexdigest()
-            if digest != sha256(source):
-                raise OSError('下载文件复制校验失败')
-            _require(source, expected)
-            stage.seek(0)
-            hidden = tempfile.NamedTemporaryFile(prefix='.vd-publish-', dir=os.path.dirname(dest), delete=False)
-            hidden_path = hidden.name
-            try:
-                written = 0
-                while chunk := stage.read(1024 * 1024):
-                    count = hidden.write(chunk)
-                    written += count
-                    if count != len(chunk):
-                        raise OSError(errno.ENOSPC, '下载文件写入不完整')
+        hidden = tempfile.NamedTemporaryFile(prefix='.vd-publish-', dir=os.path.dirname(dest), delete=False)
+        identity = os.fstat(hidden.fileno())
+        try:
+            with hidden:
+                shutil.copyfileobj(src, hidden)
                 hidden.flush()
                 os.fsync(hidden.fileno())
-                copied = _stamp(os.fstat(hidden.fileno()))
-                hidden.close()
-                if digest != sha256(hidden_path):
-                    raise OSError('下载文件复制校验失败')
-                _require(source, expected)
-                try:
-                    _rename_exclusive(hidden_path, dest)
-                except OSError as exc:
-                    if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
-                        raise
-                    if os.path.lexists(dest):
-                        raise FileExistsError(dest)
-                    os.rename(hidden_path, dest)
-                hidden_path = ''
-            finally:
-                if hidden_path:
-                    hidden.close()
-                    with contextlib.suppress(OSError):
-                        os.unlink(hidden_path)
-    _require(dest, (signature(dest), _content_hash(dest)))
-    _require_content(source, expected)
+                stamp = _stamp(os.fstat(hidden.fileno()))
+                hidden.seek(0)
+                digest = hashlib.file_digest(hidden, 'sha256').digest()
+            _require(source, expected)
+            if digest != _content_hash(source):
+                raise OSError('下载文件复制校验失败')
+            _require(hidden.name, (stamp, digest))
+            copied = _publish_hidden(hidden.name, dest, stamp, digest)
+        finally:
+            with contextlib.suppress(OSError):
+                if os.path.samestat(identity, os.lstat(hidden.name)):
+                    os.unlink(hidden.name)
+    _require(source, expected)
+    _require(dest, (copied, digest))
     os.unlink(source)
-    return copied, bytes.fromhex(digest)
+    return copied, digest
 
 
 def _rename_exclusive(source, dest):
@@ -118,7 +117,7 @@ def _move_new(source, dest, expected=None):
             _require(source, before)
             os.link(source, dest)
         except OSError as exc:
-            if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS):
+            if exc.errno not in _NO_LINK:
                 raise
             return _copy_new(source, dest, before)
         _require(dest, before)
@@ -379,7 +378,7 @@ class TaskFiles:
                     for p, published in reversed(moved):
                         if published and signature(targets[p]) == published[0]:
                             restored = _move_new(targets[p], p, published)
-                            self._files[p] = restored
+                            self._files[p] = restored[0]
                             parts[p] = (*parts[p][:2], signature(p), restored[1])
                     if isinstance(e, FileExistsError):
                         continue

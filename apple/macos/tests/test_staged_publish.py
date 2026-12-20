@@ -165,3 +165,26 @@ class StagedPublishTest(unittest.TestCase):
             task_files._move_new(str(source), str(dest), expected)
         self.assertEqual(source.read_bytes(), b'mine')
         self.assertFalse(dest.exists())
+
+    def test_late_destination_wins_without_exclusive_rename(self):
+        link, rename = os.link, os.rename
+        for code in (0, errno.EXDEV, errno.ENOTSUP, errno.EPERM):
+            src, dst = self.root / 'temp', self.root / f'clip{code}.m4a'
+            src.write_bytes(b'owned')
+
+            def race(source, target, op=link):
+                if Path(source) == src:
+                    raise OSError(errno.ENOTSUP, 'force staging')
+                if Path(target) == dst:
+                    dst.write_bytes(b'personal')
+                if code and op == link:
+                    raise OSError(code, 'no links')
+                return op(source, target)
+
+            with patch('os.link', race), patch('os.rename', lambda a, b: race(a, b, rename)):
+                result = core.DownloadManager._publish_audio(str(src), str(dst))
+            self.assertEqual(dst.read_bytes(), b'personal')
+            self.assertEqual(Path(result), self.root / f'clip{code} (2).m4a')
+            self.assertEqual(Path(result).read_bytes(), b'owned')
+            self.assertFalse(src.exists())
+            self.assertFalse(list(self.root.glob('.vd-publish-*')))

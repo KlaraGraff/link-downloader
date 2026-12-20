@@ -91,7 +91,7 @@ func copyNew(src, dst string, accept func(string, *os.File) bool) (map[string]os
 		}
 		for i := len(entries) - 1; i >= 0; i-- {
 			e := entries[i]
-			if e.after != nil && unchanged(e.to, e.after) {
+			if e.after != nil && unchanged(e.to, e.after) && sameDigest(e.to, e.digest) {
 				_ = os.Remove(e.to)
 			}
 		}
@@ -149,6 +149,7 @@ func sameDigest(path string, want []byte) bool {
 	return err == nil && bytes.Equal(got, want)
 }
 
+var linkNew = os.Link
 var syncCopy = (*os.File).Sync
 
 func copyFileNew(src, dst, rel string, before os.FileInfo, accept func(string, *os.File) bool) (os.FileInfo, error) {
@@ -205,7 +206,17 @@ func copyFileNew(src, dst, rel string, before os.FileInfo, accept func(string, *
 		return nil, err
 	}
 	hiddenPath := hidden.Name()
-	defer func() { _ = hidden.Close(); _ = os.Remove(hiddenPath) }()
+	created, err = hidden.Stat()
+	if err != nil {
+		_ = hidden.Close()
+		return nil, err
+	}
+	defer func() {
+		_ = hidden.Close()
+		if now, err := os.Lstat(hiddenPath); err == nil && os.SameFile(now, created) {
+			_ = os.Remove(hiddenPath)
+		}
+	}()
 	if _, err = io.Copy(hidden, stage); err != nil {
 		return nil, err
 	}
@@ -216,32 +227,55 @@ func copyFileNew(src, dst, rel string, before os.FileInfo, accept func(string, *
 	if err != nil {
 		return nil, err
 	}
-	if !matches(hidden, before.Size(), want.Sum(nil)) {
+	if !matches(hidden, before.Size(), want.Sum(nil)) || !unchanged(hiddenPath, info) {
 		return nil, os.ErrInvalid
 	}
 	if err = hidden.Close(); err != nil {
 		return nil, err
 	}
 	if err = renameNoReplace(hiddenPath, dst); err != nil {
-		if !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.ENOSYS) {
+		if !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.ENOSYS) {
 			return nil, err
 		}
-		if _, e := os.Lstat(dst); e == nil {
-			return nil, os.ErrExist
-		}
-		if e := os.Rename(hiddenPath, dst); e != nil {
-			return nil, e
+		if err = linkNew(hiddenPath, dst); err != nil {
+			if !errors.Is(err, unix.EXDEV) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.ENOSYS) {
+				return nil, err
+			}
+			info, err = copyExclusive(hiddenPath, dst)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
-	hiddenPath = ""
-	info, err = os.Lstat(dst)
-	if err != nil {
-		return nil, err
-	}
-	if !sameDigest(dst, want.Sum(nil)) {
+	if !unchanged(dst, info) || !sameDigest(dst, want.Sum(nil)) {
 		return nil, os.ErrInvalid
 	}
 	return info, nil
+}
+
+func copyExclusive(src, dst string) (os.FileInfo, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return nil, err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return nil, err
+	}
+	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Sync()
+	}
+	info, statErr := out.Stat()
+	closeErr := out.Close()
+	if err != nil {
+		return nil, err
+	}
+	if statErr != nil {
+		return nil, statErr
+	}
+	return info, closeErr
 }
 
 func matches(file *os.File, size int64, digest []byte) bool {
