@@ -22,6 +22,15 @@
       "versions": [
         {
           "version": "2.9.2",
+          "buildVersion": "5",
+          "date": "2026-12-19",
+          "localizedDescription": "Apple 合并发布 v2.9.2-apple.2（与 macOS 同步发布，未签名侧载 IPA）。",
+          "downloadURL": "https://github.com/KlaraGraff/link-downloader/releases/download/v2.9.2-apple.2/LinkDownloader-2.9.2-ios.2-unsigned.ipa",
+          "size": 46440984,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "2.9.2",
           "buildVersion": "1",
           "date": "2026-12-19",
           "localizedDescription": "Apple 合并发布 v2.9.2-apple.1（与 macOS 同步发布，未签名侧载 IPA）。",

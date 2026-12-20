@@ -1576,6 +1576,9 @@ def _resolve_ios_current_version(current: str, build: str, app_update_apple: Any
     bld = build.strip()
     if bld.isdigit() and int(bld) > 0:
         base = cur or app_update_apple.APP_VERSION
+        # TestFlight builds can advance independently of the public release.
+        if base == app_update_apple.APP_VERSION and int(bld) == app_update_apple.IOS_BUILD:
+            return app_update_apple.current_version("ios")
         if not app_update_apple._APPLE_SUFFIX.search(base):
             return f"{base}-apple.{int(bld)}"
         return base

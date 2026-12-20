@@ -78,6 +78,7 @@ def update_source_dict(
     bundle_id: str | None = None,
     date_str: str | None = None,
     notes: str | None = None,
+    ios_build: str | None = None,
 ) -> dict[str, Any]:
     """Return an updated copy of the AltStore source dict, preserving older versions."""
     result = json.loads(json.dumps(data))
@@ -93,7 +94,7 @@ def update_source_dict(
         if result.get("featuredApps"):
             result["featuredApps"][0] = bundle_id
 
-    build_version = str(apple_release)
+    build_version = ios_build or str(apple_release)
     url = combined_ipa_url(repo, version, apple_release)
     release_date = date_str or datetime.date.today().isoformat()
 
@@ -147,7 +148,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--version-json", type=pathlib.Path, default=DEFAULT_VERSION_JSON, help="Path to apple/version.json")
     ap.add_argument("--plist", type=pathlib.Path, default=None, help="Optional built Info.plist to read bundle metadata")
     ap.add_argument("--version", default=None, help="Override CFBundleShortVersionString (e.g. 2.8.1)")
-    ap.add_argument("--apple-release", type=int, default=None, help="Override apple_release / CFBundleVersion integer")
+    ap.add_argument("--apple-release", type=int, default=None, help="Override Apple release number for the tag and asset")
     ap.add_argument("--repo", default=None, help="GitHub repo (owner/name)")
     ap.add_argument("--size", type=int, required=True, help="IPA size in bytes")
     ap.add_argument("--min-os", default=None, help="Minimum iOS version (default from plist or 17.0)")
@@ -194,6 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         bundle_id=bundle_id,
         date_str=args.date,
         notes=args.notes,
+        ios_build=plist_info.get("CFBundleVersion"),
     )
     args.source.write_text(json.dumps(updated, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 

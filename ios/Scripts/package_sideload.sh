@@ -38,10 +38,12 @@ repo = str(meta.get("fork_repo") or "KlaraGraff/link-downloader")
 print(m.group(1))
 print(int(rel))
 print(repo)
+print(int(meta.get("ios_build", rel)))
 PY
 )"
 APP_VER="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '1p')"
 APPLE_REL="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '2p')"
+IOS_BUILD="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '4p')"
 FORK_REPO="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '3p')"
 IPA_NAME="LinkDownloader-${APP_VER}-ios.${APPLE_REL}-unsigned.ipa"
 IPA_PATH="$BUILD_DIR/$IPA_NAME"
@@ -101,7 +103,7 @@ fi
 
 echo "==> Sideload Unsigned Package Configuration"
 echo "    Distribution: sideload"
-echo "    Release:      v${APP_VER}-apple.${APPLE_REL} (CFBundleVersion=${APPLE_REL})"
+echo "    Release:      v${APP_VER}-apple.${APPLE_REL} (CFBundleVersion=${IOS_BUILD})"
 echo "    IPA Name:     $IPA_NAME"
 echo "    Bundle ID:    $BUNDLE_ID"
 echo "    App Group:    $RESOLVED_APP_GROUP"
@@ -171,7 +173,7 @@ xcodebuild archive \
   -packageFingerprintPolicy warn \
   LD_DISTRIBUTION=sideload \
   MARKETING_VERSION="$APP_VER" \
-  CURRENT_PROJECT_VERSION="$APPLE_REL" \
+  CURRENT_PROJECT_VERSION="$IOS_BUILD" \
   APP_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
   APP_GROUP_IDENTIFIER="$RESOLVED_APP_GROUP" \
   APP_DISPLAY_NAME="$DISPLAY_NAME" \
