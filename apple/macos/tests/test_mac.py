@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 if sys.platform != 'darwin':
     sys.exit('只能在 macOS 上运行')
@@ -15,8 +16,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from apple.macos.tests.host_browser import HostBrowserTests  # noqa: E402
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation  # noqa: E402
 
+_HOST_BROWSER = HostBrowserTests()
 _ISO_ROOT = install_test_isolation(prefix='ld-mac-test-')
 _tmp = tempfile.TemporaryDirectory(dir=_ISO_ROOT)
 
@@ -99,6 +102,25 @@ class _FakeTrashFileManager:
         shutil.move(src, dst)
         self.trashed.append((src, dst))
         return True, NSURL.fileURLWithPath_(dst), None
+
+
+class BrowserGuardTests(unittest.TestCase):
+    def test_browser_opt_in_and_home_checks(self):
+        import pwd
+        real = pwd.getpwuid(os.getuid()).pw_dir
+        isolated = os.environ['HOME']
+        for flag, home, fixed, reason in [
+            ('true', real, real, 'LD_HOST_BROWSER_TESTS'),
+            ('1', isolated, real, 'HOME'),
+            ('1', real, isolated, 'CFFIXED_USER_HOME'),
+        ]:
+            with self.subTest(reason=reason), mock.patch.dict(
+                os.environ, LD_HOST_BROWSER_TESTS=flag, HOME=home, CFFIXED_USER_HOME=fixed
+            ):
+                guard = HostBrowserTests()
+                os.environ['HOME'] = isolated
+                with self.assertRaisesRegex(unittest.SkipTest, reason):
+                    guard.require(self.addCleanup, _ISO_ROOT)
 
 
 class Mac(unittest.TestCase):
@@ -254,9 +276,11 @@ class Mac(unittest.TestCase):
                               capture_output=True, check=True).stdout
         self.assertGreater(sum(v > 200 for v in luma), 1000)        # 黑底上真的画出了白字
 
-    @unittest.skipUnless(browser.available(), '没有 Edge / Chrome / Brave')
     def test_browser_window(self):
         """最小化算开着；关掉窗口以后浏览器还在运行，也要看得出来"""
+        _HOST_BROWSER.require(self.addCleanup, _ISO_ROOT)
+        if not browser.available():
+            self.skipTest('没有 Edge / Chrome / Brave')
         browser._plain_seen.clear()
         b = browser.Browser(headless=False)
         try:
@@ -272,9 +296,11 @@ class Mac(unittest.TestCase):
         finally:
             b.close()
 
-    @unittest.skipUnless(browser.available(), '没有 Edge / Chrome / Brave')
     def test_browser(self):
         """登录用的浏览器：窗口开着、关掉窗口（浏览器还在运行）、正常关闭、无界面读 Cookie"""
+        _HOST_BROWSER.require(self.addCleanup, _ISO_ROOT)
+        if not browser.available():
+            self.skipTest('没有 Edge / Chrome / Brave')
         proc_job.install()
         browser.open_plain('about:blank')
         try:

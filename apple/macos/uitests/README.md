@@ -90,13 +90,21 @@ unzip -o /tmp/MenuBarCloseTests.noindex.zip -d /tmp/linkdownloader-uitests.noind
 # Locate the unpacked .xctestrun file
 XCTESTRUN="$(ls /tmp/linkdownloader-uitests.noindex/*.xctestrun | head -n 1)"
 
-# Run MenuBarCloseTests (both test methods) and save screenshots in the .xcresult bundle
-xcodebuild test-without-building \
+# xcodebuild strips TEST_RUNNER_ and passes LD_HOST_BROWSER_TESTS=1 to XCTest.
+TEST_RUNNER_LD_HOST_BROWSER_TESTS=1 xcodebuild test-without-building \
   -xctestrun "$XCTESTRUN" \
   -destination 'platform=macOS,arch=arm64' \
   -only-testing:LinkDownloaderMacUITests/MenuBarCloseTests \
   -resultBundlePath /tmp/MenuBarCloseTests.xcresult
 ```
+
+Only opt in inside the VM. The cookie-login UI test and Python browser tests skip
+unless `HOME` matches the macOS account home and `CFFIXED_USER_HOME` is unset or
+matches it too. A temporary home can trigger “Keychain Not Found” dialogs.
+For Python, run `LD_HOST_BROWSER_TESTS=1 python apple/macos/tests/test_mac.py`
+and `LD_HOST_BROWSER_TESTS=1 python apple/macos/tests/test_page_sniff_headless.py`
+separately in the VM checkout. The latter needs Playwright's Chromium headless
+shell or a browser executable specified by `VD_TEST_CHROMIUM`.
 
 To inspect failure details or extract step screenshots from `/tmp/MenuBarCloseTests.xcresult`:
 
