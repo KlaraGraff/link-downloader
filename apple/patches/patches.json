@@ -571,7 +571,7 @@
     },
     {
       "id": "P24",
-      "title": "Defer hidden download cards by default on macOS",
+      "title": "Defer hidden download cards behind a macOS opt-in",
       "category": "c_local_only",
       "platforms": [
         "macos"
@@ -586,7 +586,7 @@
       "reason": "Keep manager notifications independent of mounted cards. Preserve ordering with netdisk batches and tag settings across deferred mounts. Ignore malformed thumbnail entries. Includes P25 viewport registration. GUI delegation counts under P07 and event dispatch under P18.",
       "upstream_pr": {
         "status": "none",
-        "pitch": "macOS deferred task cards are enabled by default and can be disabled with LD_DEFER_TASK_CARDS=0."
+        "pitch": "Experimental macOS-only flag LD_DEFER_TASK_CARDS=1."
       },
       "conflict_risk": "medium",
       "verified_by": [
@@ -608,7 +608,7 @@
       "reason": "Limit Qt card allocation to the visible range plus overscan. Integration counts under P07 and P24.",
       "upstream_pr": {
         "status": "none",
-        "pitch": "Part of the macOS deferred task-card implementation, enabled by default."
+        "pitch": "Part of the macOS LD_DEFER_TASK_CARDS experiment."
       },
       "conflict_risk": "medium",
       "verified_by": [
