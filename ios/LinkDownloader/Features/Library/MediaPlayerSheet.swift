@@ -35,8 +35,10 @@ struct MediaPlayerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
 
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.scenePhase) private var phase
     @Environment(AppEnvironment.self) private var environment
+    @State private var subtitles = SubtitleControls()
     @State private var danmaku = DanmakuControls()
     @State private var resume = PlaybackResume()
     @State private var player: AVPlayer?
@@ -54,8 +56,27 @@ struct MediaPlayerSheet: View {
                                       options: danmaku.options)
                         .ignoresSafeArea()
                         .accessibilityIdentifier("mediaPlayer.video")
-                    if danmaku.available && !danmaku.pip {
-                        DanmakuButtons(controls: danmaku)
+                        .task {
+                            await subtitles.discover(target, directory: environment.core.paths.documentsCategoryDir(.subtitles))
+                        }
+                        .task(id: subtitles.selection) {
+                            await subtitles.display(on: player)
+                        }
+                    if let cue = subtitles.text, !danmaku.pip {
+                        Text(verbatim: cue)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .padding(6)
+                            .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 6))
+                            .accessibilityIdentifier("subtitle.caption")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, verticalSizeClass == .compact ? 72 : 220)
+                            .allowsHitTesting(false)
+                    }
+                    if (danmaku.available || !subtitles.tracks.isEmpty) && !danmaku.pip {
+                        DanmakuButtons(controls: danmaku, subtitles: subtitles)
                             .frame(maxHeight: .infinity, alignment: .bottom)
                     }
                     closeButton

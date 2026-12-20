@@ -34,26 +34,50 @@ final class DanmakuControls {
 
 struct DanmakuButtons: View {
     @Bindable var controls: DanmakuControls
+    var subtitles: SubtitleControls
     @State private var settings = false
 
     var body: some View {
         HStack(spacing: 0) {
-            Button {
-                controls.options.enabled.toggle()
-            } label: {
-                Text(verbatim: "弹").bold().frame(width: 44, height: 44)
-                    .foregroundStyle(controls.options.enabled ? Color.accentColor : .secondary)
+            if !subtitles.tracks.isEmpty {
+                Menu {
+                    Button { subtitles.selection = nil } label: {
+                        if subtitles.selection == nil { Label("Off", systemImage: "checkmark") }
+                        else { Text("Off") }
+                    }
+                    .accessibilityIdentifier("subtitle.off")
+                    ForEach(subtitles.tracks) { track in
+                        Button { subtitles.selection = track.id } label: {
+                            if subtitles.selection == track.id { Label(track.label, systemImage: "checkmark") }
+                            else { Text(verbatim: track.label) }
+                        }
+                        .accessibilityIdentifier("subtitle.track.\(track.id)")
+                    }
+                } label: {
+                    Image(systemName: "captions.bubble.fill").frame(width: 44, height: 44)
+                        .foregroundStyle(subtitles.selection == nil ? Color.secondary : Color.accentColor)
+                }
+                .accessibilityLabel("Subtitles")
+                .accessibilityIdentifier("subtitle.picker")
             }
-            .accessibilityLabel("Show danmaku")
-            .accessibilityIdentifier("danmaku.toggle")
-            .accessibilityValue(controls.showingItems ? "visible" : "hidden")
-            Button {
-                settings = true
-            } label: {
-                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+            if controls.available {
+                Button {
+                    controls.options.enabled.toggle()
+                } label: {
+                    Text(verbatim: "弹").bold().frame(width: 44, height: 44)
+                        .foregroundStyle(controls.options.enabled ? Color.accentColor : .secondary)
+                }
+                .accessibilityLabel("Show danmaku")
+                .accessibilityIdentifier("danmaku.toggle")
+                .accessibilityValue(controls.showingItems ? "visible" : "hidden")
+                Button {
+                    settings = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Danmaku settings")
+                .accessibilityIdentifier("danmaku.settings")
             }
-            .accessibilityLabel("Danmaku settings")
-            .accessibilityIdentifier("danmaku.settings")
         }
         .background(.regularMaterial, in: Capsule())
         .padding(.leading, 16).padding(.bottom, 112)
