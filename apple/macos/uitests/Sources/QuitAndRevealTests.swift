@@ -7,10 +7,8 @@ import XCTest
 /// `_shutdown`) and left no crash report. The Dock "Quit" and logout quits are Apple Events, which the sandboxed
 /// runner cannot send (and the Dock menu is not in its AX tree): `vm_system_quit_check.sh dock|logout` covers them.
 ///
-/// Reveal: a seeded download record in "历史记录 -> 已下载的视频" (list view); the row's 打开所在文件夹 button
-/// (app/history_rows.py) must open the folder in Finder with the file selected. The card view (app/library_ui.py)
-/// reaches its reveal only through a Qt context menu, and XCTest fails on every Qt menu: QMenu never posts
-/// AXMenuOpened, so the click records "timed out while waiting for menu open notification" after ~45 s.
+/// Reveal a seeded download from the native list with Command-R or the legacy hover button.
+/// XCTest cannot drive Qt context menus because QMenu never posts AXMenuOpened.
 final class QuitAndRevealTests: XCTestCase {
 
     private let targetBundleID = "io.github.linkdownloader.mac"
@@ -51,6 +49,17 @@ final class QuitAndRevealTests: XCTestCase {
     // MARK: - Reveal in Finder
 
     func testRevealFromHistoryRowSelectsFileInFinder() throws {
+        try revealFromHistory(legacy: ProcessInfo.processInfo.environment["LD_BOUNDED_HISTORY"] == "0")
+    }
+
+    func testRevealFromLegacyHistoryRowSelectsFileInFinder() throws {
+        try revealFromHistory(legacy: true)
+    }
+
+    private func revealFromHistory(legacy: Bool) throws {
+        if legacy {
+            app.launchEnvironment["LD_BOUNDED_HISTORY"] = "0"
+        }
         let title = "界面测试视频历史"
         // Two newer records first: the target row then sits below the top-right notification banners (Chrome's
         // first-run prompts, "Data Access Blocked" for the runner's temp folder), which would catch the hover.
@@ -60,7 +69,24 @@ final class QuitAndRevealTests: XCTestCase {
         let window = launchAndWaitForMainWindow()
         openDownloadedVideos(in: window)
 
-        XCTContext.runActivity(named: "Click 打开所在文件夹 on the history row") { activity in
+        XCTContext.runActivity(named: "Reveal the History download in Finder") { activity in
+            if !legacy {
+                let list = window.descendants(matching: .any).matching(
+                    NSPredicate(format: "identifier ENDSWITH %@", "HistoryList")
+                ).firstMatch
+                let row = list.descendants(matching: .any).matching(
+                    NSPredicate(format: "title == %@ OR label == %@ OR value == %@", title, title, title)
+                ).firstMatch
+                guard row.waitForExistence(timeout: 10) else {
+                    self.attachTree(to: activity)
+                    XCTFail("Accessible History row missing for \(title)")
+                    return
+                }
+                row.click()
+                self.app.typeKey("r", modifierFlags: .command)
+                return
+            }
+
             let rowTitle = window.staticTexts.matching(
                 NSPredicate(format: "value == %@ AND identifier ENDSWITH %@", title, "HistoryRow.rowLabel")
             ).firstMatch

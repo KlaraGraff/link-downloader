@@ -4,7 +4,7 @@ import logging
 import os
 import shiboken6
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QGuiApplication
+from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QListView, QVBoxLayout
 from . import comments, core, icons, ui
 from .folder_dialog import FolderDialog, TextDialog
@@ -286,6 +286,13 @@ class HistoryPage:
         self.hist_bounded_view = None
         if bounded_history_enabled(MAC):
             self.hist_bounded_view = QListView()
+            self.hist_bounded_view.setObjectName('HistoryList')
+            self.hist_bounded_view.setAccessibleName('历史记录')
+            if MAC:
+                # Qt maps Ctrl to Command on macOS. Limit reveal to the focused list.
+                reveal = QShortcut(QKeySequence('Ctrl+R'), self.hist_bounded_view)
+                reveal.setContext(Qt.ShortcutContext.WidgetShortcut)
+                reveal.activated.connect(self._reveal_bounded_download)
             self.hist_bounded_view.setUniformItemSizes(True)
             self.hist_bounded_view.setSelectionMode(QListView.SelectionMode.ExtendedSelection)
             self.hist_bounded_view.setEditTriggers(QListView.EditTrigger.NoEditTriggers)
@@ -664,6 +671,14 @@ class HistoryPage:
             self.hist_bounded_view.setCurrentIndex(index)
             target = self.hist_bounded_view.viewport().mapToGlobal(pos)
             (self._item_menu if self.hist_mode == 'downloads' else self._parse_menu)(row, target)
+
+    def _reveal_bounded_download(self):
+        index = self.hist_bounded_view.currentIndex()
+        if self.hist_mode != 'downloads' or not self.hist_bounded_view.selectionModel().isSelected(index):
+            return
+        path = index.data(Qt.ItemDataRole.UserRole).get('filepath')
+        if path and os.path.exists(path):
+            reveal_in_explorer(path)
 
     def _bounded_history_activated(self, index):
         row = index.data(Qt.ItemDataRole.UserRole)

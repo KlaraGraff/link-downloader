@@ -97,10 +97,10 @@ class HistoryModel(QAbstractListModel):
         if not index.isValid() or not 0 <= index.row() < len(self.rows):
             return None
         row = self.rows[index.row()]
-        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.UserRole):
+        if role == Qt.ItemDataRole.UserRole:
             return row
-        if role == Qt.ItemDataRole.AccessibleTextRole:
-            return row.get('title') or row.get('url') or ''
+        if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.AccessibleTextRole):
+            return row.get('title') or row.get('url') or os.path.basename(row.get('filepath') or '') or '历史记录'
         return None
 
 
@@ -119,7 +119,7 @@ class HistoryDelegate(QStyledItemDelegate):
             painter.fillRect(option.rect, option.palette.highlight())
         elif option.state & QStyle.StateFlag.State_MouseOver:
             painter.fillRect(option.rect, option.palette.alternateBase())
-        title = row.get('title') or row.get('url') or ''
+        title = index.data(Qt.ItemDataRole.DisplayRole)
         bits = [row.get('platform', '')]
         if self.downloads:
             quality = (row.get('quality') or '').replace('] [', ' · ')
