@@ -27,8 +27,24 @@ class MacBrowserBackend:
 
     def __init__(self) -> None:
         self.plain_seen: set[int] = set()
+        self.test_root = os.environ.get("LD_TEST_ISOLATION_ROOT")
+        self.guest_home: str | None = None
+
+    def launch_allowed(self) -> bool:
+        if self.test_root is None and "LD_TEST_ISOLATION_ROOT" not in os.environ:
+            return True
+        return bool(
+            self.guest_home
+            and os.environ.get("LD_TEST_ISOLATION_ROOT") == self.test_root
+            and os.environ.get("LD_HOST_BROWSER_TESTS") == "1"
+            and os.environ.get("HOME") == self.guest_home
+            and os.path.realpath(os.environ.get("CFFIXED_USER_HOME", self.guest_home))
+            == os.path.realpath(self.guest_home)
+        )
 
     def installed(self) -> list[tuple[str, str]]:
+        if not self.launch_allowed():
+            return []
         found = (
             (name, os.path.join(root, f"{app}.app", "Contents", "MacOS", app))
             for name, app in _MAC_APPS
@@ -43,6 +59,9 @@ class MacBrowserBackend:
             pass
 
     def profile_processes(self, profile_dir: str) -> list[tuple[int, bool]]:
+        # Guest tests replace this method with owned child handles.
+        if self.test_root is not None or "LD_TEST_ISOLATION_ROOT" in os.environ:
+            return []
         try:
             out = subprocess.run(
                 ["/bin/ps", "-axww", "-o", "pid=,command="],
@@ -53,6 +72,9 @@ class MacBrowserBackend:
             ).stdout
         except (OSError, subprocess.SubprocessError):
             return []
+        return self._parse_processes(profile_dir, out)
+
+    def _parse_processes(self, profile_dir: str, out: str) -> list[tuple[int, bool]]:
         mains = tuple(path + " " for _name, path in self.installed())
         rows: list[tuple[int, bool]] = []
         for line in out.split("\n"):

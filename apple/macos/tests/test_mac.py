@@ -111,7 +111,59 @@ class _FakeTrashFileManager:
         return True, NSURL.fileURLWithPath_(dst), None
 
 
+class SelfTestCliTests(unittest.TestCase):
+    def test_offline_cli_isolates_before_import_and_skips_lock(self):
+        code = r"""
+import os, runpy, sys
+from pathlib import Path
+from unittest import mock
+
+inherited = os.environ['APPDATA']
+roots = set()
+
+class CheckImports:
+    def find_spec(self, fullname, *args):
+        if fullname in ('apple.macos.adapters.single_instance', 'app.gui', 'Security'):
+            raise AssertionError(fullname)
+        if fullname.startswith('app.') or fullname in ('apple.macos.bootstrap', 'apple.macos.mac_native'):
+            root = Path(os.environ['APPDATA'])
+            assert str(root) != inherited and root.parent == Path('/private/tmp')
+            assert root.is_dir() and root.stat().st_mode & 0o077 == 0
+            roots.add(root)
+
+sys.meta_path.insert(0, CheckImports())
+sys.frozen = True
+sys.argv = ['apple/macos/main_mac.py', '--selftest']
+with mock.patch('subprocess.Popen', side_effect=AssertionError('unexpected launch')):
+    runpy.run_path(sys.argv[0], run_name='__main__')
+assert len(roots) == 1 and not roots.pop().exists()
+"""
+        result = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True, timeout=45)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'offline self-test passed')
+
+    def test_legacy_cli_arguments_cannot_overwrite_or_launch(self):
+        with tempfile.NamedTemporaryFile(dir=_ISO_ROOT) as report:
+            for args in (['--selftest', report.name, 'https://example.invalid/private'], ['other', '--selftest']):
+                result = subprocess.run([sys.executable, 'apple/macos/main_mac.py', *args], cwd=ROOT,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stderr.strip(), 'Usage: LinkDownloader --selftest')
+                self.assertEqual(os.stat(report.name).st_size, 0)
+
+
 class BrowserGuardTests(unittest.TestCase):
+    def test_launch_guard_precedes_discovery_and_cdp(self):
+        with mock.patch.object(browser, 'find_browser', return_value=('fixture', 'Chrome')) as find, \
+                mock.patch.object(browser, 'Cdp') as cdp, mock.patch.object(subprocess, 'Popen') as launch:
+            with self.assertRaises(browser.BrowserError):
+                browser.open_plain('about:blank')
+            with self.assertRaises(browser.BrowserError):
+                browser.Browser(headless=True)
+            find.assert_not_called()
+            cdp.assert_not_called()
+            launch.assert_not_called()
+
     def test_browser_opt_in_and_home_checks(self):
         import pwd
         real = pwd.getpwuid(os.getuid()).pw_dir

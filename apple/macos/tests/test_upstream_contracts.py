@@ -129,14 +129,19 @@ class UpstreamContractTests(unittest.TestCase):
         self.assertIsNotNone(browser._platform)
         self.assertIsInstance(browser._platform, adapter.MacBrowserBackend)
         self.assertTrue(callable(browser.set_platform_backend))
-        self.assertIsInstance(browser.installed(), list)
+        from apple.macos.tests.native_fakes import browser_children
+
+        with browser_children(), mock.patch.object(adapter, "subprocess") as commands:
+            self.assertEqual(browser.installed(), [])
+            self.assertEqual(browser.profile_processes(), [])
+            commands.run.assert_not_called()
+
+        # Exercise production parsing separately against synthetic command lines.
         exe = "/fixtures/Browser"
         profile = f"--user-data-dir={browser.PROFILE_DIR}"
         rows = f"11 {exe} {profile}\n12 {exe} {profile} --type=renderer\n13 {exe} {profile}-page-1\n"
-        with mock.patch.object(browser._platform, "installed", return_value=[("Chrome", exe)]), \
-                mock.patch.object(adapter, "subprocess") as discovery:
-            discovery.run.return_value.stdout = rows
-            processes = browser.profile_processes()
+        with mock.patch.object(browser._platform, "installed", return_value=[("Chrome", exe)]):
+            processes = browser._platform._parse_processes(browser.PROFILE_DIR, rows)
         self.assertIsInstance(processes, list)
         self.assertEqual(processes, [(11, True), (12, False)])
         self.assertIn("apple-darwin", runtime_update._asset_name())

@@ -18,10 +18,6 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__f
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from apple.macos import bootstrap  # noqa: E402
-
-bootstrap.prepare_environment()
-
 
 def _prepare_core() -> None:
     if not getattr(sys, "frozen", False):
@@ -35,64 +31,65 @@ def _prepare_core() -> None:
         core_policy.enforce_core_update_disabled(core_update)
 
 
-def selftest(out_path: str, urls: list[str]) -> None:
-    """Headless `--selftest <out_file> [urls...]` smoke check for packaged `.app`."""
-    import threading
+def selftest() -> None:
+    """Offline packaged smoke check. Only the exit status and fixed labels leave the process."""
+    import tempfile
+    from pathlib import Path
 
-    bootstrap.install_core_adapters()
-    from app import core, core_update
-    from app.config import Settings, ffmpeg_dir
+    # Never reuse cached paths or a caller-selected TMPDIR. This is a one-shot CLI.
+    if any(name.startswith("app.") or name == "apple.macos.mac_native" for name in sys.modules):
+        raise RuntimeError("Self-test requires a fresh interpreter")
+    with tempfile.TemporaryDirectory(prefix="ld-selftest-", dir="/private/tmp") as directory:
+        root = Path(directory)
+        if root.resolve() != root or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+            raise RuntimeError("Invalid self-test directory")
+        os.environ["APPDATA"] = directory
+        os.environ["LD_TEST_ISOLATION_ROOT"] = directory
+        from apple.shared.test_isolation import _DeniedSecurity, assert_isolated_path
 
-    settings = Settings.load()
-    core.preload()
-    lines = [f"ffmpeg: {ffmpeg_dir()}", f"yt-dlp: {core_update.current_version()}"]
-    lock = threading.Lock()
-    done = threading.Semaphore(0)
+        if assert_isolated_path(os.environ["APPDATA"]) != directory:
+            raise RuntimeError("Invalid self-test APPDATA")
+        # A blank fixture prevents app.config from auto-importing legacy data.
+        expected = root / "VideoDownloader"
+        expected.mkdir()
+        (expected / "config.json").write_text("{}", encoding="utf-8")
+        from apple.macos import bootstrap, mac_native
 
-    def ok(url, v):
-        with lock:
-            lines.append(f"OK [{v.platform}] {v.title[:60]} | " + " ; ".join(o.label for o in v.options))
-        done.release()
+        mac_native._keychain_api = _DeniedSecurity()
+        mac_native._key = os.urandom(32)
+        bootstrap.install_core_adapters()
+        from app import browser, config, core, secure_store
 
-    def err(url, msg, raw):
-        with lock:
-            lines.append(f"FAIL {url} | {msg} | {raw[:300]}")
-        done.release()
-
-    parser = core.Parser(lambda: settings, lambda level, msg: None)
-    for u in urls:
-        parser.submit(u, ok, err, lambda url, subs: (lines.append(f"EXPAND {url} -> {len(subs)}"), done.release()))
-    for _ in urls:
-        done.acquire(timeout=300)
-    lines.insert(1, f"js runtimes: {core._js_runtimes()}")
-    try:
-        from app import browser, proc_job, secure_store
-
-        proc_job.install()
-        if browser.available():
-            lines.insert(2, f"browser: {browser.find_browser()[1]} ok, {len(browser.read_cookies())} cookies")
-        else:
-            lines.insert(2, "browser: 没有找到 Edge / Chrome")
-        browser.shutdown()
+        if any(Path(path).resolve() != expected for path in (config.DATA, mac_native.DATA)):
+            raise RuntimeError("Unexpected self-test data path")
+        fixture = "https://example.invalid/video"
+        core.preload()
         blob = secure_store.protect(b"selftest")
-        good = secure_store.unprotect(blob) == b"selftest" and b"selftest" not in blob
-        lines.insert(3, f"secure store: {'ok' if good else 'FAIL'}")
-    except Exception as e:  # noqa: BLE001
-        lines.insert(2, f"browser: FAIL {type(e).__name__}: {e}")
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
+        if (core.extract_urls(fixture) != [fixture] or browser.available()
+                or secure_store.unprotect(blob) != b"selftest" or b"selftest" in blob):
+            raise RuntimeError("Self-test failed")
+        print("offline self-test passed")
 
 
 def main() -> None:
+    if "--selftest" in sys.argv[1:]:
+        if sys.argv[1:] != ["--selftest"]:
+            raise SystemExit("Usage: LinkDownloader --selftest")
+        try:
+            selftest()
+        except Exception:
+            raise SystemExit("Offline self-test failed") from None
+        return
+
+    from apple.macos import bootstrap
+
+    bootstrap.prepare_environment()
     from apple.macos.adapters.single_instance import MacSingleInstance
 
     instance = MacSingleInstance()
     try:
         if instance.primary:
             _prepare_core()
-            if len(sys.argv) > 2 and sys.argv[1] == "--selftest":
-                selftest(sys.argv[2], sys.argv[3:])
-                return
             bootstrap.install_gui_adapters()
             from app.gui import run
 

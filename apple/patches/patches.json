@@ -146,8 +146,8 @@
       "files": [
         "app/browser.py"
       ],
-      "max_changed_lines": 38,
-      "reason": "Browser.close and close_plain hardcode taskkill/WMI; needs a thin platform backend hook so macOS code stays in apple/macos/.",
+      "max_changed_lines": 39,
+      "reason": "Gate both plain and CDP launches via launch_allowed in isolated tests. Browser.close and close_plain hardcode taskkill/WMI; needs a thin platform backend hook so macOS code stays in apple/macos/.",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Small platform backend hook (set_platform_backend / _kill_pid) keeping Windows default unchanged."

@@ -46,3 +46,9 @@ class HostBrowserTests:
             raise unittest.SkipTest('Real browser tests require a disposable virtual Mac')
         add_cleanup(os.environ.__setitem__, 'HOME', os.environ['HOME'])
         os.environ['HOME'] = self.home
+
+        # Scope the successful guest probe to this test, including CDP restarts.
+        from apple.macos.adapters.browser import _backend
+
+        add_cleanup(setattr, _backend, 'guest_home', _backend.guest_home)
+        _backend.guest_home = self.home

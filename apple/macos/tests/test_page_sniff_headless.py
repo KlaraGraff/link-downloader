@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import glob
 import http.server
 import importlib.util
 import os
+from pathlib import Path
+import runpy
 import shutil
 import sys
 import tempfile
@@ -18,20 +19,8 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-
-def _headless_shell():  # 在换掉 HOME 之前找
-    """Playwright 自带的 chromium_headless_shell（VD_TEST_CHROMIUM 可指定）。不用 /Applications 里的浏览器，免得影响正在用的 Chrome。"""
-    path = os.environ.get('VD_TEST_CHROMIUM')
-    if path:
-        return path if os.path.isfile(path) else ''
-    found = sorted(glob.glob(os.path.expanduser(
-        '~/Library/Caches/ms-playwright/chromium_headless_shell-*/chrome-headless-shell-*/chrome-headless-shell')))
-    return found[-1] if found else ''
-
-
-_SHELL = _headless_shell()
-
 from apple.macos.tests.host_browser import HostBrowserTests  # noqa: E402
+from apple.macos.tests.native_fakes import browser_children  # noqa: E402
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation  # noqa: E402
 
 _HOST_BROWSER = HostBrowserTests()
@@ -42,6 +31,52 @@ from app import browser, page_sniff  # noqa: E402
 assert_runtime_isolated()
 
 
+def _headless_shell(add_cleanup):
+    _HOST_BROWSER.require(add_cleanup, _ISO_ROOT)
+    # Only Playwright's bundled shell. Never accept an executable from the environment.
+    cache = Path.home().resolve() / 'Library/Caches/ms-playwright'
+    if cache.resolve() != cache:
+        return ''
+    for package in sorted(cache.glob('chromium_headless_shell-*'), reverse=True):
+        if package.is_symlink() or not package.name.removeprefix('chromium_headless_shell-').isdigit():
+            continue
+        for folder in package.glob('chrome-headless-shell-*'):
+            shell = folder / 'chrome-headless-shell'
+            if shell.resolve() == shell and shell.is_file() and os.access(shell, os.X_OK):
+                return str(shell)
+    return ''
+
+
+class HeadlessDiscoveryTests(unittest.TestCase):
+    def test_import_never_searches_for_a_shell(self):
+        with mock.patch('glob.glob') as glob_search, mock.patch.object(Path, 'glob') as path_search:
+            runpy.run_path(__file__)
+        glob_search.assert_not_called()
+        path_search.assert_not_called()
+
+    def test_skip_precedes_cache_lookup(self):
+        with mock.patch.object(_HOST_BROWSER, 'require', side_effect=unittest.SkipTest), \
+                mock.patch.object(Path, 'home') as home, self.assertRaises(unittest.SkipTest):
+            _headless_shell(self.addCleanup)
+        home.assert_not_called()
+
+    def test_shell_ignores_override_and_symlinks(self):
+        with tempfile.TemporaryDirectory(dir=_ISO_ROOT) as root:
+            home = Path(root).resolve()
+            other = home / 'other'
+            other.touch(mode=0o700)
+            shell = (home / 'Library/Caches/ms-playwright/chromium_headless_shell-123'
+                     / 'chrome-headless-shell-mac-arm64/chrome-headless-shell')
+            shell.parent.mkdir(parents=True)
+            shell.symlink_to(other)
+            with mock.patch.object(_HOST_BROWSER, 'require'), mock.patch.object(Path, 'home', return_value=home), \
+                    mock.patch.dict(os.environ, VD_TEST_CHROMIUM=str(other), VD_TEST_CHROME=str(other)):
+                self.assertEqual(_headless_shell(self.addCleanup), '')
+                shell.unlink()
+                shell.touch(mode=0o700)
+                self.assertEqual(_headless_shell(self.addCleanup), str(shell))
+
+
 class PageSniffHeadlessFixtureTest(unittest.TestCase):
     """用无头 Chromium（Playwright 的 chromium_headless_shell）验证动态嗅探早退、超时与候选排序。"""
 
@@ -49,16 +84,16 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        _HOST_BROWSER.require(cls.addClassCleanup, _ISO_ROOT)
+        shell = _headless_shell(cls.addClassCleanup)
         if not importlib.util.find_spec('websockets'):
             raise unittest.SkipTest('无头浏览器测试需要安装 websockets')
-        shell = _SHELL
         if not shell:
-            raise unittest.SkipTest('无头浏览器测试需要 Playwright 的 chromium_headless_shell（或设置 VD_TEST_CHROMIUM）')
+            raise unittest.SkipTest('无头浏览器测试需要 Playwright 的 chromium_headless_shell')
         if sys.platform == 'darwin':
             from apple.macos.adapters import browser as mac_browser
 
             mac_browser.install()
+            cls.enterClassContext(browser_children())
         patch = mock.patch.object(browser, 'installed', lambda: [('Chrome', shell)])
         patch.start()
         cls.addClassCleanup(patch.stop)
