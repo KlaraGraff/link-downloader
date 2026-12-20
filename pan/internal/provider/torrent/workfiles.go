@@ -8,7 +8,6 @@ import (
 
 	"github.com/anacrolix/torrent/metainfo"
 	"pandl/internal/engine"
-	"pandl/internal/fsutil"
 )
 
 // 只把勾选项交给正式目录。跨文件分块带来的其余字节单独存放，
@@ -156,7 +155,7 @@ func (w *workFiles) finish(info *metainfo.Info, sel []int, path string) error {
 		if !ok {
 			return engine.Permanent(fmt.Errorf("种子临时文件已变动，已停止整理"))
 		}
-		if err := fsutil.RenameNew(path+".part", path); err != nil {
+		if err := w.guard.FinishSingle(path); err != nil {
 			return engine.Permanent(fmt.Errorf("整理下载好的文件失败：%w", err))
 		}
 	}

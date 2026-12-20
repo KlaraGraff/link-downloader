@@ -1345,10 +1345,42 @@ func (m *Manager) finalize(t *Task) error {
 			return err
 		}
 	}
-	if err := fsutil.RenameNew(partial, final); err != nil {
+	expected := make(map[string]OutputFile, len(t.Outputs))
+	for _, f := range t.Outputs {
+		expected[f.Relative] = f
+	}
+	accept := func(rel string, h *os.File) bool {
+		f, ok := expected[rel]
+		return ok && f.matchesHandle(h)
+	}
+	copied, err := fsutil.PublishChecked(partial, final, accept)
+	for retry := 0; errors.Is(err, os.ErrExist) && retry < 100; retry++ {
+		final, err = fsutil.UniquePath(filepath.Dir(t.FilePath), filepath.Base(t.FilePath), m.pathTaken(t.ID))
+		if err != nil {
+			break
+		}
+		copied, err = fsutil.PublishChecked(partial, final, accept)
+	}
+	if err != nil {
 		return engine.Permanent(fmt.Errorf("下载完成但重命名文件失败：%w", err))
 	}
+	outputs := t.Outputs
+	if copied != nil {
+		outputs = slices.Clone(t.Outputs)
+		for i, previous := range outputs {
+			info := copied[previous.Relative]
+			if info == nil || info.Size() != previous.Size {
+				return errOutputChanged
+			}
+			now, err := inspectOutput(final, previous.Relative, false)
+			if err != nil || now != copiedOutput(previous.Relative, info) {
+				return errOutputChanged
+			}
+			outputs[i] = now
+		}
+	}
 	m.mu.Lock()
+	t.Outputs = outputs
 	t.FilePath = final
 	t.Name = filepath.Base(final)
 	m.mu.Unlock()

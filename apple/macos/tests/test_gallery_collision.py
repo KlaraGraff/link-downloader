@@ -147,14 +147,14 @@ class GalleryCollisionTest(unittest.TestCase):
         self.assertEqual(Path(a.filepath).read_bytes()[-2:], b'A1')
 
     def test_failed_copy_verification_preserves_source(self):
-        from app.core.gallery import _copy_new
+        from app.task_files import _copy_new
         src, dest = self.folder / 'source.part', self.folder / 'image.jpg'
         src.write_bytes(b'original')
         with patch('shutil.copyfileobj', side_effect=lambda _, dst: dst.write(b'corrupt!')):
             with self.assertRaises(OSError):
                 _copy_new(src, dest)
         self.assertEqual(src.read_bytes(), b'original')
-        self.assertEqual(dest.read_bytes(), b'corrupt!')
+        self.assertFalse(dest.exists())
 
     def test_retry_collision_at_publication(self):
         from app import task_files
@@ -175,25 +175,33 @@ class GalleryCollisionTest(unittest.TestCase):
         self.assertEqual(Path(again.filepath).read_bytes()[-2:], b'A1')
 
     def test_failed_copy_keeps_in_place_edit(self):
-        from app.core.gallery import _copy_new
+        from app.task_files import _copy_new
         src, dest = self.folder / 'source.part', self.folder / 'image.jpg'
         src.write_bytes(b'original')
-        with patch('os.fsync', side_effect=lambda _: dest.write_bytes(b'personal')), self.assertRaises(OSError):
+        def edit(_):
+            if dest.exists():
+                dest.write_bytes(b'personal')
+                raise OSError(errno.EIO, 'flush failed')
+
+        with patch('shutil.copyfileobj', side_effect=OSError(errno.EIO, 'copy failed')), self.assertRaises(OSError):
             _copy_new(src, dest)
         self.assertEqual(src.read_bytes(), b'original')
-        self.assertEqual(dest.read_bytes(), b'personal')
+        self.assertFalse(dest.exists())
 
     @unittest.skipIf(os.name == 'nt', 'Windows uses exclusive rename')
     def test_failed_copy_keeps_intervening_replacement(self):
-        from app.core.gallery import _copy_new
+        from app.task_files import _copy_new
         src, dest = self.folder / 'source.part', self.folder / 'image.jpg'
         src.write_bytes(b'original')
 
         def replace(_):
+            if not dest.exists():
+                return
             dest.unlink()
             dest.write_bytes(b'personal')
 
-        with patch('os.fsync', side_effect=replace), self.assertRaises(OSError):
+        dest.write_bytes(b'personal')
+        with patch('shutil.copyfileobj', side_effect=OSError(errno.EIO, 'copy failed')), self.assertRaises(OSError):
             _copy_new(src, dest)
         self.assertEqual(src.read_bytes(), b'original')
         self.assertEqual(dest.read_bytes(), b'personal')

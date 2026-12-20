@@ -1070,12 +1070,12 @@ class DownloadManager:
 
     @staticmethod
     def _publish_audio(source, target):
-        # 同名重试也只创建新文件。Windows 的 rename 不会覆盖，其他系统用硬链接原子占名。
+        from ..task_files import _move_new
         base = os.path.splitext(target)[0]
         for i in range(1, 10001):
             path = target if i == 1 else f'{base} ({i}).m4a'
             try:
-                (os.rename if os.name == 'nt' else os.link)(source, path)
+                _move_new(source, path)
                 return path
             except FileExistsError:
                 continue

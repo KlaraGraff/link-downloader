@@ -1,8 +1,13 @@
 """电脑版任务的临时文件清单。只有写入时登记的文件才允许取消清理。"""
 import contextlib
+import errno
+import hashlib
 import os
 import re
+import shutil
 import stat
+import sys
+import tempfile
 import threading
 import uuid
 
@@ -11,14 +16,126 @@ from .config import FILENAME_TEMPLATES
 
 
 _publish_lock = threading.Lock()
+_NO_LINK = (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS)
 
 
-def _move_new(source, dest):
+def _content_hash(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.digest()
+
+
+def _require_content(path, expected):
+    want = expected[1] if isinstance(expected, tuple) else None
+    if want is not None and _content_hash(path) != want:
+        raise OSError('下载文件已变化，请重新下载')
+
+def _require(path, expected):
+    stamp = expected[0] if isinstance(expected, tuple) else expected
+    if not stamp or signature(path) != stamp:
+        raise OSError('下载文件已变化，请重新下载')
+    _require_content(path, expected)
+
+
+def _publish_hidden(hidden, dest, stamp, digest):
+    try:
+        _rename_exclusive(hidden, dest)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+            raise
+        try:
+            os.link(hidden, dest)
+        except OSError as link_error:
+            if link_error.errno not in _NO_LINK:
+                raise
+            # Reserve an empty inode, then replace only that inode with the
+            # verified hidden file. A killed copy never exposes final bytes.
+            with open(dest, 'xb') as placeholder:
+                reserved = _stamp(os.fstat(placeholder.fileno()))
+            try:
+                if signature(dest) != reserved or reserved[2] != 0:
+                    raise FileExistsError(dest)
+                os.rename(hidden, dest)
+            except OSError:
+                if signature(dest) == reserved:
+                    with contextlib.suppress(OSError):
+                        os.unlink(dest)
+                raise
+            stamp = _stamp(os.stat(dest))
+    _require(dest, (stamp, digest))
+    return stamp
+
+
+def _copy_new(source, dest, expected=None):
+    expected = expected or (signature(source), _content_hash(source))
+    _require(source, expected)
+    with open(source, 'rb') as src:
+        if _stamp(os.fstat(src.fileno())) != (expected[0] if isinstance(expected, tuple) else expected):
+            raise OSError('下载文件已变化，请重新下载')
+        hidden = tempfile.NamedTemporaryFile(prefix='.vd-publish-', dir=os.path.dirname(dest), delete=False)
+        identity = os.fstat(hidden.fileno())
+        try:
+            with hidden:
+                shutil.copyfileobj(src, hidden)
+                hidden.flush()
+                os.fsync(hidden.fileno())
+                stamp = _stamp(os.fstat(hidden.fileno()))
+                hidden.seek(0)
+                digest = hashlib.file_digest(hidden, 'sha256').digest()
+            _require(source, expected)
+            if digest != _content_hash(source):
+                raise OSError('下载文件复制校验失败')
+            _require(hidden.name, (stamp, digest))
+            copied = _publish_hidden(hidden.name, dest, stamp, digest)
+        finally:
+            with contextlib.suppress(OSError):
+                if os.path.samestat(identity, os.lstat(hidden.name)):
+                    os.unlink(hidden.name)
+    _require(source, expected)
+    _require(dest, (copied, digest))
+    os.unlink(source)
+    return copied, digest
+
+
+def _rename_exclusive(source, dest):
+    import ctypes
+    rename = ctypes.CDLL(None, use_errno=True).renamex_np
+    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    if rename(os.fsencode(source), os.fsencode(dest), 0x00000004):  # RENAME_EXCL
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), dest)
+
+
+def _move_new(source, dest, expected=None):
+    before = expected or (signature(source), _content_hash(source))
+    _require(source, before)
     if os.name == 'nt':
         os.rename(source, dest)  # Windows 不覆盖
     else:
-        os.link(source, dest)
+        if sys.platform == 'darwin':
+            try:
+                _rename_exclusive(source, dest)
+                return before
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+                    raise
+        try:
+            _require(source, before)
+            os.link(source, dest)
+        except OSError as exc:
+            if exc.errno not in _NO_LINK:
+                raise
+            return _copy_new(source, dest, before)
+        _require(dest, before)
+        _require(source, before)
         os.unlink(source)
+    return before
+
+
+def _stamp(s):
+    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns]
 
 
 def output_template(task, s, now_name):
@@ -41,7 +158,7 @@ def signature(path, directory=False):
         s = os.lstat(path)
         if not (stat.S_ISDIR if directory else stat.S_ISREG)(s.st_mode) or not s.st_ino:
             return None
-        return [s.st_dev, s.st_ino] + ([] if directory else [s.st_size, s.st_mtime_ns])
+        return [s.st_dev, s.st_ino] if directory else _stamp(s)
     except (OSError, ValueError):
         return None
 
@@ -250,26 +367,27 @@ class TaskFiles:
             if dest != root:
                 os.makedirs(dest, exist_ok=True)
             self.check(p)
-            parts[p] = (os.path.join(dest, stem), leaf[len(stem):], self._files[p])
+            parts[p] = (os.path.join(dest, stem), leaf[len(stem):], self._files[p], _content_hash(p))
         if task.filepath not in parts:
             raise OSError('没有找到本次下载的成品')
         with _publish_lock:
             for i in range(1, 10001):
                 suffix = '' if i == 1 else f' ({i})'
-                targets = {p: base + suffix + ext for p, (base, ext, _) in parts.items()}
+                targets = {p: base + suffix + ext for p, (base, ext, _, _) in parts.items()}
                 if any(os.path.lexists(t) for t in targets.values()):
                     continue
                 moved = []
                 try:
                     for p, target in targets.items():
-                        if signature(p) != parts[p][2]:
+                        if signature(p) != parts[p][2] or _content_hash(p) != parts[p][3]:
                             raise OSError('下载文件已变化，请重新下载')
-                        _move_new(p, target)
-                        moved.append(p)
+                        moved.append((p, _move_new(p, target, (parts[p][2], parts[p][3]))))
                 except OSError as e:
-                    for p in reversed(moved):
-                        if signature(targets[p]) == parts[p][2]:
-                            _move_new(targets[p], p)
+                    for p, published in reversed(moved):
+                        if published and signature(targets[p]) == published[0]:
+                            restored = _move_new(targets[p], p, published)
+                            self._files[p] = restored[0]
+                            parts[p] = (*parts[p][:2], signature(p), restored[1])
                     if isinstance(e, FileExistsError):
                         continue
                     raise

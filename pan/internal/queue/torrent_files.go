@@ -167,7 +167,9 @@ func (m *Manager) prepareTorrent(ctx context.Context, t *Task, selected []string
 		}
 	}
 	// 中途取消、撞名或磁盘错误时，撤回本轮的空文件和旧件改名。路径已被替换就不碰。
-	var created, migrated []OutputFile
+	var created []OutputFile
+	type migration struct{ old, current OutputFile }
+	var migrated []migration
 	registered := false
 	defer func() {
 		if registered {
@@ -176,11 +178,19 @@ func (m *Manager) prepareTorrent(ctx context.Context, t *Task, selected []string
 		for _, f := range created {
 			f.remove(root, false)
 		}
-		for _, old := range migrated {
-			name := strings.TrimSuffix(old.Relative, ".part")
-			if now, ok := identify(root, name, false); ok && now.ID == old.ID && now.Modified == old.Modified && now.Size == old.Size {
-				_ = fsutil.RenameNew(filepath.Join(root, name), filepath.Join(t.workingPath(), old.Relative))
+		for _, step := range migrated {
+			restored, err := moveTracked(root, t.workingPath(), step.current, step.old.Relative)
+			if err != nil || restored == step.old {
+				continue
 			}
+			m.mu.Lock()
+			for i, f := range t.Outputs {
+				if f == step.old {
+					t.Outputs[i] = restored
+					m.saveLocked()
+				}
+			}
+			m.mu.Unlock()
 		}
 	}()
 	for _, rel := range selected {
@@ -193,16 +203,13 @@ func (m *Manager) prepareTorrent(ctx context.Context, t *Task, selected []string
 			f, legacy = prior[rel+".part"]
 		}
 		if legacy {
-			if now, ok := identify(t.workingPath(), f.Relative, false); !ok || now != f {
+			current, err := moveTracked(t.workingPath(), root, f, rel)
+			if err != nil {
 				return torrentChanged()
 			}
-			src := filepath.Join(t.workingPath(), f.Relative)
-			if err := fsutil.RenameNew(src, filepath.Join(root, rel)); err != nil {
-				return torrentChanged()
-			}
-			migrated = append(migrated, f)
+			migrated = append(migrated, migration{f, current})
 			delete(prior, f.Relative)
-			f.Relative = rel
+			f = current
 		} else if !ok {
 			var err error
 			f, err = reserveTorrentOutput(root, rel)
@@ -245,6 +252,9 @@ func (m *Manager) recordTorrent(t *Task, complete bool, guard *engine.OutputGuar
 	var size int64
 	changed := false
 	for _, prev := range t.Outputs {
+		if complete && prev.Relative == "" && guard != nil && guard.Published != nil {
+			prev = copiedOutput("", guard.Published)
+		}
 		now, ok := identify(root, prev.Relative, false)
 		if !ok || now.ID != prev.ID || !guard.Unchanged(prev.Relative, now.Size, now.Modified) {
 			changed = true
@@ -340,4 +350,32 @@ func checkTorrentTree(root string, outputs []OutputFile) error {
 	}
 	return engine.Permanent(fmt.Errorf("种子临时目录 %s 里有其他文件（%s%s），请先移出这些文件再重试",
 		filepath.Base(root), strings.Join(extra, "、"), more))
+}
+
+func (f OutputFile) matchesHandle(h *os.File) bool {
+	st, err := h.Stat()
+	return err == nil && f.ID != "" && f.ID == fileID(h, st) && f.Size == st.Size() && f.Modified == st.ModTime().UnixNano()
+}
+
+// Only Darwin returns copied identities. Its fileID uses the stat result.
+func copiedOutput(rel string, info os.FileInfo) OutputFile {
+	return OutputFile{Relative: rel, ID: fileID(nil, info), Size: info.Size(), Modified: info.ModTime().UnixNano()}
+}
+
+func moveTracked(from, to string, old OutputFile, rel string) (OutputFile, error) {
+	if now, ok := identify(from, old.Relative, false); !ok || now != old {
+		return OutputFile{}, torrentChanged()
+	}
+	copied, err := fsutil.PublishChecked(filepath.Join(from, old.Relative), filepath.Join(to, rel), func(_ string, h *os.File) bool { return old.matchesHandle(h) })
+	if err != nil {
+		return OutputFile{}, err
+	}
+	old.Relative = rel
+	if info := copied[""]; info != nil {
+		old = copiedOutput(rel, info)
+	}
+	if now, ok := identify(to, rel, false); !ok || now != old {
+		return OutputFile{}, torrentChanged()
+	}
+	return old, nil
 }
