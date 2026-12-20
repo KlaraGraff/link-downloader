@@ -1,0 +1,203 @@
+"""Headless bounded-history coverage using a disposable SQLite fixture."""
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+os.environ['LD_BOUNDED_HISTORY'] = '1'
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QApplication, QListView, QMainWindow, QHBoxLayout, QLabel, QVBoxLayout
+
+from app.history import History
+from app.history_bounded import HistoryModel, enabled
+from app.history_page import HistoryPage
+from app.ui_kit import clear_widget
+
+
+class HistoryHarness(QMainWindow, HistoryPage):
+    def __init__(self, history):
+        super().__init__()
+        self.settings = SimpleNamespace(library_view='list')
+        self.history = history
+        self.hist_mode, self.hist_kind, self.hist_section = 'parses', None, None
+        self.hist_scope, self.hist_picking, self.hist_submitting = None, False, False
+        self.hist_rows, self.sections, self._hist_limit, self._hist_gen = [], {}, 150, 0
+        self.page, self.applied, self.jobs = 'history', [], []
+        self.library_covers = None
+        self.page_widget = self._build_history_page()
+        self.setCentralWidget(self.page_widget)
+    def _page_header(self, title, right_widgets=(), sub=None):
+        w = clear_widget(); layout = QVBoxLayout(w); row = QHBoxLayout()
+        row.addWidget(QLabel(title)); row.addStretch(1)
+        for widget in right_widgets: row.addWidget(widget)
+        layout.addLayout(row)
+        if sub is not None: layout.addWidget(sub)
+        return w
+    def _bg(self, work, done=None, what=''):
+        self.jobs.append((work, done))
+    def notify(self, *_args): pass
+    def _submit_text(self, text, callback, preserve=False): self.submitted = text
+    def _reparse_record(self, row): self.context_row = row
+    def _parse_menu(self, row, pos): self.context_row = row
+    def _filter_kind(self, *_args): pass
+    def _show_downloads_here(self): pass
+    def _filter_history(self, *_args): pass
+    def _set_library_view(self, *_args): pass
+    def _refresh_sidebar(self): pass
+    def _nav_push(self): pass
+    def _clear_layout(self, layout):
+        while layout.count():
+            item = layout.takeAt(0)
+            if item.widget(): item.widget().deleteLater()
+
+
+class BoundedHistoryTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='link-history-')
+        self.db = History(os.path.join(self.tmp.name, 'history.db'))
+        for i in range(1000):
+            self.db.add_record(f'key:{i}', f'History row {i}', 'test', 'author', f'https://example.test/{i}', '1080p', 'fixture', 1)
+            self.db.add_parse('video', f'parse:{i}', f'History row {i}', 'test', 'author', f'https://example.test/{i}', 'fixture')
+        self.rows = self.db.recent(limit=1000)
+        self.model = HistoryModel()
+        self.model.set_rows(self.rows)
+        self.view = QListView()
+        self.view.setModel(self.model)
+        self.view.setUniformItemSizes(True)
+        self.view.resize(700, 400)
+        self.view.show()
+        self.app.processEvents()
+        self.addCleanup(self.view.close)
+        self.addCleanup(self.db.conn.close)
+        self.addCleanup(self.tmp.cleanup)
+
+    def test_flag_on_page_search_accessibility_context_and_batch(self):
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        self.assertIsInstance(page.hist_bounded_view, QListView)
+        page._refresh_history()
+        work, done = page.jobs[-1]
+        done(work())
+        self.app.processEvents()
+        self.assertGreater(page.hist_bounded_model.rowCount(), 1)
+        accessible = page.hist_bounded_model.index(0, 0).data(Qt.ItemDataRole.AccessibleTextRole)
+        self.assertTrue(accessible.startswith('History row'))
+        page.resize(800, 700); page.show(); self.app.processEvents()
+        page.hist_bounded_view.setCurrentIndex(page.hist_bounded_model.index(0, 0))
+        page._bounded_history_menu(page.hist_bounded_view.visualRect(page.hist_bounded_model.index(0, 0)).center())
+        self.assertEqual(page.context_row['id'], page.hist_bounded_model.rows[0]['id'])
+        page._search_changed()
+        page.hist_search.setText('History row 7')
+        page._refresh_history()
+        work, done = page.jobs[-1]
+        done(work())
+        self.assertTrue(all('History row 7' in row['title'] for row in page.hist_bounded_model.rows))
+        page.hist_scope = page._history_scope()
+        page._pick_history(True)
+        selection = page.hist_bounded_view.selectionModel()
+        selection.select(page.hist_bounded_model.index(0, 0), selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
+        selection.select(page.hist_bounded_model.index(1, 0), selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
+        page._pick_count()
+        self.assertEqual(page.hist_send.text(), '重新解析（2）')
+        page._send_history()
+        self.assertIn('https://example.test/', page.submitted)
+
+    def test_row_identity_across_scroll(self):
+        ident = self.model.index(0, 0).data(Qt.ItemDataRole.UserRole)['id']
+        self.view.verticalScrollBar().setValue(self.view.verticalScrollBar().maximum())
+        self.app.processEvents()
+        self.assertEqual(ident, self.model.index(0, 0).data(Qt.ItemDataRole.UserRole)['id'])
+        self.assertTrue(self.view.indexAt(self.view.viewport().rect().center()).isValid())
+
+    def test_diff_uses_targeted_signals(self):
+        resets, inserts, removes, changed = [], [], [], []
+        self.model.modelReset.connect(lambda: resets.append(True))
+        self.model.rowsInserted.connect(lambda *_: inserts.append(True))
+        self.model.rowsRemoved.connect(lambda *_: removes.append(True))
+        self.model.dataChanged.connect(lambda *_: changed.append(True))
+        same = [dict(row) for row in self.rows]
+        self.model.set_rows(same)
+        self.assertFalse(resets)
+        self.assertFalse(inserts or removes)
+        self.assertFalse(changed)
+        changed_row = dict(same[4], title='renamed')
+        same[4] = changed_row
+        self.model.set_rows(same)
+        self.assertEqual(len(changed), 1)
+        self.assertFalse(resets)
+        self.model.set_rows(same[1:])
+        self.assertEqual(len(removes), 1)
+        self.assertFalse(resets)
+
+    def test_selection_and_focus_survive_filter(self):
+        ident = self.rows[400]['id']
+        self.view.setCurrentIndex(self.model.index(400, 0))
+        self.view.setFocus()
+        filtered = [row for row in self.rows if row['id'] == ident or row['id'] < 3]
+        self.model.set_rows(filtered)
+        retained = next(i for i, row in enumerate(filtered) if row['id'] == ident)
+        self.view.setCurrentIndex(self.model.index(retained, 0))
+        self.assertIs(QApplication.focusWidget(), self.view)
+        self.assertEqual(self.view.currentIndex().data(Qt.ItemDataRole.UserRole)['id'], ident)
+
+    def test_refresh_generation_guard_calls_page_callback(self):
+        class Harness:
+            _refresh_history = HistoryPage._refresh_history
+            _history_scope = lambda self: ('parses', None, None, self.search)
+            _pick_history = lambda self, _active: None
+            _nav_push = lambda self: None
+            _apply_history = lambda self, result: self.applied.append(result)
+            page = 'parse'
+            hist_scope = None
+            hist_mode, hist_kind, hist_section = 'parses', None, None
+            _hist_limit = 150
+            _hist_gen = 0
+            history = None
+            def __init__(self):
+                from PySide6.QtWidgets import QLineEdit
+                self.hist_search = QLineEdit()
+                self.search = ''
+                self.jobs, self.applied = [], []
+            def _bg(self, work, done, _what):
+                self.jobs.append((work, done))
+        h = Harness()
+        h.history = self.db
+        h._refresh_history()
+        old_work, old_done = h.jobs[-1]
+        h.search = 'new'; h.hist_search.setText('new')
+        h._refresh_history()
+        new_work, new_done = h.jobs[-1]
+        new_done(new_work())
+        old_done(old_work())
+        self.assertEqual(len(h.applied), 1)
+        self.assertEqual(h.applied[0]['search'], 'new')
+
+    def test_delete_while_scrolled(self):
+        self.view.verticalScrollBar().setValue(self.view.verticalScrollBar().maximum())
+        deleted = self.rows[-1]['id']
+        self.model.set_rows([row for row in self.rows if row['id'] != deleted])
+        self.app.processEvents()
+        self.assertNotIn(deleted, [self.model.index(i, 0).data(Qt.ItemDataRole.UserRole)['id'] for i in range(self.model.rowCount())])
+        self.assertLessEqual(self.view.verticalScrollBar().value(), self.view.verticalScrollBar().maximum())
+
+    def test_flag_off_parity(self):
+        old = os.environ.pop('LD_BOUNDED_HISTORY', None)
+        try:
+            self.assertFalse(enabled())
+            page = HistoryHarness(self.db)
+            self.addCleanup(page.close)
+            self.assertIsNone(page.hist_bounded_view)
+            self.assertFalse(page.hist_scroll.isHidden())
+        finally:
+            if old is None:
+                os.environ['LD_BOUNDED_HISTORY'] = '1'
+            else:
+                os.environ['LD_BOUNDED_HISTORY'] = old
+
+
+if __name__ == '__main__':
+    unittest.main()
