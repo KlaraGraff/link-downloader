@@ -18,9 +18,42 @@ class HistoryModel(QAbstractListModel):
         self.rows = []
 
     def set_rows(self, rows):
-        self.beginResetModel()
-        self.rows = list(rows)
-        self.endResetModel()
+        rows = list(rows)
+        old_ids = [row.get('id') for row in self.rows]
+        new_ids = [row.get('id') for row in rows]
+        if old_ids == new_ids:
+            changed = [i for i, (old, new) in enumerate(zip(self.rows, rows)) if old != new]
+            self.rows = rows
+            for i in changed:
+                self.dataChanged.emit(self.index(i, 0), self.index(i, 0))
+            return
+        # Keep an unchanged prefix and suffix stable. Only the changed middle is
+        # removed/inserted, preserving view selection and scroll where possible.
+        prefix = 0
+        while prefix < min(len(old_ids), len(new_ids)) and old_ids[prefix] == new_ids[prefix]:
+            prefix += 1
+        suffix = 0
+        while (suffix < len(old_ids) - prefix and suffix < len(new_ids) - prefix and
+               old_ids[-1 - suffix] == new_ids[-1 - suffix]):
+            suffix += 1
+        old_end, new_end = len(old_ids) - suffix, len(new_ids) - suffix
+        if old_end > prefix:
+            self.beginRemoveRows(QModelIndex(), prefix, old_end - 1)
+            del self.rows[prefix:old_end]
+            self.endRemoveRows()
+        if new_end > prefix:
+            self.beginInsertRows(QModelIndex(), prefix, new_end - 1)
+            self.rows[prefix:prefix] = rows[prefix:new_end]
+            self.endInsertRows()
+        for i in range(prefix):
+            if self.rows[i] != rows[i]:
+                self.rows[i] = rows[i]
+                self.dataChanged.emit(self.index(i, 0), self.index(i, 0))
+        for offset in range(suffix):
+            i = len(self.rows) - suffix + offset
+            if self.rows[i] != rows[i]:
+                self.rows[i] = rows[i]
+                self.dataChanged.emit(self.index(i, 0), self.index(i, 0))
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)

@@ -285,14 +285,16 @@ class HistoryPage:
         if bounded_history_enabled():
             self.hist_bounded_view = QListView()
             self.hist_bounded_view.setUniformItemSizes(True)
-            self.hist_bounded_view.setSelectionMode(QListView.SelectionMode.SingleSelection)
+            self.hist_bounded_view.setSelectionMode(QListView.SelectionMode.ExtendedSelection)
             self.hist_bounded_view.setEditTriggers(QListView.EditTrigger.NoEditTriggers)
             self.hist_bounded_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.hist_bounded_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             self.hist_bounded_model = HistoryModel(self.hist_bounded_view)
+            self.hist_bounded_selected = set()
             self.hist_bounded_view.setModel(self.hist_bounded_model)
             self.hist_bounded_view.customContextMenuRequested.connect(self._bounded_history_menu)
             self.hist_bounded_view.doubleClicked.connect(self._bounded_history_activated)
+            self.hist_bounded_view.selectionModel().selectionChanged.connect(self._pick_count)
             self.hist_scroll.hide()
             v.addWidget(self.hist_bounded_view, 1)
         else:
@@ -344,29 +346,47 @@ class HistoryPage:
 
     def _pick_history(self, active):
         ready = self.hist_scope == self._history_scope() and self.hist_mode == 'parses'
-        self.hist_picking = active and ready and bool(self.hist_rows)
-        self.hist_pick.setVisible(ready and bool(self.hist_rows))
+        rows = getattr(self, 'hist_rows', [])
+        model_rows = getattr(getattr(self, 'hist_bounded_model', None), 'rows', [])
+        has_rows = bool(model_rows if getattr(self, 'hist_bounded_view', None) is not None else rows)
+        self.hist_picking = active and ready and has_rows
+        self.hist_pick.setVisible(ready and has_rows)
         self.hist_pick.setEnabled(not self.hist_submitting)
         self.hist_pick.setText('取消多选' if self.hist_picking else '多选解析')
         self.hist_clear_btn.setVisible(not self.hist_picking)
-        for row in self.hist_rows:
+        for row in rows:
             row.pick.setVisible(self.hist_picking)
             if self.hist_picking:
                 row.ops.hide()
             else:
                 row.pick.setChecked(False)
+        if getattr(self, 'hist_bounded_view', None) is not None:
+            self.hist_bounded_view.setSelectionMode(QListView.SelectionMode.ExtendedSelection if self.hist_picking
+                                                     else QListView.SelectionMode.SingleSelection)
+            if not self.hist_picking:
+                self.hist_bounded_selected.clear()
         self.hist_send.setVisible(self.hist_picking)
         self._pick_count()
 
-    def _pick_count(self):
-        count = sum(row.pick.isChecked() for row in self.hist_rows)
+    def _pick_count(self, *_args):
+        rows = getattr(self, 'hist_rows', [])
+        if getattr(self, 'hist_picking', False) and getattr(self, 'hist_bounded_view', None) is not None:
+            self.hist_bounded_selected = {i.data(Qt.ItemDataRole.UserRole)['id']
+                                          for i in self.hist_bounded_view.selectionModel().selectedRows()}
+        count = (len(self.hist_bounded_selected) if getattr(self, 'hist_picking', False) and
+                 getattr(self, 'hist_bounded_view', None) is not None else
+                 sum(row.pick.isChecked() for row in rows))
         self.hist_send.setText(f'重新解析（{count}）')
         self.hist_send.setEnabled(bool(count) and self.hist_picking and not self.hist_submitting)
 
     def _send_history(self):
         if self.hist_submitting or not self.hist_picking or self.hist_scope != self._history_scope():
             return
-        picked = [row.rec['url'].strip() for row in self.hist_rows if row.pick.isChecked()]
+        if getattr(self, 'hist_bounded_view', None) is not None:
+            picked = [row['url'].strip() for row in self.hist_bounded_model.rows
+                      if row.get('id') in self.hist_bounded_selected]
+        else:
+            picked = [row.rec['url'].strip() for row in self.hist_rows if row.pick.isChecked()]
         if not picked:
             return
         urls = list(dict.fromkeys(picked))
@@ -516,13 +536,25 @@ class HistoryPage:
         self.hist_view.setVisible(False)
         selected = self.hist_bounded_view.currentIndex().data(Qt.ItemDataRole.UserRole)
         selected_id = selected.get('id') if selected else None
+        selected_ids = set(self.hist_bounded_selected) if getattr(self, 'hist_picking', False) else set()
         scroll = self.hist_bounded_view.verticalScrollBar().value()
         self.hist_bounded_model.set_rows(recs)
-        self.hist_bounded_view.setItemDelegate(HistoryDelegate(downloads, self.hist_bounded_view))
-        row = next((i for i, item in enumerate(recs) if item.get('id') == selected_id), 0 if recs else -1)
+        if not getattr(self, '_hist_delegate_downloads', None) == downloads:
+            self.hist_bounded_view.setItemDelegate(HistoryDelegate(downloads, self.hist_bounded_view))
+            self._hist_delegate_downloads = downloads
+        row = next((i for i, item in enumerate(recs) if item.get('id') == selected_id), -1)
         if row >= 0:
             self.hist_bounded_view.setCurrentIndex(self.hist_bounded_model.index(row, 0))
         self.hist_bounded_view.verticalScrollBar().setValue(scroll)
+        if self.hist_picking:
+            selection = self.hist_bounded_view.selectionModel()
+            selection.clearSelection()
+            for i, item in enumerate(recs):
+                if item.get('id') in selected_ids:
+                    selection.select(self.hist_bounded_model.index(i, 0), selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
+            self.hist_bounded_selected = selected_ids.intersection(item.get('id') for item in recs)
+        self.hist_scope = self._history_scope()
+        self._pick_history(self.hist_picking)
 
     def _bounded_history_menu(self, pos):
         index = self.hist_bounded_view.indexAt(pos)
