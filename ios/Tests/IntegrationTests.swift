@@ -382,11 +382,11 @@ final class IntegrationTests: XCTestCase {
         try await checkDanmakuDownload(requestClip: true, exportClip: true)
     }
 
-    func testDanmakuWholeFallbackPreservesOriginalTime() async throws {
+    func testDanmakuLocalClipUsesRelativeTime() async throws {
         try await checkDanmakuDownload(requestClip: true)
     }
 
-    func testDanmakuFailedBurnPreservesOriginalTime() async throws {
+    func testDanmakuFailedBurnKeepsLocalClipRelativeTime() async throws {
         try await checkDanmakuDownload(requestClip: true, failBurn: true)
     }
 
@@ -479,7 +479,7 @@ final class IntegrationTests: XCTestCase {
         postProcessor.exportClip = { record, _, _, work, _ in
             guard exportClip else { return nil }
             let file = work.appendingPathComponent("clip.mp4")
-            try await MP4MergerWiringTests.writeSyntheticH264Video(to: file, durationSeconds: 1)
+            try await MP4MergerWiringTests.writeSyntheticH264Video(to: file, durationSeconds: 15)
             return .init(outputURL: file, title: record.title, tag: "1080P", optionIndex: 0)
         }
         postProcessor.burnDanmaku = { _, _, _, _, _, _ in throw CocoaError(.fileWriteUnknown) }
@@ -507,7 +507,7 @@ final class IntegrationTests: XCTestCase {
             title: "端到端合并验证",
             platform: "B站",
             sourceURL: "https://www.bilibili.com/video/BV1GJ411x7h7",
-            durationSeconds: 1.0,
+            durationSeconds: 45.0,
             options: [MediaOption(id: 0, label: "1080P", container: "mp4", sizeBytes: 120_000, tag: "1080P")],
             hasDanmaku: true
         )
@@ -551,12 +551,16 @@ final class IntegrationTests: XCTestCase {
         XCTAssertNotEqual(xml, previous)
         XCTAssertEqual(try Data(contentsOf: previous), Data("previous".utf8))
         let layout = try DanmakuLayoutParser.parseXML(data: Data(contentsOf: xml), videoWidth: 640, videoHeight: 360)
-        XCTAssertEqual(layout.items.map(\.startTime), exportClip ? [2] : [10, 32])
+        XCTAssertEqual(layout.items.map(\.startTime), requestClip ? [2] : [10, 32, 45])
         XCTAssertNil(lookup.liveURL(stem: stem + " [弹幕版] (2)", history: nil, assetURI: savedURI))
         let history = HistoryItem(id: 1, title: media.title, platform: "B站", sourceURL: media.sourceURL,
                                   savedURI: savedURI, sizeBytes: 1, quality: "1080P 弹幕版")
         XCTAssertNil(lookup.liveURL(stem: stem, history: history, assetURI: savedURI))
         if failBurn { XCTAssertTrue(finalRecord.note?.contains("弹幕版生成失败") == true) }
+        if requestClip {
+            let duration = try await AVURLAsset(url: savedURL).load(.duration)
+            XCTAssertEqual(duration.seconds, 15, accuracy: 0.25)
+        }
         if exportClip { return }
 
         // Verify merged MP4 has both video and audio tracks and is playable.
@@ -767,10 +771,18 @@ private actor HandoffMockPythonRuntime: PythonRuntime {
         if function == PythonBridgeFunction.handoffImport,
            let data = argsJSON.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let ranges = obj["done_ranges"] as? [[String: Any]] {
+           let ranges = obj["done_ranges"] as? [[String: Any]],
+           let firstPath = ranges.first?["part_file_path"] as? String {
             importedRangeCount += ranges.count
+            let completedPath = firstPath.hasSuffix(".part") ? String(firstPath.dropLast(5)) : firstPath
+            let payload: [String: Any] = [
+                "ok": true,
+                "data": ["updatedFiles": 1, "completedFiles": [completedPath], "remainingBytes": 0]
+            ]
+            let encoded = try JSONSerialization.data(withJSONObject: payload)
+            return String(decoding: encoded, as: UTF8.self)
         }
-        return #"{"ok":true,"data":{"ok":true}}"#
+        return #"{"ok":true,"data":{}}"#
     }
 
     func cancelTask(taskID: String) async {}
@@ -805,7 +817,7 @@ private actor SyntheticDownloadPythonRuntime: PythonRuntime {
                   let start = obj["start"] as? Double, let end = obj["end"] as? Double else {
                 return #"{"ok":true,"data":{"error":"expired handle"}}"#
             }
-            let rows = [10.0, 32.0].filter { end == 0 || (start...end).contains($0) }
+            let rows = [10.0, 32.0, 45.0].filter { end == 0 || (start..<end).contains($0) }
                 .map { "<d p=\"\($0 - start),1,25,16777215\">sample</d>" }.joined()
             try Data("<i>\(rows)</i>".utf8).write(to: xml)
             let result = try JSONSerialization.data(withJSONObject: ["ok": true, "data": ["xml": xml.path, "layout": xml.path]])
@@ -813,8 +825,8 @@ private actor SyntheticDownloadPythonRuntime: PythonRuntime {
         }
         let videoURL = outDir.appendingPathComponent("video.mp4")
         let audioURL = outDir.appendingPathComponent("audio.m4a")
-        try await Self.writeSyntheticH264Video(to: videoURL, width: 160, height: 96, durationSeconds: 1.0, fps: 15)
-        try await Self.writeSyntheticAACAudio(to: audioURL, durationSeconds: 1.0)
+        try await Self.writeSyntheticH264Video(to: videoURL, width: 160, height: 96, durationSeconds: 45.0, fps: 15)
+        try await Self.writeSyntheticAACAudio(to: audioURL, durationSeconds: 45.0)
 
         let payload: [String: Any] = [
             "ok": true,

@@ -17,6 +17,7 @@ jobs:
     outputs:
       dmg: ${{ steps.tag.outputs.dmg }}
       ipa: ${{ steps.tag.outputs.ipa }}
+      apple_release: ${{ steps.tag.outputs.apple_release }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -30,13 +31,17 @@ jobs:
           import json, os, re
           from pathlib import Path
           v = re.search(r"^APP_VERSION = '([0-9]+(?:\.[0-9]+)+)'", Path("app/__init__.py").read_text(), re.M)[1]
-          n = json.loads(Path("apple/version.json").read_text())["apple_release"]
+          meta = json.loads(Path("apple/version.json").read_text())
+          n, build = meta["apple_release"], meta["ios_build"]
+          if type(build) != int or build < 1:
+              raise SystemExit("Invalid ios_build")
           project = Path("ios/project.yml").read_text().split("targets:", 1)[0]
           if type(n) != int or n < 1 or os.environ["GITHUB_REF_NAME"] != f"v{v}-apple.{n}":
               raise SystemExit("Tag does not match APP_VERSION and apple_release")
-          for key, value in [("MARKETING_VERSION", v), ("CURRENT_PROJECT_VERSION", n)]:
+          for key, value in [("MARKETING_VERSION", v), ("CURRENT_PROJECT_VERSION", build)]:
               if f'{key}: "{value}"' not in map(str.strip, project.splitlines()):
-                  raise SystemExit(f"iOS {key} does not match tag")
+                  raise SystemExit(f"iOS {key} does not match release metadata")
+          print(f"apple_release={n}")
           print(f"dmg=LinkDownloader-{v}-mac.{n}-macos-arm64.dmg")
           print(f"ipa=LinkDownloader-{v}-ios.{n}-unsigned.ipa")
           PY
@@ -155,7 +160,7 @@ jobs:
               exit 1
             fi
           done
-          python3 apple/release/update_altstore_source.py --plist "$app/Info.plist" --size "$(stat -f%z "$ipa")"
+          python3 apple/release/update_altstore_source.py --apple-release "${{ needs.validate.outputs.apple_release }}" --plist "$app/Info.plist" --size "$(stat -f%z "$ipa")"
       - uses: actions/upload-artifact@v7
         with:
           name: sideload

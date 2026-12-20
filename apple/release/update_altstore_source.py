@@ -171,12 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     if not version:
         sys.exit("Error: unable to determine app version")
 
-    if args.apple_release is not None:
-        apple_release = args.apple_release
-    elif plist_info.get("CFBundleVersion") and str(plist_info["CFBundleVersion"]).isdigit():
-        apple_release = int(plist_info["CFBundleVersion"])
-    else:
-        apple_release = default_rel
+    apple_release = args.apple_release if args.apple_release is not None else default_rel
 
     repo = args.repo or default_repo
     min_os = str(args.min_os or plist_info.get("MinimumOSVersion") or "17.0")

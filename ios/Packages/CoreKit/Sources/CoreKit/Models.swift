@@ -1651,10 +1651,7 @@ public struct AppReleaseNoteSection: Sendable, Equatable, Codable {
 }
 
 public enum AppVersionFormatter {
-    /// Formats a running app's short version and optional `CFBundleVersion` into the canonical
-    /// Apple version string (e.g. `"2.8.1"` + `"4"` → `"2.8.1-apple.4"`).
-    /// Returns the trimmed short version unchanged when `buildVersion` is missing or non-numeric
-    /// so the bridge can fall back to `apple/version.json`.
+    /// CFBundleVersion identifies an iOS build, independently of the public Apple release.
     public static func canonicalVersion(shortVersion: String, buildVersion: String?) -> String {
         let trimmedShort = stripLeadingV(shortVersion)
         guard !trimmedShort.isEmpty else { return "" }
@@ -1665,12 +1662,12 @@ public enum AppVersionFormatter {
            !rawBuild.isEmpty,
            let buildNumber = Int(rawBuild),
            buildNumber > 0 {
-            return "\(trimmedShort)-apple.\(buildNumber)"
+            return "\(trimmedShort) (\(buildNumber))"
         }
         return trimmedShort
     }
 
-    /// Formats a running app's version for UI display with a leading `"v"` (e.g. `"v2.8.1-apple.4"`).
+    /// Formats a running app's version for UI display with a leading `"v"` (e.g. `"v2.9.3 (7)"`).
     public static func displayVersion(shortVersion: String, buildVersion: String?) -> String {
         let canonical = canonicalVersion(shortVersion: shortVersion, buildVersion: buildVersion)
         return canonical.isEmpty ? "" : "v\(canonical)"

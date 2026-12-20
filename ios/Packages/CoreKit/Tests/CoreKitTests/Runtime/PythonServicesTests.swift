@@ -492,9 +492,11 @@ final class PythonServicesTests: XCTestCase {
     }
 
     func testAppVersionFormatterAndReleaseDateFormatting() throws {
-        XCTAssertEqual(AppVersionFormatter.canonicalVersion(shortVersion: "2.8.1", buildVersion: "4"), "2.8.1-apple.4")
-        XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "2.8.1", buildVersion: "4"), "v2.8.1-apple.4")
-        XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "v2.8.1", buildVersion: "4"), "v2.8.1-apple.4")
+        XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "2.9.3", buildVersion: "7"), "v2.9.3 (7)")
+        XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "2.9.3-apple.1", buildVersion: "7"), "v2.9.3-apple.1")
+        XCTAssertEqual(AppVersionFormatter.canonicalVersion(shortVersion: "2.8.1", buildVersion: "4"), "2.8.1 (4)")
+        XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "2.8.1", buildVersion: "4"), "v2.8.1 (4)")
+        XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "v2.8.1", buildVersion: "4"), "v2.8.1 (4)")
         XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "2.8.1-apple.4", buildVersion: "4"), "v2.8.1-apple.4")
         XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "2.8.1", buildVersion: nil), "v2.8.1")
         XCTAssertEqual(AppVersionFormatter.displayVersion(shortVersion: "2.8.1", buildVersion: ""), "v2.8.1")

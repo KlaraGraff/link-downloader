@@ -6,9 +6,11 @@ import importlib.util
 import json
 import os
 import pathlib
+import plistlib
 import subprocess
 import sys
 import tempfile
+import textwrap
 import types
 import unittest
 from unittest import mock
@@ -451,6 +453,46 @@ class MacUpdateTests(unittest.TestCase):
             date_str="2026-12-16",
         )
         self.assertEqual(reencoded["news"][0]["url"], expected_news_url)
+
+    def test_tag_and_altstore_keep_release_separate_from_build(self):
+        workflow = (pathlib.Path(ROOT) / ".github/workflows/mac-build.yml").read_text()
+        # Exercise the real tag validator offline, without creating a tag or running the build.
+        validator = textwrap.dedent(workflow.split("<<'PY'\n", 1)[1].split("\n          PY", 1)[0])
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            for folder in ("app", "apple", "ios"):
+                (root / folder).mkdir()
+            (root / "app/__init__.py").write_text("APP_VERSION = '2.9.3'\n")
+            meta = root / "apple/version.json"
+            meta.write_text(json.dumps({"apple_release": 1, "ios_build": 7}))
+
+            def validate(tag, build):
+                (root / "ios/project.yml").write_text(
+                    f'MARKETING_VERSION: "2.9.3"\nCURRENT_PROJECT_VERSION: "{build}"\n')
+                return subprocess.run([sys.executable, "-c", validator], cwd=root,
+                                      env=dict(os.environ, GITHUB_REF_NAME=tag), text=True, capture_output=True)
+
+            valid = validate("v2.9.3-apple.1", 7)
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            outputs = dict(line.split("=", 1) for line in valid.stdout.splitlines())
+            self.assertEqual(outputs["apple_release"], "1")
+            self.assertEqual(outputs["ipa"], "LinkDownloader-2.9.3-ios.1-unsigned.ipa")
+            self.assertEqual(outputs["dmg"], "LinkDownloader-2.9.3-mac.1-macos-arm64.dmg")
+            self.assertNotEqual(validate("v2.9.3-apple.7", 7).returncode, 0)
+            self.assertNotEqual(validate("v2.9.3-apple.1", 1).returncode, 0)
+            self.assertIn("apple_release: ${{ steps.tag.outputs.apple_release }}", workflow)
+            self.assertIn('--apple-release "${{ needs.validate.outputs.apple_release }}"', workflow)
+
+            plist = root / "Info.plist"
+            plist.write_bytes(plistlib.dumps({"CFBundleVersion": "7", "CFBundleShortVersionString": "2.9.3"}))
+            feed = root / "source.json"
+            for extra in ([], ["--apple-release", outputs["apple_release"]]):
+                feed.write_text('{"apps":[{"versions":[]}]}')
+                update_altstore_source.main(["--source", str(feed), "--version-json", str(meta),
+                                             "--plist", str(plist), "--size", "123", *extra])
+                entry = json.loads(feed.read_text())["apps"][0]["versions"][0]
+                self.assertEqual(entry["buildVersion"], "7")
+                self.assertTrue(entry["downloadURL"].endswith("/v2.9.3-apple.1/" + outputs["ipa"]))
 
     def test_make_release_dry_run_and_filename_validation(self):
         script = pathlib.Path(ROOT) / "apple" / "release" / "make_release.sh"

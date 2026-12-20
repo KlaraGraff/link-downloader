@@ -691,6 +691,31 @@
         "QT_QPA_PLATFORM=offscreen python -m unittest tools.test_history_bounded"
       ],
       "removal_condition": "Native macOS history list or equivalent upstream support"
+    },
+    {
+      "id": "P29",
+      "title": "Apple 2.9.3 release metadata ahead of the upstream base",
+      "category": "c_local_only",
+      "platforms": [
+        "macos",
+        "ios"
+      ],
+      "files": [
+        "app/__init__.py",
+        "tools/android_baseline.json",
+        "发布说明/2.9.3.md"
+      ],
+      "max_changed_lines": 16,
+      "reason": "The Apple packages read APP_VERSION. Keep the previous versionCode baseline and release notes aligned with the shared version checks. The Gradle version change is counted under P14.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Fork release metadata only."
+      },
+      "conflict_risk": "high",
+      "verified_by": [
+        "python tools/test_consistency.py"
+      ],
+      "removal_condition": "Reconcile the version, baseline and release notes on the next upstream sync."
     }
   ]
 }
