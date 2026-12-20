@@ -449,10 +449,10 @@
       "id": "P20",
       "title": "Run CoreKit tests on pull requests targeting apple (#51)",
       "category": "c_local_only",
-      "platforms": ["ios"],
+      "platforms": ["ios", "macos"],
       "files": [".github/workflows/ci.yml"],
-      "max_changed_lines": 17,
-      "reason": "The Apple fork runs the serial CoreKit debug suite on Xcode 27.3 to match local verification and avoid a Swift task allocator abort on 26.6.",
+      "max_changed_lines": 21,
+      "reason": "The Apple fork runs the serial CoreKit debug suite on Xcode 27.3 to match local verification and avoid a Swift task allocator abort on 26.6. P25 exercises the Qt viewport offscreen in the existing desktop job.",
       "upstream_pr": {
         "status": "none",
         "pitch": "The apple branch and its CoreKit package are specific to this fork."
@@ -499,7 +499,7 @@
       "category": "c_local_only",
       "platforms": ["macos"],
       "files": ["app/task_cards.py", "app/pan_ui.py", "app/task_views.py", "app/widgets.py"],
-      "max_changed_lines": 185,
+      "max_changed_lines": 195,
       "reason": "Keep manager notifications independent of mounted cards. Preserve ordering with netdisk batches and tag settings across deferred mounts. Ignore malformed thumbnail entries. Includes P25 viewport registration. GUI delegation counts under P07 and event dispatch under P18.",
       "upstream_pr": {
         "status": "none",
@@ -515,14 +515,14 @@
       "category": "c_local_only",
       "platforms": ["macos"],
       "files": ["app/task_viewport.py"],
-      "max_changed_lines": 190,
+      "max_changed_lines": 205,
       "reason": "Limit Qt card allocation to the visible range plus overscan. Integration counts under P07 and P24.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Part of the macOS LD_DEFER_TASK_CARDS experiment."
       },
       "conflict_risk": "medium",
-      "verified_by": ["LD_VM_VIEWPORT_TEST=1 python -m unittest apple.macos.tests.test_task_viewport"],
+      "verified_by": ["QT_QPA_PLATFORM=offscreen python -m unittest apple.macos.tests.test_task_viewport"],
       "removal_condition": "Equivalent upstream viewport or native macOS Downloads list"
     }
   ]

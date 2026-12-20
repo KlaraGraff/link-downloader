@@ -26,11 +26,11 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P17** | `b_upstream_pr` | `android/app/src/main/python/bridge_download.py` | 12 | low | upstream PR candidate for media identity checks on URL refresh | Merged upstream |
 | **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 195 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
 | **P19** | `b_upstream_pr` | `app/task_store.py`, `tools/offline/boundaries.py` | 115 | low | desktop task snapshot batching | Merged upstream |
-| **P20** | `c_local_only` | `.github/workflows/ci.yml` | 17 | low | none (CoreKit PR job, #51) | Equivalent Apple-owned workflow |
+| **P20** | `c_local_only` | `.github/workflows/ci.yml` | 21 | low | none (CoreKit PR job, #51, and P25 offscreen tests) | Equivalent Apple-owned workflow |
 | **P21** | `b_upstream_pr` | `pan/internal/queue/transfer_test.go` | 18 | low | upstream PR candidate (Windows transfer lifecycle test, #52) | Merged upstream |
 | **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 310 | low | system-owned mobile pauses (A14) | Merged upstream |
-| **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py` | 185 | medium | macOS opt-in `LD_DEFER_TASK_CARDS=1` (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
-| **P25** | `c_local_only` | new `app/task_viewport.py` | 190 | medium | macOS viewport behind P24 flag (integration in P07 and P24) | Native macOS list or upstream equivalent |
+| **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py` | 195 | medium | macOS opt-in `LD_DEFER_TASK_CARDS=1` (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
+| **P25** | `c_local_only` | new `app/task_viewport.py` | 205 | medium | macOS viewport behind P24 flag (integration in P07 and P24) | Native macOS list or upstream equivalent |
 
 ### P16 notes
 

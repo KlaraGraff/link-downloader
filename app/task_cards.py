@@ -103,10 +103,12 @@ class TaskCards:
             if view is not None:
                 if not self.valid(view):
                     views.pop(tid, None)
-                elif page == name:
+                elif page == name and not self.viewport:
                     view.refresh()
                 else:
                     h._stale_views.add((name, tid))
+                    if page == name:
+                        self.viewport.request_frame()
 
     def flush(self):
         h = self.host
@@ -133,16 +135,19 @@ class TaskCards:
                     index += 1
             if not failed:
                 self.pending.clear()
-            views = h.task_views
         elif page == 'parse':
             for tid, task in list(self.lines.items()):
                 row = h.rows.get(h.task_row.get(tid))
                 if row is not None and h.manager.contains(task) and tid not in h.task_lines:
                     self.add_line(task, row)
             self.lines.clear()
-            views = h.task_lines
         else:
             return
+        self.refresh_stale(page)
+
+    def refresh_stale(self, page):
+        h = self.host
+        views = h.task_views if page == 'tasks' else h.task_lines
         for key in [k for k in h._stale_views if k[0] == page]:
             h._stale_views.discard(key)
             view = views.get(key[1])

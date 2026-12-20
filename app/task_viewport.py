@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QLabel
 
 class TaskViewport(QObject):
     BUFFER = 3
+    RETRIES = 2
 
     def __init__(self, cards, area):
         super().__init__(area)
@@ -26,10 +27,11 @@ class TaskViewport(QObject):
         self.measured = False
         self.dirty = False
         self.busy = False
+        self.failures = {}  # key -> attempts in this visible range
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
-        self.timer.timeout.connect(self.render)
-        self.bar.valueChanged.connect(self.render)
+        self.timer.timeout.connect(self.drain)
+        self.bar.valueChanged.connect(self.schedule)
         self.column.installEventFilter(self)
         area.viewport().installEventFilter(self)
 
@@ -39,8 +41,22 @@ class TaskViewport(QObject):
         return False
 
     def schedule(self):
-        if not self.busy and self.cards.visible_page() == 'tasks':
+        if self.cards.visible_page() == 'tasks':
+            self.request_frame()
+
+    def request_frame(self):
+        # Never restart an active timer: continuous input must not starve it.
+        if not self.timer.isActive() and not getattr(self.host, '_shutting_down', False):
             self.timer.start(0)
+
+    def drain(self):
+        if getattr(self.host, '_shutting_down', False):
+            return
+        page = self.cards.visible_page()
+        if page == 'tasks':
+            self.render()
+        if page in ('tasks', 'parse'):
+            self.cards.refresh_stale(page)
 
     def add(self, key, task):
         self.rows[key] = task
@@ -48,6 +64,7 @@ class TaskViewport(QObject):
         self.schedule()
 
     def remove(self, key):
+        self.failures.pop(key, None)
         self.rows.pop(key, None)
         self.heights.pop(key, None)
         self.dirty = True
@@ -81,6 +98,8 @@ class TaskViewport(QObject):
     def reconcile(self, wanted):
         views = self.host.task_views
         keep = set(wanted)
+        for key in self.failures.keys() - keep:
+            del self.failures[key]
         changed = False
         for key, view in list(views.items()):
             if key not in keep and not self.pinned(view):
@@ -93,11 +112,18 @@ class TaskViewport(QObject):
             task = self.rows[key]
             if task is None or key in views:
                 continue
+            attempts = self.failures.get(key, 0)
+            if attempts > self.RETRIES or not self.host.manager.contains(task):
+                continue
             try:
                 view = self.cards.new_view(task, compact=False)
             except Exception as exc:
+                self.failures[key] = attempts + 1
+                if attempts < self.RETRIES:
+                    self.request_frame()
                 logging.getLogger(__name__).warning('任务 %s 卡片加载失败：%s', key, type(exc).__name__)
                 continue
+            self.failures.pop(key, None)
             view.setParent(self.column)
             view.show()
             views[key] = view
@@ -126,6 +152,7 @@ class TaskViewport(QObject):
     def render(self):
         if self.busy or self.cards.visible_page() != 'tasks':
             return
+        self.timer.stop()
         self.busy = True
         try:
             self.update_rows()
