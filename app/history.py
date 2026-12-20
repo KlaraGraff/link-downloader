@@ -221,7 +221,7 @@ class History:
                 (video_key(info),)).fetchall()
         return [{'quality': q, 'filepath': p, 'ts': ts, 'exists': bool(p) and os.path.exists(p)} for q, p, ts in rows]
 
-    def recent(self, search='', limit=500, section=None, kind=None):
+    def recent(self, search='', limit=500, section=None, kind=None, cursor=None):
         """最近的下载记录。title 是显示用的名字（改过名就是新名字），orig_title 是原标题。
         section：None = 全部，0 = 没有分区的，其它 = 某个分区；kind：None = 两类都要，'video' / 'pan' = 只要一类。"""
         sql = ('SELECT id, COALESCE(NULLIF(custom_title, \'\'), title), platform, uploader, url, quality, filepath, size, ts, '
@@ -239,9 +239,12 @@ class History:
         elif section:
             where.append('section_id=?')
             args.append(int(section))
+        if cursor is not None:
+            where.append('(ts < ? OR (ts = ? AND id < ?))')
+            args.extend((float(cursor[0]), float(cursor[0]), int(cursor[1])))
         if where:
             sql += ' WHERE ' + ' AND '.join(where)
-        sql += ' ORDER BY ts DESC LIMIT ?'
+        sql += ' ORDER BY ts DESC, id DESC LIMIT ?'
         args.append(limit)
         with self._lock:
             rows = self.conn.execute(sql, args).fetchall()
@@ -375,7 +378,7 @@ class History:
             return self.conn.execute(
                 f"SELECT id, pkey, url FROM parses WHERE kind='video' AND {field}=?", (value,)).fetchone()
 
-    def parses(self, search='', limit=500, kind=None, section=None):
+    def parses(self, search='', limit=500, kind=None, section=None, cursor=None):
         """解析记录（最近的在前）。title 是显示用的名字，orig_title 是原标题。section：None = 不限，0 = 不在分区里的。"""
         sql = ("SELECT id, kind, pkey, COALESCE(NULLIF(custom_title, ''), title), title, platform, uploader, url, info, "
                'count, size, ts, section_id FROM parses')
@@ -392,9 +395,12 @@ class History:
         elif section:
             where.append('section_id=?')
             args.append(int(section))
+        if cursor is not None:
+            where.append('(ts < ? OR (ts = ? AND id < ?))')
+            args.extend((float(cursor[0]), float(cursor[0]), int(cursor[1])))
         if where:
             sql += ' WHERE ' + ' AND '.join(where)
-        sql += ' ORDER BY ts DESC LIMIT ?'
+        sql += ' ORDER BY ts DESC, id DESC LIMIT ?'
         args.append(limit)
         with self._lock:
             rows = self.conn.execute(sql, args).fetchall()

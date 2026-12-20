@@ -26,6 +26,7 @@ class HistoryModel(QAbstractListModel):
             self.rows = rows
             for i in changed:
                 self.dataChanged.emit(self.index(i, 0), self.index(i, 0))
+
             return
         # Keep an unchanged prefix and suffix stable. Only the changed middle is
         # removed/inserted, preserving view selection and scroll where possible.
@@ -54,6 +55,18 @@ class HistoryModel(QAbstractListModel):
             if self.rows[i] != rows[i]:
                 self.rows[i] = rows[i]
                 self.dataChanged.emit(self.index(i, 0), self.index(i, 0))
+
+    def append_rows(self, rows):
+        """Append a cursor page, ignoring rows already present by stable ID."""
+        have = {row.get('id') for row in self.rows}
+        rows = [row for row in rows if row.get('id') not in have]
+        if not rows:
+            return 0
+        first = len(self.rows)
+        self.beginInsertRows(QModelIndex(), first, first + len(rows) - 1)
+        self.rows.extend(rows)
+        self.endInsertRows()
+        return len(rows)
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)
