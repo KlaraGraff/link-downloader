@@ -20,6 +20,12 @@ final class NavigationSwipeUITests: XCTestCase {
             XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "相册测试")).firstMatch.exists)
             XCTAssertTrue(alert.buttons["已在相册里"].exists)
             XCTAssertTrue(alert.buttons["重新保存"].exists)
+            if choice == "已在相册里" {
+                let attachment = XCTAttachment(screenshot: app.screenshot())
+                attachment.name = "uncertain-photos-save-alert"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
             alert.buttons[choice].tap()
             let status = choice == "已在相册里" ? "已完成 · 已保存到 系统相册" : "排队"
             XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", status))
