@@ -8,7 +8,7 @@
 
 ### 改进
 
-- [Mac 版] 即使积累了很多任务和下载记录，打开任务列表和历史记录、上下滚动查找内容也快了很多。
+- [Mac 版] 任务很多时，打开和滚动任务列表都快了很多。
 
 ### 新功能
 
@@ -60,7 +60,7 @@
 
 #### Improvements
 
-- **[macOS]** The task list and History open and scroll much faster when you have many downloads.
+- **[macOS]** The task list opens and scrolls much faster when you have many downloads.
 
 #### New Features
 
