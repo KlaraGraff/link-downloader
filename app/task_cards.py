@@ -12,7 +12,7 @@ class TagSettings(NamedTuple):
 
 
 def defer_hidden(mac):
-    return mac and os.environ.get('LD_DEFER_TASK_CARDS', '1') == '1'
+    return mac and os.environ.get('LD_DEFER_TASK_CARDS') == '1'
 
 
 class TaskCards:
