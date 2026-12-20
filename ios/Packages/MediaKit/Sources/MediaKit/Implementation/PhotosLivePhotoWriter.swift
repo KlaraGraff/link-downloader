@@ -28,7 +28,10 @@ public protocol LivePhotoCommitter: Sendable {
 
 /// Production Photos library committer using `.addOnly` authorization and `PHAssetCreationRequest`.
 public struct SystemPhotosLivePhotoCommitter: LivePhotoCommitter, Sendable {
-    public init() {}
+    private let recordPlaceholder: (@Sendable (String) -> Void)?
+    public init(recordPlaceholder: (@Sendable (String) -> Void)? = nil) {
+        self.recordPlaceholder = recordPlaceholder
+    }
 
     /// PhotoKit committed the change, but the placeholder did not supply a usable ID.
     public struct MissingIdentifier: Error, Sendable {}
@@ -61,6 +64,7 @@ public struct SystemPhotosLivePhotoCommitter: LivePhotoCommitter, Sendable {
                 request.addResource(with: .pairedVideo, fileURL: prepared.pairedVideoURL, options: videoOptions)
 
                 box.localIdentifier = request.placeholderForCreatedAsset?.localIdentifier
+                if let id = box.localIdentifier, !id.isEmpty { recordPlaceholder?(id) }
             }
         } catch {
             throw MediaKitError.livePhotoFailed(error.localizedDescription)

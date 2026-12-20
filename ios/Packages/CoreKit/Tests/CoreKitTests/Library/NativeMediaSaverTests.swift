@@ -2,6 +2,25 @@ import XCTest
 @testable import CoreKit
 
 final class NativeMediaSaverTests: XCTestCase {
+    func testUncommittedPlaceholderIsFetchedBeforeCreatingReplacement() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let directory = NativeMediaSaver.receiptDirectory(paths: paths, taskID: "A")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("input.mp4")
+        try Data([1]).write(to: source)
+        try Data("pending:never-committed".utf8).write(to: directory.appendingPathComponent("primary"))
+        let backend = MockPhotoLibraryBackend()
+        let result = try await NativeMediaSaver.$saveTaskID.withValue("A") {
+            try await NativeMediaSaver(paths: paths, photoLibrary: backend, playabilityChecker: { _ in true })
+                .saveVideo(fileURL: source, suggestedFilename: "out.mp4", destination: .photos)
+        }
+        let checked = await backend.verifiedIDs
+        XCTAssertEqual(checked, ["never-committed"])
+        XCTAssertEqual(result.primaryURI, "photos://mock-video-1")
+    }
+
     func testDefinitePhotoFailureAllowsRetry() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

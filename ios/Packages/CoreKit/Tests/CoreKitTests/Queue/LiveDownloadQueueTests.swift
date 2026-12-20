@@ -2,32 +2,57 @@ import XCTest
 @testable import CoreKit
 
 final class LiveDownloadQueueTests: XCTestCase {
+    func testRelaunchAfterPhotoCommitBeforeCompletionReusesPlaceholderOnSaveAgain() async throws {
+        try await exerciseRestoredPhotosChoices(hasPlaceholder: true)
+    }
+
     func testRestoredPhotosChoiceConfirmsOrRetriesOnlyUnresolvedItem() async throws {
+        try await exerciseRestoredPhotosChoices(hasPlaceholder: false)
+    }
+
+    private func exerciseRestoredPhotosChoices(hasPlaceholder: Bool) async throws {
         for gallery in [false, true] {
-            for choice: PhotosSaveChoice in [.alreadySaved, .saveAgain] {
+            for choice: PhotosSaveChoice? in [.alreadySaved, .saveAgain, nil] {
+                if !hasPlaceholder && choice == nil { continue }
                 let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 defer { try? FileManager.default.removeItem(at: root) }
                 let paths = StoragePaths.temporary(root: root)
                 let store = try GRDBDownloadStore(paths: paths)
                 let runtime = PhotoChoiceRuntime(gallery: gallery)
-                let backend = UncertainPhotos()
-                let queue = LiveDownloadQueue(store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
-                    mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: backend, playabilityChecker: { _ in true }),
-                    library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
-                    netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
-                    preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .photos)),
-                    paths: paths, notifier: NoopNotifier())
+                let backend = UncertainPhotos(hasPlaceholder: hasPlaceholder)
+                func makeQueue() -> LiveDownloadQueue {
+                    LiveDownloadQueue(store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
+                        mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: backend, playabilityChecker: { _ in true }),
+                        library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+                        netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                        preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .photos)),
+                        paths: paths, notifier: NoopNotifier())
+                }
+                let queue = makeQueue()
                 let media = ParsedMedia(id: "test", key: "parse:1", videoKey: "Fixture:A", title: "A", platform: "Fixture",
                     sourceURL: "https://example.invalid/A", options: [MediaOption(id: 0, label: "720P", container: "mp4", tag: "720P")])
                 let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
                 try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .failed }
-                let pending = await queue.tasks().first
+                let restored = makeQueue()
+                await restored.recoverAfterLaunch()
+                let pending = await restored.tasks().first
                 XCTAssertTrue(pending?.needsPhotoConfirmation == true)
-                await queue.resolvePhotosSave(taskID: task.id, choice: choice)
-                try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .done }
-                let done = await queue.tasks().first
+                if let choice {
+                    await restored.resolvePhotosSave(taskID: task.id, choice: choice)
+                } else {
+                    await restored.retry(taskID: task.id)
+                }
+                try await waitUntil(timeout: 5) { await restored.tasks().first?.status == .done }
+                let done = await restored.tasks().first
                 XCTAssertEqual(done?.status, .done)
                 XCTAssertNil(done?.errorMessage)
+                let calls = await backend.calls
+                let original = gallery ? ["a.jpg", "b.jpg"] : ["b.mp4"]
+                let retry = !hasPlaceholder && choice == .saveAgain
+                XCTAssertEqual(calls, retry ? original + original.suffix(1) : original)
+                let checked = await backend.checked
+                let verifiable = hasPlaceholder ? original : Array(original.dropLast())
+                XCTAssertEqual(checked, choice == .alreadySaved ? [] : verifiable)
                 XCTAssertEqual(done?.savedURI, choice == .alreadySaved ? nil : (gallery ? "photos://a.jpg" : "photos://b.mp4"))
             }
         }
@@ -2154,15 +2179,23 @@ private actor SelectionRuntime: PythonRuntime {
 }
 
 private actor UncertainPhotos: PhotoLibraryBackend {
+    let hasPlaceholder: Bool
+    init(hasPlaceholder: Bool) { self.hasPlaceholder = hasPlaceholder }
     private(set) var calls: [String] = []
     func saveImage(at fileURL: URL, originalFilename: String?) async throws -> String { try await saveVideo(at: fileURL, originalFilename: originalFilename) }
     func saveVideo(at fileURL: URL, originalFilename: String?) async throws -> String {
         let name = fileURL.lastPathComponent
+        // Simulate the change block, then commit and lose completion.
+        if hasPlaceholder { NativeMediaSaver.recordPlaceholder?(name) }
         calls.append(name)
         if name.hasPrefix("b.") && calls.filter({ $0 == name }).count == 1 { throw MediaSaverError.photoCommitUncertain }
         return name
     }
-    func assetExists(localIdentifier: String) async -> Bool { calls.contains(localIdentifier) }
+    private(set) var checked: [String] = []
+    func assetExists(localIdentifier: String) async -> Bool {
+        checked.append(localIdentifier)
+        return calls.contains(localIdentifier)
+    }
 }
 
 private actor PhotoChoiceRuntime: PythonRuntime {

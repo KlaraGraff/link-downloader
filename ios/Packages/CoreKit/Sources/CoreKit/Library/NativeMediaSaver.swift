@@ -80,12 +80,20 @@ public struct SystemPhotoLibraryBackend: PhotoLibraryBackend {
         #endif
     }
 
-    fileprivate func canReuseReceipt(_ id: String) async -> Bool {
+    // A placeholder alone is not proof of a commit. With restricted visibility
+    // only a confirmed receipt is sufficient when a fetch cannot find the asset.
+    fileprivate func canReuseReceipt(_ id: String, confirmed: Bool) async throws -> Bool {
         #if canImport(Photos)
-        // Limited visibility cannot establish that an earlier commit was deleted.
-        if PHPhotoLibrary.authorizationStatus(for: .readWrite) == .limited { return !id.isEmpty }
+        let access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if access == .authorized || access == .limited {
+            let found = await Task.detached(priority: .utility) {
+                PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).count > 0
+            }.value
+            if found || access == .authorized { return found }
+        }
         #endif
-        return await assetExists(localIdentifier: id)
+        guard confirmed else { throw MediaSaverError.photoCommitUncertain }
+        return true
     }
 
     #if canImport(Photos)
@@ -129,10 +137,12 @@ public struct SystemPhotoLibraryBackend: PhotoLibraryBackend {
     }
 
     private func performCreation(_ createPlaceholder: @escaping @Sendable () -> String?) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
+        let record = NativeMediaSaver.recordPlaceholder
+        return try await withCheckedThrowingContinuation { continuation in
             var createdID: String?
             PHPhotoLibrary.shared().performChanges({
                 createdID = createPlaceholder()
+                if let id = createdID, !id.isEmpty { record?(id) }
             }, completionHandler: { success, error in
                 continuation.resume(with: Self.creationResult(success: success, identifier: createdID, error: error))
             })
@@ -172,6 +182,8 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
     // journal lives separately and is removed by the queue only at terminal cleanup.
     @TaskLocal static var saveTaskID: String?
     @TaskLocal static var approvedRetry = false
+    @TaskLocal public static var recordPlaceholder: (@Sendable (String) -> Void)?
+    private static let provisional = "pending:"
 
     static func receiptDirectory(paths: StoragePaths, taskID: String) -> URL {
         let key = SHA256.hash(data: Data(taskID.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -187,7 +199,8 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
         return files.contains { file in
             let item = file.lastPathComponent
             guard item == "primary" || item.hasPrefix("file-") || item.hasPrefix("live-") else { return false }
-            return (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) == 0
+            guard let value = try? String(contentsOf: file, encoding: .utf8) else { return false }
+            return (value.isEmpty || value.hasPrefix(provisional))
                 && Receipts.unwritten.withLock { $0[directory.path]?[item] == nil }
         }
     }
@@ -234,19 +247,42 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                 existing = nil
             }
             if existing == "", !approved { throw MediaSaverError.photoCommitUncertain }
-            if let id = existing, !id.isEmpty {
+            if let value = existing, !value.isEmpty {
+                let pending = value.hasPrefix(provisional)
+                let id = pending ? String(value.dropFirst(provisional.count)) : value
+                guard !id.isEmpty else { throw MediaSaverError.photoCommitUncertain }
+                let found: Bool
                 if let system = library as? SystemPhotoLibraryBackend {
-                    if await system.canReuseReceipt(id) { return id }
-                } else if await library.assetExists(localIdentifier: id) {
+                    found = try await system.canReuseReceipt(id, confirmed: !pending)
+                } else {
+                    found = await library.assetExists(localIdentifier: id)
+                }
+                if found {
+                    if pending { try Data(id.utf8).write(to: url, options: .atomic) }
                     return id
                 }
             }
             try Data().write(to: url, options: .atomic)
+            // Open before requesting creation. The change block runs on PhotoKit's
+            // queue, so capture the descriptor and flush before handing control back.
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
             let id: String
             do {
-                id = try await create()
+                id = try await NativeMediaSaver.$recordPlaceholder.withValue({ placeholder in
+                    let data = Data((provisional + placeholder).utf8)
+                    do {
+                        try handle.write(contentsOf: data)
+                        try handle.synchronize()
+                    } catch {
+                        // Retry via replacement if the descriptor failed. Never
+                        // discard a complete ID just because the flush failed.
+                        if (try? Data(contentsOf: url)) != data { try? handle.truncate(atOffset: 0) }
+                        try? data.write(to: url, options: .atomic)
+                    }
+                }) { try await create() }
             } catch MediaSaverError.photoCommitUncertain {
-                // PhotoKit may have committed even though the placeholder supplied no ID.
+                // Keep the provisional ID or empty intent for recovery.
                 throw MediaSaverError.photoCommitUncertain
             } catch {
                 try? FileManager.default.removeItem(at: url)

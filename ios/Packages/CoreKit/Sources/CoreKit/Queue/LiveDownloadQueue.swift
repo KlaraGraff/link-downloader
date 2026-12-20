@@ -967,7 +967,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                 return false
             }
 
-            if NativeMediaSaver.approvedRetry, let gallery = try GallerySave.load(for: activeRecord, in: workDir) {
+            if let gallery = try GallerySave.load(for: activeRecord, in: workDir) {
                 failedDuringDownload = false
                 try await completeGalleryPipeline(taskID: taskID, record: activeRecord, handle: nil,
                     files: gallery.files, livePairs: gallery.pairs, title: gallery.title,
@@ -1307,7 +1307,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             // Persist ready-to-save manifest and drop consumed source streams BEFORE `saveVideo`
             // so peak disk drops from 3x (sources + merged + Photos copy) to 2x (merged + Photos copy).
             // If saving fails (e.g. `.photos` permission/storage error), `merged.mp4` + manifest remain for instant retry.
-            if !consumedSourceFiles.isEmpty {
+            if !consumedSourceFiles.isEmpty || activeRecord.clipRange == nil {
                 let finalSize = Self.fileSize(at: outputURL)
                 if finalSize > 0,
                    outputURL.deletingLastPathComponent().standardizedFileURL == workDir.standardizedFileURL {
