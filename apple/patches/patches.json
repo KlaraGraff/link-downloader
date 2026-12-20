@@ -191,10 +191,11 @@
       "files": [
         "app/gui.py",
         "app/sidebar.py",
-        "app/update_mixin.py"
+        "app/update_mixin.py",
+        "apple/macos/uitests/Sources/TempAppData.swift"
       ],
-      "max_changed_lines": 147,
-      "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS. Includes the P18 startup save guard and P24/P25 card delegation. P28 adds seven lines of bounded history state in gui.py.",
+      "max_changed_lines": 240,
+      "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS. Includes the P18 startup save guard and P24/P25 card delegation. P28 adds seven lines of bounded history state in gui.py. UI test launch setup explicitly selects the legacy history list by default.",
       "upstream_pr": {
         "status": "none",
         "pitch": "PySide6 macOS desktop UI only."
@@ -669,7 +670,7 @@
     },
     {
       "id": "P28",
-      "title": "Bound the history list and load pages incrementally by default on macOS",
+      "title": "Bound the history list and load pages incrementally when opted in",
       "category": "c_local_only",
       "platforms": [
         "macos"
@@ -680,11 +681,11 @@
         "app/history_bounded.py",
         "tools/test_history_bounded.py"
       ],
-      "max_changed_lines": 775,
+      "max_changed_lines": 800,
       "reason": "Use a Qt list model and cursor-based paging to avoid rebuilding the history list on each load. Includes accessible native list items, Command-R reveal and offscreen tests for accessibility, selection, paging and concurrent changes. Window state counts under P07.",
       "upstream_pr": {
         "status": "none",
-        "pitch": "macOS bounded history is enabled by default and can be disabled with LD_BOUNDED_HISTORY=0."
+        "pitch": "Bounded history is opt-in on all platforms with LD_BOUNDED_HISTORY=1."
       },
       "conflict_risk": "medium",
       "verified_by": [

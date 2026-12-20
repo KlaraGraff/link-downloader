@@ -29,10 +29,12 @@ final class TempAppData {
     }
 
     /// Point the app at this data directory and check it is really under the temp folder.
-    func configure(_ app: XCUIApplication) {
+    func configure(_ app: XCUIApplication, boundedHistory: Bool = false) {
         let tmp = FileManager.default.temporaryDirectory.standardizedFileURL.path
         precondition(appData.standardizedFileURL.path.hasPrefix(tmp), "test data dir must be under \(tmp)")
         app.launchEnvironment["APPDATA"] = appData.path
+        // UI tests default to the legacy History list. Set true only for bounded-list coverage.
+        app.launchEnvironment["LD_BOUNDED_HISTORY"] = boundedHistory ? "1" : "0"
     }
 
     /// A downloaded-video file plus a history record for it, as a schema-0 `history.db` that the app migrates
