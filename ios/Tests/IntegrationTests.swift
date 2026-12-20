@@ -551,7 +551,7 @@ final class IntegrationTests: XCTestCase {
         XCTAssertNotEqual(xml, previous)
         XCTAssertEqual(try Data(contentsOf: previous), Data("previous".utf8))
         let layout = try DanmakuLayoutParser.parseXML(data: Data(contentsOf: xml), videoWidth: 640, videoHeight: 360)
-        XCTAssertEqual(layout.items.map(\.startTime), requestClip ? [2] : [10, 32])
+        XCTAssertEqual(layout.items.map(\.startTime), requestClip ? [2] : [10, 32, 45])
         XCTAssertNil(lookup.liveURL(stem: stem + " [弹幕版] (2)", history: nil, assetURI: savedURI))
         let history = HistoryItem(id: 1, title: media.title, platform: "B站", sourceURL: media.sourceURL,
                                   savedURI: savedURI, sizeBytes: 1, quality: "1080P 弹幕版")
@@ -771,14 +771,9 @@ private actor HandoffMockPythonRuntime: PythonRuntime {
         if function == PythonBridgeFunction.handoffImport,
            let data = argsJSON.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let ranges = obj["done_ranges"] as? [[String: Any]] {
-            importedRangeCount += ranges.count
-        }
-        if function == PythonBridgeFunction.handoffImport,
-           let data = argsJSON.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let ranges = obj["done_ranges"] as? [[String: Any]],
            let firstPath = ranges.first?["part_file_path"] as? String {
+            importedRangeCount += ranges.count
             let completedPath = firstPath.hasSuffix(".part") ? String(firstPath.dropLast(5)) : firstPath
             let payload: [String: Any] = [
                 "ok": true,
@@ -822,7 +817,7 @@ private actor SyntheticDownloadPythonRuntime: PythonRuntime {
                   let start = obj["start"] as? Double, let end = obj["end"] as? Double else {
                 return #"{"ok":true,"data":{"error":"expired handle"}}"#
             }
-            let rows = [10.0, 32.0].filter { end == 0 || (start...end).contains($0) }
+            let rows = [10.0, 32.0, 45.0].filter { end == 0 || (start..<end).contains($0) }
                 .map { "<d p=\"\($0 - start),1,25,16777215\">sample</d>" }.joined()
             try Data("<i>\(rows)</i>".utf8).write(to: xml)
             let result = try JSONSerialization.data(withJSONObject: ["ok": true, "data": ["xml": xml.path, "layout": xml.path]])
