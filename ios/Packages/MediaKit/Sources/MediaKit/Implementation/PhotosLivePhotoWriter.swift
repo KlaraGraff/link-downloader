@@ -30,6 +30,14 @@ public protocol LivePhotoCommitter: Sendable {
 public struct SystemPhotosLivePhotoCommitter: LivePhotoCommitter, Sendable {
     public init() {}
 
+    /// PhotoKit committed the change, but the placeholder did not supply a usable ID.
+    public struct MissingIdentifier: Error, Sendable {}
+
+    static func committedURI(identifier: String?) throws -> String {
+        guard let identifier, !identifier.isEmpty else { throw MissingIdentifier() }
+        return "photos://\(identifier)"
+    }
+
     public func commit(_ prepared: PreparedLivePhotoPair) async throws -> String {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
@@ -58,10 +66,7 @@ public struct SystemPhotosLivePhotoCommitter: LivePhotoCommitter, Sendable {
             throw MediaKitError.livePhotoFailed(error.localizedDescription)
         }
 
-        guard let localID = box.localIdentifier, !localID.isEmpty else {
-            throw MediaKitError.livePhotoFailed("系统相册未返回资产标识")
-        }
-        return "photos://\(localID)"
+        return try Self.committedURI(identifier: box.localIdentifier)
     }
 }
 

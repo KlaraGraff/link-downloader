@@ -1332,8 +1332,14 @@ public actor LiveDownloadQueue: DownloadQueue {
                 (finalStatus, wasBackgroundHandoff) = await handlePipelineInterruption(taskID: taskID)
             } else {
                 finalStatus = .failed
-                let message = Self.isMissingParsedInfoError(error)
-                    ? QueueControlError.expiredSelection.localizedDescription : error.localizedDescription
+                let failure: Error = Self.isMissingParsedInfoError(error) ? QueueControlError.expiredSelection : error
+                let message: String
+                if case QueueControlError.expiredSelection = failure,
+                   NativeMediaSaver.hasPendingPhotoCommit(paths: paths, taskID: taskID) {
+                    message = MediaSaverError.photoCommitUncertain.localizedDescription
+                } else {
+                    message = failure.localizedDescription
+                }
                 await persistTransition(taskID: taskID, to: .failed, errorMessage: message)
                 await backgroundTransfer.endContinuedProcessing(taskID: taskID, success: false)
                 await notifier.notifyDownloadFailed(taskID: taskID, title: activeRecord.title, error: message)

@@ -118,19 +118,23 @@ public struct SystemPhotoLibraryBackend: PhotoLibraryBackend {
         }
     }
 
+    static func creationResult(success: Bool, identifier: String?, error: Error?) -> Result<String, MediaSaverError> {
+        if !success, let error {
+            return .failure(.photoAssetCreationFailed(error.localizedDescription))
+        }
+        guard success, error == nil, let identifier, !identifier.isEmpty else {
+            return .failure(.photoCommitUncertain)
+        }
+        return .success(identifier)
+    }
+
     private func performCreation(_ createPlaceholder: @escaping @Sendable () -> String?) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             var createdID: String?
             PHPhotoLibrary.shared().performChanges({
                 createdID = createPlaceholder()
             }, completionHandler: { success, error in
-                if let error {
-                    continuation.resume(throwing: MediaSaverError.photoAssetCreationFailed(error.localizedDescription))
-                } else if success, let id = createdID, !id.isEmpty {
-                    continuation.resume(returning: id)
-                } else {
-                    continuation.resume(throwing: MediaSaverError.photoAssetCreationFailed("未能生成相册资源标识"))
-                }
+                continuation.resume(with: Self.creationResult(success: success, identifier: createdID, error: error))
             })
         }
     }
@@ -171,6 +175,20 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
     static func receiptDirectory(paths: StoragePaths, taskID: String) -> URL {
         let key = SHA256.hash(data: Data(taskID.utf8)).map { String(format: "%02x", $0) }.joined()
         return paths.applicationSupport.appendingPathComponent("PhotosRetries/tasks/\(key)/.photos-receipts")
+    }
+
+    // Only used to explain an expired selection. Never authorize a download or save from a receipt.
+    static func hasPendingPhotoCommit(paths: StoragePaths, taskID: String) -> Bool {
+        let directory = receiptDirectory(paths: paths, taskID: taskID)
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.fileSizeKey], options: .skipsHiddenFiles
+        ) else { return false }
+        return files.contains { file in
+            let item = file.lastPathComponent
+            guard item == "primary" || item.hasPrefix("file-") || item.hasPrefix("live-") else { return false }
+            return (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) == 0
+                && Receipts.unwritten.withLock { $0[directory.path]?[item] == nil }
+        }
     }
 
     static func clearReceipts(paths: StoragePaths, taskID: String) {
@@ -225,6 +243,9 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
             let id: String
             do {
                 id = try await create()
+            } catch MediaSaverError.photoCommitUncertain {
+                // PhotoKit may have committed even though the placeholder supplied no ID.
+                throw MediaSaverError.photoCommitUncertain
             } catch {
                 try? FileManager.default.removeItem(at: url)
                 throw error

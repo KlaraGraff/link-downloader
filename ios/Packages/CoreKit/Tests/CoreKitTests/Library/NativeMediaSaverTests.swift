@@ -2,6 +2,60 @@ import XCTest
 @testable import CoreKit
 
 final class NativeMediaSaverTests: XCTestCase {
+    func testDefinitePhotoFailureAllowsRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let video = root.appendingPathComponent("clip.mp4")
+        try Data([1]).write(to: video)
+        let backend = MockPhotoLibraryBackend()
+        await backend.failNextCreation()
+        let saver = NativeMediaSaver(paths: .temporary(root: root), photoLibrary: backend, playabilityChecker: { _ in true })
+        do {
+            _ = try await saver.saveVideo(fileURL: video, suggestedFilename: "out.mp4", destination: .photos)
+            XCTFail("Expected definite failure")
+        } catch MediaSaverError.photoAssetCreationFailed {}
+        let result = try await saver.saveVideo(fileURL: video, suggestedFilename: "out.mp4", destination: .photos)
+        XCTAssertEqual(result.primaryURI, "photos://mock-video-1")
+    }
+
+    func testMissingIdentifierKeepsIntentForVideoAndLivePhoto() async throws {
+        for live in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = StoragePaths.temporary(root: root)
+            let video = root.appendingPathComponent("clip.mp4")
+            let photo = root.appendingPathComponent("photo.jpg")
+            try Data([1]).write(to: video)
+            try Data([2]).write(to: photo)
+            let backend = MockPhotoLibraryBackend()
+            await backend.omitIdentifier()
+            let saver = NativeMediaSaver(paths: paths, photoLibrary: backend, playabilityChecker: { _ in true },
+                                         livePhotoSaver: { pair in
+                try await backend.saveVideo(at: pair.videoURL, originalFilename: nil)
+            })
+            for _ in 0..<2 {
+                do {
+                    _ = try await NativeMediaSaver.$saveTaskID.withValue("A") {
+                        if live {
+                            return try await saver.saveGallery(files: [], livePhotoPairs: [
+                                LivePhotoPairPath(photoURL: photo, videoURL: video)
+                            ], albumTitle: nil)
+                        }
+                        return try await saver.saveVideo(fileURL: video, suggestedFilename: "clip.mp4", destination: .photos)
+                    }
+                    XCTFail("Missing identifier cannot prove success")
+                } catch MediaSaverError.photoCommitUncertain {}
+            }
+            let count = await backend.originalFilenames.count
+            XCTAssertEqual(count, 1)
+            let intent = NativeMediaSaver.receiptDirectory(paths: paths, taskID: "A")
+                .appendingPathComponent(live ? "live-0" : "primary")
+            XCTAssertEqual(try Data(contentsOf: intent), Data())
+        }
+    }
+
     func testReceiptWriteFailureRetriesPersistenceWithoutRecreatingAssets() async throws {
         for destination: SaveDestination? in [.photos, .both, nil] {
             let fm = FileManager.default
@@ -392,11 +446,18 @@ final class NativeMediaSaverTests: XCTestCase {
 private actor MockPhotoLibraryBackend: PhotoLibraryBackend {
     private var savedIDs: Set<String> = []
     private var counter = 0
+    private var failCreation = false
+    func failNextCreation() { failCreation = true }
+    private var missingID = false
+    func omitIdentifier() { missingID = true }
     private var blockedDirectory: URL?
 
     func blockReceiptWrite(in directory: URL) { blockedDirectory = directory }
 
     private func afterCommit() throws {
+        if missingID {
+            _ = try SystemPhotoLibraryBackend.creationResult(success: true, identifier: nil, error: nil).get()
+        }
         guard let directory = blockedDirectory else { return }
         blockedDirectory = nil
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path)
@@ -412,6 +473,12 @@ private actor MockPhotoLibraryBackend: PhotoLibraryBackend {
     private(set) var originalFilenames: [String?] = []
 
     func saveVideo(at fileURL: URL, originalFilename: String?) async throws -> String {
+        if failCreation {
+            failCreation = false
+            return try SystemPhotoLibraryBackend.creationResult(
+                success: false, identifier: nil, error: CocoaError(.fileWriteOutOfSpace)
+            ).get()
+        }
         originalFilenames.append(originalFilename)
         counter += 1
         if let directory = interruptDirectory {

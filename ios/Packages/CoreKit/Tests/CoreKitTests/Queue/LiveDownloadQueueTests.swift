@@ -2,6 +2,7 @@ import XCTest
 @testable import CoreKit
 
 final class LiveDownloadQueueTests: XCTestCase {
+<<<<<<< HEAD
     func testSchedulerReservesSlotAcrossGuardAndRunningWrite() async throws {
         for blockGuard in [true, false] {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -35,6 +36,57 @@ final class LiveDownloadQueueTests: XCTestCase {
             try await waitUntil(timeout: 4) { await queue.tasks().allSatisfy { $0.status == .done } }
             let peak = await runtime.peakConcurrentDownloads
             XCTAssertEqual(peak, 1)
+=======
+    func testRestoredPendingPhotoCommitTakesPriorityOverExpiredSelection() async throws {
+        for (item, merged) in [("primary", false), ("primary", true), ("file-0", false), ("live-0", false)] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = StoragePaths.temporary(root: root)
+            let store = try GRDBDownloadStore(paths: paths)
+            let work = paths.workDirectory(forTaskID: "A")
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            let source = work.appendingPathComponent(item == "primary" ? "video.mp4" : "photo.jpg")
+            try Data([1]).write(to: source)
+            if merged {
+                let manifest: [String: Any] = [
+                    "taskID": "A", "mediaKey": "Fixture:A", "sourceURL": "https://example.invalid/A",
+                    "filename": source.lastPathComponent, "fileSizeBytes": 1, "title": "A", "tag": "360P",
+                    "usedIndex": 0, "fileExtension": "mp4", "subs": [], "burnedDanmaku": false, "notes": []
+                ]
+                try JSONSerialization.data(withJSONObject: manifest).write(to: work.appendingPathComponent(".merged_ready.json"))
+            }
+            let directory = NativeMediaSaver.receiptDirectory(paths: paths, taskID: "A")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let intent = directory.appendingPathComponent(item)
+            try Data().write(to: intent)
+            try await store.upsertTask(DownloadTaskRecord(
+                id: "A", title: "A", platform: "Fixture", optionLabel: "360P", status: .saving,
+                mediaKey: "Fixture:A", sourceURL: "https://example.invalid/A", workDirectory: work.path
+            ))
+            let runtime = SelectionRuntime(response: "{}")
+            let queue = LiveDownloadQueue(
+                store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
+                mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend(), playabilityChecker: { _ in true }),
+                library: FakeLibrary(),
+                backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .photos)),
+                paths: paths, notifier: NoopNotifier()
+            )
+            await queue.recoverAfterLaunch()
+            for attempt in 0..<2 {
+                if attempt == 0 { await queue.resume(taskID: "A") }
+                else { await queue.retry(taskID: "A") }
+                try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .failed }
+                let row = await queue.tasks().first
+                XCTAssertEqual(row?.errorMessage, MediaSaverError.photoCommitUncertain.localizedDescription, item)
+                XCTAssertNil(row?.savedURI)
+                XCTAssertEqual(try Data(contentsOf: source), Data([1]))
+                XCTAssertEqual(try Data(contentsOf: intent), Data())
+            }
+            let calls = await runtime.calls
+            XCTAssertTrue(calls.isEmpty)
+>>>>>>> 9faf7fb (fix: preserve uncertain Photos commits and warn on restored retries)
         }
     }
 
