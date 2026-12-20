@@ -109,6 +109,7 @@ class HistoryPage:
 
     def _delete_parse(self, rec):
         self.history.delete_parse(rec['id'])
+        self._remove_bounded_history_id(rec['id'])
         self._after_history_change()
 
     def _record_parse(self, kind, pkey, title, platform, uploader, url, info='', count=0, size=0):
@@ -423,6 +424,8 @@ class HistoryPage:
         section, mode, kind_sel, limit = self.hist_section, self.hist_mode, self.hist_kind, self._hist_limit
         page_size = 150 if getattr(self, 'hist_bounded_view', None) is not None else limit
         h = self.history
+        loaded_ids = ([row.get('id') for row in self.hist_bounded_model.rows]
+                      if getattr(self, 'hist_bounded_model', None) is not None else [])
         grid = mode == 'downloads' and self.settings.library_view == 'grid'
 
         def work():
@@ -441,10 +444,12 @@ class HistoryPage:
                 total = h.parse_count(kind, sec_id)
             counts = {None: h.parse_count(), VIDEO: h.parse_count(kind=VIDEO), PAN: h.parse_count(kind=PAN),
                       'downloads': h.count(kind=VIDEO)}
+            present_ids = h.existing_ids(loaded_ids, 'downloads' if mode == 'downloads' else 'parses')
             visible = recs[:page_size]
             cursor = (visible[-1]['ts'], visible[-1]['id']) if visible else None
             return {'secs': secs, 'recs': recs, 'total': total, 'counts': counts, 'search': search, 'limit': limit,
                     'page_size': page_size, 'cursor': cursor, 'has_more': len(recs) > page_size,
+                    'present_ids': present_ids,
                     'metas': metas if grid else None}
 
         def done(m):
@@ -544,6 +549,10 @@ class HistoryPage:
         selected_id = selected.get('id') if selected else None
         selected_ids = set(self.hist_bounded_selected) if getattr(self, 'hist_picking', False) else set()
         anchor = self._bounded_anchor()
+        loaded_ids = {row.get('id') for row in recs}
+        self.hist_bounded_model.remove_ids(
+            row.get('id') for row in self.hist_bounded_model.rows
+            if row.get('id') not in m.get('present_ids', loaded_ids))
         self.hist_bounded_model.set_rows(recs)
         self._hist_bounded_cursor = m.get('cursor')
         self._hist_bounded_has_more = bool(m.get('has_more'))
@@ -618,14 +627,19 @@ class HistoryPage:
                 kind = None if sec_id else kind_sel
                 recs = h.parses(search, limit=151, kind=kind, section=sec_id, cursor=cursor)
             visible = recs[:150]
-            return head[:150], visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor, len(recs) > 150
+            present = h.existing_ids([row.get('id') for row in self.hist_bounded_model.rows],
+                                     'downloads' if mode == 'downloads' else 'parses')
+            return (head[:150], visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor,
+                    len(recs) > 150, present)
 
         def done(result):
             self._hist_bounded_loading = False
             if gen != self._hist_gen or self._history_scope() != (mode, kind_sel, section, search):
                 return
-            head, recs, cursor_next, more = result
+            head, recs, cursor_next, more, present = result
             anchor = self._bounded_anchor()
+            self.hist_bounded_model.remove_ids(row.get('id') for row in self.hist_bounded_model.rows
+                                               if row.get('id') not in present)
             self.hist_bounded_model.merge_head(head)
             self.hist_bounded_model.append_rows(recs)
             self._hist_bounded_cursor, self._hist_bounded_has_more = cursor_next, more
@@ -633,6 +647,13 @@ class HistoryPage:
             self._pick_count()
 
         self._bg(work, done, '读取下一页历史记录')
+
+    def _remove_bounded_history_id(self, row_id):
+        if getattr(self, 'hist_bounded_view', None) is None:
+            return
+        anchor = self._bounded_anchor()
+        self.hist_bounded_model.remove_ids([row_id])
+        self._restore_bounded_anchor(anchor)
 
     def _bounded_history_menu(self, pos):
         index = self.hist_bounded_view.indexAt(pos)
@@ -748,6 +769,7 @@ class HistoryPage:
 
     def _delete_history(self, row_id):
         self.history.delete(row_id)
+        self._remove_bounded_history_id(row_id)
         self._after_history_change()
 
     def _clear_history(self):

@@ -75,6 +75,21 @@ class HistoryModel(QAbstractListModel):
         merged = head + [row for row in self.rows if row.get('id') not in ids]
         self.set_rows(merged)
 
+    def remove_ids(self, row_ids):
+        """Remove deleted records using row notifications instead of a reset."""
+        remove = set(row_ids)
+        indexes = [i for i, row in enumerate(self.rows) if row.get('id') in remove]
+        groups = []
+        for index in indexes:
+            if groups and index == groups[-1][1] + 1:
+                groups[-1][1] = index
+            else:
+                groups.append([index, index])
+        for start, end in reversed(groups):
+            self.beginRemoveRows(QModelIndex(), start, end)
+            del self.rows[start:end + 1]
+            self.endRemoveRows()
+
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)
 

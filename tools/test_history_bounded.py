@@ -185,6 +185,25 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertNotIn(deleted, ids)
         self.assertEqual(len(ids), len(set(ids)))
 
+    def test_delete_loaded_row_before_next_page_is_removed(self):
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        self._load_first_page(page)
+        deleted = page.hist_bounded_model.rows[20]['id']
+        self.db.delete_parse(deleted)
+        self._load_next_page(page)
+        self.assertNotIn(deleted, [row['id'] for row in page.hist_bounded_model.rows])
+
+    def test_delete_loaded_row_after_next_page_is_removed_directly(self):
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        self._load_first_page(page)
+        self._load_next_page(page)
+        deleted = page.hist_bounded_model.rows[170]
+        self.db.delete_parse(deleted['id'])
+        page._remove_bounded_history_id(deleted['id'])
+        self.assertNotIn(deleted['id'], [row['id'] for row in page.hist_bounded_model.rows])
+
     def test_stale_next_page_is_dropped_after_search(self):
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
