@@ -137,15 +137,25 @@ final class MenuBarCloseTests: XCTestCase {
             throw XCTSkip("Cannot verify the account home for browser tests")
         }
         let home = URL(fileURLWithPath: String(cString: directory)).resolvingSymlinksInPath()
+        // macOS redirects the sandboxed XCTest runner's home to its own container.
+        // The external app and browser must use the account home, never the runner's.
+        let runnerHome = home.appendingPathComponent(
+            "Library/Containers/io.github.linkdownloader.mac.uitests.xctrunner/Data"
+        ).resolvingSymlinksInPath()
         for key in ["HOME", "CFFIXED_USER_HOME"] {
             if key == "CFFIXED_USER_HOME" && env[key] == nil { continue }
-            guard let path = env[key], path.hasPrefix("/"),
-                  URL(fileURLWithPath: path).resolvingSymlinksInPath().path == home.path else {
-                throw XCTSkip("\(key) must match the account home to avoid Keychain prompts")
+            guard let path = env[key], path.hasPrefix("/") else {
+                throw XCTSkip("\(key) must be an absolute path for browser tests")
+            }
+            let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            guard resolved.path == home.path || resolved.path == runnerHome.path else {
+                throw XCTSkip("\(key) must match the account or XCTest runner home to avoid Keychain prompts")
             }
         }
 
         let app = XCUIApplication(bundleIdentifier: targetBundleID)
+        app.launchEnvironment["HOME"] = home.path
+        app.launchEnvironment["CFFIXED_USER_HOME"] = home.path
         let activeMainWindow = launchAppAndWaitForMainWindow(app, screenshotPrefix: "cookie-login")
 
         // Step 4 — Open Settings -> 网络与登录 -> site login button.
