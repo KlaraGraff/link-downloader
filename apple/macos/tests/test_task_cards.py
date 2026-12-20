@@ -39,13 +39,13 @@ class TaskCardsTest(unittest.TestCase):
         t.status = core.PAUSED
         return t
 
-    def test_default_eager_and_only_explicit_mac_opt_in(self):
+    def test_default_deferred_and_explicit_mac_opt_out(self):
         with patch.dict(os.environ):
             os.environ.pop('LD_DEFER_TASK_CARDS', None)
             self.cards.defer = defer_hidden(True)
-            self.assertFalse(self.cards.defer)
-            os.environ['LD_DEFER_TASK_CARDS'] = '1'
-            self.assertTrue(defer_hidden(True))
+            self.assertTrue(self.cards.defer)
+            os.environ['LD_DEFER_TASK_CARDS'] = '0'
+            self.assertFalse(defer_hidden(True))
             self.assertFalse(defer_hidden(False))
         h, t = self.h, self.task()
         h.task_row[t.id] = 1
