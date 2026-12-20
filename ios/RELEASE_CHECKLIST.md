@@ -29,62 +29,25 @@
 
 ## 一、TestFlight 构建与上传步骤（早上按顺序做）
 
-### 1. 准备 Apple Developer Team ID 与本地配置
+### 1. 准备已有的发行证书和两份描述文件
 
-1. 确认你已加入 Apple Developer Program，且本机 Xcode（Settings → Accounts）已登录你的 Apple ID。
-2. 查找你的 10 位 **Team ID**（任选一种方式）：
-   - 网页：打开 [developer.apple.com/account](https://developer.apple.com/account) → **Membership details** → **Team ID**。
-   - Xcode：打开 Xcode → **Settings → Accounts** → 选中你的账号查看 Team ID。
-   - 终端：运行 `security find-identity -v -p codesigning`（证书名称括号内的 10 位字母数字）。
-3. 复制模板创建本机私有配置（已 `.gitignore`，不会进 Git）：
-   ```bash
-   cp ios/Config/Local.xcconfig.example ios/Config/Local.xcconfig
-   ```
-4. 编辑 `ios/Config/Local.xcconfig`，取消注释并填入你的 Team ID；若 App Store Connect 上默认 Bundle ID 已被占用，可一并修改 `APP_BUNDLE_IDENTIFIER` 与 `APP_GROUP_IDENTIFIER`（主 App 与 ShareExtension 会自动同步）：
-   ```xcconfig
-   DEVELOPMENT_TEAM = YOURTEAMID
-   // 可选：若需要换自己的 Bundle ID / App Group / 显示名
-   // APP_DISPLAY_NAME = 链接解析下载器
-   // APP_BUNDLE_IDENTIFIER = com.yourname.linkdownloader
-   // APP_GROUP_IDENTIFIER = group.com.yourname.linkdownloader
-   ```
-5. 前往 [App Store Connect](https://appstoreconnect.apple.com/) → **我的 App → `+` 新建 App**，注册与 `APP_BUNDLE_IDENTIFIER` 一致的 iOS App 记录（若尚未在开发者后台创建该 App ID 与 App Group，Xcode 自动签名在归档时会自动注册）。
+在本机安装团队 `J622D6994N` 共用的 **Apple Distribution** 证书和私钥。在 Apple Developer 中为 `io.github.klaragraff.linkdownloader` 和 `io.github.klaragraff.linkdownloader.ShareExtension` 分别安装有效的 App Store Connect 描述文件，两份均选择同一证书，启用 `group.io.github.klaragraff.linkdownloader`。在 App Store Connect 中核对主 App 记录。
 
-### 2. 本机编译、签名归档并导出 TestFlight IPA（仅导出，不上传）
+在未跟踪的 `ios/Config/Local.xcconfig` 中填写以下三项，也可用同名环境变量。描述文件可填名称或 UUID。
 
-在仓库根目录执行：
-
-```bash
-ios/Scripts/archive_testflight.sh
+```xcconfig
+DEVELOPMENT_TEAM = J622D6994N
+TESTFLIGHT_APP_PROFILE = io.github.klaragraff.linkdownloader AppStore 1220
+TESTFLIGHT_SHARE_PROFILE = linkdownloader.ShareExtension AppStore 1220
 ```
 
-（若不想写 `Local.xcconfig`，也可临时传环境变量：`TEAM_ID=YOURTEAMID ios/Scripts/archive_testflight.sh`，另支持 `BUNDLE_ID=... APP_GROUP=...`。）
+### 2. 本机手动签名并导出
 
-脚本会依次完成：
-1. 检查 `xcodegen` 与 `Python.xcframework`（复用本机缓存）。
-2. 生成 Xcode 工程，使用自动签名归档 `LinkDownloader-TestFlight`（`ReleaseTestFlight`，`LD_DISTRIBUTION=testflight`）。
-3. 生成 `ios/Build/TestFlight-ExportOptions.plist`（`method = app-store-connect`、`destination = export`，**绝不自动上传**）并导出 IPA 到 `ios/Build/TestFlight-Export/`。
+干净工作区先运行 `ios/Scripts/build_pan.sh`，再运行 `ios/Scripts/archive_testflight.sh`。脚本预检描述文件和证书，用同一身份归档并导出 `ReleaseTestFlight`，不申请证书或更新描述文件。
 
-### 3. 由你本人登录 Apple ID 手动上传到 App Store Connect
+### 3. 单独上传
 
-任选以下一种方式：
-
-- **方式 A（推荐，Xcode Organizer 图形界面）**：
-  ```bash
-  open ios/Build/LinkDownloader-TestFlight.xcarchive
-  ```
-  在 Xcode Organizer 中点击 **Distribute App → TestFlight & App Store → Upload**，按提示用你的账号上传。
-- **方式 B（Apple Transporter App）**：
-  打开 Mac App Store 的 **Transporter**，登录 Apple ID，拖入 `ios/Build/TestFlight-Export/LinkDownloader.ipa` 点击 **交付（Deliver）**。
-- **方式 C（命令行 `xcrun altool`）**：
-  ```bash
-  xcrun altool --upload-app \
-    -f ios/Build/TestFlight-Export/LinkDownloader.ipa \
-    -t ios \
-    -u "<你的 Apple ID>" \
-    -p "<App 专用密码>"
-  ```
-  （或使用 App Store Connect API Key：`--apiKey "<KEY_ID>" --apiIssuer "<ISSUER_ID>"`。）
+在 **Transporter** 登录 Apple ID，拖入 `ios/Build/TestFlight-Export/` 中刚导出的 IPA，核对后点击 **交付（Deliver）**。
 
 ### 4. 配置 TestFlight 内部测试组（Internal Testing，免审核）
 
@@ -135,4 +98,4 @@ ios/Scripts/package_sideload.sh
 若确认面向他人公开侧载源：
 1. 核对 `ios/altstore-source.json` 中的 `version`、`size` 与 `downloadURL`。
 2. 遵循 GPL-3.0：确保对应版本的完整源码已在 `KlaraGraff/link-downloader` 公开，并保留原作者署名与非官方声明。
-3. 在你明确确认版本号后，按 `apple/RELEASING.md` 执行合并发布：推送代码并使用 `apple/release/make_release.sh` 创建 `v<版本>-apple.<N>` 草稿 Release（同时附带签名公证的 macOS DMG 与未签名 iOS IPA），在 GitHub 网页人工核对后再点发布。
+3. 公开发布按照 [Apple 发布步骤](../apple/RELEASING.md) 推送版本标签，由 CI 创建合并草稿，核对后人工发布。

@@ -58,6 +58,11 @@ targets:
           - "Resources/LinkDownloader.entitlements"
           - "Resources/ShareExtension.entitlements"
     settings:
+      configs:
+        ReleaseTestFlight:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: "$(TESTFLIGHT_CERTIFICATE)"
+          PROVISIONING_PROFILE_SPECIFIER: "$(TESTFLIGHT_APP_PROFILE)"
       base:
         INFOPLIST_FILE: LinkDownloader/Resources/Info.plist
         CODE_SIGN_ENTITLEMENTS: LinkDownloader/Resources/LinkDownloader.entitlements
@@ -120,6 +125,11 @@ targets:
         excludes:
           - "Info.plist"
     settings:
+      configs:
+        ReleaseTestFlight:
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: "$(TESTFLIGHT_CERTIFICATE)"
+          PROVISIONING_PROFILE_SPECIFIER: "$(TESTFLIGHT_SHARE_PROFILE)"
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(APP_BUNDLE_IDENTIFIER).ShareExtension"
         INFOPLIST_FILE: ShareExtension/Info.plist

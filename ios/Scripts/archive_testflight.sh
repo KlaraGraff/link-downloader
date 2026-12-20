@@ -78,28 +78,17 @@ else
   RESOLVED_APP_GROUP="$CFG_APP_GROUP"
 fi
 
-if [[ -z "$TEAM_ID" ]]; then
-  cat >&2 <<EOF
-Error: 缺少 Apple Developer TEAM_ID（DEVELOPMENT_TEAM），无法为 TestFlight 签名归档。
-
-查找 10 位 Team ID 的三种方法：
-  1. 网页：登录 https://developer.apple.com/account → Membership details → Team ID
-  2. Xcode：打开 Xcode → Settings → Accounts → 选中你的 Apple ID → 查看 Team ID
-  3. 终端：运行 security find-identity -v -p codesigning（证书名括号中的 10 位字母数字）
-
-配置后重跑（任选其一）：
-  方式 A（推荐，持久保存且不进 Git）：
-    cp ios/Config/Local.xcconfig.example ios/Config/Local.xcconfig
-    # 在 ios/Config/Local.xcconfig 中取消注释并填写：
-    # DEVELOPMENT_TEAM = YOURTEAMID
-    ios/Scripts/archive_testflight.sh
-
-  方式 B（临时环境变量）：
-    TEAM_ID=YOURTEAMID ios/Scripts/archive_testflight.sh
-    # 可选覆盖：BUNDLE_ID=com.example.linkdownloader APP_GROUP=group.com.example.linkdownloader
-EOF
+TEAM_ID="${TEAM_ID:-J622D6994N}"
+APP_PROFILE="${TESTFLIGHT_APP_PROFILE:-$(read_xcconfig_value TESTFLIGHT_APP_PROFILE)}"
+SHARE_PROFILE="${TESTFLIGHT_SHARE_PROFILE:-$(read_xcconfig_value TESTFLIGHT_SHARE_PROFILE)}"
+if [[ -z "$APP_PROFILE" || -z "$SHARE_PROFILE" ]]; then
+  echo "Error: set TESTFLIGHT_APP_PROFILE and TESTFLIGHT_SHARE_PROFILE to installed App Store profile names or UUIDs in Local.xcconfig or the environment." >&2
   exit 1
 fi
+SIGNING="$(python3 "$SCRIPT_DIR/testflight_signing.py" "$TEAM_ID" "$BUNDLE_ID" "$RESOLVED_APP_GROUP" "$APP_PROFILE" "$SHARE_PROFILE")"
+CERTIFICATE="$(printf '%s\n' "$SIGNING" | sed -n '1p')"
+APP_PROFILE="$(printf '%s\n' "$SIGNING" | sed -n '2p')"
+SHARE_PROFILE="$(printf '%s\n' "$SIGNING" | sed -n '3p')"
 
 if [[ -z "$BUNDLE_ID" ]]; then
   echo "Error: APP_BUNDLE_IDENTIFIER is empty in Base.xcconfig / Local.xcconfig / env." >&2
@@ -114,7 +103,6 @@ fi
 echo "==> TestFlight Archive Configuration"
 echo "    Distribution: testflight (App Review 2.5.2 online core update disabled)"
 echo "    Version:      ${APP_VER} (CFBundleVersion=${IOS_BUILD})"
-echo "    Team ID:      $TEAM_ID"
 echo "    Bundle ID:    $BUNDLE_ID"
 echo "    App Group:    $RESOLVED_APP_GROUP"
 echo "    Display Name: $DISPLAY_NAME"
@@ -172,7 +160,7 @@ mkdir -p "$BUILD_DIR" "$DERIVED_DATA"
 touch "$BUILD_DIR/.metadata_never_index" "$DERIVED_DATA/.metadata_never_index"
 rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR" "$EXPORT_OPTIONS_PLIST"
 
-echo "==> [3/4] Archiving signed TestFlight build (Automatic Signing)"
+echo "==> [3/4] Archiving signed TestFlight build (Manual Signing)"
 xcodebuild archive \
   -project "$PROJECT_PATH" \
   -scheme LinkDownloader-TestFlight \
@@ -181,11 +169,13 @@ xcodebuild archive \
   -archivePath "$ARCHIVE_PATH" \
   -derivedDataPath "$DERIVED_DATA" \
   -packageFingerprintPolicy warn \
-  -allowProvisioningUpdates \
   LD_DISTRIBUTION=testflight \
   MARKETING_VERSION="$APP_VER" \
   CURRENT_PROJECT_VERSION="$IOS_BUILD" \
-  CODE_SIGN_STYLE=Automatic \
+  CODE_SIGN_STYLE=Manual \
+  TESTFLIGHT_CERTIFICATE="$CERTIFICATE" \
+  TESTFLIGHT_APP_PROFILE="$APP_PROFILE" \
+  TESTFLIGHT_SHARE_PROFILE="$SHARE_PROFILE" \
   DEVELOPMENT_TEAM="$TEAM_ID" \
   APP_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
   APP_GROUP_IDENTIFIER="$RESOLVED_APP_GROUP" \
@@ -201,7 +191,16 @@ cat >"$EXPORT_OPTIONS_PLIST" <<EOF
 	<key>method</key>
 	<string>app-store-connect</string>
 	<key>signingStyle</key>
-	<string>automatic</string>
+	<string>manual</string>
+	<key>signingCertificate</key>
+	<string>${CERTIFICATE}</string>
+	<key>provisioningProfiles</key>
+	<dict>
+		<key>${BUNDLE_ID}</key>
+		<string>${APP_PROFILE}</string>
+		<key>${BUNDLE_ID}.ShareExtension</key>
+		<string>${SHARE_PROFILE}</string>
+	</dict>
 	<key>stripSwiftSymbols</key>
 	<true/>
 	<key>teamID</key>
@@ -216,8 +215,7 @@ echo "==> [4/4] Exporting IPA for App Store Connect / TestFlight (export only, n
 xcodebuild -exportArchive \
   -archivePath "$ARCHIVE_PATH" \
   -exportPath "$EXPORT_DIR" \
-  -exportOptionsPlist "$EXPORT_OPTIONS_PLIST" \
-  -allowProvisioningUpdates
+  -exportOptionsPlist "$EXPORT_OPTIONS_PLIST"
 
 EXPORTED_IPA="$(find "$EXPORT_DIR" -maxdepth 2 -name '*.ipa' | head -n 1 || true)"
 if [[ -z "$EXPORTED_IPA" || ! -f "$EXPORTED_IPA" ]]; then
@@ -234,19 +232,7 @@ cat <<EOF
     ExportOptions: $EXPORT_OPTIONS_PLIST
     Exported IPA:  $EXPORTED_IPA ($IPA_SIZE_HUMAN)
 
-下一步请由你本人登录 Apple ID 手动上传到 App Store Connect（任选一种方式）：
-  方式 1（Xcode Organizer，最直观）：
-    open "$ARCHIVE_PATH"
-    # 在 Organizer 窗口点击 Distribute App → TestFlight & App Store → Upload
-
-  方式 2（Apple Transporter App）：
-    # 打开 Mac App Store 的 Transporter，登录自己的 Apple ID，拖入下方 IPA 上传：
-    # $EXPORTED_IPA
-
-  方式 3（命令行 xcrun altool，使用 App 专用密码或 App Store Connect API Key）：
-    xcrun altool --upload-app -f "$EXPORTED_IPA" -t ios -u "<你的 Apple ID>" -p "<App 专用密码>"
-    # 或使用 API Key：
-    # xcrun altool --upload-app -f "$EXPORTED_IPA" -t ios --apiKey "<KEY_ID>" --apiIssuer "<ISSUER_ID>"
+下一步请在 Transporter 中手动选择上述 IPA，核对后上传。
 
 完整发布步骤与 5.2.3 审核风险提示见：ios/RELEASE_CHECKLIST.md
 EOF

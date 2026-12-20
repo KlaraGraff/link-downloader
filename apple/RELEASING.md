@@ -21,35 +21,18 @@
   - 已安装的 `v2.8.1-mac.2` 客户端通过 `^LinkDownloader-(\d+(?:\.\d+)*(?:-mac\.\d+)?)-macos-arm64\.dmg$` 匹配 `LinkDownloader-2.8.1-mac.3-macos-arm64.dmg`，比较 `2.8.1-mac.3 > 2.8.1-mac.2` 并直接提示更新。
   - 已安装的 `ios-v2.8.1` 客户端通过 `^LinkDownloader-(\d+(?:\.\d+)*(?:-ios\.\d+)?)(?:-unsigned)?\.ipa$` 匹配 `LinkDownloader-2.8.1-ios.3-unsigned.ipa`，比较 `2.8.1-ios.3 > 2.8.1` 并直接提示更新。
 
-## 发布步骤（本地构建 + 草稿 Release + 人工发布）
+## 发布步骤（标签构建、合并草稿、人工发布）
 
 1. **递增版本号**
-   - 上游基础版本没变：将 `apple/version.json` 的 `apple_release` 加 1（如 `3`）。同步了新的上游版本：改为 `1`（同步 PR 里已经改好）。
-   - 将 `apple/version.json` 的 `ios_build` 和 `ios/project.yml` 的 `CURRENT_PROJECT_VERSION` 设为当前营销版本的下一个可用构建号。TestFlight 可能已占用较大的构建号。标签和附件名仍使用 `apple_release`，AltStore 的 `buildVersion` 使用 IPA 内的构建号。
-2. **构建并签名公证 macOS DMG**
-   ```bash
-   apple/macos/package.sh
-   SIGN_ID='Developer ID Application: ...' apple/macos/sign_and_notarize.sh
-   ```
-   产物：`dist/LinkDownloader-<ver>-mac.<N>-macos-arm64.dmg`。
-3. **构建 iOS 未签名侧载 IPA 并更新 AltStore 源**
-   ```bash
-   ios/Scripts/package_sideload.sh
-   ```
-   产物：`ios/Build/LinkDownloader-<ver>-ios.<N>-unsigned.ipa`，并自动调用 `apple/release/update_altstore_source.py` 在 `ios/altstore-source.json` 顶部写入新版本条目（保留历史 `ios-v2.8.1` 条目完整有效）。
-   如需同步出 TestFlight 包，运行 `ios/Scripts/archive_testflight.sh` 后手动上传 App Store Connect。
-4. **演练检查（不访问 GitHub）**
-   ```bash
-   apple/release/make_release.sh --dry-run
-   ```
-   核对标签名、两个文件路径、SHA-256、更新说明模板以及 `ios/altstore-source.json` 是否已包含新链接。
-5. **提交并推送 `apple` 分支**
-   提交 `apple/version.json`、`ios/project.yml`、`ios/altstore-source.json` 等变更并推送到 `origin/apple`。
-6. **创建草稿 Release（仅 `--draft`，绝不自动公开）**
-   ```bash
-   apple/release/make_release.sh
-   ```
-   脚本会拒绝覆盖已存在的 Release，并始终使用 `gh release create --draft` 上传签名公证后的 DMG 和未签名 IPA。
-7. **人工审核并发布**
-   打开 GitHub 草稿 Release，核对说明文案、两个附件与校验值，确认无误后手动点击 **Publish release**。
-   - `.github/workflows/mac-build.yml` 仅监听 `v*-apple.*` 标签；当 Release 已存在时会自动跳过上传未签名 DMG。
+   - 上游基础版本没变：将 `apple/version.json` 的 `apple_release` 加 1。同步了新的上游版本时改为 `1`。
+   - 将 `apple/version.json` 的 `ios_build` 和 `ios/project.yml` 的 `CURRENT_PROJECT_VERSION` 设为当前营销版本的下一个可用构建号。TestFlight 可能已占用较大的构建号。标签和公开附件名仍使用 `apple_release`，AltStore 的 buildVersion 使用 IPA 内的 iOS 构建号。
+2. **配置 Mac 签名密钥**
+   GitHub Actions 仓库设置以下五个 Secrets。`APPLE_CERTIFICATE` 是 Developer ID Application 私钥 `.p12` 的 Base64 编码，`APPLE_CERTIFICATE_PASSWORD` 是导出密码，`APPLE_ID` 是有公证权限的账户，`APPLE_PASSWORD` 是 App 专用密码，`APPLE_TEAM_ID` 是证书所属团队。限制发布标签的创建和修改权限。不要提交证书或密钥。
+3. **提交并推送版本**
+   通过 PR 同步 `app/__init__.py`、`apple/version.json` 和 `ios/project.yml`。版本检查通过后，由维护者给已合入 `apple` 的提交推送 `v<APP_VERSION>-apple.<N>` 标签。手动运行工作流只生成 ad hoc 测试 DMG，不读取 Secrets。
+4. **审核工作流产物**
+   标签工作流在临时钥匙串中签名、公证、装订 DMG 并验证 Gatekeeper，之后清理钥匙串。单独任务生成未签名侧载 IPA，并提供 `altstore-review` 产物。缺少密钥、公证失败或构建失败不会建草稿。通过 PR 同步核对过的 `ios/altstore-source.json`。同名 Release 或草稿已存在时请先人工核查。
+5. **人工发布**
+   工作流只创建一个包含签名 DMG 与未签名 IPA 的草稿。核对两个附件、SHA-256、AltStore 源并补齐发布说明后，手动点击 **Publish release**。不要运行 `make_release.sh` 参与本流程。
+
+TestFlight 仅在本机使用已有 Apple Distribution 证书和主 App、分享扩展各自的 App Store 描述文件手动签名。导出后由维护者在 Transporter 单独上传，详见 [iOS 发布清单](../ios/RELEASE_CHECKLIST.md)。
