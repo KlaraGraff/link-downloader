@@ -43,8 +43,8 @@
 
 | 平台 | 文件名 | 大小（字节） | SHA-256 |
 | --- | --- | ---: | --- |
-| macOS (Apple Silicon, macOS 15+) | `LinkDownloader-2.9.3-mac.1-macos-arm64.dmg` | 122342429 | `fe2543eb27107580bc0f6f4591adf86fd1641300b37f504e1262557a6bd62f38` |
-| iOS 未签名侧载 IPA (iOS 17+) | `LinkDownloader-2.9.3-ios.1-unsigned.ipa` | 46767436 | `c54e7d70de706138922ae49b91eb1544eba1eaa2f74abd9c2f5a73bab4e45208` |
+| macOS (Apple Silicon, macOS 15+) | `LinkDownloader-2.9.3-mac.1-macos-arm64.dmg` | 122381771 | `5c4301cea738bdb1c7d1dd9554b9b09d81084da39365319735095c8f10e14754` |
+| iOS 未签名侧载 IPA (iOS 17+) | `LinkDownloader-2.9.3-ios.1-unsigned.ipa` | 46767283 | `e30bf129b85557b8005c2444039b6b90d7cb41baebce735907384ebed9df700a` |
 
 ---
 
