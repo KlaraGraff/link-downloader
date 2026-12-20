@@ -165,6 +165,13 @@ def _guard_fallback_ranges(ydl: Any, fmt: dict[str, Any]) -> None:
     send = ydl.urlopen
     totals = {}
     tags = {}
+    live_wrappers = []
+    add_close_hook = getattr(ydl, "add_close_hook", None)
+    if callable(add_close_hook):
+        def close_wrappers():
+            while live_wrappers:
+                live_wrappers.pop().close()
+        add_close_hook(close_wrappers)
     if fmt.get("url") and fmt.get("filesize"):
         totals[fmt["url"]] = int(fmt["filesize"])
     lock = threading.Lock()
@@ -187,7 +194,10 @@ def _guard_fallback_ranges(ydl: Any, fmt: dict[str, Any]) -> None:
                     length = fastdl._header(response, "Content-Length")
                     if not known and length and length.isascii() and length.isdigit():
                         known = int(length)
-                    return _SizedResponse(response, known) if known else response
+                    wrapper = _SizedResponse(response, known) if known else response
+                    if isinstance(wrapper, _SizedResponse):
+                        live_wrappers.append(wrapper)
+                    return wrapper
                 span = fastdl._CONTENT_RANGE.fullmatch(content_range.strip())
                 if status != 206 or not span or span[3] == "*":
                     raise fastdl.DownloadFailed("服务器没有按分段返回")
@@ -197,7 +207,9 @@ def _guard_fallback_ranges(ydl: Any, fmt: dict[str, Any]) -> None:
                 if tag and not fastdl._same_tag(tags.setdefault(url, tag), tag):
                     raise fastdl.DownloadFailed("服务器上的文件和刚才的不一样")
                 totals[url] = total
-            return _SizedResponse(response, int(span[2]) + 1 - start)
+            wrapper = _SizedResponse(response, int(span[2]) + 1 - start)
+            live_wrappers.append(wrapper)
+            return wrapper
         except Exception:
             response.close()
             raise

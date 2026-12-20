@@ -248,6 +248,26 @@ class IosBridgeUnitTests(unittest.TestCase):
                     self.assertTrue(response._verified.closed)
                 self.assertTrue(source.closed)
 
+    def test_fallback_close_hook_releases_spill_after_destination_failure(self):
+        import errno
+        import io
+        from yt_dlp import YoutubeDL
+
+        payload = b"v" * (1024 * 1024)
+        source = io.BytesIO(payload)
+        response = SimpleNamespace(status=200, headers={}, read=source.read, close=source.close)
+        ydl = YoutubeDL({"quiet": True, "cachedir": False}, auto_init=False)
+        ydl.urlopen = lambda _: response
+        ios_bridge._guard_fallback_ranges(ydl, {"url": "url", "filesize": len(payload)})
+        request = SimpleNamespace(url="url", headers={})
+        wrapped = ydl.urlopen(request)
+        with self.assertRaises(OSError) as raised:
+            wrapped.read(1024)
+            raise OSError(errno.ENOSPC, "simulated full")
+        self.assertEqual(raised.exception.errno, errno.ENOSPC)
+        ydl.close()
+        self.assertTrue(source.closed)
+
     def test_partial_reconciliation_preserves_if_match(self):
         ab = ios_bridge._ensure_bridge()
         fmt = dict(format_id="18", url="https://example.invalid/v", filesize=8, ext="mp4", protocol="https")
