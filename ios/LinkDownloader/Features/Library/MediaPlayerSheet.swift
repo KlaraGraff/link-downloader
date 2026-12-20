@@ -35,10 +35,11 @@ struct MediaPlayerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
 
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.scenePhase) private var phase
     @Environment(AppEnvironment.self) private var environment
-    @State private var danmaku = DanmakuControls()
     @State private var subtitles = SubtitleControls()
+    @State private var danmaku = DanmakuControls()
     @State private var resume = PlaybackResume()
     @State private var player: AVPlayer?
     @State private var photoImage: UIImage?
@@ -50,12 +51,30 @@ struct MediaPlayerSheet: View {
             if let player {
                 // Video gets the whole screen: no navigation bar, no safe-area inset.
                 ZStack(alignment: .topLeading) {
-                    SystemVideoPlayer(player: player, target: target, controls: danmaku, subtitles: subtitles,
+                    SystemVideoPlayer(player: player, target: target, controls: danmaku,
                                       lookup: DanmakuFileLookup(paths: environment.core.paths, saver: environment.core.mediaSaver),
-                                      subtitleDirectory: environment.core.paths.documentsCategoryDir(.subtitles),
                                       options: danmaku.options)
                         .ignoresSafeArea()
                         .accessibilityIdentifier("mediaPlayer.video")
+                        .task {
+                            await subtitles.discover(target, directory: environment.core.paths.documentsCategoryDir(.subtitles))
+                        }
+                        .task(id: subtitles.selection) {
+                            await subtitles.display(on: player)
+                        }
+                    if let cue = subtitles.text, !danmaku.pip {
+                        Text(verbatim: cue)
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .padding(6)
+                            .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 6))
+                            .accessibilityIdentifier("subtitle.caption")
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, verticalSizeClass == .compact ? 72 : 220)
+                            .allowsHitTesting(false)
+                    }
                     if (danmaku.available || !subtitles.tracks.isEmpty) && !danmaku.pip {
                         DanmakuButtons(controls: danmaku, subtitles: subtitles)
                             .frame(maxHeight: .infinity, alignment: .bottom)
@@ -233,12 +252,10 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
     let player: AVPlayer
     let target: MediaPlayerTarget
     let controls: DanmakuControls
-    let subtitles: SubtitleControls
     let lookup: DanmakuFileLookup
-    let subtitleDirectory: URL
     let options: DanmakuOptions
 
-    func makeCoordinator() -> DanmakuOverlayView { DanmakuOverlayView(controls: controls, subtitles: subtitles) }
+    func makeCoordinator() -> DanmakuOverlayView { DanmakuOverlayView(controls: controls) }
 
     static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: DanmakuOverlayView) {
         coordinator.stop()
@@ -250,13 +267,12 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
         controller.videoGravity = .resizeAspect
         controller.allowsPictureInPicturePlayback = true
         controller.view.backgroundColor = .black
-        context.coordinator.install(on: controller, target: target, lookup: lookup, subtitleDirectory: subtitleDirectory)
+        context.coordinator.install(on: controller, target: target, lookup: lookup)
         return controller
     }
 
     func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
         context.coordinator.rebuild()
-        context.coordinator.refresh()
         if controller.player !== player {
             controller.player = player
         }

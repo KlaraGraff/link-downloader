@@ -32,21 +32,6 @@ final class DanmakuControls {
     }
 }
 
-@MainActor @Observable
-final class SubtitleControls {
-    var tracks: [SubtitleTrack] = []
-    var selection: String? {
-        didSet { UserDefaults.standard.set(selection, forKey: "player.subtitle.\(key)") }
-    }
-    private var key = "global"
-    func configure(_ tracks: [SubtitleTrack], key: String) {
-        self.key = key
-        self.tracks = tracks
-        let saved = UserDefaults.standard.string(forKey: "player.subtitle.\(key)")
-        selection = tracks.contains { $0.id == saved } ? saved : nil
-    }
-}
-
 struct DanmakuButtons: View {
     @Bindable var controls: DanmakuControls
     var subtitles: SubtitleControls
@@ -56,11 +41,17 @@ struct DanmakuButtons: View {
         HStack(spacing: 0) {
             if !subtitles.tracks.isEmpty {
                 Menu {
-                    Button("Off") { subtitles.selection = nil }
-                        .accessibilityIdentifier("subtitle.off")
+                    Button { subtitles.selection = nil } label: {
+                        if subtitles.selection == nil { Label("Off", systemImage: "checkmark") }
+                        else { Text("Off") }
+                    }
+                    .accessibilityIdentifier("subtitle.off")
                     ForEach(subtitles.tracks) { track in
-                        Button(track.label) { subtitles.selection = track.id }
-                            .accessibilityIdentifier("subtitle.track.\(track.id)")
+                        Button { subtitles.selection = track.id } label: {
+                            if subtitles.selection == track.id { Label(track.label, systemImage: "checkmark") }
+                            else { Text(verbatim: track.label) }
+                        }
+                        .accessibilityIdentifier("subtitle.track.\(track.id)")
                     }
                 } label: {
                     Image(systemName: "captions.bubble.fill").frame(width: 44, height: 44)
@@ -69,22 +60,24 @@ struct DanmakuButtons: View {
                 .accessibilityLabel("Subtitles")
                 .accessibilityIdentifier("subtitle.picker")
             }
-            Button {
-                controls.options.enabled.toggle()
-            } label: {
-                Text(verbatim: "弹").bold().frame(width: 44, height: 44)
-                    .foregroundStyle(controls.options.enabled ? Color.accentColor : .secondary)
+            if controls.available {
+                Button {
+                    controls.options.enabled.toggle()
+                } label: {
+                    Text(verbatim: "弹").bold().frame(width: 44, height: 44)
+                        .foregroundStyle(controls.options.enabled ? Color.accentColor : .secondary)
+                }
+                .accessibilityLabel("Show danmaku")
+                .accessibilityIdentifier("danmaku.toggle")
+                .accessibilityValue(controls.showingItems ? "visible" : "hidden")
+                Button {
+                    settings = true
+                } label: {
+                    Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Danmaku settings")
+                .accessibilityIdentifier("danmaku.settings")
             }
-            .accessibilityLabel("Show danmaku")
-            .accessibilityIdentifier("danmaku.toggle")
-            .accessibilityValue(controls.showingItems ? "visible" : "hidden")
-            Button {
-                settings = true
-            } label: {
-                Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
-            }
-            .accessibilityLabel("Danmaku settings")
-            .accessibilityIdentifier("danmaku.settings")
         }
         .background(.regularMaterial, in: Capsule())
         .padding(.leading, 16).padding(.bottom, 112)

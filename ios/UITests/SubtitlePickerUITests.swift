@@ -33,12 +33,15 @@ final class SubtitlePickerUITests: XCTestCase {
             let track = app.buttons["subtitle.track.sample.en.vtt"]
             XCTAssertTrue(track.waitForExistence(timeout: 5))
             track.tap()
-            XCTAssertTrue(app.staticTexts["Fixture subtitle"].waitForExistence(timeout: 5))
+            let caption = app.staticTexts["subtitle.caption"]
+            XCTAssertTrue(caption.waitForExistence(timeout: 5))
+            XCTAssertEqual(caption.label, "Fixture subtitle")
             capture("subtitle-cue-\(orientation.rawValue)")
             picker.tap()
             XCTAssertTrue(app.buttons["subtitle.off"].waitForExistence(timeout: 5))
             capture("subtitle-picker-with-cue-\(orientation.rawValue)")
             app.buttons["subtitle.off"].tap()
+            XCTAssertFalse(caption.exists)
         }
     }
 }

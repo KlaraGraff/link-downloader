@@ -1,3 +1,6 @@
+import AVFoundation
+import Photos
+import Observation
 import Foundation
 
 struct SubtitleCue: Equatable {
@@ -54,5 +57,61 @@ struct SubtitleTrack: Identifiable, Equatable {
             let code = String(name.dropFirst(stem.count + 1).dropLast(file.pathExtension.count + 1))
             return code.isEmpty ? nil : SubtitleTrack(url: file, language: code)
         }.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+    }
+}
+
+@MainActor @Observable
+final class SubtitleControls {
+    var tracks: [SubtitleTrack] = []
+    var text: String?
+    var selection: String? {
+        didSet {
+            text = nil
+            UserDefaults.standard.set(selection, forKey: key)
+        }
+    }
+    private var key = ""
+
+    func discover(_ target: MediaPlayerTarget, directory: URL) async {
+        let isolated = LinkDownloaderApp.isUITestIsolated
+        let found = await Task.detached(priority: .utility) { () -> [SubtitleTrack] in
+            switch target.source {
+            case .localFile(let url):
+                return SubtitleTrack.find(directory: isolated ? url.deletingLastPathComponent() : directory,
+                                          baseName: url.deletingPathExtension().lastPathComponent)
+            case .photoLibrary(let id):
+                guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject,
+                      let file = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .video })
+                else { return [] }
+                return SubtitleTrack.find(directory: directory,
+                                          baseName: (file.originalFilename as NSString).deletingPathExtension)
+            }
+        }.value
+        guard !Task.isCancelled else { return }
+        key = "player.subtitle.\(target.positionKey)"
+        tracks = found
+        if let saved = UserDefaults.standard.string(forKey: key), found.contains(where: { $0.id == saved }) {
+            selection = saved
+        }
+    }
+
+    func display(on player: AVPlayer) async {
+        guard let track = tracks.first(where: { $0.id == selection }) else { return }
+        let cues = await Task.detached(priority: .utility) {
+            SubtitleTimeline.parse((try? Data(contentsOf: track.url)) ?? Data())
+        }.value
+        guard !Task.isCancelled, !cues.isEmpty else { return }
+        let (times, continuation) = AsyncStream<Double>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        continuation.yield(player.currentTime().seconds)
+        let token = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 10),
+                                                   queue: .main) { time in
+            continuation.yield(time.seconds)
+        }
+        defer { player.removeTimeObserver(token) }
+        for await time in times {
+            guard !Task.isCancelled, selection == track.id else { return }
+            let cue = SubtitleTimeline.cue(at: time, in: cues)
+            if text != cue { text = cue }
+        }
     }
 }

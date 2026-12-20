@@ -5,7 +5,6 @@ import Photos
 
 final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
     private let controls: DanmakuControls
-    private let subtitles: SubtitleControls
     private weak var controller: AVPlayerViewController?
     private var observers: [NSKeyValueObservation] = []
     private var jump: NSObjectProtocol?
@@ -24,13 +23,9 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
     private var intervals: [Double] = []
     #endif
     private var pool: [CALayer] = []
-    private let caption = UILabel()
-    private var cues: [SubtitleCue] = []
-    private var captionTrack: String?
 
-    init(controls: DanmakuControls, subtitles: SubtitleControls) {
+    init(controls: DanmakuControls) {
         self.controls = controls
-        self.subtitles = subtitles
         super.init(frame: .zero)
         isUserInteractionEnabled = false
         clipsToBounds = true
@@ -38,32 +33,12 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
 
     required init?(coder: NSCoder) { nil }
 
-    func install(on controller: AVPlayerViewController, target: MediaPlayerTarget, lookup: DanmakuFileLookup,
-                 subtitleDirectory: URL) {
+    func install(on controller: AVPlayerViewController, target: MediaPlayerTarget, lookup: DanmakuFileLookup) {
         guard let host = controller.contentOverlayView, let player = controller.player else { return }
         self.controller = controller
         controller.delegate = self
         host.addSubview(self)
-        caption.textAlignment = .center
-        caption.numberOfLines = 3
-        caption.textColor = .white
-        caption.font = .systemFont(ofSize: 20, weight: .semibold)
-        caption.backgroundColor = UIColor.black.withAlphaComponent(0.65)
-        caption.layer.cornerRadius = 5
-        caption.layer.masksToBounds = true
-        caption.isHidden = true
-        addSubview(caption)
         let isolated = LinkDownloaderApp.isUITestIsolated
-        let videoName: String
-        if case .localFile(let url) = target.source { videoName = url.deletingPathExtension().lastPathComponent }
-        else { videoName = target.history?.title ?? target.title }
-        Task.detached(priority: .utility) { [weak self] in
-            let directory: URL
-            if isolated, case .localFile(let url) = target.source { directory = url.deletingLastPathComponent() }
-            else { directory = subtitleDirectory }
-            let tracks = SubtitleTrack.find(directory: directory, baseName: videoName)
-            await MainActor.run { self?.subtitles.configure(tracks, key: target.positionKey); self?.rebuild(); self?.refresh() }
-        }
         sourceTask = Task { [weak self] in
             let xml = await Task.detached(priority: .utility) { () -> Data? in
                 let name: String
@@ -85,7 +60,7 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
                 guard let url = lookup.liveURL(stem: name, history: target.history, assetURI: uri) else { return nil }
                 return try? Data(contentsOf: url)
             }.value
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, let xml else { return }
             self.data = xml
             self.observers = [
                 controller.observe(\.videoBounds, options: [.initial, .new]) { [weak self] _, _ in
@@ -115,10 +90,8 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
     }
 
     func rebuild() {
-        guard let controller, let superview, !controller.videoBounds.isEmpty else { return }
+        guard let data, let controller, let superview, !controller.videoBounds.isEmpty else { return }
         frame = controller.view.convert(controller.videoBounds, to: superview)
-        caption.frame = CGRect(x: 16, y: bounds.height - 74, width: max(0, bounds.width - 32), height: 58)
-        guard let data else { refresh(); return }
         let scale = min(traitCollection.displayScale, 1920 / max(bounds.width, bounds.height))
         let size = CGSize(width: round(bounds.width * scale), height: round(bounds.height * scale))
         let next = controls.options
@@ -149,9 +122,9 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
         }
     }
 
-    func refresh() {
+    private func refresh() {
         isHidden = !options.enabled || controls.pip || !controls.available || timeline?.layout.items.isEmpty != false
-        if (!isHidden || subtitles.selection != nil), controller?.player?.timeControlStatus == .playing {
+        if !isHidden, controller?.player?.timeControlStatus == .playing {
             if link == nil {
                 let display = CADisplayLink(target: self, selector: #selector(tick))
                 display.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60)
@@ -182,24 +155,7 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
         #if DEBUG
         let began = CACurrentMediaTime()
         #endif
-        guard let time = controller?.player?.currentTime().seconds, time.isFinite else { return }
-        if let selected = subtitles.selection, selected != captionTrack,
-           let track = subtitles.tracks.first(where: { $0.id == selected }) {
-            captionTrack = selected
-            let url = track.url
-            Task.detached(priority: .utility) { [weak self] in
-                let parsed = SubtitleTimeline.parse((try? Data(contentsOf: url)) ?? Data())
-                await MainActor.run { self?.cues = parsed }
-            }
-        }
-        if subtitles.selection == nil {
-            caption.text = nil
-            caption.isHidden = true
-        } else {
-            caption.text = SubtitleTimeline.cue(at: time, in: cues)
-            caption.isHidden = caption.text == nil
-        }
-        guard !isHidden, let timeline else { return }
+        guard !isHidden, let timeline, let time = controller?.player?.currentTime().seconds, time.isFinite else { return }
         if spriteTask == nil, time < loadedAt || time >= loadedAt + 0.5 {
             spriteTask = Task { [weak self] in
                 let result = await timeline.sprites(at: time)
