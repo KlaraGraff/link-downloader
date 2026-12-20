@@ -270,6 +270,8 @@ public actor LiveDownloadQueue: DownloadQueue {
         wireBackgroundTransferIfNeeded()
 
         let opt = media.options.indices.contains(optionIndex) ? media.options[optionIndex] : nil
+        var flags = flags
+        flags.hasDanmakuSource = media.hasDanmaku && opt?.kind == .video ? true : nil
         let baseLabel = opt?.label ?? "默认清晰度"
         let id = UUID().uuidString
         let workDirURL = paths.workDirectory(forTaskID: id)
@@ -921,6 +923,12 @@ public actor LiveDownloadQueue: DownloadQueue {
                 if let clipResult = try await clipHandler(activeRecord, handle, clipRange, workDir, clipProgress) {
                     guard clipResult.title == activeRecord.title else { throw QueueControlError.expiredSelection }
                     failedDuringDownload = false
+                    var clipXML: URL?
+                    if activeRecord.flags.hasDanmakuSource == true {
+                        let result = try? await prepareDanmaku(handle: handle, index: clipResult.optionIndex,
+                            workDir: workDir, area: activeRecord.flags.danmakuAreaPercent, exportedRange: clipRange)
+                        clipXML = result?.xml.map { URL(fileURLWithPath: $0) }
+                    }
                     try await completeVideoPipeline(
                         taskID: taskID,
                         record: activeRecord,
@@ -931,7 +939,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                         usedIndex: clipResult.optionIndex,
                         fileExtension: clipResult.fileExtension,
                         subs: [],
-                        danmakuXML: nil,
+                        danmakuXML: clipXML,
                         burnedDanmaku: false,
                         notes: clipResult.note.isEmpty ? [] : [clipResult.note]
                     )
@@ -1135,21 +1143,10 @@ public actor LiveDownloadQueue: DownloadQueue {
                 await persistTransition(taskID: taskID, to: .burning)
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "生成弹幕版")
                 do {
-                    let dmDir = workDir.appendingPathComponent("dm", isDirectory: true)
-                    let dmArgs = try BridgeJSONCodec.encodeObject([
-                        "key": handle,
-                        "index": usedIndex,
-                        "out_dir": dmDir.path,
-                        "start": activeRecord.clipRange?.start ?? 0.0,
-                        "end": activeRecord.clipRange?.end ?? 0.0,
-                        "area": activeRecord.flags.danmakuAreaPercent
-                    ])
-                    let dmRaw = try await pythonRuntime.call(function: PythonBridgeFunction.danmakuPrepare, argsJSON: dmArgs)
-                    let dmResult = try BridgeJSONCodec.decodePayload(RawDanmakuPrepare.self, from: dmRaw)
-                    if let err = dmResult.error, !err.isEmpty {
-                        throw QueueControlError.downloadFailed(err)
-                    }
-                    if let layoutPath = dmResult.layout, let xmlPath = dmResult.xml {
+                    let dmResult = try await prepareDanmaku(handle: handle, index: usedIndex,
+                        workDir: workDir, area: activeRecord.flags.danmakuAreaPercent, exportedRange: nil)
+                    if let xml = dmResult.xml { danmakuXML = URL(fileURLWithPath: xml) }
+                    if let layoutPath = dmResult.layout, danmakuXML != nil {
                         let burnedOut = workDir.appendingPathComponent("danmaku.mp4", isDirectory: false)
                         let burned = try await burnHandler(
                             outputURL,
@@ -1164,7 +1161,6 @@ public actor LiveDownloadQueue: DownloadQueue {
                             }
                         }
                         outputURL = burned.url
-                        danmakuXML = URL(fileURLWithPath: xmlPath)
                         ext = "mp4"
                         burnedDanmaku = true
                         if !burned.note.isEmpty {
@@ -1176,6 +1172,12 @@ public actor LiveDownloadQueue: DownloadQueue {
                 } catch {
                     notes.append("弹幕版生成失败，已保存原视频（\(error.localizedDescription)）")
                 }
+                if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+            } else if activeRecord.flags.hasDanmakuSource == true, ext.lowercased() != "gif" {
+                // The clip fast path already returned. Whole-video fallbacks use the original clock.
+                let result = try? await prepareDanmaku(handle: handle, index: usedIndex,
+                    workDir: workDir, area: activeRecord.flags.danmakuAreaPercent, exportedRange: nil)
+                danmakuXML = result?.xml.map { URL(fileURLWithPath: $0) }
                 if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
             }
 
@@ -1267,6 +1269,18 @@ public actor LiveDownloadQueue: DownloadQueue {
         return wasBackgroundHandoff
     }
 
+    private func prepareDanmaku(handle: String, index: Int, workDir: URL, area: Int,
+                                exportedRange: TimeRangeSeconds?) async throws -> RawDanmakuPrepare {
+        let args = try BridgeJSONCodec.encodeObject([
+            "key": handle, "index": index, "out_dir": workDir.appendingPathComponent("dm").path,
+            "start": exportedRange?.start ?? 0, "end": exportedRange?.end ?? 0, "area": area
+        ])
+        let raw = try await pythonRuntime.call(function: PythonBridgeFunction.danmakuPrepare, argsJSON: args)
+        let result = try BridgeJSONCodec.decodePayload(RawDanmakuPrepare.self, from: raw)
+        if let error = result.error, !error.isEmpty { throw QueueControlError.downloadFailed(error) }
+        return result
+    }
+
     private func completeVideoPipeline(
         taskID: String,
         record: DownloadTaskRecord,
@@ -1315,12 +1329,15 @@ public actor LiveDownloadQueue: DownloadQueue {
         updateStageProgress(taskID: taskID, fraction: 1.0, stage: "收尾处理")
 
         // Save extra files (subtitles, danmaku XML, cover) best-effort without failing the saved video.
-        if let danmakuXML {
-            _ = try? await mediaSaver.saveExtra(
-                fileURL: danmakuXML,
-                category: .danmaku,
-                filename: "\(baseName).xml"
-            )
+        // Save retries only reuse the manifest XML. A permanent video key cannot replace a live handle.
+        if let danmakuXML, let xml = try? await mediaSaver.saveExtra(
+            fileURL: danmakuXML, category: .danmaku, filename: "\(baseName).xml"
+        ), !burnedDanmaku {
+            let lookup = DanmakuFileLookup(paths: paths, saver: mediaSaver)
+            await Task.detached(priority: .utility) {
+                try? lookup.associate(xml: xml, with: saved.primaryURI)
+                if let copy = saved.secondaryFileURL { try? lookup.associate(xml: xml, with: copy.absoluteString) }
+            }.value
         }
 
         var savedSubCount = 0

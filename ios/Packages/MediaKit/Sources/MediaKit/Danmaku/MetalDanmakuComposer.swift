@@ -1290,7 +1290,7 @@ final class DanmakuVideoCompositor: NSObject, AVVideoCompositing, @unchecked Sen
 // MARK: - Sprite Rasterizer & Compositor (CoreText + CoreImage / Metal)
 
 /// Caches per-comment rasterized sprites and composites active danmaku matching `app/danmaku.py` geometry.
-final class DanmakuSpriteRenderer {
+public final class DanmakuSpriteRenderer {
     private struct Sprite {
         let cgImage: CGImage
         let ciImage: CIImage
@@ -1316,7 +1316,7 @@ final class DanmakuSpriteRenderer {
     /// to avoid deep CoreImage DAG compilation overhead during dense danmaku barrages.
     private static let directCompositeThreshold = 24
 
-    init(layout: DanmakuLayout, renderSize: CGSize) {
+    public init(layout: DanmakuLayout, renderSize: CGSize) {
         self.layout = layout
         self.renderSize = renderSize
         self.scaleX = renderSize.width / CGFloat(layout.canvasWidth)
@@ -1378,10 +1378,40 @@ final class DanmakuSpriteRenderer {
         return baseImage
     }
 
-    private func computeVisiblePlacements(atTime t: Double) -> [(Sprite, CGRect)] {
+    /// Rasterization is uncached so live playback can retire images as they leave the window.
+    public func image(for item: DanmakuItem) -> CGImage? {
+        rasterizeSprite(for: item)?.cgImage
+    }
+
+    public func origin(for item: DanmakuItem, progress: CGFloat, sprite: CGImage) -> CGPoint {
         let cw = CGFloat(layout.canvasWidth)
         let ch = CGFloat(layout.canvasHeight)
         let rowH = CGFloat(layout.rowHeight)
+        let outW = renderSize.width
+        let estW = CGFloat(item.estimatedWidth)
+        let row = CGFloat(item.row)
+
+        let x: CGFloat
+        let yTop: CGFloat
+        switch item.kind {
+        case .scroll:
+            x = (cw + (-estW - cw) * progress) * scaleX - padding
+            yTop = row * rowH * scaleY - padding
+        case .reverseScroll:
+            x = (-estW + (cw + estW) * progress) * scaleX - padding
+            yTop = row * rowH * scaleY - padding
+        case .top:
+            x = (outW - CGFloat(sprite.width)) * 0.5
+            yTop = row * rowH * scaleY - padding
+        case .bottom:
+            x = (outW - CGFloat(sprite.width)) * 0.5
+            yTop = (ch - row * rowH) * scaleY - CGFloat(sprite.height) + padding
+        }
+
+        return CGPoint(x: x, y: yTop)
+    }
+
+    private func computeVisiblePlacements(atTime t: Double) -> [(Sprite, CGRect)] {
         let outW = renderSize.width
         let outH = renderSize.height
 
@@ -1396,25 +1426,9 @@ final class DanmakuSpriteRenderer {
             guard progress >= 0 && progress < 1.0 else { continue }
 
             guard let sprite = cachedSprite(forIndex: idx) else { continue }
-            let estW = CGFloat(item.estimatedWidth)
-            let row = CGFloat(item.row)
-
-            let x: CGFloat
-            let yTop: CGFloat
-            switch item.kind {
-            case .scroll:
-                x = (cw + (-estW - cw) * progress) * scaleX - padding
-                yTop = row * rowH * scaleY - padding
-            case .reverseScroll:
-                x = (-estW + (cw + estW) * progress) * scaleX - padding
-                yTop = row * rowH * scaleY - padding
-            case .top:
-                x = (outW - sprite.width) * 0.5
-                yTop = row * rowH * scaleY - padding
-            case .bottom:
-                x = (outW - sprite.width) * 0.5
-                yTop = (ch - row * rowH) * scaleY - sprite.height + padding
-            }
+            let point = origin(for: item, progress: progress, sprite: sprite.cgImage)
+            let x = point.x
+            let yTop = point.y
 
             // Convert top-left (y down) coordinates to CoreImage bottom-left (y up).
             let yBottomLeft = outH - yTop - sprite.height

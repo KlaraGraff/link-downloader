@@ -375,6 +375,65 @@ final class IntegrationTests: XCTestCase {
     // MARK: - 4. End-to-End DownloadQueue + GRDB + AVFoundationMuxer + Background Chunk SHA-256
 
     func testDownloadQueueGRDBAndAVFoundationMuxerEndToEndPipeline() async throws {
+        try await checkDanmakuDownload()
+    }
+
+    func testDanmakuClipUsesLiveHandleAndRelativeTime() async throws {
+        try await checkDanmakuDownload(requestClip: true, exportClip: true)
+    }
+
+    func testDanmakuWholeFallbackPreservesOriginalTime() async throws {
+        try await checkDanmakuDownload(requestClip: true)
+    }
+
+    func testDanmakuFailedBurnPreservesOriginalTime() async throws {
+        try await checkDanmakuDownload(requestClip: true, failBurn: true)
+    }
+
+    func testDanmakuBurnedMarkerSurvivesBothCaps() async throws {
+        let root = try makeTempDirectory(prefix: "burned")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let saver = NativeMediaSaver(paths: paths, playabilityChecker: { _ in true })
+        let lookup = DanmakuFileLookup(paths: paths, saver: saver)
+        let source = root.appendingPathComponent("source.mp4")
+        try Data([1]).write(to: source)
+        for letter in ["T", "视"] {
+            let name = String(repeating: letter, count: 80) + " [HDR真彩1080P60帧] [弹幕版]"
+            let saved = try await saver.saveVideo(fileURL: source, suggestedFilename: name + ".mp4", destination: .files)
+            let xml = try await saver.saveExtra(fileURL: source, category: .danmaku, filename: name + ".xml")
+            let stem = try XCTUnwrap(URL(string: saved.primaryURI)).deletingPathExtension().lastPathComponent
+            XCTAssertEqual(stem, xml.deletingPathExtension().lastPathComponent)
+            XCTAssertTrue(stem.hasSuffix(" [弹幕版]"))
+            XCTAssertLessThanOrEqual(stem.count, 100)
+            XCTAssertLessThanOrEqual(stem.utf8.count + 4, 200)
+            try lookup.associate(xml: xml, with: saved.primaryURI)
+            XCTAssertNil(lookup.liveURL(stem: stem, history: nil, assetURI: saved.primaryURI))
+        }
+    }
+
+    func testDanmakuPhotosNamesDoNotAlias() async throws {
+        let root = try makeTempDirectory(prefix: "photos-xml")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let saver = NativeMediaSaver(paths: paths)
+        let lookup = DanmakuFileLookup(paths: paths, saver: saver)
+        let source = root.appendingPathComponent("source.xml")
+        for id in ["clip", "whole"] {
+            try Data(id.utf8).write(to: source)
+            let xml = try await saver.saveExtra(fileURL: source, category: .danmaku, filename: "Test [1080P].xml")
+            try lookup.associate(xml: xml, with: "photos://" + id)
+        }
+        for id in ["clip", "whole"] {
+            let reopened = DanmakuFileLookup(paths: paths, saver: saver)
+            let url = try XCTUnwrap(reopened.liveURL(stem: "Test [1080P]", history: nil, assetURI: "photos://" + id))
+            XCTAssertEqual(try Data(contentsOf: url), Data(id.utf8))
+        }
+        XCTAssertNil(lookup.liveURL(stem: "Test [1080P]", history: nil, assetURI: "photos://unrelated"))
+    }
+
+    private func checkDanmakuDownload(requestClip: Bool = false, exportClip: Bool = false,
+                                      failBurn: Bool = false) async throws {
         let tempRoot = try makeTempDirectory(prefix: "e2e-queue-mux")
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
@@ -413,10 +472,20 @@ final class IntegrationTests: XCTestCase {
             notifier: NoopNotifier(),
             paths: paths
         )
-        let postProcessor = MediaPostProcessorFactory.make(
+        var postProcessor = MediaPostProcessorFactory.make(
             media: mediaServices,
             pythonRuntime: mockRuntime
         )
+        postProcessor.exportClip = { record, _, _, work, _ in
+            guard exportClip else { return nil }
+            let file = work.appendingPathComponent("clip.mp4")
+            try await MP4MergerWiringTests.writeSyntheticH264Video(to: file, durationSeconds: 1)
+            return .init(outputURL: file, title: record.title, tag: "1080P", optionIndex: 0)
+        }
+        postProcessor.burnDanmaku = { _, _, _, _, _, _ in throw CocoaError(.fileWriteUnknown) }
+        let old = tempRoot.appendingPathComponent("old.xml")
+        try Data("previous".utf8).write(to: old)
+        let previous = try await mediaSaver.saveExtra(fileURL: old, category: .danmaku, filename: "端到端合并验证 [1080P].xml")
         let queue = LiveDownloadQueue(
             store: store,
             progressStore: progressStore,
@@ -434,19 +503,20 @@ final class IntegrationTests: XCTestCase {
 
         let media = ParsedMedia(
             id: "e2e-1",
-            key: "e2e-1",
+            key: "ios:live-handle", videoKey: "BiliBili:BV123",
             title: "端到端合并验证",
             platform: "B站",
             sourceURL: "https://www.bilibili.com/video/BV1GJ411x7h7",
             durationSeconds: 1.0,
-            options: [MediaOption(id: 0, label: "1080P", container: "mp4", sizeBytes: 120_000, tag: "1080P")]
+            options: [MediaOption(id: 0, label: "1080P", container: "mp4", sizeBytes: 120_000, tag: "1080P")],
+            hasDanmaku: true
         )
 
         let enqueued = try await queue.enqueue(
             media: media,
             optionIndex: 0,
-            flags: DownloadFlags(),
-            clipRange: nil,
+            flags: DownloadFlags(danmaku: failBurn),
+            clipRange: requestClip ? TimeRangeSeconds(start: 30, end: 45) : nil,
             pickedImageIndices: nil
         )
 
@@ -474,6 +544,20 @@ final class IntegrationTests: XCTestCase {
 
         let savedURL = try XCTUnwrap(URL(string: savedURI))
         XCTAssertTrue(FileManager.default.fileExists(atPath: savedURL.path))
+
+        let lookup = DanmakuFileLookup(paths: paths, saver: mediaSaver)
+        let stem = savedURL.deletingPathExtension().lastPathComponent
+        let xml = try XCTUnwrap(lookup.liveURL(stem: stem, history: nil, assetURI: savedURI))
+        XCTAssertNotEqual(xml, previous)
+        XCTAssertEqual(try Data(contentsOf: previous), Data("previous".utf8))
+        let layout = try DanmakuLayoutParser.parseXML(data: Data(contentsOf: xml), videoWidth: 640, videoHeight: 360)
+        XCTAssertEqual(layout.items.map(\.startTime), exportClip ? [2] : [10, 32])
+        XCTAssertNil(lookup.liveURL(stem: stem + " [弹幕版] (2)", history: nil, assetURI: savedURI))
+        let history = HistoryItem(id: 1, title: media.title, platform: "B站", sourceURL: media.sourceURL,
+                                  savedURI: savedURI, sizeBytes: 1, quality: "1080P 弹幕版")
+        XCTAssertNil(lookup.liveURL(stem: stem, history: history, assetURI: savedURI))
+        if failBurn { XCTAssertTrue(finalRecord.note?.contains("弹幕版生成失败") == true) }
+        if exportClip { return }
 
         // Verify merged MP4 has both video and audio tracks and is playable.
         let info = try await muxer.inspectMedia(at: savedURL)
@@ -705,7 +789,7 @@ private actor SyntheticDownloadPythonRuntime: PythonRuntime {
     }
 
     func call(function: String, argsJSON: String) async throws -> String {
-        guard function == PythonBridgeFunction.download,
+        guard [PythonBridgeFunction.download, PythonBridgeFunction.danmakuPrepare].contains(function),
               let data = argsJSON.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let outDirPath = obj["out_dir"] as? String else {
@@ -715,6 +799,18 @@ private actor SyntheticDownloadPythonRuntime: PythonRuntime {
         let outDir = URL(fileURLWithPath: outDirPath, isDirectory: true)
         try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
+        if function == PythonBridgeFunction.danmakuPrepare {
+            let xml = outDir.appendingPathComponent("dm.xml")
+            guard obj["key"] as? String == "ios:live-handle",
+                  let start = obj["start"] as? Double, let end = obj["end"] as? Double else {
+                return #"{"ok":true,"data":{"error":"expired handle"}}"#
+            }
+            let rows = [10.0, 32.0].filter { end == 0 || (start...end).contains($0) }
+                .map { "<d p=\"\($0 - start),1,25,16777215\">sample</d>" }.joined()
+            try Data("<i>\(rows)</i>".utf8).write(to: xml)
+            let result = try JSONSerialization.data(withJSONObject: ["ok": true, "data": ["xml": xml.path, "layout": xml.path]])
+            return String(decoding: result, as: UTF8.self)
+        }
         let videoURL = outDir.appendingPathComponent("video.mp4")
         let audioURL = outDir.appendingPathComponent("audio.m4a")
         try await Self.writeSyntheticH264Video(to: videoURL, width: 160, height: 96, durationSeconds: 1.0, fps: 15)
@@ -723,6 +819,7 @@ private actor SyntheticDownloadPythonRuntime: PythonRuntime {
         let payload: [String: Any] = [
             "ok": true,
             "data": [
+                "video_key": "BiliBili:BV123",
                 "files": [videoURL.path, audioURL.path],
                 "subs": [],
                 "title": "端到端合并验证",

@@ -1,6 +1,17 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Block level" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Block level"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"屏蔽等级"}}}},
+    "Show danmaku" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Show danmaku"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"显示弹幕"}}}},
+    "Danmaku settings" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Danmaku settings"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"弹幕设置"}}}},
+    "Density" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Density"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"密度"}}}},
+    "Low" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Low"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"少"}}}},
+    "Medium" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Medium"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"中"}}}},
+    "High" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"High"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"多"}}}},
+    "Opacity" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Opacity"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"透明度"}}}},
+    "Font size" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Font size"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"字号"}}}},
+    "Display area" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Display area"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"显示范围"}}}},
+    "Done" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Done"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"完成"}}}},
     "Resuming from %@ ·": {
       "extractionState": "manual",
       "localizations": {

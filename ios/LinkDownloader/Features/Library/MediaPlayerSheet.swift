@@ -1,4 +1,5 @@
 import AVKit
+import CoreKit
 import Photos
 import SwiftUI
 import UIKit
@@ -13,6 +14,7 @@ struct MediaPlayerTarget: Identifiable, Equatable {
     let id = UUID()
     let title: String
     let source: Source
+    var history: HistoryItem?
 
     var positionKey: String {
         // Tasks and History both resolve to this same asset, even after a title change.
@@ -34,6 +36,8 @@ struct MediaPlayerSheet: View {
     @Environment(\.palette) private var palette
 
     @Environment(\.scenePhase) private var phase
+    @Environment(AppEnvironment.self) private var environment
+    @State private var danmaku = DanmakuControls()
     @State private var resume = PlaybackResume()
     @State private var player: AVPlayer?
     @State private var photoImage: UIImage?
@@ -45,9 +49,15 @@ struct MediaPlayerSheet: View {
             if let player {
                 // Video gets the whole screen: no navigation bar, no safe-area inset.
                 ZStack(alignment: .topLeading) {
-                    SystemVideoPlayer(player: player)
+                    SystemVideoPlayer(player: player, target: target, controls: danmaku,
+                                      lookup: DanmakuFileLookup(paths: environment.core.paths, saver: environment.core.mediaSaver),
+                                      options: danmaku.options)
                         .ignoresSafeArea()
                         .accessibilityIdentifier("mediaPlayer.video")
+                    if danmaku.available && !danmaku.pip {
+                        DanmakuButtons(controls: danmaku)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                    }
                     closeButton
                     if let time = resume.hint {
                         ResumeHint(time: time) {
@@ -219,6 +229,16 @@ struct MediaPlayerSheet: View {
 /// System `AVPlayerViewController` (native controls, PiP, AirPlay) sized to the full screen.
 private struct SystemVideoPlayer: UIViewControllerRepresentable {
     let player: AVPlayer
+    let target: MediaPlayerTarget
+    let controls: DanmakuControls
+    let lookup: DanmakuFileLookup
+    let options: DanmakuOptions
+
+    func makeCoordinator() -> DanmakuOverlayView { DanmakuOverlayView(controls: controls) }
+
+    static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: DanmakuOverlayView) {
+        coordinator.stop()
+    }
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
@@ -226,10 +246,12 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
         controller.videoGravity = .resizeAspect
         controller.allowsPictureInPicturePlayback = true
         controller.view.backgroundColor = .black
+        context.coordinator.install(on: controller, target: target, lookup: lookup)
         return controller
     }
 
     func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        context.coordinator.rebuild()
         if controller.player !== player {
             controller.player = player
         }

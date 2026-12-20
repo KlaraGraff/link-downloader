@@ -1,13 +1,15 @@
 import Foundation
+import CryptoKit
 
 /// Finds the danmaku XML that `LiveDownloadQueue` saved for a downloaded video.
 ///
 /// The queue stores it as `Documents/链接解析下载器/弹幕/<baseName>.xml`, where
 /// `baseName = "<safeTitle> [<tag>]"` (burned copies add ` [弹幕版]`). The video itself lives in
-/// Photos or `…/视频/`; the only link between the two is the shared base name (no database field).
+/// Photos or `…/视频/`; live playback uses a per-asset link because copy suffixes can differ.
 /// File-system work only; call it off the main thread.
 public struct DanmakuFileLookup: Sendable {
     public let directory: URL
+    private var links: URL?
     private let sanitize: @Sendable (String, Int) -> String
 
     /// - Parameter sanitize: the saver's `safeFilename(_:maxLength:)`, so names match what was written.
@@ -18,6 +20,7 @@ public struct DanmakuFileLookup: Sendable {
 
     public init(paths: StoragePaths, saver: any MediaSaver) {
         self.init(directory: paths.documentsCategoryDir(.danmaku)) { saver.safeFilename($0, maxLength: $1) }
+        links = paths.applicationSupport.appendingPathComponent("DanmakuLinks", isDirectory: true)
     }
 
     /// `<baseName>.xml`, or the newest `<baseName> (n).xml` the saver wrote when the name was taken.
@@ -42,6 +45,38 @@ public struct DanmakuFileLookup: Sendable {
         }
         let prefix = Self.fileStem(sanitize(safeTitle, 100)) + " ["
         return newest { $0.hasSuffix(".xml") && $0.hasPrefix(prefix) }
+    }
+
+    // Files can reuse a path after deletion. Include creation time and inode, independent of sandbox root.
+    private static func identity(_ uri: String) -> String? {
+        if uri.hasPrefix("photos://") { return uri }
+        guard let url = URL(string: uri), url.isFileURL,
+              let info = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let inode = info[.systemFileNumber] as? NSNumber, let created = info[.creationDate] as? Date else { return nil }
+        return "\(url.lastPathComponent):\(inode):\(created.timeIntervalSince1970)"
+    }
+
+    private func link(for uri: String) -> URL? {
+        guard let links, let identity = Self.identity(uri) else { return nil }
+        let key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        return links.appendingPathComponent(key)
+    }
+
+    public func associate(xml: URL, with uri: String) throws {
+        guard let file = link(for: uri), let identity = Self.identity(xml.absoluteString) else { return }
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode([xml.lastPathComponent, identity]).write(to: file, options: .atomic)
+    }
+
+    /// Never guess by title or copy number. Even a single matching XML may belong to a different clip.
+    public func liveURL(stem: String, history: HistoryItem?, assetURI: String) -> URL? {
+        let base = Self.droppingCopySuffix(stem)
+        guard !base.contains("[弹幕版]"), history?.quality.hasSuffix("弹幕版") != true,
+              let file = link(for: assetURI), let data = try? Data(contentsOf: file),
+              let pair = try? JSONDecoder().decode([String].self, from: data), pair.count == 2,
+              pair[0] == (pair[0] as NSString).lastPathComponent, pair[0].hasSuffix(".xml") else { return nil }
+        let xml = directory.appendingPathComponent(pair[0])
+        return Self.identity(xml.absoluteString) == pair[1] ? xml : nil
     }
 
     /// History row: first the saved file's own name (Files destination), then the title + quality.

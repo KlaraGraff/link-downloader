@@ -81,6 +81,7 @@ public struct DanmakuLayout: Sendable, Equatable {
     public let fixedSeconds: Double
     public let opacity: Double
     public let items: [DanmakuItem]
+    public let hasSourceItems: Bool
 
     public init(
         canvasWidth: Int,
@@ -90,7 +91,8 @@ public struct DanmakuLayout: Sendable, Equatable {
         scrollSeconds: Double = DanmakuLayoutParser.defaultScrollSeconds,
         fixedSeconds: Double = DanmakuLayoutParser.defaultFixedSeconds,
         opacity: Double = DanmakuLayoutParser.defaultOpacity,
-        items: [DanmakuItem]
+        items: [DanmakuItem],
+        hasSourceItems: Bool? = nil
     ) {
         self.canvasWidth = max(2, canvasWidth)
         self.canvasHeight = max(2, canvasHeight)
@@ -100,6 +102,7 @@ public struct DanmakuLayout: Sendable, Equatable {
         self.fixedSeconds = max(0.1, fixedSeconds)
         self.opacity = min(1.0, max(0.0, opacity))
         self.items = items
+        self.hasSourceItems = hasSourceItems ?? !items.isEmpty
     }
 }
 
@@ -277,7 +280,11 @@ public enum DanmakuLayoutParser {
         data: Data,
         videoWidth: Int,
         videoHeight: Int,
-        displayAreaPercent: Int = defaultDisplayAreaPercent
+        displayAreaPercent: Int = defaultDisplayAreaPercent,
+        fontScale: Double = 1,
+        samplingStride: Int = 1,
+        minimumWeight: Int = 0,
+        opacity: Double = defaultOpacity
     ) throws -> DanmakuLayout {
         let cleaned = stripInvalidXMLControlBytes(from: data)
         let delegate = BilibiliXMLParserDelegate()
@@ -290,9 +297,13 @@ public enum DanmakuLayoutParser {
 
         let area = min(100, max(10, displayAreaPercent))
         let canvas = canvasSize(videoWidth: videoWidth, videoHeight: videoHeight)
-        let base = baseSize(width: canvas.width, height: canvas.height)
+        let nominal = baseSize(width: canvas.width, height: canvas.height)
+        let base = Int((Double(nominal) * min(3, max(0.5, fontScale))).rounded())
         let rowH = base + 6
-        let sortedRaw = delegate.entries.sorted { $0.time < $1.time }
+        let eligible = delegate.entries.lazy.filter { minimumWeight == 0 || $0.weight >= minimumWeight }
+        let sortedRaw = eligible.enumerated().compactMap {
+            $0.offset.isMultiple(of: max(1, samplingStride)) ? $0.element : nil
+        }.sorted { $0.time < $1.time }
 
         let placed = placeItems(
             sortedRaw,
@@ -309,8 +320,9 @@ public enum DanmakuLayoutParser {
             rowHeight: Double(rowH),
             scrollSeconds: defaultScrollSeconds,
             fixedSeconds: defaultFixedSeconds,
-            opacity: defaultOpacity,
-            items: placed
+            opacity: opacity,
+            items: placed,
+            hasSourceItems: !delegate.entries.isEmpty
         )
     }
 
@@ -348,6 +360,7 @@ public enum DanmakuLayoutParser {
     private struct RawXMLEntry {
         let time: Double
         let mode: Int
+        let weight: Int
         let size: Int
         let color: UInt32
         let text: String
@@ -403,6 +416,7 @@ public enum DanmakuLayoutParser {
             entries.append(RawXMLEntry(
                 time: max(0, time),
                 mode: mode,
+                weight: parts.count > 8 ? Int(parts[8]) ?? 0 : 0,
                 size: size,
                 color: UInt32(truncatingIfNeeded: colorRaw) & 0x00FF_FFFF,
                 text: text
