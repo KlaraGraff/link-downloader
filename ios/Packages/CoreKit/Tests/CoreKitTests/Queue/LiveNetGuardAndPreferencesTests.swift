@@ -39,6 +39,22 @@ private final class FakeNetworkPathMonitor: NetworkPathMonitoring, @unchecked Se
     }
 }
 
+private extension LiveNetGuard {
+    // Deliver both paths in one actor turn so the grace task cannot expire
+    // between transitions, even if the CI runner deschedules this thread.
+    func simulateBriefWiFiFlap() -> Task<Void, Never>? {
+        simulatePathSnapshot(NetworkPathSnapshot(isSatisfied: true, usesWiFi: true))
+        let expiry = forgetDeclineTask
+        simulatePathSnapshot(NetworkPathSnapshot(isSatisfied: true, usesCellular: true, isExpensive: true))
+        return expiry
+    }
+
+    func simulateStableWiFi() -> Task<Void, Never>? {
+        simulatePathSnapshot(NetworkPathSnapshot(isSatisfied: true, usesWiFi: true))
+        return forgetDeclineTask
+    }
+}
+
 final class LiveNetGuardAndPreferencesTests: XCTestCase {
     private func waitUntil(timeout: TimeInterval = 2.0, condition: @escaping () async -> Bool) async throws {
         let deadline = Date().addingTimeInterval(timeout)
@@ -213,13 +229,16 @@ final class LiveNetGuardAndPreferencesTests: XCTestCase {
             pathMonitor: monitor
         )
 
+        var events = await guardService.stateStream().makeAsyncIterator()
+        _ = await events.next() // Initial placeholder
         monitor.emit(NetworkPathSnapshot(
             isSatisfied: true,
             usesCellular: true,
             availableInterfaceTypes: [.cellular],
             isExpensive: true
         ))
-        try await waitUntil { await guardService.currentState() == .cellular }
+        let initialCellular = await events.next()
+        XCTAssertEqual(initialCellular, .cellular)
 
         var declined = await guardService.hasDeclinedCellularPrompt
         XCTAssertFalse(declined)
@@ -235,33 +254,34 @@ final class LiveNetGuardAndPreferencesTests: XCTestCase {
 
         // Repeated cellular updates, offline->cellular flicker, and no-op setPolicy(.ask) keep decline remembered.
         monitor.emit(NetworkPathSnapshot(isSatisfied: false, usesCellular: true))
-        try await waitUntil { await guardService.currentState() == .offline }
+        let offline = await events.next()
+        XCTAssertEqual(offline, .offline)
         monitor.emit(NetworkPathSnapshot(isSatisfied: true, usesCellular: true, isExpensive: true))
-        try await waitUntil { await guardService.currentState() == .cellular }
+        let restoredCellular = await events.next()
+        XCTAssertEqual(restoredCellular, .cellular)
         await guardService.setPolicy(.ask)
 
         declined = await guardService.hasDeclinedCellularPrompt
         XCTAssertTrue(declined)
 
-        // Brief Wi-Fi flap shorter than grace period preserves decline.
-        monitor.emit(NetworkPathSnapshot(isSatisfied: true, usesWiFi: true))
-        try await waitUntil { await guardService.currentState() == .wifi }
-        try await Task.sleep(nanoseconds: 30_000_000)
-        monitor.emit(NetworkPathSnapshot(isSatisfied: true, usesCellular: true, isExpensive: true))
-        try await waitUntil { await guardService.currentState() == .cellular }
+        // A brief Wi-Fi flap must cancel the pending expiry.
+        let first = await guardService.simulateBriefWiFiFlap()
+        let cancelled = try XCTUnwrap(first)
+        await cancelled.value
+        XCTAssertTrue(cancelled.isCancelled)
         declined = await guardService.hasDeclinedCellularPrompt
         XCTAssertTrue(declined)
 
-        // Stable Wi-Fi past grace period clears decline.
-        monitor.emit(NetworkPathSnapshot(isSatisfied: true, usesWiFi: true))
-        try await waitUntil { await guardService.currentState() == .wifi }
-        try await waitUntil(timeout: 2.0) { await !guardService.hasDeclinedCellularPrompt }
+        // Stable Wi-Fi must let a new grace period expire.
+        let second = await guardService.simulateStableWiFi()
+        let expiry = try XCTUnwrap(second)
+        await expiry.value
+        XCTAssertFalse(expiry.isCancelled)
         declined = await guardService.hasDeclinedCellularPrompt
         XCTAssertFalse(declined)
 
         // Explicit cellular consent clears decline and enables allowsCellularAccess.
-        monitor.emit(NetworkPathSnapshot(isSatisfied: true, usesCellular: true, isExpensive: true))
-        try await waitUntil { await guardService.currentState() == .cellular }
+        await guardService.simulatePathState(.cellular)
         await guardService.recordCellularDeclined()
         await guardService.grantTemporaryCellularConsent()
         declined = await guardService.hasDeclinedCellularPrompt

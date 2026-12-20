@@ -72,7 +72,7 @@ public actor LiveNetGuard: NetGuard {
     private var temporaryCellularConsent: Bool = false
     private var declinedCellularPrompt: Bool = false
     private var forgetConsentTask: Task<Void, Never>?
-    private var forgetDeclineTask: Task<Void, Never>?
+    private(set) var forgetDeclineTask: Task<Void, Never>?
     private let consentForgetDelayNanoseconds: UInt64
 
     private let monitorQueue: DispatchQueue
