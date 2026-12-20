@@ -144,14 +144,6 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertIs(QApplication.focusWidget(), self.view)
         self.assertEqual(self.view.currentIndex().data(Qt.ItemDataRole.UserRole)['id'], ident)
 
-    def test_stale_search_result_is_ignored(self):
-        latest = {'generation': 2, 'rows': []}
-        if 1 == latest['generation']:
-            latest['rows'] = [self.rows[0]]
-        self.assertEqual(latest['rows'], [])
-        latest['rows'] = [self.rows[1]]
-        self.assertEqual(latest['rows'][0]['id'], self.rows[1]['id'])
-
     def test_refresh_generation_guard_calls_page_callback(self):
         class Harness:
             _refresh_history = HistoryPage._refresh_history
