@@ -164,6 +164,8 @@ targets:
       ReleaseTestFlight: Config/TestFlight.xcconfig
     sources:
       - path: UITests
+      - path: UITests/Fixtures
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "$(APP_BUNDLE_IDENTIFIER).uitests"

@@ -32,12 +32,43 @@ final class DanmakuControls {
     }
 }
 
+@MainActor @Observable
+final class SubtitleControls {
+    var tracks: [SubtitleTrack] = []
+    var selection: String? {
+        didSet { UserDefaults.standard.set(selection, forKey: "player.subtitle.\(key)") }
+    }
+    private var key = "global"
+    func configure(_ tracks: [SubtitleTrack], key: String) {
+        self.key = key
+        self.tracks = tracks
+        let saved = UserDefaults.standard.string(forKey: "player.subtitle.\(key)")
+        selection = tracks.contains { $0.id == saved } ? saved : nil
+    }
+}
+
 struct DanmakuButtons: View {
     @Bindable var controls: DanmakuControls
+    var subtitles: SubtitleControls
     @State private var settings = false
 
     var body: some View {
         HStack(spacing: 0) {
+            if !subtitles.tracks.isEmpty {
+                Menu {
+                    Button("Off") { subtitles.selection = nil }
+                        .accessibilityIdentifier("subtitle.off")
+                    ForEach(subtitles.tracks) { track in
+                        Button(track.label) { subtitles.selection = track.id }
+                            .accessibilityIdentifier("subtitle.track.\(track.id)")
+                    }
+                } label: {
+                    Image(systemName: "captions.bubble.fill").frame(width: 44, height: 44)
+                        .foregroundStyle(subtitles.selection == nil ? Color.secondary : Color.accentColor)
+                }
+                .accessibilityLabel("Subtitles")
+                .accessibilityIdentifier("subtitle.picker")
+            }
             Button {
                 controls.options.enabled.toggle()
             } label: {

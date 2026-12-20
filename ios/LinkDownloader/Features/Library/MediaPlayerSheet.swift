@@ -38,6 +38,7 @@ struct MediaPlayerSheet: View {
     @Environment(\.scenePhase) private var phase
     @Environment(AppEnvironment.self) private var environment
     @State private var danmaku = DanmakuControls()
+    @State private var subtitles = SubtitleControls()
     @State private var resume = PlaybackResume()
     @State private var player: AVPlayer?
     @State private var photoImage: UIImage?
@@ -49,13 +50,14 @@ struct MediaPlayerSheet: View {
             if let player {
                 // Video gets the whole screen: no navigation bar, no safe-area inset.
                 ZStack(alignment: .topLeading) {
-                    SystemVideoPlayer(player: player, target: target, controls: danmaku,
+                    SystemVideoPlayer(player: player, target: target, controls: danmaku, subtitles: subtitles,
                                       lookup: DanmakuFileLookup(paths: environment.core.paths, saver: environment.core.mediaSaver),
+                                      subtitleDirectory: environment.core.paths.documentsCategoryDir(.subtitles),
                                       options: danmaku.options)
                         .ignoresSafeArea()
                         .accessibilityIdentifier("mediaPlayer.video")
-                    if danmaku.available && !danmaku.pip {
-                        DanmakuButtons(controls: danmaku)
+                    if (danmaku.available || !subtitles.tracks.isEmpty) && !danmaku.pip {
+                        DanmakuButtons(controls: danmaku, subtitles: subtitles)
                             .frame(maxHeight: .infinity, alignment: .bottom)
                     }
                     closeButton
@@ -231,10 +233,12 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
     let player: AVPlayer
     let target: MediaPlayerTarget
     let controls: DanmakuControls
+    let subtitles: SubtitleControls
     let lookup: DanmakuFileLookup
+    let subtitleDirectory: URL
     let options: DanmakuOptions
 
-    func makeCoordinator() -> DanmakuOverlayView { DanmakuOverlayView(controls: controls) }
+    func makeCoordinator() -> DanmakuOverlayView { DanmakuOverlayView(controls: controls, subtitles: subtitles) }
 
     static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: DanmakuOverlayView) {
         coordinator.stop()
@@ -246,12 +250,13 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
         controller.videoGravity = .resizeAspect
         controller.allowsPictureInPicturePlayback = true
         controller.view.backgroundColor = .black
-        context.coordinator.install(on: controller, target: target, lookup: lookup)
+        context.coordinator.install(on: controller, target: target, lookup: lookup, subtitleDirectory: subtitleDirectory)
         return controller
     }
 
     func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
         context.coordinator.rebuild()
+        context.coordinator.refresh()
         if controller.player !== player {
             controller.player = player
         }
