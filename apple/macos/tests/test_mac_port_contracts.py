@@ -75,6 +75,7 @@ class MacPortContractTests(unittest.TestCase):
         for name in ('_tray_message', '_restore_tasks', '_save_tasks', '_on_status_changed', '_on_task_updated'):
             setattr(host, name, MethodType(getattr(gui.MainWindow, name), host))
         self.enterContext(mock.patch.object(gui, 'TaskView', return_value=None))
+        host._task_cards = gui.TaskCards(host, gui.TaskView, gui.shiboken6.isValid, defer=False)
         host.bridge = gui.Bridge()
         host.bridge.task_updated.connect(host._on_task_updated)
         host.manager = core.DownloadManager(lambda: host.settings, host.bridge.task_updated.emit, None)

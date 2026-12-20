@@ -292,7 +292,7 @@ class _ThumbSignal(QObject):
 def cover_url(info):
     url = info.get('thumbnail') or ''
     if not url:
-        thumbs = [t for t in info.get('thumbnails') or [] if t.get('url')]
+        thumbs = [t for t in info.get('thumbnails') or [] if isinstance(t, dict) and t.get('url')]
         if thumbs:
             url = thumbs[-1]['url']
     if url.startswith('//'):

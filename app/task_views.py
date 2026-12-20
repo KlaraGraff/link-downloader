@@ -19,7 +19,7 @@ PROGRESS_STATE = {core.DONE: 'done', core.EXISTS: 'done', core.FAILED: 'failed',
 class TaskView(Card):
     """一个下载任务。compact=True：嵌在解析结果卡片里的进度条；否则是「下载」页里的一张卡片。"""
 
-    def __init__(self, win, task, compact):
+    def __init__(self, win, task, compact, *, tag_settings=None):
         super().__init__(radius=14, fill=None if compact else 'surface', border=None if compact else 'border')
         self.win, self.task, self.compact = win, task, compact
         self.state = None
@@ -53,7 +53,7 @@ class TaskView(Card):
             icon = QLabel()
             icon.setPixmap(icons.pixmap('download', c('text3'), 15))
             self._icon = icon
-            self.tag = ShrinkLabel(self._tag_text(), 'metaStrong')
+            self.tag = ShrinkLabel(self._tag_text(tag_settings), 'metaStrong')
             top.addWidget(icon)
             top.addWidget(self.tag)
             top.addWidget(self.status)
@@ -84,7 +84,7 @@ class TaskView(Card):
             line = QHBoxLayout()
             line.setSpacing(8)
             line.addWidget(PlatformTag(task.video.platform))
-            self.tag = ElidedLabel(self._tag_text(), 'meta')
+            self.tag = ElidedLabel(self._tag_text(tag_settings), 'meta')
             line.addWidget(self.tag, 1)
             col.addLayout(line)
             col.addWidget(self.bar)
@@ -107,12 +107,12 @@ class TaskView(Card):
         if self.compact:        # 「高码率 · 片段 1h01m00s-1h02m10s · 弹幕版」这样很长的名字：最多占四成多一点，给进度、速度留位置
             self.tag.setMaximumWidth(max(120, int(self.width() * 0.42)))
 
-    def _tag_text(self):
+    def _tag_text(self, tag_settings):
         task = self.task
-        s = self.win.settings
+        s = tag_settings or self.win.settings
         extras = ['封面'] if task.save_cover else []
         if task.save_danmaku and s.save_danmaku and core.has_danmaku(task.video.info):
-            extras.append('弹幕版' if self._will_burn() else '弹幕')
+            extras.append('弹幕版' if will_burn(s, task.video.info, task.option) else '弹幕')
         if task.save_subs and s.save_subs and any(core.pick_subtitles(task.video.info, s.sub_langs)):
             extras.append('字幕')
         pick = f' · {len(task.pick)}/{len(task.video.info.get("vd_gallery") or [])} 张' if task.pick else ''   # 图文只选了几张

@@ -6,6 +6,28 @@ from . import core
 log = logging.getLogger(__name__)
 
 
+def update(host, task):
+    """旧任务的延迟通知不应影响同 ID 的新任务。"""
+    if host.manager.contains(task):
+        cards = host._task_cards
+        try:
+            if not cards.defer:
+                cards.ensure(task)  # 旧路径先插卡片，状态回调（含存盘定时器）才能看到它们
+        finally:
+            # 卡片创建失败也要处理状态变化，尤其是启动存盘计时器。
+            advance(host._prev_status, task, host._on_status_changed)
+        if cards.defer:
+            cards.ensure(task)
+        cards.refresh(task)
+
+
+def remove(host, task):
+    if host.manager.remove(task):
+        host._prev_status.pop(task.id, None)
+        host._tasks_save_timer.start()
+        host._task_cards.remove(task)
+
+
 def advance(previous, task, on_change):
     s = task.status
     prev = previous.get(task.id)

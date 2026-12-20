@@ -1852,16 +1852,18 @@ class PanMixin:
         view = PanBatchView(self, b, compact=False)
         self.task_list.insertWidget(0, view)
         self.pan_views[b.id] = view
+        self._task_cards.pan_added(b.id)
         self.tasks_empty.hide()
 
     def _pan_drop_views(self, bid):
+        self._task_cards.pan_removed(bid)
         for views in (self.pan_views, self.pan_lines):
             v = views.pop(bid, None)
             if v is not None and shiboken6.isValid(v):
                 v.hide()
                 v.setParent(None)
                 v.deleteLater()
-        self.tasks_empty.setVisible(not (self.task_views or self.pan_views))
+        self.tasks_empty.setVisible(not (self.manager.tasks or self.pan_views))
 
     def _pan_refresh_views(self):
         for views in (self.pan_views, self.pan_lines):

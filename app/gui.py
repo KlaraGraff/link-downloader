@@ -53,6 +53,7 @@ from .ui_kit import (
     restyle, clear_widget, centered, scroll_area,
 )
 from .result_card import will_burn, danmaku_tag, danmaku_chip_tip, ResultRow, ResultCard
+from .task_cards import TaskCards, defer_hidden
 from .task_views import PROGRESS_STATE, TaskView, TaskHint
 from .history_rows import HistoryRow, ParseRow
 from .sidebar_widgets import _NavFilter, AccountButton, _SideGrip
@@ -251,6 +252,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._side_gen = 0
         self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ui-io')    # 查数据库、看文件在不在
         self._stale_views = set()        # 页面不可见时跳过刷新的任务：切回来时补一次
+        self._task_cards = TaskCards(self, TaskView, shiboken6.isValid, defer=defer_hidden(MAC))
         self._render_queue = []          # 等着画内容的解析卡片（一次加入很多链接时分批画）
         self._greet_checked = 0.0
         self._awake_at = 0.0            # 上次告诉系统「还在下载，先别睡眠」的时间
@@ -423,7 +425,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             n.setChecked(key == page)
         if page == 'history':
             self._refresh_history()
-        self._flush_stale()
+        self._task_cards.flush()
         self._place_toast()
         if not _nav:
             self._nav_push()
@@ -588,13 +590,15 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
 
     def _on_shown_again(self):
         """从托盘 / 最小化回来：补上看不见时跳过的刷新，状态栏的定时器恢复正常频率。"""
-        self._flush_stale()
+        self._task_cards.flush()
         self._refresh_status()
 
     def showEvent(self, e):
         super().showEvent(e)
         if getattr(self, '_shown_once', False):
             QTimer.singleShot(0, self._on_shown_again)
+        elif self._task_cards.defer:
+            QTimer.singleShot(0, self._task_cards.flush)
         if not getattr(self, '_shown_once', False):
             self._shown_once = True
             ui.style_window(self, 'bg')
@@ -679,51 +683,10 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._submit_torrent_files(paths)
 
     def _add_task_line(self, task, row):
-        if row.card is None or not shiboken6.isValid(row.card):
-            return
-        line = TaskView(self, task, compact=True)
-        row.card.tasks.addWidget(line)
-        self.task_lines[task.id] = line
+        self._task_cards.add_line(task, row)
 
     def _on_task_updated(self, task):
-        if not self.manager.contains(task):
-            return
-        try:
-            if task.id not in self.task_views:
-                view = TaskView(self, task, compact=False)
-                self.task_list.insertWidget(0, view)          # 新任务放最上面
-                self.task_views[task.id] = view
-                self.tasks_empty.hide()
-                token = self.task_row.get(task.id)
-                if token in self.rows and task.id not in self.task_lines:
-                    self._add_task_line(task, self.rows[token])
-        finally:
-            # 卡片创建失败也要处理状态变化，尤其是启动存盘计时器。
-            task_events.advance(self._prev_status, task, self._on_status_changed)
-        # 看不见的不刷新（下载页的卡片只在「下载」页可见，卡片里的进度条只在解析结果页可见）：切回来时补一次
-        shown = self.isVisible() and not self.isMinimized()
-        for views, page in ((self.task_views, 'tasks'), (self.task_lines, 'parse')):
-            v = views.get(task.id)
-            if v is not None:
-                if not shiboken6.isValid(v):
-                    views.pop(task.id, None)
-                elif shown and self.page == page:
-                    v.refresh()
-                else:
-                    self._stale_views.add((page, task.id))
-
-    def _flush_stale(self):
-        """把刚才因为看不见而跳过的刷新补上（切到这一页、窗口重新显示时调用）。"""
-        if not self._stale_views or not self.isVisible() or self.isMinimized():
-            return
-        views = {'tasks': self.task_views, 'parse': self.task_lines}.get(self.page)
-        if views is None:
-            return
-        for key in [k for k in self._stale_views if k[0] == self.page]:
-            self._stale_views.discard(key)
-            v = views.get(key[1])
-            if v is not None and shiboken6.isValid(v):
-                v.refresh()
+        task_events.update(self, task)
 
     def _task_primary(self, task):
         s = task.status
@@ -796,15 +759,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             self._remove_task(task)
 
     def _remove_task(self, task):
-        if self.manager.remove(task):
-            self._tasks_save_timer.start()
-            for views in (self.task_views, self.task_lines):
-                v = views.pop(task.id, None)
-                if v is not None and shiboken6.isValid(v):
-                    v.setParent(None)
-                    v.deleteLater()
-            self.task_row.pop(task.id, None)
-            self.tasks_empty.setVisible(not (self.task_views or self.pan_views))
+        task_events.remove(self, task)
 
     def _open_file(self, task):
         # 有弹幕版时优先打开弹幕版（弹幕流畅，任何播放器都能看）
