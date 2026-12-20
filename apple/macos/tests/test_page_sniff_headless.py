@@ -34,9 +34,11 @@ _SHELL = _headless_shell()
 _TMP = tempfile.mkdtemp(prefix='vd-headless-sniff-test-')
 atexit.register(shutil.rmtree, _TMP, True)
 
+from apple.macos.tests.host_browser import HostBrowserTests  # noqa: E402
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation  # noqa: E402
 
-install_test_isolation(base_dir=_TMP, enable_qt=False)
+_HOST_BROWSER = HostBrowserTests()
+_ISO_ROOT = install_test_isolation(base_dir=_TMP, enable_qt=False)
 
 from app import browser, page_sniff  # noqa: E402
 
@@ -50,6 +52,7 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        _HOST_BROWSER.require(cls.addClassCleanup, _ISO_ROOT)
         if not importlib.util.find_spec('websockets'):
             raise unittest.SkipTest('无头浏览器测试需要安装 websockets')
         shell = _SHELL

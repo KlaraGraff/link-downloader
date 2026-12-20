@@ -195,7 +195,7 @@ jobs:
             exit 1
           fi
           echo "Using xctestrun: ${XCTESTRUN}"
-          xcodebuild test-without-building \
+          TEST_RUNNER_LD_HOST_BROWSER_TESTS=1 xcodebuild test-without-building \
             -xctestrun "$XCTESTRUN" \
             -destination "platform=macOS,arch=${ARCH}" \
             -only-testing:LinkDownloaderMacUITests \
