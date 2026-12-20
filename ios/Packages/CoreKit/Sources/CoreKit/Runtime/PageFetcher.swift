@@ -31,7 +31,20 @@ public final class PageFetcher: @unchecked Sendable {
     private let fetchGate = AsyncSerialGate()
     private let watchGate = AsyncSerialGate()
 
+    #if canImport(WebKit)
+    private let makeDataStore: @MainActor @Sendable () -> WKWebsiteDataStore
+    private let makeProbeConfiguration: @Sendable () -> URLSessionConfiguration
+
+    public init(
+        makeDataStore: @escaping @MainActor @Sendable () -> WKWebsiteDataStore = { .default() },
+        makeProbeConfiguration: @escaping @Sendable () -> URLSessionConfiguration = { .ephemeral }
+    ) {
+        self.makeDataStore = makeDataStore
+        self.makeProbeConfiguration = makeProbeConfiguration
+    }
+    #else
     public init() {}
+    #endif
 
     /// Returns true if the URL path looks like an ad or pre-roll clip.
     public static func isAdURL(_ urlString: String) -> Bool {
@@ -76,7 +89,7 @@ public final class PageFetcher: @unchecked Sendable {
             #if canImport(WebKit)
             return try await MainActor.run {
                 // Keep creation/destruction strictly on @MainActor while awaiting inside an async Task.
-                PageFetchSession(url: targetURL, marks: marks, timeoutSeconds: timeoutSeconds)
+                PageFetchSession(url: targetURL, marks: marks, timeoutSeconds: timeoutSeconds, dataStore: self.makeDataStore())
             }.run()
             #else
             return nil
@@ -108,6 +121,8 @@ public final class PageFetcher: @unchecked Sendable {
             #if canImport(WebKit)
             let session = await MainActor.run {
                 PageWatchSession(
+                    dataStore: self.makeDataStore(),
+                    probeConfiguration: self.makeProbeConfiguration(),
                     url: targetURL,
                     autoplayScript: autoplayScript,
                     timeoutSeconds: timeoutSeconds,
@@ -411,7 +426,10 @@ private final class PageFetchSession: NSObject, WKNavigationDelegate {
     private var webView: WKWebView?
     private var finishedNavigation = false
 
-    init(url: URL, marks: [String], timeoutSeconds: TimeInterval) {
+    private let dataStore: WKWebsiteDataStore
+
+    init(url: URL, marks: [String], timeoutSeconds: TimeInterval, dataStore: WKWebsiteDataStore) {
+        self.dataStore = dataStore
         self.url = url
         self.marks = marks.filter { !$0.isEmpty }
         self.timeoutSeconds = max(1, timeoutSeconds)
@@ -419,7 +437,7 @@ private final class PageFetchSession: NSObject, WKNavigationDelegate {
 
     func run() async throws -> String? {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = dataStore
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         #if os(iOS)
         config.allowsInlineMediaPlayback = true
@@ -500,14 +518,12 @@ private final class PageWatchSession: NSObject, WKNavigationDelegate, WKScriptMe
     private var detectedDRM = false
     private var isFinished = false
     private var probeTasks: [String: Task<Void, Never>] = [:]
-    private let probeSession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 4
-        config.timeoutIntervalForResource = 5
-        return URLSession(configuration: config)
-    }()
+    private let probeSession: URLSession
+    private let dataStore: WKWebsiteDataStore
 
     init(
+        dataStore: WKWebsiteDataStore,
+        probeConfiguration: URLSessionConfiguration,
         url: URL,
         autoplayScript: String,
         timeoutSeconds: TimeInterval,
@@ -515,6 +531,10 @@ private final class PageWatchSession: NSObject, WKNavigationDelegate, WKScriptMe
         minStrongMediaBytes: Int64
     ) {
         self.url = url
+        self.dataStore = dataStore
+        probeConfiguration.timeoutIntervalForRequest = 4
+        probeConfiguration.timeoutIntervalForResource = 5
+        self.probeSession = URLSession(configuration: probeConfiguration)
         self.autoplayScript = autoplayScript
         self.timeoutSeconds = max(1, timeoutSeconds)
         self.quietSeconds = max(0.5, quietSeconds)
@@ -548,7 +568,7 @@ private final class PageWatchSession: NSObject, WKNavigationDelegate, WKScriptMe
 
         let config = WKWebViewConfiguration()
         config.userContentController = controller
-        config.websiteDataStore = .default()
+        config.websiteDataStore = dataStore
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.mediaTypesRequiringUserActionForPlayback = []
         #if os(iOS)

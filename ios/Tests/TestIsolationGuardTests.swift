@@ -1,5 +1,6 @@
 import CoreKit
 import Foundation
+import MediaKit
 import XCTest
 @testable import LinkDownloader
 
@@ -73,9 +74,14 @@ enum AppTestIsolationGuard {
     }
 
     @discardableResult
-    static func assertIsolatedURL(_ url: URL, label: String = "data path") throws -> String {
+    static func assertIsolatedURL(
+        _ url: URL,
+        label: String = "data path",
+        homes: [String]? = nil,
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+    ) throws -> String {
         let resolved = resolvePath(url)
-        let tempRoot = resolvePath(FileManager.default.temporaryDirectory)
+        let tempRoot = resolvePath(temporaryDirectory)
         if isSameOrChild(resolved, of: tempRoot) {
             return resolved
         }
@@ -94,7 +100,7 @@ enum AppTestIsolationGuard {
             ".config/PanDL",
             "Downloads/链接解析下载器",
         ]
-        for home in realHomeDirectories() {
+        for home in homes ?? realHomeDirectories() {
             let homeURL = URL(fileURLWithPath: home, isDirectory: true)
             if resolved == home {
                 throw AppTestIsolationViolation.forbiddenPath(label: label, resolvedPath: resolved, forbiddenRoot: home)
@@ -113,13 +119,22 @@ enum AppTestIsolationGuard {
         return resolved
     }
 
-    static func assertIsolatedStoragePaths(_ paths: StoragePaths, label: String = "StoragePaths") throws {
-        try assertIsolatedURL(paths.applicationSupport, label: "\(label).applicationSupport")
-        try assertIsolatedURL(paths.documents, label: "\(label).documents")
-        try assertIsolatedURL(paths.caches, label: "\(label).caches")
-        try assertIsolatedURL(paths.pythonVideoDownloaderDir, label: "\(label).pythonVideoDownloaderDir")
-        try assertIsolatedURL(paths.iosDatabaseURL, label: "\(label).iosDatabaseURL")
-        try assertIsolatedURL(paths.panDataDir, label: "\(label).panDataDir")
+    static func assertIsolatedStoragePaths(
+        _ paths: StoragePaths,
+        label: String = "StoragePaths",
+        homes: [String]? = nil,
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+    ) throws {
+        for (name, url) in [
+            ("applicationSupport", paths.applicationSupport),
+            ("documents", paths.documents),
+            ("caches", paths.caches),
+            ("pythonVideoDownloaderDir", paths.pythonVideoDownloaderDir),
+            ("iosDatabaseURL", paths.iosDatabaseURL),
+            ("panDataDir", paths.panDataDir),
+        ] {
+            try assertIsolatedURL(url, label: "\(label).\(name)", homes: homes, temporaryDirectory: temporaryDirectory)
+        }
     }
 
     static func assertIsolatedUserDefaults(
@@ -177,26 +192,43 @@ enum AppTestIsolationGuard {
 final class AppTestIsolationGuardTests: XCTestCase {
     @MainActor
     func testSharedLiveTestHostEnvironmentIsIsolated() throws {
-        try AppTestIsolationGuard.assertIsolatedEnvironment(AppEnvironment.sharedLive, label: "sharedLive")
+        let env = AppEnvironment.sharedLive
+        try AppTestIsolationGuard.assertIsolatedEnvironment(env, label: "sharedLive")
+        XCTAssertTrue(env.core.downloadQueue is FakeDownloadQueue)
+        XCTAssertTrue(env.core.backgroundTransfer is FakeBackgroundTransfer)
+        XCTAssertTrue(env.core.mediaSaver is FakeMediaSaver)
+        XCTAssertTrue(env.media.livePhotoWriter is FakeLivePhotoWriter)
+        let host = try XCTUnwrap(env.core.hostServices as? HostServicesImpl)
+        XCTAssertTrue(host.usesInMemoryKeychainBacking)
+        XCTAssertFalse(host.usesSystemKeychainBacking)
     }
 
     @MainActor
     func testGuardFiresOnLivePathsStandardUserDefaultsRealSuitesAndSystemKeychain() throws {
-        XCTAssertThrowsError(try AppTestIsolationGuard.assertIsolatedStoragePaths(.live())) { err in
+        let root = try AppTestIsolationGuard.makeIsolatedTempRoot(prefix: "forbidden-paths")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let home = root.appendingPathComponent("home")
+        let temp = root.appendingPathComponent("tmp")
+        let paths = StoragePaths(
+            applicationSupport: home.appendingPathComponent("Library/Application Support"),
+            documents: home.appendingPathComponent("Documents"),
+            caches: home.appendingPathComponent("Library/Caches")
+        )
+        XCTAssertThrowsError(
+            try AppTestIsolationGuard.assertIsolatedStoragePaths(paths, homes: [home.path], temporaryDirectory: temp)
+        ) { err in
             guard case AppTestIsolationViolation.forbiddenPath = err else {
-                return XCTFail("Expected forbiddenPath for StoragePaths.live(), got \(err)")
+                return XCTFail("Expected forbiddenPath for simulated live paths, got \(err)")
             }
         }
-
-        let realHome = URL(fileURLWithPath: try XCTUnwrap(AppTestIsolationGuard.realHomeDirectories().first))
         for bad in [
-            realHome.appendingPathComponent("Library/Application Support/VideoDownloader"),
-            realHome.appendingPathComponent("Library/Preferences/io.github.linkdownloader.mac.plist"),
-            realHome.appendingPathComponent("Library/Containers/io.github.linkdownloader.mac/Data"),
-            realHome.appendingPathComponent("Library/Group Containers/group.io.github.klaragraff.linkdownloader"),
-            realHome.appendingPathComponent(".config/VideoDownloader"),
+            home.appendingPathComponent("Library/Application Support/VideoDownloader"),
+            home.appendingPathComponent("Library/Preferences/io.github.linkdownloader.mac.plist"),
+            home.appendingPathComponent("Library/Containers/io.github.linkdownloader.mac/Data"),
+            home.appendingPathComponent("Library/Group Containers/group.io.github.klaragraff.linkdownloader"),
+            home.appendingPathComponent(".config/VideoDownloader"),
         ] {
-            XCTAssertThrowsError(try AppTestIsolationGuard.assertIsolatedURL(bad)) { err in
+            XCTAssertThrowsError(try AppTestIsolationGuard.assertIsolatedURL(bad, homes: [home.path], temporaryDirectory: temp)) { err in
                 guard case AppTestIsolationViolation.forbiddenPath = err else {
                     return XCTFail("Expected forbiddenPath for \(bad.path), got \(err)")
                 }
@@ -228,32 +260,17 @@ final class AppTestIsolationGuardTests: XCTestCase {
             XCTAssertEqual(err as? AppTestIsolationViolation, .systemKeychain(label: "KeychainStore"))
         }
 
-        let unisolatedEnv = AppEnvironment.live()
+        let unisolatedEnv = AppEnvironment(onboardingDefaults: .standard)
         XCTAssertThrowsError(try AppTestIsolationGuard.assertIsolatedEnvironment(unisolatedEnv))
     }
 
     @MainActor
-    func testAppEnvironmentLiveDefaultUsesSystemKeychainAndInMemoryIsExplicit() throws {
-        let liveEnv = AppEnvironment.live()
-        XCTAssertTrue(liveEnv.usesSystemKeychain)
-        XCTAssertFalse(liveEnv.usesInMemoryKeychain)
-
-        let hostServices = try XCTUnwrap(liveEnv.core.hostServices as? HostServicesImpl)
-        XCTAssertTrue(hostServices.usesSystemKeychainBacking)
-        XCTAssertFalse(hostServices.usesInMemoryKeychainBacking)
-
-        // When paths, preferences, and onboarding defaults are isolated but keychainStore is left at its
-        // default, assertIsolatedEnvironment must specifically reject it for using the system Keychain.
-        let tempRoot = try AppTestIsolationGuard.makeIsolatedTempRoot(prefix: "live-default-keychain")
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
-        let (suiteName, defaults) = try AppTestIsolationGuard.makeIsolatedUserDefaults(prefix: "live-default-keychain")
+    func testGuardRejectsSystemKeychainWithOtherwiseIsolatedServices() throws {
+        let (suiteName, defaults) = try AppTestIsolationGuard.makeIsolatedUserDefaults(prefix: "system-keychain")
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let systemKeychainEnv = AppEnvironment.live(
-            paths: .temporary(root: tempRoot),
-            preferencesStore: UserDefaultsPreferencesStore.inMemory(),
-            onboardingDefaults: defaults
-        )
+        // Inspect the backing type only. No live service receives this store.
+        let systemKeychainEnv = AppEnvironment(keychainStore: KeychainStore(), onboardingDefaults: defaults)
         XCTAssertTrue(systemKeychainEnv.usesSystemKeychain)
         XCTAssertFalse(systemKeychainEnv.usesInMemoryKeychain)
         XCTAssertThrowsError(
@@ -275,13 +292,14 @@ final class AppTestIsolationGuardTests: XCTestCase {
 
     @MainActor
     func testUITestIsolatedEnvironmentRejectsNonTempDirAndUsesIsolatedFakes() async throws {
-        let realHome = URL(fileURLWithPath: try XCTUnwrap(AppTestIsolationGuard.realHomeDirectories().first))
-        let badDir = realHome.appendingPathComponent("Library/Application Support/VideoDownloader").path
-        XCTAssertNil(LinkDownloaderApp.resolveUITestDataDirectory(overridePath: badDir))
+        let root = try AppTestIsolationGuard.makeIsolatedTempRoot(prefix: "ui-paths")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let temp = root.appendingPathComponent("tmp")
+        let badDir = root.appendingPathComponent("Library/Application Support/VideoDownloader").path
+        XCTAssertNil(LinkDownloaderApp.resolveUITestDataDirectory(overridePath: badDir, tempRoot: temp))
 
-        let traversalDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("../../Library/Application Support/VideoDownloader").path
-        XCTAssertNil(LinkDownloaderApp.resolveUITestDataDirectory(overridePath: traversalDir))
+        let traversalDir = temp.appendingPathComponent("../Library/Application Support/VideoDownloader").path
+        XCTAssertNil(LinkDownloaderApp.resolveUITestDataDirectory(overridePath: traversalDir, tempRoot: temp))
 
         let env = LinkDownloaderApp.makeUITestIsolatedEnvironment(overridePath: nil)
         defer { try? FileManager.default.removeItem(at: env.core.paths.applicationSupport.deletingLastPathComponent()) }
