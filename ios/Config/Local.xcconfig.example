@@ -6,5 +6,6 @@
 // APP_BUNDLE_IDENTIFIER = com.example.linkdownloader
 // APP_GROUP_IDENTIFIER = group.com.example.linkdownloader
 // DEVELOPMENT_TEAM = YOURTEAMID
-// CODE_SIGN_STYLE = Automatic
+// TESTFLIGHT_APP_PROFILE = io.github.klaragraff.linkdownloader AppStore 1220
+// TESTFLIGHT_SHARE_PROFILE = linkdownloader.ShareExtension AppStore 1220
 // LD_DISTRIBUTION = sideload

@@ -68,10 +68,16 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# CI keeps both credentials in one isolated keychain. Local callers use the default.
+keychain_args=()
+if [[ -n "${SIGNING_KEYCHAIN:-}" ]]; then
+    keychain_args=(--keychain "$SIGNING_KEYCHAIN")
+fi
+
 sign_item() {
     codesign --force --timestamp --options runtime \
         --entitlements "$ENTITLEMENTS" \
-        --sign "$SIGN_ID" \
+        --sign "$SIGN_ID" ${keychain_args[@]+"${keychain_args[@]}"} \
         "$1"
 }
 
@@ -127,12 +133,12 @@ DMG="dist/LinkDownloader-$VER-mac.$APPLE_REL-macos-$ARCH.dmg"
 hdiutil create -quiet -volname "$VOL_NAME" -srcfolder "$TMP_DIR/dmg" -fs HFS+ -format UDZO -ov "$DMG"
 
 echo "签名 DMG …"
-codesign --timestamp --sign "$SIGN_ID" "$DMG"
+codesign --timestamp --sign "$SIGN_ID" ${keychain_args[@]+"${keychain_args[@]}"} "$DMG"
 
 echo "提交 Apple 公证（使用钥匙串凭据：${NOTARY_PROFILE}）…"
 NOTARY_OUT="$TMP_DIR/notary.log"
 set +e
-xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1 | tee "$NOTARY_OUT"
+xcrun notarytool submit "$DMG" --keychain-profile "$NOTARY_PROFILE" ${keychain_args[@]+"${keychain_args[@]}"} --wait 2>&1 | tee "$NOTARY_OUT"
 NOTARY_RC=${PIPESTATUS[0]}
 set -e
 
@@ -144,11 +150,13 @@ if [ "$NOTARY_RC" -ne 0 ] || [ "$NOTARY_STATUS" != "Accepted" ]; then
     echo "公证失败（退出码：${NOTARY_RC}，状态：${NOTARY_STATUS:-未知}）。"
     echo "运行以下命令查看 Apple 公证详细日志："
     echo "  xcrun notarytool log ${SUBMISSION_ID:-<id>} --keychain-profile \"$NOTARY_PROFILE\""
+    if [[ -n "${SIGNING_KEYCHAIN:-}" ]]; then exit 42; fi
     exit 1
 fi
 
 echo "装订公证票据到 DMG …"
 xcrun stapler staple "$DMG"
+xcrun stapler validate "$DMG"
 
 echo "校验 Gatekeeper 签名评估 …"
 spctl -a -t open --context context:primary-signature -vv "$DMG"

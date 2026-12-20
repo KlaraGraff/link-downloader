@@ -1,35 +1,68 @@
-# 打包非官方 macOS 版（Apple 芯片，未签名 DMG）：手动触发，或推送 v*-apple.* 标签时作为兜底创建草稿 Release
 name: 打包 macOS 版
 
 on:
   workflow_dispatch:
   push:
-    # 构建和测试都在本机做；推送合并发布标签时兜底打包（正式版由维护者本机签名公证并同 iOS IPA 一起建好 Release）
-    tags:
-      - 'v*-apple.*'
+    tags: ['v*-apple.*']
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency: apple-build-${{ github.event_name }}-${{ github.ref }}
 
 jobs:
+  validate:
+    if: github.event_name == 'workflow_dispatch' || (github.repository == 'KlaraGraff/link-downloader' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') && !github.event.deleted)
+    runs-on: ubuntu-latest
+    outputs:
+      dmg: ${{ steps.tag.outputs.dmg }}
+      ipa: ${{ steps.tag.outputs.ipa }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: tag
+        if: github.event_name == 'push'
+        run: |
+          git merge-base --is-ancestor HEAD origin/apple || { echo "::error::Tag must be on apple"; exit 1; }
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os, re
+          from pathlib import Path
+          v = re.search(r"^APP_VERSION = '([0-9]+(?:\.[0-9]+)+)'", Path("app/__init__.py").read_text(), re.M)[1]
+          n = json.loads(Path("apple/version.json").read_text())["apple_release"]
+          project = Path("ios/project.yml").read_text().split("targets:", 1)[0]
+          if type(n) != int or n < 1 or os.environ["GITHUB_REF_NAME"] != f"v{v}-apple.{n}":
+              raise SystemExit("Tag does not match APP_VERSION and apple_release")
+          for key, value in [("MARKETING_VERSION", v), ("CURRENT_PROJECT_VERSION", n)]:
+              if f'{key}: "{value}"' not in map(str.strip, project.splitlines()):
+                  raise SystemExit(f"iOS {key} does not match tag")
+          print(f"dmg=LinkDownloader-{v}-mac.{n}-macos-arm64.dmg")
+          print(f"ipa=LinkDownloader-{v}-ios.{n}-unsigned.ipa")
+          PY
+
   build:
+    needs: validate
     name: macOS ARM64 打包
     runs-on: macos-15   # Apple 芯片；macos-14 镜像已停用
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.13'
-          cache: pip
+          cache: ${{ github.event_name == 'workflow_dispatch' && 'pip' || '' }}
           cache-dependency-path: |
             requirements.txt
             apple/macos/requirements-mac.txt
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: pan/go.mod
+          cache: ${{ github.event_name == 'workflow_dispatch' }}
           cache-dependency-path: pan/go.sum
 
       # apple/macos/package.sh 使用 .venv/bin/python；平台相关依赖由依赖文件内的环境标记处理
@@ -42,8 +75,11 @@ jobs:
       - name: 下载静态版 ffmpeg 和 ffprobe
         run: |
           mkdir -p ffmpeg
-          curl -fsSL https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffmpeg.zip -o ffmpeg.zip
-          curl -fsSL https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/ffprobe.zip -o ffprobe.zip
+          url=https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1
+          curl -fsSL "$url/ffmpeg.zip" -o ffmpeg.zip
+          curl -fsSL "$url/ffprobe.zip" -o ffprobe.zip
+          echo '1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1  ffmpeg.zip' | shasum -a 256 -c -
+          echo '6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd  ffprobe.zip' | shasum -a 256 -c -
           unzip -o ffmpeg.zip -d ffmpeg
           unzip -o ffprobe.zip -d ffmpeg
           rm -f ffmpeg.zip ffprobe.zip
@@ -60,28 +96,108 @@ jobs:
       - name: 打包 .app 与 DMG
         run: bash apple/macos/package.sh
 
-      - name: 上传 DMG 构建产物
-        uses: actions/upload-artifact@v4
+      - name: Developer ID 签名、公证并验证
+        if: github.event_name == 'push'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: bash apple/macos/ci_sign.sh sign "dist/${{ needs.validate.outputs.dmg }}"
+
+      - name: 删除临时钥匙串
+        if: always() && github.event_name == 'push'
+        run: bash apple/macos/ci_sign.sh cleanup
+
+      - uses: actions/upload-artifact@v7
         with:
           name: LinkDownloader-macos-arm64
-          path: dist/*.dmg
+          path: dist/${{ needs.validate.outputs.dmg || '*.dmg' }}
           if-no-files-found: error
 
-      # 仅推送标签触发时创建 GitHub Release 并附带 DMG
-      - name: 发布 GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+  sideload:
+    needs: validate
+    if: github.event_name == 'push'
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: pan/go.mod
+          cache: false
+      - name: Install XcodeGen
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o xcodegen.zip
+          echo '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip' | shasum -a 256 -c -
+          unzip -q xcodegen.zip
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      - name: Build and check unsigned IPA
+        run: |
+          ios/Scripts/build_pan.sh
+          ios/Scripts/package_sideload.sh --no-update-source
+          ipa="ios/Build/${{ needs.validate.outputs.ipa }}"
+          unzip -q "$ipa" -d "$RUNNER_TEMP/ipa"
+          app="$RUNNER_TEMP/ipa/Payload/LinkDownloader.app"
+          for bundle in "$app" "$app/PlugIns/ShareExtension.appex"; do
+            test -f "$bundle/Info.plist"
+            test ! -e "$bundle/embedded.mobileprovision"
+            signature=$(codesign -dv --verbose=4 "$bundle" 2>&1 || true)
+            if [[ $signature != *"not signed at all"* && $signature != *"Signature=adhoc"* ]]; then
+              echo "::error::Unexpected signing authority in sideload IPA"
+              exit 1
+            fi
+          done
+          python3 apple/release/update_altstore_source.py --plist "$app/Info.plist" --size "$(stat -f%z "$ipa")"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sideload
+          path: ios/Build/${{ needs.validate.outputs.ipa }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: altstore-review
+          path: ios/altstore-source.json
+          if-no-files-found: error
+
+  draft:
+    needs: [validate, build, sideload]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: LinkDownloader-macos-arm64
+      - uses: actions/download-artifact@v8
+        with:
+          name: sideload
+      - name: 创建合并草稿，等待人工审核
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DMG: ${{ needs.validate.outputs.dmg }}
+          IPA: ${{ needs.validate.outputs.ipa }}
         run: |
-          # 正式版由维护者在本机签名公证后与 iOS IPA 一同建好合并 Release；已存在就不再上传未签名的 DMG
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $GITHUB_REF_NAME already exists (combined/signed locally); skipping unsigned upload."
-            exit 0
+          test -s "$DMG" && test -s "$IPA" || exit 1
+          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          releases=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')
+          if grep -Fxq "$GITHUB_REF_NAME" <<< "$releases"; then
+            echo "::error::Release or draft already exists"
+            exit 1
           fi
-          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
-          printf '%s\n' '非官方 Apple 版（macOS ARM64 未签名兜底草稿，需人工核对并补充 iOS IPA 后再发布），基于 MoyerZhang-Claude/link-downloader 和 look00002a-web 的 Mac 移植，GPL-3.0，源代码即本仓库；未签名时首次打开需到 系统设置 → 隐私与安全性 → 仍要打开。' > "$NOTES_FILE"
-          gh release create "$GITHUB_REF_NAME" dist/*.dmg \
-            --repo "$GITHUB_REPOSITORY" \
-            --draft \
-            --title "$GITHUB_REF_NAME" \
-            --notes-file "$NOTES_FILE"
+          {
+            echo '发布前请补充说明并核对 AltStore 源、签名公证 DMG 和未签名 IPA。'
+            echo
+            sha256sum "$DMG" "$IPA" | sed 's/^/    /'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md "$DMG" "$IPA"
