@@ -2,10 +2,12 @@
 import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from inspect import getclosurevars
 from types import SimpleNamespace
 
 os.environ['LD_BOUNDED_HISTORY'] = '1'
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt
 from PySide6.QtWidgets import QApplication, QListView, QMainWindow, QHBoxLayout, QLabel, QVBoxLayout
 
 from app.history import History
@@ -75,8 +77,8 @@ class BoundedHistoryTest(unittest.TestCase):
         self.view.show()
         self.app.processEvents()
         self.addCleanup(self.view.close)
-        self.addCleanup(self.db.conn.close)
         self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.db.conn.close)
 
     def test_flag_on_page_search_accessibility_context_and_batch(self):
         page = HistoryHarness(self.db)
@@ -223,11 +225,19 @@ class BoundedHistoryTest(unittest.TestCase):
         self.addCleanup(page.close)
         self._load_first_page(page)
         page._load_more_bounded_history()
-        work, _done = page.jobs[-1]
-        page.hist_bounded_model = None
-        result = work()
-        self.assertEqual(len(result), 5)
-        self.assertTrue(result[4])
+        work, done = page.jobs[-1]
+        snapshot = getclosurevars(work).nonlocals
+        for value in snapshot.values():
+            self.assertNotIsInstance(value, QObject)
+        expected = frozenset(row['id'] for row in page.hist_bounded_model.rows)
+        self.assertIsInstance(snapshot['loaded_ids'], frozenset)
+        self.assertEqual(snapshot['loaded_ids'], expected)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(work).result(timeout=10)
+        self.assertEqual(result[4], expected)
+        self.assertEqual(page.hist_bounded_model.rowCount(), 150)
+        done(result)
+        self.assertEqual(page.hist_bounded_model.rowCount(), 300)
 
     def test_selection_and_send_across_loaded_pages(self):
         page = HistoryHarness(self.db)
