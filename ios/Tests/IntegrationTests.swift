@@ -479,7 +479,7 @@ final class IntegrationTests: XCTestCase {
         postProcessor.exportClip = { record, _, _, work, _ in
             guard exportClip else { return nil }
             let file = work.appendingPathComponent("clip.mp4")
-            try await MP4MergerWiringTests.writeSyntheticH264Video(to: file, durationSeconds: 1)
+            try await MP4MergerWiringTests.writeSyntheticH264Video(to: file, durationSeconds: 45)
             return .init(outputURL: file, title: record.title, tag: "1080P", optionIndex: 0)
         }
         postProcessor.burnDanmaku = { _, _, _, _, _, _ in throw CocoaError(.fileWriteUnknown) }
@@ -507,7 +507,7 @@ final class IntegrationTests: XCTestCase {
             title: "端到端合并验证",
             platform: "B站",
             sourceURL: "https://www.bilibili.com/video/BV1GJ411x7h7",
-            durationSeconds: 1.0,
+            durationSeconds: 45.0,
             options: [MediaOption(id: 0, label: "1080P", container: "mp4", sizeBytes: 120_000, tag: "1080P")],
             hasDanmaku: true
         )
@@ -770,7 +770,20 @@ private actor HandoffMockPythonRuntime: PythonRuntime {
            let ranges = obj["done_ranges"] as? [[String: Any]] {
             importedRangeCount += ranges.count
         }
-        return #"{"ok":true,"data":{"ok":true}}"#
+        if function == PythonBridgeFunction.handoffImport,
+           let data = argsJSON.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let ranges = obj["done_ranges"] as? [[String: Any]],
+           let firstPath = ranges.first?["part_file_path"] as? String {
+            let completedPath = firstPath.hasSuffix(".part") ? String(firstPath.dropLast(5)) : firstPath
+            let payload: [String: Any] = [
+                "ok": true,
+                "data": ["updatedFiles": 1, "completedFiles": [completedPath], "remainingBytes": 0]
+            ]
+            let encoded = try JSONSerialization.data(withJSONObject: payload)
+            return String(decoding: encoded, as: UTF8.self)
+        }
+        return #"{"ok":true,"data":{}}"#
     }
 
     func cancelTask(taskID: String) async {}
@@ -813,8 +826,8 @@ private actor SyntheticDownloadPythonRuntime: PythonRuntime {
         }
         let videoURL = outDir.appendingPathComponent("video.mp4")
         let audioURL = outDir.appendingPathComponent("audio.m4a")
-        try await Self.writeSyntheticH264Video(to: videoURL, width: 160, height: 96, durationSeconds: 1.0, fps: 15)
-        try await Self.writeSyntheticAACAudio(to: audioURL, durationSeconds: 1.0)
+        try await Self.writeSyntheticH264Video(to: videoURL, width: 160, height: 96, durationSeconds: 45.0, fps: 15)
+        try await Self.writeSyntheticAACAudio(to: audioURL, durationSeconds: 45.0)
 
         let payload: [String: Any] = [
             "ok": true,
