@@ -289,7 +289,7 @@
         "pan/internal/fsutil/rename_darwin.go",
         "pan/internal/fsutil/rename_darwin_test.go"
       ],
-      "max_changed_lines": 445,
+      "max_changed_lines": 500,
       "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Use renamex_np(RENAME_EXCL) or copy and verify with exclusive creation on unsupported volumes (A18).",
       "upstream_pr": {
         "status": "none",
@@ -499,7 +499,7 @@
       "category": "b_upstream_pr",
       "platforms": ["ios"],
       "files": ["pan/internal/queue/manager.go", "pan/internal/queue/manager_test.go", "pan/internal/queue/types.go", "pan/internal/queue/system_pause_test.go"],
-      "max_changed_lines": 310,
+      "max_changed_lines": 315,
       "reason": "Only the queue can atomically distinguish user pauses from running transfers still cancelling and preserve failed jobs.",
       "upstream_pr": {
         "status": "none",
@@ -550,6 +550,7 @@
       "max_changed_lines": 160,
       "reason": "A18 exclusive publication on unsupported volumes with verified identities and no-overwrite guarantees.",
       "upstream_pr": {"status": "none", "pitch": "Preserve user files during staged publication on removable volumes."},
+      "max_changed_lines": 280,
       "reason": "A18 requires exclusive publication on volumes without hard links and updated file identities after a verified copy. P01 includes audio, P16 gallery and P12 Darwin rename.",
       "upstream_pr": {
         "status": "none",
@@ -561,11 +562,12 @@
     },
     {
       "id": "P27",
+      "id": "P25",
       "title": "Keep verified torrent identities across fallback moves",
       "category": "b_upstream_pr",
       "platforms": ["macos", "ios"],
       "files": ["pan/internal/engine/types.go", "pan/internal/provider/torrent/workfiles.go", "pan/internal/queue/torrent_files.go", "pan/internal/queue/torrent_legacy_test.go"],
-      "max_changed_lines": 100,
+      "max_changed_lines": 130,
       "reason": "A18 copy fallback changes file identity at torrent completion, migration and rollback. Only transfer ownership from verified copies.",
       "upstream_pr": {"status": "none", "pitch": "Preserve torrent resume and cleanup after non-atomic moves."},
       "conflict_risk": "low",

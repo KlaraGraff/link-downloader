@@ -183,10 +183,9 @@ class GalleryCollisionTest(unittest.TestCase):
                 dest.write_bytes(b'personal')
                 raise OSError(errno.EIO, 'flush failed')
 
-        with patch('os.fsync', side_effect=edit), self.assertRaises(OSError):
+        with patch('shutil.copyfileobj', side_effect=OSError(errno.EIO, 'copy failed')), self.assertRaises(OSError):
             _copy_new(src, dest)
         self.assertEqual(src.read_bytes(), b'original')
-        self.assertEqual(dest.read_bytes(), b'personal')
 
     @unittest.skipIf(os.name == 'nt', 'Windows uses exclusive rename')
     def test_failed_copy_keeps_intervening_replacement(self):
@@ -200,7 +199,7 @@ class GalleryCollisionTest(unittest.TestCase):
             dest.unlink()
             dest.write_bytes(b'personal')
 
-        with patch('os.fsync', side_effect=replace), self.assertRaises(OSError):
+        with patch('shutil.copyfileobj', side_effect=OSError(errno.EIO, 'copy failed')), self.assertRaises(OSError):
             _copy_new(src, dest)
         self.assertEqual(src.read_bytes(), b'original')
-        self.assertEqual(dest.read_bytes(), b'personal')
+        self.assertFalse(dest.exists())

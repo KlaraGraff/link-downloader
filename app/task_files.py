@@ -18,17 +18,32 @@ from .config import FILENAME_TEMPLATES
 _publish_lock = threading.Lock()
 
 
-def _require(path, expected):
-    if not expected or signature(path) != expected:
+def _content_hash(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.digest()
+
+
+def _require_content(path, expected):
+    want = expected[1] if isinstance(expected, tuple) else None
+    if want is not None and _content_hash(path) != want:
         raise OSError('下载文件已变化，请重新下载')
+
+def _require(path, expected):
+    stamp = expected[0] if isinstance(expected, tuple) else expected
+    if not stamp or signature(path) != stamp:
+        raise OSError('下载文件已变化，请重新下载')
+    _require_content(path, expected)
 
 
 def _copy_new(source, dest, expected=None):
     from .fsutil import sha256
-    expected = expected or signature(source)
+    expected = expected or (signature(source), _content_hash(source))
     _require(source, expected)
     with open(source, 'rb') as src:
-        if _stamp(os.fstat(src.fileno())) != expected:
+        if _stamp(os.fstat(src.fileno())) != (expected[0] if isinstance(expected, tuple) else expected):
             raise OSError('下载文件已变化，请重新下载')
         # 先在私有临时文件里完成复制和校验。失败不会占用成品名。
         with tempfile.TemporaryFile(dir=os.path.dirname(dest)) as stage:
@@ -41,35 +56,40 @@ def _copy_new(source, dest, expected=None):
                 raise OSError('下载文件复制校验失败')
             _require(source, expected)
             stage.seek(0)
-            with open(dest, 'x+b', buffering=0) as dst:
+            hidden = tempfile.NamedTemporaryFile(prefix='.vd-publish-', dir=os.path.dirname(dest), delete=False)
+            hidden_path = hidden.name
+            try:
                 written = 0
+                while chunk := stage.read(1024 * 1024):
+                    count = hidden.write(chunk)
+                    written += count
+                    if count != len(chunk):
+                        raise OSError(errno.ENOSPC, '下载文件写入不完整')
+                hidden.flush()
+                os.fsync(hidden.fileno())
+                copied = _stamp(os.fstat(hidden.fileno()))
+                hidden.close()
+                if digest != sha256(hidden_path):
+                    raise OSError('下载文件复制校验失败')
+                _require(source, expected)
                 try:
-                    while chunk := stage.read(1024 * 1024):
-                        count = dst.write(chunk)
-                        written += count
-                        if count != len(chunk):
-                            raise OSError(errno.ENOSPC, '下载文件写入不完整')
-                    os.fsync(dst.fileno())
-                    copied = _stamp(os.fstat(dst.fileno()))
-                    _require(dest, copied)
-                    if digest != sha256(dest):
-                        raise OSError('下载文件复制校验失败')
-                    _require(source, expected)
-                    _require(dest, copied)
-                except OSError:
-                    # 仅撤销仍是本次写入前缀的文件，保留换入件和原地编辑。
-                    stamp = _stamp(os.fstat(dst.fileno()))
-                    stage.seek(0)
-                    dst.seek(0)
-                    if (stamp[2] == written and signature(dest) == stamp and
-                            all(chunk == stage.read(len(chunk)) for chunk in iter(lambda: dst.read(1024 * 1024), b'')) and
-                            signature(dest) == stamp):
-                        os.unlink(dest)
-                    raise
-    _require(dest, copied)
-    _require(source, expected)
+                    _rename_exclusive(hidden_path, dest)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+                        raise
+                    if os.path.lexists(dest):
+                        raise FileExistsError(dest)
+                    os.rename(hidden_path, dest)
+                hidden_path = ''
+            finally:
+                if hidden_path:
+                    hidden.close()
+                    with contextlib.suppress(OSError):
+                        os.unlink(hidden_path)
+    _require(dest, (signature(dest), _content_hash(dest)))
+    _require_content(source, expected)
     os.unlink(source)
-    return copied
+    return copied, bytes.fromhex(digest)
 
 
 def _rename_exclusive(source, dest):
@@ -82,7 +102,7 @@ def _rename_exclusive(source, dest):
 
 
 def _move_new(source, dest, expected=None):
-    before = expected or signature(source)
+    before = expected or (signature(source), _content_hash(source))
     _require(source, before)
     if os.name == 'nt':
         os.rename(source, dest)  # Windows 不覆盖
@@ -340,27 +360,27 @@ class TaskFiles:
             if dest != root:
                 os.makedirs(dest, exist_ok=True)
             self.check(p)
-            parts[p] = (os.path.join(dest, stem), leaf[len(stem):], self._files[p])
+            parts[p] = (os.path.join(dest, stem), leaf[len(stem):], self._files[p], _content_hash(p))
         if task.filepath not in parts:
             raise OSError('没有找到本次下载的成品')
         with _publish_lock:
             for i in range(1, 10001):
                 suffix = '' if i == 1 else f' ({i})'
-                targets = {p: base + suffix + ext for p, (base, ext, _) in parts.items()}
+                targets = {p: base + suffix + ext for p, (base, ext, _, _) in parts.items()}
                 if any(os.path.lexists(t) for t in targets.values()):
                     continue
                 moved = []
                 try:
                     for p, target in targets.items():
-                        if signature(p) != parts[p][2]:
+                        if signature(p) != parts[p][2] or _content_hash(p) != parts[p][3]:
                             raise OSError('下载文件已变化，请重新下载')
-                        moved.append((p, _move_new(p, target)))
+                        moved.append((p, _move_new(p, target, (parts[p][2], parts[p][3]))))
                 except OSError as e:
                     for p, published in reversed(moved):
-                        if published and signature(targets[p]) == published:
+                        if published and signature(targets[p]) == published[0]:
                             restored = _move_new(targets[p], p, published)
                             self._files[p] = restored
-                            parts[p] = (*parts[p][:2], restored)
+                            parts[p] = (*parts[p][:2], signature(p), restored[1])
                     if isinstance(e, FileExistsError):
                         continue
                     raise

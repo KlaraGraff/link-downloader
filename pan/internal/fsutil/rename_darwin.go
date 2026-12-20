@@ -49,6 +49,7 @@ func copyNew(src, dst string, accept func(string, *os.File) bool) (map[string]os
 	type entry struct {
 		from, to, rel string
 		before, after os.FileInfo
+		digest        []byte
 	}
 	var entries []entry
 	copied := make(map[string]os.FileInfo)
@@ -70,7 +71,14 @@ func copyNew(src, dst string, accept func(string, *os.File) bool) (map[string]os
 		if rel == "." {
 			rel = ""
 		}
-		entries = append(entries, entry{path, filepath.Join(dst, rel), rel, before, nil})
+		var digest []byte
+		if !before.IsDir() {
+			digest, err = digestFile(path)
+			if err != nil {
+				return err
+			}
+		}
+		entries = append(entries, entry{from: path, to: filepath.Join(dst, rel), rel: rel, before: before, digest: digest})
 		return nil
 	})
 	if err != nil {
@@ -107,7 +115,7 @@ func copyNew(src, dst string, accept func(string, *os.File) bool) (map[string]os
 		}
 	}
 	for _, e := range entries {
-		if !unchanged(e.from, e.before) || !unchanged(e.to, e.after) {
+		if !unchanged(e.from, e.before) || !sameDigest(e.from, e.digest) || !unchanged(e.to, e.after) || !sameDigest(e.to, e.digest) {
 			return nil, os.ErrInvalid
 		}
 	}
@@ -121,6 +129,24 @@ func copyNew(src, dst string, accept func(string, *os.File) bool) (map[string]os
 		}
 	}
 	return copied, nil
+}
+
+func digestFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	_, err = io.Copy(h, f)
+	return h.Sum(nil), err
+}
+func sameDigest(path string, want []byte) bool {
+	if want == nil {
+		return true
+	}
+	got, err := digestFile(path)
+	return err == nil && bytes.Equal(got, want)
 }
 
 var syncCopy = (*os.File).Sync
@@ -174,32 +200,46 @@ func copyFileNew(src, dst, rel string, before os.FileInfo, accept func(string, *
 	if _, err = stage.Seek(0, io.SeekStart); err != nil {
 		return nil, err
 	}
-	out, err := os.OpenFile(dst, os.O_RDWR|os.O_CREATE|os.O_EXCL, before.Mode().Perm())
+	hidden, err := os.CreateTemp(filepath.Dir(dst), ".publish-*")
 	if err != nil {
 		return nil, err
 	}
-	defer out.Close()
-	n, err := io.Copy(out, stage)
-	if err == nil {
-		err = out.Sync()
-	}
-	info, statErr := out.Stat()
-	if statErr != nil {
-		return nil, statErr
-	}
-	if err != nil || !matches(out, before.Size(), want.Sum(nil)) {
-		prefix := sha256.New()
-		_, readErr := io.CopyN(prefix, io.NewSectionReader(stage, 0, n), n)
-		if readErr == nil && info.Size() == n && matches(out, n, prefix.Sum(nil)) && unchanged(dst, info) {
-			_ = os.Remove(dst)
-		}
-		if err == nil {
-			err = os.ErrInvalid
-		}
+	hiddenPath := hidden.Name()
+	defer func() { _ = hidden.Close(); _ = os.Remove(hiddenPath) }()
+	if _, err = io.Copy(hidden, stage); err != nil {
 		return nil, err
 	}
-	if err = out.Close(); err != nil {
-		return info, err
+	if err = hidden.Sync(); err != nil {
+		return nil, err
+	}
+	info, err := hidden.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !matches(hidden, before.Size(), want.Sum(nil)) {
+		return nil, os.ErrInvalid
+	}
+	if err = hidden.Close(); err != nil {
+		return nil, err
+	}
+	if err = renameNoReplace(hiddenPath, dst); err != nil {
+		if !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.ENOSYS) {
+			return nil, err
+		}
+		if _, e := os.Lstat(dst); e == nil {
+			return nil, os.ErrExist
+		}
+		if e := os.Rename(hiddenPath, dst); e != nil {
+			return nil, e
+		}
+	}
+	hiddenPath = ""
+	info, err = os.Lstat(dst)
+	if err != nil {
+		return nil, err
+	}
+	if !sameDigest(dst, want.Sum(nil)) {
+		return nil, os.ErrInvalid
 	}
 	return info, nil
 }

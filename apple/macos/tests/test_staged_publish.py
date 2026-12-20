@@ -137,3 +137,31 @@ class StagedPublishTest(unittest.TestCase):
             files.publish(task, str(video))
         files.cleanup()
         self.assertEqual(final.read_bytes(), b'personal')
+
+    def test_forward_replacement_is_not_adopted(self):
+        source, dest = self.root / 'stage', self.root / 'movie.mp4'
+        source.write_bytes(b'data')
+        expected = (task_files.signature(str(source)), task_files._content_hash(str(source)))
+        original = task_files._move_new
+
+        def replace(src, target, identity=None):
+            if Path(src) == source:
+                source.rename(self.root / 'saved')
+                source.write_bytes(b'personal')
+            return original(src, target, identity)
+
+        with patch.object(task_files, '_move_new', replace), self.assertRaises(OSError):
+            task_files._move_new(str(source), str(dest), expected)
+        self.assertEqual(source.read_bytes(), b'personal')
+        self.assertFalse(dest.exists())
+
+    def test_same_size_timestamp_edit_is_not_owned(self):
+        source, dest = self.root / 'stage', self.root / 'movie.mp4'
+        source.write_bytes(b'data')
+        expected = (task_files.signature(str(source)), task_files._content_hash(str(source)))
+        source.write_bytes(b'mine')
+        os.utime(source, ns=(expected[0][3], expected[0][3]))
+        with self.assertRaises(OSError):
+            task_files._move_new(str(source), str(dest), expected)
+        self.assertEqual(source.read_bytes(), b'mine')
+        self.assertFalse(dest.exists())

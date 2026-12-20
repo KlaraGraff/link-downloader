@@ -48,7 +48,7 @@ func TestRenameNewWithoutNoReplaceSupport(t *testing.T) {
 			t.Fatalf("%v 文件夹改名失败 %v", code, err)
 		}
 		renameNoReplace = old
-		if calls != 3 {
+		if calls != 5 {
 			t.Fatalf("%v 应先试原子改名，实际调用 %d 次", code, calls)
 		}
 	}
