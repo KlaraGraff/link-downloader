@@ -1865,10 +1865,10 @@ class SameNameTest(unittest.TestCase):
                     from app import task_files
                     move = task_files._move_new
 
-                    def block_publish(src, dst):
+                    def block_publish(src, dst, *args):
                         if Path(dst).parent == self.dest:
                             raise OSError('暂时不能移出')
-                        move(src, dst)
+                        move(src, dst, *args)
                     with patch('app.task_files._move_new', side_effect=block_publish):
                         self.manager._download(task)
                     self.assertEqual(task.status, core.FAILED)
