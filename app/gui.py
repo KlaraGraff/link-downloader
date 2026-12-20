@@ -525,7 +525,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.task_list.addWidget(self.tasks_empty)
         self.task_list.addStretch(1)
         lane = ui.SCROLL_LANE           # 和上面的标题左右对齐（见解析结果页的说明）
-        v.addWidget(scroll_area(centered(col, COLUMN, (32 - lane, 0, 32 - lane, 0)), bar='fluent_center'), 1)
+        area = scroll_area(centered(col, COLUMN, (32 - lane, 0, 32 - lane, 0)), bar='fluent_center')
+        v.addWidget(area, 1)
+        if self._task_cards.defer:
+            from .task_viewport import TaskViewport
+            self._task_cards.viewport = TaskViewport(self._task_cards, area)
         return page
 
     def _empty_state(self, title, sub):
