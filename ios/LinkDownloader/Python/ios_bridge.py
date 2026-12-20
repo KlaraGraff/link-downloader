@@ -1718,10 +1718,15 @@ def _dispatch_transfer(handler: Callable, args: dict[str, Any]) -> str:
     if result.get("error") == "所选格式已失效，请重新解析":
         return _err("key_error", result["error"])
     if not result.get("error") and not result.get("cancelled"):
-        current, _ = parse_results.video(args["key"])
+        current, options = parse_results.video(args["key"])
         if not current:
+            for stream in result.get("streams", []):
+                if "id" in stream:
+                    _ensure_bridge().clip_close(stream["id"])
             return _err("key_error", "下载选项已失效，请重新解析并选择格式")
         result["video_key"] = video_key(current)
+        if handler is _fn_download and options and "index" in result:
+            result["audioOnly"] = options[result["index"]].kind == "audio"
     return _ok(result)
 
 

@@ -63,6 +63,222 @@ final class MP4MergerWiringTests: XCTestCase {
         )
     }
 
+    private enum Probe { case fallback, silent, multiple, direct, validAudio, legacy, ordinary }
+
+    private actor SelectionRuntime: PythonRuntime {
+        let source: URL
+        let extract: Bool
+        let mixed: Bool
+        let probe: Probe?
+        var closed = 0
+
+        init(_ source: URL, extract: Bool, mixed: Bool, probe: Probe? = nil) {
+            self.probe = probe
+            self.source = source
+            self.extract = extract
+            self.mixed = mixed
+        }
+
+        func start() async throws {}
+        func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
+        func diagnostics() async -> RuntimeDiagnostics { await FakePythonRuntime().diagnostics() }
+        func call(function: String, argsJSON: String) async throws -> String {
+            var response: [String: Any] = ["title": "Test", "video_key": "test", "ext": "mp4"]
+            switch function {
+            case PythonBridgeFunction.clipPrepare:
+                if mixed {
+                    response["streams"] = [["kind": "video", "id": 12, "size": 32],
+                                           ["kind": "audio", "path": source.path, "offset": 0]]
+                } else {
+                    response["whole"] = true
+                    response["error"] = "No ranges"
+                }
+            case PythonBridgeFunction.download:
+                let args = try JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]
+                let work = URL(fileURLWithPath: try XCTUnwrap(args?["out_dir"] as? String))
+                let target = work.appendingPathComponent((probe == .direct || probe == .validAudio) ? "download.m4a" : "download.mp4")
+                try FileManager.default.copyItem(at: source, to: target)
+                response["files"] = [target.path]
+                response["extractAudio"] = extract
+                if probe == .fallback {
+                    response["index"] = 1
+                    response["fallback"] = "720p"
+                }
+                if probe == .direct || probe == .validAudio {
+                    response["audioOnly"] = true
+                    response["ext"] = "m4a"
+                }
+            case PythonBridgeFunction.clipClose:
+                closed += 1
+            default: break
+            }
+            return String(decoding: try JSONSerialization.data(withJSONObject: ["ok": true, "data": response]),
+                          as: UTF8.self)
+        }
+    }
+
+    func testWholeClipAndExtractAudioSaveOnlyRequestedMedia() async throws {
+        let root = try makeTempDir(prefix: "selection")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let video = root.appendingPathComponent("v.mp4")
+        let audio = root.appendingPathComponent("a.m4a")
+        try await Self.writeSyntheticH264Video(to: video, durationSeconds: 3)
+        try await Self.writeSyntheticAACAudio(to: audio, durationSeconds: 3)
+        let muxer = AVFoundationMuxer()
+        let source = try await muxer.merge(MuxRequest(videoURL: video, audioURL: audio,
+                                                      outputURL: root.appendingPathComponent("combined.mp4")),
+                                           onProgress: { _ in })
+        let paths = StoragePaths(applicationSupport: root.appendingPathComponent("support"),
+                                 documents: root.appendingPathComponent("docs"), caches: root.appendingPathComponent("cache"))
+        for (extract, clip, mixed) in [(false, true, false), (true, false, false), (true, true, false), (false, true, true)] {
+            let runtime = SelectionRuntime(source, extract: extract, mixed: mixed)
+            let media = MediaServices(muxer: muxer, mediaCaps: FakeMediaCaps(), gifMaker: FakeGifMaker(),
+                                      livePhotoWriter: FakeLivePhotoWriter(), clipReader: AVAssetClipReader(),
+                                      danmakuComposer: FakeDanmakuComposer())
+            let processor = MediaPostProcessorFactory.make(media: media, pythonRuntime: runtime, mp4Merger: nil)
+            let queue = LiveDownloadQueue(
+                store: FakeDownloadStore(), progressStore: FakeProgressStore(), pythonRuntime: runtime,
+                mediaSaver: NativeMediaSaver(paths: paths), library: FakeLibrary(),
+                backgroundTransfer: FakeBackgroundTransfer(), netGuard: FakeNetGuard(),
+                preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .files)),
+                paths: paths, postProcessor: processor, notifier: NoopNotifier())
+            let item = ParsedMedia(id: "id", key: "key", videoKey: "test", title: "Test", platform: "test",
+                                   sourceURL: "https://example.invalid", options: [])
+            _ = try await queue.enqueue(media: item, optionIndex: 0, flags: DownloadFlags(),
+                                        clipRange: clip ? TimeRangeSeconds(start: 1.4, end: 2.4) : nil,
+                                        pickedImageIndices: nil)
+            for _ in 0..<250 {
+                let status = await queue.tasks().first?.status
+                if status == .done || status == .failed { break }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            let result = await queue.tasks().first
+            if mixed {
+                XCTAssertEqual(result?.status, .failed)
+                XCTAssertNil(result?.savedURI)
+                let closed = await runtime.closed
+                XCTAssertEqual(closed, 1)
+                continue
+            }
+            XCTAssertEqual(result?.status, .done, result?.errorMessage ?? "")
+            let saved = try XCTUnwrap(result?.savedURI.flatMap(URL.init(string:)))
+            XCTAssertEqual(saved.pathExtension, extract ? "m4a" : "mp4")
+            try await MediaExportContract(duration: clip ? 1 : 3, video: !extract, audio: true).verify(saved)
+        }
+    }
+
+    func testTwoStreamClipRejectsSilentFallback() async throws {
+        try await runProbe(.fallback)
+        try await runProbe(.silent)
+    }
+
+    func testClipRejectsMultipleEmbeddedAudioTracks() async throws {
+        try await runProbe(.multiple)
+    }
+
+    func testDirectM4AWithVideoIsExtracted() async throws {
+        try await runProbe(.direct)
+        try await runProbe(.validAudio)
+    }
+
+    func testLegacyAudioRetryCannotSaveRemuxedVideo() async throws {
+        try await runProbe(.legacy)
+    }
+
+    func testOrdinaryVideoIsUnchanged() async throws {
+        try await runProbe(.ordinary)
+    }
+
+    private func runProbe(_ probe: Probe) async throws {
+        let root = try makeTempDir(prefix: "review")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let video = root.appendingPathComponent("v.mp4")
+        try await Self.writeSyntheticH264Video(to: video, durationSeconds: 5)
+        var source = video
+        if probe != .silent && probe != .fallback {
+            let audio = root.appendingPathComponent("a.m4a")
+            try await Self.writeSyntheticAACAudio(to: audio, durationSeconds: 5)
+            let composition = AVMutableComposition()
+            let span = CMTimeRange(start: .zero, duration: CMTime(value: 5, timescale: 1))
+            let types: [AVMediaType] = probe == .multiple ? [.video, .audio, .audio] : [.video, .audio]
+            for type in types {
+                let asset = AVURLAsset(url: type == .video ? video : audio)
+                let tracks = try await asset.loadTracks(withMediaType: type)
+                let destination = try XCTUnwrap(composition.addMutableTrack(withMediaType: type,
+                                                                           preferredTrackID: kCMPersistentTrackID_Invalid))
+                try destination.insertTimeRange(span, of: XCTUnwrap(tracks.first), at: .zero)
+            }
+            source = root.appendingPathComponent("combined.mp4")
+            let session = try XCTUnwrap(AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough))
+            session.outputURL = source
+            session.outputFileType = .mp4
+            await session.export()
+            let tracks = try await AVURLAsset(url: source).loadTracks(withMediaType: .audio)
+            XCTAssertEqual(tracks.count, types.count - 1)
+            if probe == .validAudio { source = audio }
+        }
+        let paths = StoragePaths.temporary(root: root)
+        let store = FakeDownloadStore()
+        let runtime = SelectionRuntime(source, extract: false, mixed: false, probe: probe)
+        let media = MediaServices(muxer: AVFoundationMuxer(), mediaCaps: FakeMediaCaps(), gifMaker: FakeGifMaker(),
+                                  livePhotoWriter: FakeLivePhotoWriter(), clipReader: AVAssetClipReader(),
+                                  danmakuComposer: FakeDanmakuComposer())
+        let queue = LiveDownloadQueue(
+            store: store, progressStore: FakeProgressStore(), pythonRuntime: runtime,
+            mediaSaver: NativeMediaSaver(paths: paths), library: FakeLibrary(),
+            backgroundTransfer: FakeBackgroundTransfer(), netGuard: FakeNetGuard(),
+            preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .files)),
+            paths: paths, postProcessor: MediaPostProcessorFactory.make(media: media, pythonRuntime: runtime, mp4Merger: nil),
+            notifier: NoopNotifier())
+        if probe == .legacy {
+            let work = paths.workDirectory(forTaskID: "legacy")
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: source, to: work.appendingPathComponent("remux.mp4"))
+            let manifest: [String: Any] = [
+                "taskID": "legacy", "title": "Test", "sourceURL": "https://example.invalid", "mediaKey": "test",
+                "filename": "remux.mp4", "fileSizeBytes": try Data(contentsOf: source).count, "tag": "音频",
+                "usedIndex": 0, "fileExtension": "mp4", "subs": [], "burnedDanmaku": false, "notes": []
+            ]
+            try JSONSerialization.data(withJSONObject: manifest).write(to: work.appendingPathComponent(".merged_ready.json"))
+            try await store.upsertTask(DownloadTaskRecord(
+                id: "legacy", title: "Test", platform: "test", optionLabel: "仅音频 · 提取 M4A · 需下载视频 101 B",
+                status: .failed, mediaKey: "test", sourceURL: "https://example.invalid", savedTag: "音频",
+                workDirectory: work.path))
+            await queue.recoverAfterLaunch()
+            await queue.retry(taskID: "legacy")
+        } else {
+            let option = probe == .direct || probe == .validAudio
+                ? MediaOption(id: 0, label: "仅音频 · AAC · M4A", container: "m4a", kind: .audio)
+                : MediaOption(id: 0, label: "720p", container: "mp4", streamCount: probe == .fallback ? 2 : 1)
+            let item = ParsedMedia(id: "id", key: "key", videoKey: "test", title: "Test", platform: "test",
+                                   sourceURL: "https://example.invalid", options: [option])
+            let clip = probe == .direct || probe == .validAudio || probe == .ordinary ? nil : TimeRangeSeconds(start: 1.4, end: 2.4)
+            _ = try await queue.enqueue(media: item, optionIndex: 0, flags: DownloadFlags(),
+                                        clipRange: clip, pickedImageIndices: nil)
+        }
+        for _ in 0..<250 {
+            let status = await queue.tasks().first?.status
+            if status == .done || status == .failed { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let result = await queue.tasks().first
+        if probe == .fallback || probe == .multiple {
+            XCTAssertEqual(result?.status, .failed)
+            XCTAssertNil(result?.savedURI)
+            return
+        }
+        XCTAssertEqual(result?.status, .done, result?.errorMessage ?? "")
+        let saved = try XCTUnwrap(result?.savedURI.flatMap(URL.init(string:)))
+        if probe == .ordinary || probe == .validAudio {
+            XCTAssertEqual(try Data(contentsOf: saved), try Data(contentsOf: source))
+        } else if probe == .direct || probe == .legacy {
+            XCTAssertEqual(saved.pathExtension, "m4a")
+            try await MediaExportContract(duration: 5, video: false, audio: true).verify(saved)
+        } else {
+            try await MediaExportContract(duration: 1, video: true, audio: false).verify(saved)
+        }
+    }
+
     // MARK: - Unit Tests (Routing, Fallback, Progress, Cancellation)
 
     func testUsesGoMergerForISOBMFFAndVerifiesPlayableOutput() async throws {

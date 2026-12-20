@@ -3,7 +3,6 @@ import CoreGraphics
 import CoreMedia
 import Foundation
 import ImageIO
-import os
 import Photos
 import UniformTypeIdentifiers
 
@@ -247,7 +246,7 @@ public struct PhotosLivePhotoWriter: LivePhotoWriter, Sendable {
         guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
             throw MediaKitError.missingTrack("video")
         }
-        let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first
+        let audioTrack = try await asset.loadTracks(withMediaType: .audio).first
 
         let writer: AVAssetWriter
         do {
@@ -326,8 +325,9 @@ public struct PhotosLivePhotoWriter: LivePhotoWriter, Sendable {
                 items: [stillTimeItem],
                 timeRange: CMTimeRange(start: .zero, duration: CMTime(value: 1, timescale: 600))
             )
-            if metadataAdaptor.assetWriterInput.isReadyForMoreMediaData {
-                metadataAdaptor.append(metadataGroup)
+            guard metadataAdaptor.assetWriterInput.isReadyForMoreMediaData,
+                  metadataAdaptor.append(metadataGroup) else {
+                throw MediaKitError.livePhotoFailed("写入配对视频元数据失败")
             }
             metadataAdaptor.assetWriterInput.markAsFinished()
 
@@ -337,88 +337,39 @@ public struct PhotosLivePhotoWriter: LivePhotoWriter, Sendable {
                 }
             }
 
-            final class PumpState: @unchecked Sendable {
-                private let lock = OSAllocatedUnfairLock(initialState: (cancelled: false, error: Error?.none))
-                var isCancelled: Bool { lock.withLock { $0.cancelled } }
-                var firstError: Error? { lock.withLock { $0.error } }
-                func markCancelled() { lock.withLock { $0.cancelled = true } }
-                func record(_ err: Error) {
-                    lock.withLock { state in
-                        if state.error == nil { state.error = err }
+            try await WriterTrack.run(pipes.map { pipe in
+                WriterTrack(queue: pipe.queue, request: {
+                    pipe.input.requestMediaDataWhenReady(on: pipe.queue, using: $0)
+                }, ready: { pipe.input.isReadyForMoreMediaData }, appendNext: {
+                    guard let sample = pipe.output.copyNextSampleBuffer() else {
+                        if pipe.reader.status == .failed {
+                            throw pipe.reader.error ?? MediaKitError.unreadableInput("读取配对视频样本失败")
+                        }
+                        return false
                     }
-                }
-            }
-
-            let state = PumpState()
-            let group = DispatchGroup()
-            var cancelHooks: [@Sendable () -> Void] = []
-
-            for pipe in pipes {
-                group.enter()
-                final class DoneFlag: @unchecked Sendable { var finished = false }
-                let doneFlag = DoneFlag()
-
-                let finish: @Sendable () -> Void = {
-                    guard !doneFlag.finished else { return }
-                    doneFlag.finished = true
-                    if state.isCancelled || state.firstError != nil {
-                        pipe.reader.cancelReading()
+                    guard pipe.input.append(sample) else {
+                        throw MediaKitError.livePhotoFailed("写入配对视频样本失败")
                     }
+                    return true
+                }, finish: { aborted in
+                    if aborted { pipe.reader.cancelReading() }
                     pipe.input.markAsFinished()
-                    group.leave()
-                }
-                cancelHooks.append {
-                    pipe.queue.async(execute: finish)
-                }
-
-                pipe.input.requestMediaDataWhenReady(on: pipe.queue) {
-                    while pipe.input.isReadyForMoreMediaData && !doneFlag.finished {
-                        if state.isCancelled {
-                            finish()
-                            return
-                        }
-                        if let sample = pipe.output.copyNextSampleBuffer() {
-                            if !pipe.input.append(sample) {
-                                state.record(MediaKitError.livePhotoFailed("写入配对视频样本失败"))
-                                finish()
-                                return
-                            }
-                        } else {
-                            if pipe.reader.status == .failed {
-                                state.record(pipe.reader.error ?? MediaKitError.unreadableInput("读取配对视频样本失败"))
-                            }
-                            finish()
-                            return
-                        }
-                    }
-                }
-            }
-
-            let hooks = cancelHooks
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    group.notify(queue: DispatchQueue.global(qos: .utility)) {
-                        continuation.resume()
-                    }
-                }
-            } onCancel: {
-                state.markCancelled()
-                for hook in hooks { hook() }
-            }
-
-            if state.isCancelled || Task.isCancelled {
-                throw MediaKitError.cancelled
-            }
-            if let err = state.firstError {
-                if let writerError = writer.error {
-                    throw MediaKitError.livePhotoFailed(writerError.localizedDescription)
-                }
-                throw err
-            }
-
+                })
+            }, writer: writer)
+            try Task.checkCancellationOrThrowMediaCancelled()
             await writer.finishWriting()
             guard writer.status == .completed else {
                 throw MediaKitError.livePhotoFailed(writer.error?.localizedDescription ?? "配对视频封装未完成")
+            }
+            let paired = AVURLAsset(url: destinationURL)
+            let duration = try await asset.load(.duration).seconds
+            guard try await paired.load(.isPlayable),
+                  abs(try await paired.load(.duration).seconds - duration) <= 0.12,
+                  try await paired.loadTracks(withMediaType: .video).count == 1,
+                  try await paired.loadTracks(withMediaType: .audio).count == (audioTrack == nil ? 0 : 1),
+                  try await !paired.loadTracks(withMediaType: .metadata).isEmpty,
+                  await Self.readVideoContentIdentifier(from: destinationURL) == assetIdentifier else {
+                throw MediaKitError.livePhotoFailed("配对视频轨道或标识错误")
             }
         } catch {
             for pipe in pipes where pipe.reader.status == .reading {

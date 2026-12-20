@@ -88,6 +88,13 @@ if label == "A":
     assert live["data"]["title"] == "A" and (work / "file.mp4").read_text() == "A", live
     (work / "file.mp4").unlink()
 
+    import parse_results
+    _, options = parse_results.video("parse:1")
+    audio_index = next(i for i, option in enumerate(options) if option.convert == "m4a")
+    audio = json.loads(ios_bridge.dispatch("download", json.dumps(dict(request, index=audio_index))))
+    assert audio["data"]["audioOnly"] and audio["data"]["extractAudio"], audio
+    (work / "file.mp4").unlink()
+
     # A 403 triggers the real refresh path. The title and format ID stay the same.
     for new_id, new_url in (("B", url), ("A", url + "/other"), ("A", url)):
         fresh = dict(info, id=new_id, webpage_url=new_url,

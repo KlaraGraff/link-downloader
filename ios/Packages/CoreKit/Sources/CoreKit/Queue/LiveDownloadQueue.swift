@@ -27,6 +27,26 @@ public struct MediaPostProcessor: Sendable {
         _ onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> ClipPostProcessOutput?
 
+    /// A whole download still owes the requested clip or audio extraction.
+    public struct ExportPlan: Codable, Sendable {
+        public let range: TimeRangeSeconds?
+        public let duration: Double
+        public let video: Bool
+        public let audio: Bool
+
+        public init(range: TimeRangeSeconds?, duration: Double, video: Bool, audio: Bool) {
+            self.range = range
+            self.duration = duration
+            self.video = video
+            self.audio = audio
+        }
+    }
+
+    public typealias LocalExportHandler = @Sendable (
+        _ source: URL, _ target: URL, _ range: TimeRangeSeconds?, _ requireAudio: Bool
+    ) async throws -> ExportPlan
+    public typealias VerifyHandler = @Sendable (URL, ExportPlan) async throws -> Void
+
     public typealias DanmakuBurnHandler = @Sendable (
         _ videoURL: URL,
         _ layoutJSONURL: URL,
@@ -66,6 +86,8 @@ public struct MediaPostProcessor: Sendable {
     public var remuxTS: TSRemuxHandler
     public var makeGIF: GifHandler
     public var exportClip: ClipHandler?
+    public var exportLocal: LocalExportHandler?
+    public var verifyExport: VerifyHandler?
     public var burnDanmaku: DanmakuBurnHandler?
 
     public init(
@@ -74,6 +96,8 @@ public struct MediaPostProcessor: Sendable {
         remuxTS: @escaping TSRemuxHandler = { try await MediaPostProcessor.defaultRemuxTS(inputURL: $0, outputURL: $1) },
         makeGIF: @escaping GifHandler = { try await MediaPostProcessor.defaultMakeGIF(sourceVideoURL: $0, outputGIFURL: $1, maxBytes: $2, onProgress: $3) },
         exportClip: ClipHandler? = nil,
+        exportLocal: LocalExportHandler? = nil,
+        verifyExport: VerifyHandler? = nil,
         burnDanmaku: DanmakuBurnHandler? = nil
     ) {
         self.merge = merge
@@ -81,6 +105,8 @@ public struct MediaPostProcessor: Sendable {
         self.remuxTS = remuxTS
         self.makeGIF = makeGIF
         self.exportClip = exportClip
+        self.exportLocal = exportLocal
+        self.verifyExport = verifyExport
         self.burnDanmaku = burnDanmaku
     }
 
@@ -178,7 +204,7 @@ public actor LiveDownloadQueue: DownloadQueue {
     private let maxInlineBackgroundFinishBytesLimit: Int64
 
     // Never repopulate from GRDB. A previous process may have used the same parse:N for another item.
-    private var liveHandles: [String: String] = [:]
+    private var liveHandles: [String: (key: String, option: MediaOption?)] = [:]
     private var tasksByID: [String: DownloadTaskRecord] = [:]
     private var orderedIDs: [String] = [] // newest first
     private var runningHandles: [String: Task<Void, Never>] = [:]
@@ -305,7 +331,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         )
 
         try await store.upsertTask(record)
-        liveHandles[id] = media.key
+        liveHandles[id] = (media.key, opt)
         tasksByID[record.id] = record
         orderedIDs.insert(record.id, at: 0)
         broadcast(.taskUpdated(record))
@@ -866,7 +892,31 @@ public actor LiveDownloadQueue: DownloadQueue {
                     throw QueueControlError.expiredSelection
                 }
                 failedDuringDownload = false
-                let readyURL = workDir.appendingPathComponent(readyArtifact.filename, isDirectory: false)
+                var readyURL = workDir.appendingPathComponent(readyArtifact.filename, isDirectory: false)
+                var readyExtension = readyArtifact.fileExtension
+                guard readyArtifact.exportPlan?.range == activeRecord.clipRange else {
+                    throw QueueControlError.expiredSelection
+                }
+                if let plan = readyArtifact.exportPlan {
+                    guard readyExtension == readyURL.pathExtension else { throw QueueControlError.expiredSelection }
+                    try await verifyExport(readyURL, plan: plan)
+                } else if readyArtifact.ordinaryVideo != true {
+                    // Pre-contract remux checkpoints have only the persisted option label
+                    // and tag. Keep the source until the recovered extraction is saved.
+                    let label = activeRecord.optionLabel
+                    if label.hasPrefix("仅音频") && label.localizedCaseInsensitiveContains("m4a") {
+                        guard let export = postProcessor.exportLocal else { throw QueueControlError.expiredSelection }
+                        let target = workDir.appendingPathComponent("recovered.m4a")
+                        guard target != readyURL else { throw QueueControlError.expiredSelection }
+                        let plan = try await export(readyURL, target, nil, true)
+                        guard plan.audio, !plan.video, plan.range == nil else { throw QueueControlError.expiredSelection }
+                        try await verifyExport(target, plan: plan)
+                        readyURL = target
+                        readyExtension = "m4a"
+                    } else if label.hasPrefix("仅音频") || readyArtifact.tag == "音频" || activeRecord.savedTag == "音频" {
+                        throw QueueControlError.expiredSelection
+                    }
+                }
                 let danmakuURL: URL? = readyArtifact.danmakuXMLPath.flatMap { path in
                     FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
                 }
@@ -878,7 +928,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                     title: readyArtifact.title,
                     tag: readyArtifact.tag,
                     usedIndex: readyArtifact.usedIndex,
-                    fileExtension: readyArtifact.fileExtension,
+                    fileExtension: readyExtension,
                     subs: readyArtifact.subs,
                     danmakuXML: danmakuURL,
                     burnedDanmaku: readyArtifact.burnedDanmaku,
@@ -892,9 +942,14 @@ public actor LiveDownloadQueue: DownloadQueue {
                 return false
             }
 
-            guard let handle = liveHandles[taskID], !handle.isEmpty else {
+            guard let selection = liveHandles[taskID], !selection.key.isEmpty else {
                 throw QueueControlError.expiredSelection
             }
+
+            let handle = selection.key
+            let needsBoth = (selection.option?.streamCount ?? 1) >= 2
+            let wantsAudio = selection.option?.kind == .audio
+            let wantsM4A = wantsAudio && selection.option?.container.lowercased() == "m4a"
 
             // Reconcile only after establishing that this task can resume.
             _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
@@ -922,6 +977,10 @@ public actor LiveDownloadQueue: DownloadQueue {
                 }
                 if let clipResult = try await clipHandler(activeRecord, handle, clipRange, workDir, clipProgress) {
                     guard clipResult.title == activeRecord.title else { throw QueueControlError.expiredSelection }
+                    if needsBoth || wantsM4A {
+                        try await verifyExport(clipResult.outputURL, plan: .init(
+                            range: clipRange, duration: clipRange.duration, video: needsBoth, audio: true))
+                    }
                     failedDuringDownload = false
                     var clipXML: URL?
                     if activeRecord.flags.hasDanmakuSource == true {
@@ -976,6 +1035,9 @@ public actor LiveDownloadQueue: DownloadQueue {
 
             // 2. Gallery + Live Photos branch.
             if response.gallery == true {
+                guard activeRecord.clipRange == nil, !wantsAudio, response.extractAudio != true else {
+                    throw QueueControlError.expiredSelection
+                }
                 try await completeGalleryPipeline(
                     taskID: taskID,
                     record: activeRecord,
@@ -1110,8 +1172,33 @@ public actor LiveDownloadQueue: DownloadQueue {
                 if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
             }
 
+            // Preserve the original selection even if fallback returns fewer streams.
+            let audioOnly = wantsAudio || response.extractAudio == true || response.audioOnly == true
+            let directM4A = audioOnly && (response.ext?.lowercased() == "m4a" || files[0].pathExtension.lowercased() == "m4a")
+            var exportPlan: MediaPostProcessor.ExportPlan?
+            if activeRecord.clipRange != nil || response.extractAudio == true || wantsM4A || directM4A {
+                guard let export = postProcessor.exportLocal, files.count <= 2 else {
+                    throw QueueControlError.downloadFailed("无法导出所选片段或音频")
+                }
+                await persistTransition(taskID: taskID, to: .converting)
+                let requireAudio = audioOnly || needsBoth || files.count == 2
+                guard !needsBoth || !audioOnly else { throw QueueControlError.expiredSelection }
+                ext = audioOnly ? "m4a" : "mp4"
+                let target = workDir.appendingPathComponent("selection.\(ext)")
+                guard !files.contains(target), target != outputURL else { throw QueueControlError.expiredSelection }
+                let plan = try await export(outputURL, target, activeRecord.clipRange, requireAudio)
+                guard plan.video == !audioOnly, plan.range == activeRecord.clipRange,
+                      !requireAudio || plan.audio else {
+                    throw QueueControlError.downloadFailed("导出轨道不符合要求")
+                }
+                exportPlan = plan
+                consumedSourceFiles = Array(Set(files + [outputURL]))
+                outputURL = target
+                if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+            }
+
             // 5. GIF conversion (X animated GIF).
-            if let gifMaxBytes = response.gif, gifMaxBytes > 0 {
+            if exportPlan == nil, let gifMaxBytes = response.gif, gifMaxBytes > 0 {
                 await persistTransition(taskID: taskID, to: .converting)
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "转成 GIF")
                 let gifURL = workDir.appendingPathComponent("out.gif", isDirectory: false)
@@ -1139,7 +1226,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             // 6. Optional danmaku burning (if enabled and composer wired).
             var danmakuXML: URL?
             var burnedDanmaku = false
-            if activeRecord.flags.danmaku, let burnHandler = postProcessor.burnDanmaku {
+            if exportPlan?.video != false, activeRecord.flags.danmaku, let burnHandler = postProcessor.burnDanmaku {
                 await persistTransition(taskID: taskID, to: .burning)
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "生成弹幕版")
                 do {
@@ -1181,6 +1268,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                 if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
             }
 
+            if let exportPlan { try await verifyExport(outputURL, plan: exportPlan) }
+
             // Persist ready-to-save manifest and drop consumed source streams BEFORE `saveVideo`
             // so peak disk drops from 3x (sources + merged + Photos copy) to 2x (merged + Photos copy).
             // If saving fails (e.g. `.photos` permission/storage error), `merged.mp4` + manifest remain for instant retry.
@@ -1189,6 +1278,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                 if finalSize > 0,
                    outputURL.deletingLastPathComponent().standardizedFileURL == workDir.standardizedFileURL {
                     let readyArtifact = ReadyMergedArtifact(
+                        ordinaryVideo: exportPlan == nil,
+                        exportPlan: exportPlan,
                         taskID: taskID,
                         mediaKey: activeRecord.mediaKey,
                         sourceURL: activeRecord.sourceURL,
@@ -1281,6 +1372,15 @@ public actor LiveDownloadQueue: DownloadQueue {
         return result
     }
 
+    private func verifyExport(_ url: URL, plan: MediaPostProcessor.ExportPlan) async throws {
+        guard let verify = postProcessor.verifyExport,
+              url.pathExtension.lowercased() == (plan.video ? "mp4" : "m4a"),
+              plan.range == nil || plan.duration == plan.range?.duration else {
+            throw QueueControlError.downloadFailed("无法验证导出文件")
+        }
+        try await verify(url, plan)
+    }
+
     private func completeVideoPipeline(
         taskID: String,
         record: DownloadTaskRecord,
@@ -1351,7 +1451,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
 
         var coverSaved = false
-        if record.flags.cover, let handle = liveHandles[taskID] {
+        if record.flags.cover, let handle = liveHandles[taskID]?.key {
             let coverDir = workDir.appendingPathComponent("cover", isDirectory: true)
             if let coverArgs = try? BridgeJSONCodec.encodeObject(["key": handle, "out_dir": coverDir.path]),
                let coverRaw = try? await pythonRuntime.call(function: PythonBridgeFunction.cover, argsJSON: coverArgs),
@@ -1382,7 +1482,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
 
         let qualitySuffix = burnedDanmaku ? " 弹幕版" : ""
-        if let handle = liveHandles[taskID] {
+        if let handle = liveHandles[taskID]?.key {
             try? await library.recordDownload(
                 mediaKey: handle,
                 optionIndex: usedIndex,
@@ -2017,6 +2117,8 @@ private enum QueueControlError: Error, LocalizedError {
 }
 
 private struct ReadyMergedArtifact: Codable, Sendable {
+    let ordinaryVideo: Bool?
+    let exportPlan: MediaPostProcessor.ExportPlan?
     // Legacy manifests lack these fields and cannot establish ownership after a restart.
     let taskID: String
     let mediaKey: String
@@ -2034,6 +2136,8 @@ private struct ReadyMergedArtifact: Codable, Sendable {
 }
 
 private struct RawDownloadResult: Decodable {
+    let extractAudio: Bool?
+    let audioOnly: Bool?
     let video_key: String?
     let files: [String]?
     let subs: [RawSubtitleItem]?
