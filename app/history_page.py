@@ -109,6 +109,7 @@ class HistoryPage:
 
     def _delete_parse(self, rec):
         self.history.delete_parse(rec['id'])
+        self._remove_bounded_history_id(rec['id'])
         self._after_history_change()
 
     def _record_parse(self, kind, pkey, title, platform, uploader, url, info='', count=0, size=0):
@@ -295,6 +296,7 @@ class HistoryPage:
             self.hist_bounded_view.customContextMenuRequested.connect(self._bounded_history_menu)
             self.hist_bounded_view.doubleClicked.connect(self._bounded_history_activated)
             self.hist_bounded_view.selectionModel().selectionChanged.connect(self._pick_count)
+            self.hist_bounded_view.verticalScrollBar().valueChanged.connect(self._bounded_history_scrolled)
             self.hist_scroll.hide()
             v.addWidget(self.hist_bounded_view, 1)
         else:
@@ -420,7 +422,10 @@ class HistoryPage:
         gen = self._hist_gen
         search = self.hist_search.text().strip()
         section, mode, kind_sel, limit = self.hist_section, self.hist_mode, self.hist_kind, self._hist_limit
+        page_size = 150 if getattr(self, 'hist_bounded_view', None) is not None else limit
         h = self.history
+        loaded_ids = ([row.get('id') for row in self.hist_bounded_model.rows]
+                      if getattr(self, 'hist_bounded_model', None) is not None else [])
         grid = mode == 'downloads' and self.settings.library_view == 'grid'
 
         def work():
@@ -428,18 +433,23 @@ class HistoryPage:
             sec_id = section if section in secs else None
             sec = secs.get(sec_id)
             if mode == 'downloads':
-                recs = h.recent(search, limit=limit + 1, section=sec_id, kind=VIDEO)
+                recs = h.recent(search, limit=page_size + 1, section=sec_id, kind=VIDEO)
                 total = h.count(sec_id, VIDEO)
-                for r in recs[:limit]:
+                for r in recs[:page_size]:
                     r['exists'] = bool(r['filepath']) and os.path.exists(r['filepath'])
-                metas = h.details([r['id'] for r in recs[:limit]]) if grid else {}
+                metas = h.details([r['id'] for r in recs[:page_size]]) if grid else {}
             else:
                 kind = None if sec else kind_sel
-                recs = h.parses(search, limit=limit + 1, kind=kind, section=sec_id)
+                recs = h.parses(search, limit=page_size + 1, kind=kind, section=sec_id)
                 total = h.parse_count(kind, sec_id)
             counts = {None: h.parse_count(), VIDEO: h.parse_count(kind=VIDEO), PAN: h.parse_count(kind=PAN),
                       'downloads': h.count(kind=VIDEO)}
+            present_ids = h.existing_ids(loaded_ids, 'downloads' if mode == 'downloads' else 'parses')
+            visible = recs[:page_size]
+            cursor = (visible[-1]['ts'], visible[-1]['id']) if visible else None
             return {'secs': secs, 'recs': recs, 'total': total, 'counts': counts, 'search': search, 'limit': limit,
+                    'page_size': page_size, 'cursor': cursor, 'has_more': len(recs) > page_size,
+                    'present_ids': present_ids,
                     'metas': metas if grid else None}
 
         def done(m):
@@ -522,7 +532,8 @@ class HistoryPage:
         search, limit = m['search'], m['limit']
         sec = self.sections.get(self.hist_section) if self.hist_section else None
         downloads = self.hist_mode == 'downloads'
-        recs, total = m['recs'][:limit], m['total']
+        page_size = m.get('page_size', limit)
+        recs, total = m['recs'][:page_size], m['total']
         if downloads:
             head = f'「{sec["name"]}」分区 {total} 个下载好的视频' if sec else f'下载好的视频 {total} 个'
         else:
@@ -530,22 +541,28 @@ class HistoryPage:
             what = {VIDEO: '视频', PAN: '网盘分享'}.get(kind, '')
             head = (f'「{sec["name"]}」分区 {total} 个网盘分享，点一下重新解析' if sec else
                     f'共 {total} 条{what}解析记录，点一下重新解析')
-        self.hist_count.setText(head + (f'；找到 {len(recs)}+ 条' if search and len(m['recs']) > limit else
+        self.hist_count.setText(head + (f'；找到 {len(recs)}+ 条' if search and m.get('has_more') else
                                         f'；找到 {len(recs)} 条' if search else ''))
         self.hist_clear_btn.setText('清空下载记录' if downloads else '清空历史')
         self.hist_view.setVisible(False)
         selected = self.hist_bounded_view.currentIndex().data(Qt.ItemDataRole.UserRole)
         selected_id = selected.get('id') if selected else None
         selected_ids = set(self.hist_bounded_selected) if getattr(self, 'hist_picking', False) else set()
-        scroll = self.hist_bounded_view.verticalScrollBar().value()
+        anchor = self._bounded_anchor()
+        loaded_ids = {row.get('id') for row in recs}
+        self.hist_bounded_model.remove_ids(
+            row.get('id') for row in self.hist_bounded_model.rows
+            if row.get('id') not in m.get('present_ids', loaded_ids))
         self.hist_bounded_model.set_rows(recs)
+        self._hist_bounded_cursor = m.get('cursor')
+        self._hist_bounded_has_more = bool(m.get('has_more'))
         if not getattr(self, '_hist_delegate_downloads', None) == downloads:
             self.hist_bounded_view.setItemDelegate(HistoryDelegate(downloads, self.hist_bounded_view))
             self._hist_delegate_downloads = downloads
         row = next((i for i, item in enumerate(recs) if item.get('id') == selected_id), -1)
         if row >= 0:
             self.hist_bounded_view.setCurrentIndex(self.hist_bounded_model.index(row, 0))
-        self.hist_bounded_view.verticalScrollBar().setValue(scroll)
+        self._restore_bounded_anchor(anchor)
         if self.hist_picking:
             selection = self.hist_bounded_view.selectionModel()
             selection.clearSelection()
@@ -555,6 +572,89 @@ class HistoryPage:
             self.hist_bounded_selected = selected_ids.intersection(item.get('id') for item in recs)
         self.hist_scope = self._history_scope()
         self._pick_history(self.hist_picking)
+
+    def _bounded_history_scrolled(self, value):
+        bar = self.hist_bounded_view.verticalScrollBar()
+        if bar.maximum() - value < 3 * self.hist_bounded_view.sizeHintForRow(0):
+            self._load_more_bounded_history()
+
+    def _bounded_anchor(self):
+        """Capture the first visible row and its pixel offset before a diff."""
+        view = self.hist_bounded_view
+        index = view.indexAt(view.viewport().rect().topLeft() + view.rect().topLeft())
+        if not index.isValid():
+            index = view.indexAt(view.viewport().rect().center())
+        if not index.isValid():
+            return None
+        row = index.data(Qt.ItemDataRole.UserRole) or {}
+        return row.get('id'), view.visualRect(index).top() - view.viewport().rect().top()
+
+    def _restore_bounded_anchor(self, anchor):
+        if not anchor:
+            return
+        row_id, offset = anchor
+        index = next((self.hist_bounded_model.index(i, 0) for i, row in enumerate(self.hist_bounded_model.rows)
+                      if row.get('id') == row_id), None)
+        if index is None:
+            return
+        self.hist_bounded_view.scrollTo(index, QListView.ScrollHint.PositionAtTop)
+        rect = self.hist_bounded_view.visualRect(index)
+        self.hist_bounded_view.verticalScrollBar().setValue(
+            self.hist_bounded_view.verticalScrollBar().value() + rect.top() - self.hist_bounded_view.viewport().rect().top() - offset)
+
+    def _load_more_bounded_history(self):
+        if (not self._hist_bounded_has_more or self._hist_bounded_loading or
+                self._hist_bounded_cursor is None or not self.history):
+            return
+        self._hist_bounded_loading = True
+        gen, cursor = self._hist_gen, self._hist_bounded_cursor
+        search = self.hist_search.text().strip()
+        section, mode, kind_sel = self.hist_section, self.hist_mode, self.hist_kind
+        loaded_ids = frozenset(row.get('id') for row in self.hist_bounded_model.rows)
+        table = 'downloads' if mode == 'downloads' else 'parses'
+        h = self.history
+
+        def work():
+            sec_id = section
+            if mode == 'downloads':
+                head = h.recent(search, limit=151, section=sec_id, kind=VIDEO)
+            else:
+                kind = None if sec_id else kind_sel
+                head = h.parses(search, limit=151, kind=kind, section=sec_id)
+            if mode == 'downloads':
+                recs = h.recent(search, limit=151, section=sec_id, kind=VIDEO, cursor=cursor)
+                for r in recs[:150]:
+                    r['exists'] = bool(r['filepath']) and os.path.exists(r['filepath'])
+            else:
+                kind = None if sec_id else kind_sel
+                recs = h.parses(search, limit=151, kind=kind, section=sec_id, cursor=cursor)
+            visible = recs[:150]
+            present = h.existing_ids(loaded_ids, table)
+            return (head[:150], visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor,
+                    len(recs) > 150, present)
+
+        def done(result):
+            self._hist_bounded_loading = False
+            if gen != self._hist_gen or self._history_scope() != (mode, kind_sel, section, search):
+                return
+            head, recs, cursor_next, more, present = result
+            anchor = self._bounded_anchor()
+            self.hist_bounded_model.remove_ids(row.get('id') for row in self.hist_bounded_model.rows
+                                               if row.get('id') not in present)
+            self.hist_bounded_model.merge_head(head)
+            self.hist_bounded_model.append_rows(recs)
+            self._hist_bounded_cursor, self._hist_bounded_has_more = cursor_next, more
+            self._restore_bounded_anchor(anchor)
+            self._pick_count()
+
+        self._bg(work, done, '读取下一页历史记录')
+
+    def _remove_bounded_history_id(self, row_id):
+        if getattr(self, 'hist_bounded_view', None) is None:
+            return
+        anchor = self._bounded_anchor()
+        self.hist_bounded_model.remove_ids([row_id])
+        self._restore_bounded_anchor(anchor)
 
     def _bounded_history_menu(self, pos):
         index = self.hist_bounded_view.indexAt(pos)
@@ -670,6 +770,7 @@ class HistoryPage:
 
     def _delete_history(self, row_id):
         self.history.delete(row_id)
+        self._remove_bounded_history_id(row_id)
         self._after_history_change()
 
     def _clear_history(self):

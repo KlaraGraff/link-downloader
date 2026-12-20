@@ -249,6 +249,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.hist_bounded_model = None
         self.hist_bounded_selected = set()
         self._hist_delegate_downloads = None
+        self._hist_bounded_cursor = None
+        self._hist_bounded_has_more = False
+        self._hist_bounded_loading = False
         self.hist_scope = None
         self.hist_pick = self.hist_send = None
         self._hist_limit = 150

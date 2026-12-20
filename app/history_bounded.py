@@ -26,6 +26,7 @@ class HistoryModel(QAbstractListModel):
             self.rows = rows
             for i in changed:
                 self.dataChanged.emit(self.index(i, 0), self.index(i, 0))
+
             return
         # Keep an unchanged prefix and suffix stable. Only the changed middle is
         # removed/inserted, preserving view selection and scroll where possible.
@@ -54,6 +55,40 @@ class HistoryModel(QAbstractListModel):
             if self.rows[i] != rows[i]:
                 self.rows[i] = rows[i]
                 self.dataChanged.emit(self.index(i, 0), self.index(i, 0))
+
+    def append_rows(self, rows):
+        """Append a cursor page, ignoring rows already present by stable ID."""
+        have = {row.get('id') for row in self.rows}
+        rows = [row for row in rows if row.get('id') not in have]
+        if not rows:
+            return 0
+        first = len(self.rows)
+        self.beginInsertRows(QModelIndex(), first, first + len(rows) - 1)
+        self.rows.extend(rows)
+        self.endInsertRows()
+        return len(rows)
+
+    def merge_head(self, rows):
+        """Merge a freshly read head while retaining already loaded tail rows."""
+        head = list(rows)
+        ids = {row.get('id') for row in head}
+        merged = head + [row for row in self.rows if row.get('id') not in ids]
+        self.set_rows(merged)
+
+    def remove_ids(self, row_ids):
+        """Remove deleted records using row notifications instead of a reset."""
+        remove = set(row_ids)
+        indexes = [i for i, row in enumerate(self.rows) if row.get('id') in remove]
+        groups = []
+        for index in indexes:
+            if groups and index == groups[-1][1] + 1:
+                groups[-1][1] = index
+            else:
+                groups.append([index, index])
+        for start, end in reversed(groups):
+            self.beginRemoveRows(QModelIndex(), start, end)
+            del self.rows[start:end + 1]
+            self.endRemoveRows()
 
     def rowCount(self, parent=QModelIndex()):
         return 0 if parent.isValid() else len(self.rows)
