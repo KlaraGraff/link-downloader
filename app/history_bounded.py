@@ -1,4 +1,4 @@
-"""Bounded native history list used by the opt-in macOS performance flag."""
+"""Bounded native history list enabled by default on macOS."""
 import os
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QSize, Qt
@@ -8,8 +8,8 @@ from PySide6.QtWidgets import QStyle, QStyledItemDelegate
 from . import core
 
 
-def enabled():
-    return os.environ.get('LD_BOUNDED_HISTORY') == '1'
+def enabled(mac):
+    return mac and os.environ.get('LD_BOUNDED_HISTORY', '1') == '1'
 
 
 class HistoryModel(QAbstractListModel):

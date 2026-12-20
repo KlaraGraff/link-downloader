@@ -5,8 +5,8 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from inspect import getclosurevars
 from types import SimpleNamespace
+from unittest.mock import patch
 
-os.environ['LD_BOUNDED_HISTORY'] = '1'
 from PySide6.QtCore import QObject, Qt
 from PySide6.QtWidgets import QApplication, QListView, QMainWindow, QHBoxLayout, QLabel, QVBoxLayout
 
@@ -62,6 +62,9 @@ class BoundedHistoryTest(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
+        self.enterContext(patch('app.history_page.MAC', True))
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('LD_BOUNDED_HISTORY', None)
         self.tmp = tempfile.TemporaryDirectory(prefix='link-history-')
         self.db = History(os.path.join(self.tmp.name, 'history.db'))
         for i in range(1000):
@@ -307,19 +310,22 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertNotIn(deleted, [self.model.index(i, 0).data(Qt.ItemDataRole.UserRole)['id'] for i in range(self.model.rowCount())])
         self.assertLessEqual(self.view.verticalScrollBar().value(), self.view.verticalScrollBar().maximum())
 
+    def test_default_bounded_and_explicit_mac_opt_out(self):
+        self.assertTrue(enabled(True))
+        self.assertFalse(enabled(False))
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        self.assertTrue(enabled(True))
+        self.assertFalse(enabled(False))
+        for value in ('0', 'false', 'off', ''):
+            os.environ['LD_BOUNDED_HISTORY'] = value
+            self.assertFalse(enabled(True))
+
     def test_flag_off_parity(self):
-        old = os.environ.pop('LD_BOUNDED_HISTORY', None)
-        try:
-            self.assertFalse(enabled())
-            page = HistoryHarness(self.db)
-            self.addCleanup(page.close)
-            self.assertIsNone(page.hist_bounded_view)
-            self.assertFalse(page.hist_scroll.isHidden())
-        finally:
-            if old is None:
-                os.environ['LD_BOUNDED_HISTORY'] = '1'
-            else:
-                os.environ['LD_BOUNDED_HISTORY'] = old
+        os.environ['LD_BOUNDED_HISTORY'] = '0'
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        self.assertIsNone(page.hist_bounded_view)
+        self.assertFalse(page.hist_scroll.isHidden())
 
 
 if __name__ == '__main__':

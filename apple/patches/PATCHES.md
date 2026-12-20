@@ -34,7 +34,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P25** | `c_local_only` | new `app/task_viewport.py` | 205 | medium | macOS viewport behind P24 flag (integration in P07 and P24) | Native macOS list or upstream equivalent |
 | **P26** | `b_upstream_pr` | `app/task_files.py`, `pan/internal/fsutil/publish_other.go` | 160 | low | A18 exclusive publication on unsupported volumes | Merged upstream |
 | **P27** | `b_upstream_pr` | `pan/internal/engine/types.go`, `pan/internal/provider/torrent/workfiles.go`, `pan/internal/queue/torrent_files.go`, `pan/internal/queue/torrent_legacy_test.go` | 130 | low | A18 verified torrent identities | Merged upstream |
-| **P28** | `c_local_only` | `app/history.py`, `app/history_page.py`, new `app/history_bounded.py`, new `tools/test_history_bounded.py` | 720 | medium | macOS bounded history and incremental paging behind `LD_BOUNDED_HISTORY=1` (window state in P07) | Native macOS history list or equivalent upstream support |
+| **P28** | `c_local_only` | `app/history.py`, `app/history_page.py`, new `app/history_bounded.py`, new `tools/test_history_bounded.py` | 720 | medium | macOS bounded history and incremental paging default-on, disable with `LD_BOUNDED_HISTORY=0` (window state in P07) | Native macOS history list or equivalent upstream support |
 
 ### P16 notes
 
