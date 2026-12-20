@@ -218,6 +218,17 @@ class BoundedHistoryTest(unittest.TestCase):
         old_done(old_work())
         self.assertEqual(current_ids, [row['id'] for row in page.hist_bounded_model.rows])
 
+    def test_next_page_worker_uses_plain_snapshot_only(self):
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        self._load_first_page(page)
+        page._load_more_bounded_history()
+        work, _done = page.jobs[-1]
+        page.hist_bounded_model = None
+        result = work()
+        self.assertEqual(len(result), 5)
+        self.assertTrue(result[4])
+
     def test_selection_and_send_across_loaded_pages(self):
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)

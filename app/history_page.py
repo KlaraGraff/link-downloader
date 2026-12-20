@@ -610,6 +610,8 @@ class HistoryPage:
         gen, cursor = self._hist_gen, self._hist_bounded_cursor
         search = self.hist_search.text().strip()
         section, mode, kind_sel = self.hist_section, self.hist_mode, self.hist_kind
+        loaded_ids = frozenset(row.get('id') for row in self.hist_bounded_model.rows)
+        table = 'downloads' if mode == 'downloads' else 'parses'
         h = self.history
 
         def work():
@@ -627,8 +629,7 @@ class HistoryPage:
                 kind = None if sec_id else kind_sel
                 recs = h.parses(search, limit=151, kind=kind, section=sec_id, cursor=cursor)
             visible = recs[:150]
-            present = h.existing_ids([row.get('id') for row in self.hist_bounded_model.rows],
-                                     'downloads' if mode == 'downloads' else 'parses')
+            present = h.existing_ids(loaded_ids, table)
             return (head[:150], visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor,
                     len(recs) > 150, present)
 
