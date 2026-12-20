@@ -74,7 +74,8 @@ final class AppEnvironment {
     private var isIdleTimerDisabledForPostProcessing = false
     private var postProcessingBackgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     private var pausedPanForBackground = false
-    private var pausedPanForMeteredNetwork = false
+    private var needsPanLaunchReconciliation = false
+    private var systemPausedPanIDs = Set<String>()
     private var declinedCellularPromptLocally = false
     private var queueEventsTask: Task<Void, Never>?
     private var panEventsTask: Task<Void, Never>?
@@ -416,6 +417,7 @@ final class AppEnvironment {
             self.syncPanContinuedProcessing(for: startupOutcome.6)
             self.isEngineReady = true
             self.startBackgroundEventObservers()
+            await self.reconcilePanAfterLaunch()
             await self.checkPendingCaptchas()
             Self.logger.notice("Background bootstrap ready (python=\(startupOutcome.0.pythonVersion, privacy: .public), activeTasks=\(startupOutcome.1, privacy: .public))")
 
@@ -511,7 +513,7 @@ final class AppEnvironment {
         let notifier = self.notifier
         Task { [weak self] in
             defer { handoffAssertion.end() }
-            let (hasPostProcessing, didPausePan) = await Task.detached(priority: .utility) {
+            let (hasPostProcessing, pausedIDs) = await Task.detached(priority: .utility) {
                 let videoTasks = await coreServices.downloadQueue.tasks()
                 let hasPostProcessing = videoTasks.contains {
                     $0.status.isPostProcessing || $0.status == .finishing
@@ -535,11 +537,13 @@ final class AppEnvironment {
                     }
                 }
 
-                var pausedPan = false
+                var pausedPan: [String] = []
                 if !isExpired() {
                     let panTasks = (try? await pan.listTasks()) ?? []
                     let activePanTasks = panTasks.filter(\.isActive)
-                    if !activePanTasks.isEmpty && !isExpired() {
+                    if activePanTasks.isEmpty && panTasks.contains(where: { $0.status == .failed && $0.retryAtMillis > 0 }) && !isExpired() {
+                        pausedPan = (try? await pan.pauseForSystem()) ?? []
+                    } else if !activePanTasks.isEmpty && !isExpired() {
                         let runningPanTasks = activePanTasks.filter { $0.status == .running }
                         let tasksRequiringTier1 = runningPanTasks.isEmpty ? activePanTasks : runningPanTasks
                         var allHostedByTier1 = true
@@ -556,10 +560,9 @@ final class AppEnvironment {
                             }
                         }
                         if !allHostedByTier1 && !isExpired() {
-                            try? await pan.pauseAll()
-                            pausedPan = true
-                            if !isExpired() {
-                                await notifier.notifyBackgroundPaused(pausedCount: activePanTasks.count)
+                            pausedPan = (try? await pan.pauseForSystem()) ?? []
+                            if !pausedPan.isEmpty && !isExpired() {
+                                await notifier.notifyBackgroundPaused(pausedCount: pausedPan.count)
                             }
                         }
                     }
@@ -570,15 +573,8 @@ final class AppEnvironment {
             if hasPostProcessing && self.isInBackground {
                 self.beginPostProcessingBackgroundTaskIfNeeded()
             }
-            if didPausePan {
-                if self.isInBackground {
-                    self.pausedPanForBackground = true
-                } else {
-                    Task.detached(priority: .utility) {
-                        try? await pan.resumeAll()
-                    }
-                }
-            }
+            self.systemPausedPanIDs.formUnion(pausedIDs)
+            await self.resumePanIfAllowed()
         }
     }
 
@@ -590,20 +586,16 @@ final class AppEnvironment {
         currentBackgroundCycleFlag = nil
         endPostProcessingBackgroundTask()
         guard didBootstrap || isEngineReady else { return }
-        let shouldResumePan = pausedPanForBackground
         pausedPanForBackground = false
         let coreServices = core
-        let pan = panEngine
 
         Task { [weak self] in
             await Task.detached(priority: .utility) {
                 let reclaimedIDs = await coreServices.backgroundTransfer.reclaimAllToForeground()
                 await coreServices.downloadQueue.reclaimFromBackground(taskIDs: reclaimedIDs)
                 _ = try? await coreServices.backgroundTransfer.reconcilePendingChunks()
-                if shouldResumePan {
-                    try? await pan.resumeAll()
-                }
             }.value
+            await self?.resumePanIfAllowed()
             self?.refreshSidebarMetadata()
             await self?.checkPendingCaptchas()
         }
@@ -675,11 +667,42 @@ final class AppEnvironment {
 
     // MARK: - Global Metered Network Guard (#42)
 
+    // A new process has no local IDs. Only the queue knows which saved
+    // pauses can be released. Keep this check pending while offline or held.
+    func reconcilePanAfterLaunch() async {
+        needsPanLaunchReconciliation = true
+        await resumePanIfAllowed()
+    }
+
+    private var hasPanRecoveryWork: Bool {
+        needsPanLaunchReconciliation || !systemPausedPanIDs.isEmpty
+    }
+
+    // Background and network holds overlap. The queue has the final say on
+    // ownership, including user actions since the pause and cancellation races.
+    private func resumePanIfAllowed() async {
+        guard hasPanRecoveryWork, !isInBackground, !pausedPanForBackground else { return }
+        guard await core.netGuard.canAutoResumeDownloads,
+              !isInBackground, !pausedPanForBackground, hasPanRecoveryWork else { return }
+        needsPanLaunchReconciliation = false
+        let pending = systemPausedPanIDs
+        systemPausedPanIDs.removeAll()
+        do {
+            try await panEngine.resumeSystemPaused()
+        } catch {
+            needsPanLaunchReconciliation = true
+            systemPausedPanIDs.formUnion(pending)
+        }
+    }
+
     func handleNetworkStateChange(_ state: NetworkPathState) async {
         let policy = await core.netGuard.policy
         switch state {
         case .cellular, .constrained:
-            guard policy != .allow else { return }
+            guard policy != .allow else {
+                await resumePanIfAllowed()
+                return
+            }
             let videoTasks = await core.downloadQueue.tasks()
             let panTasks = (try? await panEngine.listTasks()) ?? []
             let activeVideoCount = videoTasks.filter {
@@ -691,9 +714,9 @@ final class AppEnvironment {
             if activeVideoCount > 0 {
                 await core.downloadQueue.pauseAll(reason: .meteredNetwork)
             }
-            if activePanCount > 0 {
-                try? await panEngine.pauseAll()
-                pausedPanForMeteredNetwork = true
+            if activePanCount > 0 || panTasks.contains(where: { $0.status == .failed && $0.retryAtMillis > 0 }) {
+                systemPausedPanIDs.formUnion((try? await panEngine.pauseForSystem()) ?? [])
+                await resumePanIfAllowed()
             }
 
             let totalAffected = max(activeVideoCount, heldVideoCount) + activePanCount
@@ -714,10 +737,7 @@ final class AppEnvironment {
             if hasHeldVideo {
                 await core.downloadQueue.resumeHeldByNetwork()
             }
-            if pausedPanForMeteredNetwork {
-                pausedPanForMeteredNetwork = false
-                try? await panEngine.resumeAll()
-            }
+            await resumePanIfAllowed()
             if hasHeldVideo {
                 refreshSidebarMetadata()
             }
@@ -747,7 +767,7 @@ final class AppEnvironment {
         let videoTasks = await core.downloadQueue.tasks()
         let panTasks = (try? await panEngine.listTasks()) ?? []
         let heldVideoCount = videoTasks.filter(\.heldByNetwork).count
-        let pausedPanCount = pausedPanForMeteredNetwork ? panTasks.filter { $0.status == .paused }.count : 0
+        let pausedPanCount = panTasks.filter { systemPausedPanIDs.contains($0.id) && $0.status == .paused }.count
         let computedCount = heldVideoCount + pausedPanCount
         let computedRemaining: Int64 = {
             if let remainingBytes { return remainingBytes }
@@ -758,7 +778,7 @@ final class AppEnvironment {
                     return sum + (total - task.downloadedBytes)
                 }
             let panRem = panTasks
-                .filter { $0.status == .paused }
+                .filter { $0.status == .paused && (force || systemPausedPanIDs.contains($0.id)) }
                 .reduce(Int64(0)) { sum, task in
                     guard task.totalBytes > task.downloadedBytes else { return sum }
                     return sum + (task.totalBytes - task.downloadedBytes)
@@ -782,8 +802,9 @@ final class AppEnvironment {
         for task in videoTasks where task.status == .paused {
             await core.downloadQueue.resume(taskID: task.id, bypassMeteredGuard: true)
         }
+        // The user explicitly chose to resume all, including manual pauses.
         try? await panEngine.resumeAll()
-        pausedPanForMeteredNetwork = false
+        systemPausedPanIDs.removeAll()
         isMeteredPromptPresented = false
         meteredPausedCount = 0
         meteredRemainingBytes = 0
@@ -801,9 +822,9 @@ final class AppEnvironment {
             await core.downloadQueue.pauseAll(reason: .meteredNetwork)
         }
         let panTasks = (try? await panEngine.listTasks()) ?? []
-        if panTasks.contains(where: \.isActive) {
-            try? await panEngine.pauseAll()
-            pausedPanForMeteredNetwork = true
+        if panTasks.contains(where: { $0.isActive || ($0.status == .failed && $0.retryAtMillis > 0) }) {
+            systemPausedPanIDs.formUnion((try? await panEngine.pauseForSystem()) ?? [])
+            await resumePanIfAllowed()
         }
         refreshSidebarMetadata()
     }
@@ -969,18 +990,17 @@ final class AppEnvironment {
         }
         guard let pauseEpoch else { return }
 
-        let panTasks = (try? await pan.listTasks()) ?? []
-        let activeCount = max(1, panTasks.filter(\.isActive).count)
-        try? await pan.pauseAll()
-        await notifier.notifyBackgroundPaused(pausedCount: activeCount)
-
-        // If the app returned to foreground while `pan.pauseAll()` was in flight, resume immediately.
-        let returnedDuringPause = await MainActor.run {
-            self.backgroundCycleEpoch != pauseEpoch
+        let ids = (try? await pan.pauseForSystem()) ?? []
+        await MainActor.run {
+            self.systemPausedPanIDs.formUnion(ids)
+            if self.backgroundCycleEpoch == pauseEpoch && ids.isEmpty {
+                self.pausedPanForBackground = false
+            }
         }
-        if returnedDuringPause {
-            try? await pan.resumeAll()
+        if !ids.isEmpty {
+            await notifier.notifyBackgroundPaused(pausedCount: ids.count)
         }
+        await resumePanIfAllowed()
     }
 
     // MARK: - Post-Processing Idle Timer & Background Grace Period

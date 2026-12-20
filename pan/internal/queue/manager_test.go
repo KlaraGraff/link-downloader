@@ -515,3 +515,61 @@ func TestSettingsPersist(t *testing.T) {
 		t.Fatalf("设置没有保存：%+v", got)
 	}
 }
+
+func TestSystemResumeOnlyRestartsSystemPausedJobs(t *testing.T) {
+	manual := &Task{ID: "manual", Status: StatusQueued}
+	failed := &Task{ID: "failed", Status: StatusFailed, Error: "login", NeedLogin: true, AutoRetries: 2}
+	active := &Task{ID: "active", Status: StatusQueued}
+	m := &Manager{events: newRecorder(), tasks: map[string]*Task{
+		manual.ID: manual, failed.ID: failed, active.ID: active,
+	}, order: []string{manual.ID, failed.ID, active.ID}}
+	if err := m.Pause(manual.ID); err != nil {
+		t.Fatal(err)
+	}
+	m.PauseForSystem()
+	if active.Status != StatusPaused {
+		t.Fatal("active job did not pause")
+	}
+	m.ResumeSystemPaused()
+	if manual.Status != StatusPaused {
+		t.Error("manual pause lost")
+	}
+	if failed.Status != StatusFailed || failed.Error != "login" || !failed.NeedLogin || failed.AutoRetries != 2 {
+		t.Error("failure or retry state lost")
+	}
+	if active.Status != StatusQueued {
+		t.Error("system pause did not resume")
+	}
+}
+
+func TestSystemResumeDuringCancellation(t *testing.T) {
+	for _, userPause := range []string{"before", "during", "after", "none"} {
+		t.Run(userPause, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			task := &Task{ID: "active", Status: StatusRunning}
+			j := &job{cancel: cancel}
+			m := &Manager{events: newRecorder(), tasks: map[string]*Task{task.ID: task},
+				jobs: map[string]*job{task.ID: j}, order: []string{task.ID}}
+			if userPause == "before" {
+				m.Pause(task.ID)
+			}
+			m.PauseForSystem()
+			if userPause == "during" {
+				m.Pause(task.ID)
+			}
+			m.ResumeSystemPaused()
+			if userPause == "after" {
+				m.Pause(task.ID)
+			}
+			m.finishJob(ctx, task, j, context.Canceled)
+			want := StatusPaused
+			if userPause == "none" {
+				want = StatusQueued
+			}
+			if task.Status != want {
+				t.Fatalf("got %s, want %s", task.Status, want)
+			}
+		})
+	}
+}

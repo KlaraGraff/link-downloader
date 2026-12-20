@@ -9,6 +9,66 @@ import XCTest
 @MainActor
 final class ContinuedProcessingAppTests: XCTestCase {
 
+    func testPanLaunchReconcilesSavedPausesOnceNetworkPermits() async throws {
+        let pan = FakePanEngine(initialTasks: [PanTaskStatus.paused, .running, .failed].enumerated().map {
+            PanTask(id: String($0.offset), provider: .baidu, name: "job", status: $0.element, downloadedBytes: 0, totalBytes: 1)
+        })
+        _ = try await pan.pauseForSystem()
+        let network = FakeNetGuard(policy: .wifiOnly, state: .cellular)
+        let env = makeEnvironment(
+            panEngine: pan,
+            backgroundTransfer: ContinuedTestBackgroundTransfer(activeContinuedTaskIDs: []),
+            network: network
+        )
+        await env.reconcilePanAfterLaunch()
+        let held = try await pan.listTasks()
+        XCTAssertEqual(held.map(\.status), [.paused, .paused, .failed])
+        await network.setState(.wifi)
+        await env.handleNetworkStateChange(.wifi)
+        let released = try await pan.listTasks()
+        XCTAssertEqual(released.map(\.status), [.paused, .running, .failed])
+    }
+
+    func testPanSystemResumeRequiresForegroundAndPermittedNetwork() async throws {
+        for wifiFirst in [true, false] {
+            let pan = FakePanEngine(initialTasks: [PanTaskStatus.running, .failed, .queued].enumerated().map {
+                PanTask(id: String($0.offset), provider: .baidu, name: "job", status: $0.element, downloadedBytes: 0, totalBytes: 1)
+            })
+            try await pan.pause(taskID: "0")
+            let network = FakeNetGuard(policy: .wifiOnly, state: .wifi)
+            let env = makeEnvironment(
+                panEngine: pan,
+                backgroundTransfer: ContinuedTestBackgroundTransfer(activeContinuedTaskIDs: []),
+                network: network
+            )
+            if wifiFirst {
+                await network.setState(.cellular)
+                await env.handleNetworkStateChange(.cellular)
+                env.handleDidEnterBackground()
+                await network.setState(.wifi)
+                await env.handleNetworkStateChange(.wifi)
+            } else {
+                env.handleDidEnterBackground()
+                await env.handlePanContinuedProcessingExpired(taskID: "pan:2")
+                await network.setState(.cellular)
+                await env.handleNetworkStateChange(.cellular)
+                env.handleDidBecomeActive()
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            let held = try await pan.listTasks()
+            XCTAssertEqual(held.map(\.status), [.paused, .failed, .paused])
+            if wifiFirst {
+                env.handleDidBecomeActive()
+            } else {
+                await network.setState(.wifi)
+                await env.handleNetworkStateChange(.wifi)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+            let released = try await pan.listTasks()
+            XCTAssertEqual(released.map(\.status), [.paused, .failed, .running])
+        }
+    }
+
     // MARK: - Pan Tier 1 Active: No Premature Pause in Background
 
     func testDidEnterBackgroundSkipsPanPauseWhenTier1ContinuedProcessingIsActive() async throws {
@@ -262,6 +322,7 @@ final class ContinuedProcessingAppTests: XCTestCase {
         pythonRuntime: any PythonRuntime = FakePythonRuntime(),
         panEngine: any PanEngine,
         backgroundTransfer: any BackgroundTransfer,
+        network: any NetGuard = FakeNetGuard(),
         notifier: any NotificationDelivering = NoopNotifier(),
         hostServices: any HostServices = FakeHostServices(),
         panContinuedProgressMinInterval: Duration = .seconds(1)
@@ -273,7 +334,7 @@ final class ContinuedProcessingAppTests: XCTestCase {
             downloadQueue: FakeDownloadQueue(),
             progressStore: LiveProgressStore(),
             backgroundTransfer: backgroundTransfer,
-            netGuard: FakeNetGuard(),
+            netGuard: network,
             library: FakeLibrary(),
             hostServices: hostServices
         )
@@ -426,6 +487,21 @@ private actor ContinuedTestPanEngine: PanEngine {
     func pauseMany(taskIDs: [String]) async throws {}
     func resumeMany(taskIDs: [String]) async throws {}
     func removeMany(taskIDs: [String], deleteFile: Bool) async throws {}
+
+    private var systemPaused = Set<String>()
+    func pauseForSystem() async throws -> [String] {
+        let ids = tasks.filter(\.isActive).map(\.id)
+        systemPaused.formUnion(ids)
+        try await pauseAll()
+        return ids
+    }
+
+    func resumeSystemPaused() async throws {
+        let original = tasks
+        try await resumeAll()
+        tasks = zip(original, tasks).map { systemPaused.contains($0.0.id) ? $0.1 : $0.0 }
+        systemPaused.removeAll()
+    }
 
     func pauseAll() async throws {
         pauseAllCallCount += 1

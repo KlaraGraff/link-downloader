@@ -112,6 +112,21 @@ private actor GroupBTestPanEngine: PanEngine {
     func resumeMany(taskIDs: [String]) async throws {}
     func removeMany(taskIDs: [String], deleteFile: Bool) async throws {}
 
+    private var systemPaused = Set<String>()
+    func pauseForSystem() async throws -> [String] {
+        let ids = tasks.filter(\.isActive).map(\.id)
+        systemPaused.formUnion(ids)
+        try await pauseAll()
+        return ids
+    }
+
+    func resumeSystemPaused() async throws {
+        let original = tasks
+        try await resumeAll()
+        tasks = zip(original, tasks).map { systemPaused.contains($0.0.id) ? $0.1 : $0.0 }
+        systemPaused.removeAll()
+    }
+
     func pauseAll() async throws {
         pauseAllCallCount += 1
         tasks = tasks.map { task in
@@ -175,6 +190,40 @@ private actor GroupBTestPanEngine: PanEngine {
 
 @MainActor
 final class ParityGroupBTests: XCTestCase {
+
+    func testPanLaunchWaitsForConfirmedNetworkBeforeResuming() async throws {
+        let monitor = GroupBFakeNetworkPathMonitor()
+        let network = LiveNetGuard(policy: .wifiOnly, pathMonitor: monitor)
+        let pan = GroupBTestPanEngine(tasks: [
+            PanTask(id: "saved", provider: .baidu, name: "job", status: .running, downloadedBytes: 0, totalBytes: 1)
+        ])
+        _ = try await pan.pauseForSystem()
+        let env = AppEnvironment(
+            core: makeTestCoreServices(netGuard: network),
+            panEngine: pan,
+            media: .preview,
+            initiallyReady: true,
+            suppressOnboarding: true
+        )
+        var events = await network.stateStream().makeAsyncIterator()
+        await env.reconcilePanAfterLaunch()
+        let placeholder = await events.next()
+        await env.handleNetworkStateChange(try XCTUnwrap(placeholder))
+        let unknownCalls = await pan.resumeAllCallCount
+        XCTAssertEqual(unknownCalls, 0)
+
+        monitor.emit(NetworkPathSnapshot(isSatisfied: true, usesCellular: true))
+        let cellular = await events.next()
+        await env.handleNetworkStateChange(try XCTUnwrap(cellular))
+        let cellularCalls = await pan.resumeAllCallCount
+        XCTAssertEqual(cellularCalls, 0)
+
+        monitor.emit(NetworkPathSnapshot(isSatisfied: true, usesWiFi: true))
+        let wifi = await events.next()
+        await env.handleNetworkStateChange(try XCTUnwrap(wifi))
+        let wifiCalls = await pan.resumeAllCallCount
+        XCTAssertEqual(wifiCalls, 1)
+    }
 
     // MARK: - #27 Global Baidu Captcha Sheet
 

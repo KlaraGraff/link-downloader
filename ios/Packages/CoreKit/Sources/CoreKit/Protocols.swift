@@ -238,6 +238,8 @@ public extension BackgroundTransfer {
 
 /// Cellular / constrained network guard (PLAN.md §4 / §8 / §15.2).
 public protocol NetGuard: Sendable {
+    /// True only when a known path and the current policy permit unattended recovery.
+    var canAutoResumeDownloads: Bool { get async }
     var policy: MeteredNetworkPolicy { get async }
     var isBlocked: Bool { get async }
     var allowsCellularAccess: Bool { get async }
@@ -250,6 +252,14 @@ public protocol NetGuard: Sendable {
 }
 
 public extension NetGuard {
+    var canAutoResumeDownloads: Bool {
+        get async {
+            let state = await currentState()
+            let currentPolicy = await policy
+            return state == .wifi || (state != .offline && currentPolicy == .allow)
+        }
+    }
+
     var allowsCellularAccess: Bool {
         get async {
             await policy == .allow

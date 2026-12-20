@@ -5,6 +5,7 @@ package panmobile
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,17 @@ import (
 	"sync"
 	"time"
 )
+
+// System pause ownership is private to the mobile session.
+func init() {
+	methods["pauseForSystem"] = method{inline: true, run: func(s *server, _ context.Context, _ params) (any, error) {
+		return s.core.Queue.PauseForSystem(), nil
+	}}
+	methods["resumeSystemPaused"] = method{inline: true, run: func(s *server, _ context.Context, _ params) (any, error) {
+		s.core.Queue.ResumeSystemPaused()
+		return nil, nil
+	}}
+}
 
 // LineHandler 收到引擎输出的每一行（回复或事件，JSON）。
 // 在 Go 线程上调用，Swift 端必须立即抛给后台串行队列，严禁同步阻塞。

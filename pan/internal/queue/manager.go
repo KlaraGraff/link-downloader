@@ -97,6 +97,9 @@ type Manager struct {
 }
 
 type job struct {
+	removeRequest *removeCause
+	pausing       bool
+	resumeOnPause bool
 	done          chan struct{} // 等待下载退出和文件清理结束
 	removal       []RemovalItem // 只在 done 关闭后读取
 	cancel        context.CancelCauseFunc
@@ -429,9 +432,17 @@ func (m *Manager) Pause(id string) error {
 }
 
 func (m *Manager) pauseLocked(t *Task) {
+	if t.SystemPaused {
+		t.SystemPaused = false
+		m.saveLocked()
+	}
+	if j := m.jobs[t.ID]; j != nil {
+		j.resumeOnPause = false
+	}
 	switch t.Status {
 	case StatusRunning:
 		if j := m.jobs[t.ID]; j != nil {
+			j.pausing = true
 			j.phase = "正在暂停"
 			j.cancel(errPause) // 状态在下载协程退出后变为“已暂停”
 		}
@@ -468,6 +479,7 @@ func (m *Manager) Resume(id string) error {
 }
 
 func (m *Manager) resumeLocked(t *Task) bool {
+	t.SystemPaused = false
 	if t.Status != StatusPaused && t.Status != StatusFailed {
 		return false
 	}
@@ -500,8 +512,15 @@ func (m *Manager) remove(id string, deleteFile bool) (*job, []RemovalItem) {
 		return nil, nil
 	}
 	if j := m.jobs[id]; j != nil {
+		t.SystemPaused = false
+		j.resumeOnPause = false
 		j.phase = "正在删除"
-		j.cancel(removeCause{deleteFile: deleteFile}) // 下载协程退出后再删文件
+		// Context retains the first cancellation cause, even if removal follows a pause.
+		if j.removeRequest == nil {
+			j.removeRequest = &removeCause{deleteFile: deleteFile}
+		}
+		m.saveLocked()
+		j.cancel(*j.removeRequest) // 下载协程退出后再删文件
 		return j, nil
 	}
 	m.stopTimerLocked(id)
@@ -556,6 +575,56 @@ func (m *Manager) RemoveManyWithReport(ctx context.Context, ids []string, delete
 		return report, errors.New("未能保存任务列表，请检查剩余空间后重试")
 	}
 	return report, nil
+}
+
+// PauseForSystem claims only active tasks. A user cancellation can still
+// look running until finishJob takes the lock.
+func (m *Manager) PauseForSystem() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ids := []string{}
+	for _, id := range m.order {
+		t := m.tasks[id]
+		if t.Status == StatusFailed && t.RetryAt != 0 {
+			// Do not let a pending retry bypass the hold or queue itself on reload.
+			m.stopTimerLocked(id)
+			t.RetryAt = 0
+			m.saveLocked()
+			m.events.TaskUpdated(m.viewLocked(t))
+			continue
+		}
+		if t.Status == StatusRunning {
+			j := m.jobs[id]
+			if j == nil || j.removeRequest != nil || (j.pausing && !j.resumeOnPause) {
+				continue
+			}
+		} else if t.Status != StatusQueued {
+			continue
+		}
+		m.pauseLocked(t)
+		t.SystemPaused = true
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+// ResumeSystemPaused releases only pauses still owned by the system.
+func (m *Manager) ResumeSystemPaused() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for id, t := range m.tasks {
+		if !t.SystemPaused {
+			continue
+		}
+		t.SystemPaused = false
+		if t.Status == StatusPaused {
+			m.resumeLocked(t)
+		} else if j := m.jobs[id]; j != nil && j.pausing {
+			j.resumeOnPause = true
+			m.saveLocked()
+		}
+	}
+	m.scheduleLocked()
 }
 
 // PauseAll 暂停所有任务。
@@ -1292,6 +1361,12 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 	delete(m.jobs, t.ID)
 	t.Crashes = 0
 	cause := context.Cause(ctx)
+	if j.removeRequest != nil {
+		cause = *j.removeRequest
+	}
+	if err == nil || !errors.Is(cause, errPause) {
+		t.SystemPaused = false
+	}
 	var rc removeCause
 	switch {
 	case errors.As(cause, &rc):
@@ -1310,6 +1385,11 @@ func (m *Manager) finishJob(ctx context.Context, t *Task, j *job, err error) {
 		m.finishInBackgroundLocked(t)
 	case errors.Is(cause, errPause):
 		t.Status = StatusPaused
+		if j.resumeOnPause {
+			m.resumeLocked(t)
+			m.scheduleLocked()
+			return
+		}
 	case errors.Is(cause, errShutdown):
 		t.Status = StatusQueued // 下次启动继续
 	case engine.NetworkTimeout(err) && !account.NeedsLogin(err) && !m.closed &&
@@ -1392,6 +1472,7 @@ func (m *Manager) stopTimerLocked(id string) {
 // removeLocked 从列表删除任务，并删除临时文件；completed && deleteFile 时连正式文件也删除。
 func (m *Manager) removeLocked(t *Task, completed, deleteFile bool) []RemovalItem {
 	m.finishInBackgroundLocked(t) // 例如删除临时转存到网盘里的文件
+	t.SystemPaused = false
 	delete(m.tasks, t.ID)
 	for i, id := range m.order {
 		if id == t.ID {
@@ -1605,7 +1686,16 @@ func (m *Manager) tick(checkpoint bool) {
 func (m *Manager) marshalLocked() []byte {
 	list := make([]*Task, 0, len(m.order))
 	for _, id := range m.order {
-		list = append(list, m.tasks[id])
+		t := m.tasks[id]
+		// A resolver can outlive the pause request. Persist the accepted intent
+		// without changing the running status used for live job accounting.
+		if j := m.jobs[id]; j != nil && j.pausing && !j.resumeOnPause {
+			snapshot := *t
+			snapshot.Status = StatusPaused
+			snapshot.Recheck = t.FilePath != "" && t.Provider != share.Torrent
+			t = &snapshot
+		}
+		list = append(list, t)
 	}
 	data, err := json.Marshal(struct {
 		Tasks    []*Task   `json:"tasks"`

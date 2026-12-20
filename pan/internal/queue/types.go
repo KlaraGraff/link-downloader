@@ -71,6 +71,8 @@ type EventSink interface {
 
 // Task 是保存到磁盘的任务数据。
 type Task struct {
+	SystemPaused bool `json:"systemPaused,omitempty"`
+
 	waitSince time.Time
 	BatchID   string `json:"batchId,omitempty"`
 	BatchSize int    `json:"batchSize,omitempty"`

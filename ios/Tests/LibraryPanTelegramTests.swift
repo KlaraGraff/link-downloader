@@ -169,6 +169,8 @@ private actor MockPanEngine: PanEngine {
     func pauseMany(taskIDs: [String]) async throws {}
     func resumeMany(taskIDs: [String]) async throws {}
     func removeMany(taskIDs: [String], deleteFile: Bool) async throws {}
+    func pauseForSystem() async throws -> [String] { [] }
+    func resumeSystemPaused() async throws {}
     func pauseAll() async throws {}
     func resumeAll() async throws {}
     func clearCompleted() async throws {}
