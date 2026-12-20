@@ -60,7 +60,6 @@ from .sidebar_widgets import _NavFilter, AccountButton, _SideGrip
 from .update_mixin import UpdateMixin
 from .bili_mixin import BiliMixin
 from .history_page import HistoryPage
-from .history_bounded import enabled as bounded_history_enabled
 from .sidebar import SidebarMixin
 from .results_page import ResultsPage, PRESETS, AUDIO_PRESETS, PRESET_BY_KEY
 
@@ -246,6 +245,10 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.hist_picking = False
         self.hist_submitting = False
         self.hist_rows = []
+        self.hist_bounded_view = None
+        self.hist_bounded_model = None
+        self.hist_bounded_selected = set()
+        self._hist_delegate_downloads = None
         self.hist_scope = None
         self.hist_pick = self.hist_send = None
         self._hist_limit = 150
