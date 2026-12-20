@@ -571,7 +571,7 @@
     },
     {
       "id": "P24",
-      "title": "Defer hidden download cards behind a macOS opt-in",
+      "title": "Defer hidden download cards by default on macOS",
       "category": "c_local_only",
       "platforms": [
         "macos"
