@@ -1265,7 +1265,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "生成弹幕版")
                 do {
                     let dmResult = try await prepareDanmaku(handle: handle, index: usedIndex,
-                        workDir: workDir, area: activeRecord.flags.danmakuAreaPercent, exportedRange: nil)
+                        workDir: workDir, area: activeRecord.flags.danmakuAreaPercent, exportedRange: exportPlan?.range)
                     if let xml = dmResult.xml { danmakuXML = URL(fileURLWithPath: xml) }
                     if let layoutPath = dmResult.layout, danmakuXML != nil {
                         let burnedOut = workDir.appendingPathComponent("danmaku.mp4", isDirectory: false)
@@ -1297,7 +1297,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             } else if activeRecord.flags.hasDanmakuSource == true, ext.lowercased() != "gif" {
                 // The clip fast path already returned. Whole-video fallbacks use the original clock.
                 let result = try? await prepareDanmaku(handle: handle, index: usedIndex,
-                    workDir: workDir, area: activeRecord.flags.danmakuAreaPercent, exportedRange: nil)
+                    workDir: workDir, area: activeRecord.flags.danmakuAreaPercent, exportedRange: exportPlan?.range)
                 danmakuXML = result?.xml.map { URL(fileURLWithPath: $0) }
                 if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
             }

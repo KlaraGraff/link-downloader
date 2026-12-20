@@ -382,11 +382,11 @@ final class IntegrationTests: XCTestCase {
         try await checkDanmakuDownload(requestClip: true, exportClip: true)
     }
 
-    func testDanmakuWholeFallbackPreservesOriginalTime() async throws {
+    func testDanmakuLocalClipUsesRelativeTime() async throws {
         try await checkDanmakuDownload(requestClip: true)
     }
 
-    func testDanmakuFailedBurnPreservesOriginalTime() async throws {
+    func testDanmakuFailedBurnKeepsLocalClipRelativeTime() async throws {
         try await checkDanmakuDownload(requestClip: true, failBurn: true)
     }
 
@@ -479,7 +479,7 @@ final class IntegrationTests: XCTestCase {
         postProcessor.exportClip = { record, _, _, work, _ in
             guard exportClip else { return nil }
             let file = work.appendingPathComponent("clip.mp4")
-            try await MP4MergerWiringTests.writeSyntheticH264Video(to: file, durationSeconds: 45)
+            try await MP4MergerWiringTests.writeSyntheticH264Video(to: file, durationSeconds: 15)
             return .init(outputURL: file, title: record.title, tag: "1080P", optionIndex: 0)
         }
         postProcessor.burnDanmaku = { _, _, _, _, _, _ in throw CocoaError(.fileWriteUnknown) }
@@ -551,12 +551,16 @@ final class IntegrationTests: XCTestCase {
         XCTAssertNotEqual(xml, previous)
         XCTAssertEqual(try Data(contentsOf: previous), Data("previous".utf8))
         let layout = try DanmakuLayoutParser.parseXML(data: Data(contentsOf: xml), videoWidth: 640, videoHeight: 360)
-        XCTAssertEqual(layout.items.map(\.startTime), exportClip ? [2] : [10, 32])
+        XCTAssertEqual(layout.items.map(\.startTime), requestClip ? [2] : [10, 32])
         XCTAssertNil(lookup.liveURL(stem: stem + " [弹幕版] (2)", history: nil, assetURI: savedURI))
         let history = HistoryItem(id: 1, title: media.title, platform: "B站", sourceURL: media.sourceURL,
                                   savedURI: savedURI, sizeBytes: 1, quality: "1080P 弹幕版")
         XCTAssertNil(lookup.liveURL(stem: stem, history: history, assetURI: savedURI))
         if failBurn { XCTAssertTrue(finalRecord.note?.contains("弹幕版生成失败") == true) }
+        if requestClip {
+            let duration = try await AVURLAsset(url: savedURL).load(.duration)
+            XCTAssertEqual(duration.seconds, 15, accuracy: 0.25)
+        }
         if exportClip { return }
 
         // Verify merged MP4 has both video and audio tracks and is playable.
