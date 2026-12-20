@@ -181,6 +181,73 @@ class IosBridgeUnitTests(unittest.TestCase):
                         fd.real_download(str(path), info)
                     self.assertFalse(path.exists())
 
+    def test_rejected_multiblock_httpfd_body_preserves_retry_and_handoff_offset(self):
+        import io
+        from app import fastdl
+        from yt_dlp import YoutubeDL
+        from yt_dlp.downloader.http import HttpFD
+        from yt_dlp.networking import Response
+
+        ab = ios_bridge._ensure_bridge()
+        good = b"A" * 2048 + b"B" * 2048
+        url = "https://example.invalid/file.mp4"
+        fmt = dict(format_id="18", url=url, filesize=len(good), ext="mp4", protocol="https")
+        info = {"formats": [fmt], "id": "demo"}
+        key = parse_results.remember((info, [SimpleNamespace(kind="video", streams=[("18", len(good))])]))
+        self.addCleanup(parse_results.release_result, key)
+        for route in ("retry", "handoff"):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as work:
+                final = Path(ab._fast_path(info, fmt, "18", work))
+                part = Path(str(final) + ".part")
+                part.write_bytes(good[:2048])
+
+                def fetch(valid):
+                    def send(request):
+                        self.assertEqual(request.headers["Range"], "bytes=2048-")
+                        body = good[2048:] if valid else good
+                        return Response(io.BytesIO(body), url, {"Content-Range": "bytes 2048-4095/4096"}, status=206)
+
+                    with YoutubeDL({"quiet": True, "cachedir": False}, auto_init=False) as ydl:
+                        ydl.urlopen = send
+                        ios_bridge._guard_fallback_ranges(ydl, fmt)
+                        fd = HttpFD(ydl, {"noprogress": True, "continuedl": True, "retries": 0, "buffersize": 1024})
+                        fd.real_download(str(final), fmt.copy())
+
+                with self.assertRaises(fastdl.DownloadFailed):
+                    fetch(False)
+                self.assertFalse(final.exists())
+                self.assertEqual(part.stat().st_size, 2048)
+                self.assertEqual(part.read_bytes(), good[:2048])
+                if route == "retry":
+                    fetch(True)
+                else:
+                    stream = ios_bridge.handoff_export("t", work, key, 0)["streams"][0]
+                    gap, = stream["remainingRanges"]
+                    self.assertEqual((gap["startOffset"], gap["endOffset"]), (2048, 4096))
+                    with part.open("r+b") as output:
+                        output.seek(gap["startOffset"])
+                        output.write(good[gap["startOffset"]:])
+                    ios_bridge.handoff_import("t", [dict(gap, partFilePath=str(part))])
+                self.assertEqual(final.read_bytes(), good)
+
+    def test_sized_response_spills_to_disk_and_closes_after_replay(self):
+        import io
+        from app import fastdl
+
+        payload = b"abcd" * 200_000
+        for body in (payload[:-1], payload + b"x", payload):
+            with self.subTest(length=len(body)):
+                source = io.BytesIO(body)
+                response = ios_bridge._SizedResponse(source, len(payload))
+                if body != payload:
+                    with self.assertRaises(fastdl.DownloadFailed):
+                        response.read(1024)
+                else:
+                    self.assertEqual(response.read(1024) + response.read(), payload)
+                    self.assertEqual(response.read(1024), b"")
+                    self.assertTrue(response._verified.closed)
+                self.assertTrue(source.closed)
+
     def test_partial_reconciliation_preserves_if_match(self):
         ab = ios_bridge._ensure_bridge()
         fmt = dict(format_id="18", url="https://example.invalid/v", filesize=8, ext="mp4", protocol="https")

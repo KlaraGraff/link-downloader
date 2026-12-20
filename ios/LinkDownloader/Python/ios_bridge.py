@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -96,7 +97,7 @@ def _ensure_bridge():
 
 
 class _SizedResponse:
-    """Withhold the last block until EOF, even when HttpFD stops at Content-Length."""
+    """HttpFD appends every read to its reusable .part. Verify EOF before its first read."""
 
     def __init__(self, response, expected):
         from app import fastdl
@@ -106,6 +107,7 @@ class _SizedResponse:
             raise fastdl.DownloadFailed("服务器返回的文件大小不对")
         self._response = response
         self._remaining = expected
+        self._verified = None
 
     def __getattr__(self, name):
         return getattr(self._response, name)
@@ -114,24 +116,46 @@ class _SizedResponse:
         return self
 
     def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        if self._verified is not None:
+            self._verified.close()
         self._response.close()
 
-    def read(self, size=None):
+    def _stage(self):
         from app import fastdl
 
+        # Open-ended resumes can span the entire file. Bound memory per response.
+        staged = tempfile.SpooledTemporaryFile(max_size=512 * 1024)
+        try:
+            left = self._remaining
+            while left:
+                block = self._response.read(min(left, 128 * 1024))
+                if not block or len(block) > left:
+                    raise fastdl.DownloadFailed("服务器返回的文件大小不对")
+                staged.write(block)
+                left -= len(block)
+            if self._response.read(1):
+                raise fastdl.DownloadFailed("服务器返回的文件大小不对")
+            staged.seek(0)
+            return staged
+        except BaseException:
+            staged.close()
+            raise
+        finally:
+            self._response.close()
+
+    def read(self, size=None):
         if not self._remaining or size == 0:
             return b""
-        try:
-            block = self._response.read(size)
-            self._remaining -= len(block)
-            read_all = size is None or size < 0
-            if (not block or self._remaining < 0 or (read_all and self._remaining)
-                    or (not self._remaining and self._response.read(1))):
-                raise fastdl.DownloadFailed("服务器返回的文件大小不对")
-            return block
-        except Exception:
-            self._response.close()
-            raise
+        if self._verified is None:
+            self._verified = self._stage()
+        block = self._verified.read(size)
+        self._remaining -= len(block)
+        if not self._remaining:
+            self._verified.close()
+        return block
 
 
 def _guard_fallback_ranges(ydl: Any, fmt: dict[str, Any]) -> None:
