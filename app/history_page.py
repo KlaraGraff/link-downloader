@@ -5,7 +5,7 @@ import os
 import shiboken6
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QVBoxLayout
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QListView, QVBoxLayout
 from . import comments, core, icons, ui
 from .folder_dialog import FolderDialog, TextDialog
 from .history import PAN, VIDEO
@@ -14,6 +14,7 @@ from .ui import Chip, HLine
 from .fmt import fmt_ago
 from .ui_kit import COLUMN, reveal_in_explorer, button, label, clear_widget, centered, scroll_area
 from .history_rows import HistoryRow, ParseRow
+from .history_bounded import HistoryDelegate, HistoryModel, enabled as bounded_history_enabled
 
 log = logging.getLogger('app')
 
@@ -280,7 +281,22 @@ class HistoryPage:
         self.hist_list.addStretch(1)
         lane = ui.SCROLL_LANE           # 和上面的标题、搜索框左右对齐
         self.hist_scroll = scroll_area(centered(col, COLUMN, (32 - lane, 0, 32 - lane, 0)), bar='fluent_center')
-        v.addWidget(self.hist_scroll, 1)
+        self.hist_bounded_view = None
+        if bounded_history_enabled():
+            self.hist_bounded_view = QListView()
+            self.hist_bounded_view.setUniformItemSizes(True)
+            self.hist_bounded_view.setSelectionMode(QListView.SelectionMode.SingleSelection)
+            self.hist_bounded_view.setEditTriggers(QListView.EditTrigger.NoEditTriggers)
+            self.hist_bounded_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.hist_bounded_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            self.hist_bounded_model = HistoryModel(self.hist_bounded_view)
+            self.hist_bounded_view.setModel(self.hist_bounded_model)
+            self.hist_bounded_view.customContextMenuRequested.connect(self._bounded_history_menu)
+            self.hist_bounded_view.doubleClicked.connect(self._bounded_history_activated)
+            self.hist_scroll.hide()
+            v.addWidget(self.hist_bounded_view, 1)
+        else:
+            v.addWidget(self.hist_scroll, 1)
         return page
 
     # ------------------------------------------------------------ 下载历史
@@ -412,6 +428,9 @@ class HistoryPage:
         self._bg(work, done, '读取历史记录')
 
     def _apply_history(self, m):
+        if getattr(self, 'hist_bounded_view', None) is not None:
+            self._apply_bounded_history(m)
+            return
         selected = {row.rec['id'] for row in self.hist_rows if row.pick.isChecked()}
         self.hist_rows = []
         lay = self.hist_list
@@ -474,6 +493,53 @@ class HistoryPage:
             else:
                 t, sub = '还没有解析记录', '解析过的视频和网盘分享会记录在这里，点一下就能重新解析'
             lay.insertWidget(0, self._empty_state(t, sub))
+
+    def _apply_bounded_history(self, m):
+        self.sections = m['secs']
+        if self.hist_section not in self.sections:
+            self.hist_section = None
+        self._build_hist_filters(m['counts'])
+        search, limit = m['search'], m['limit']
+        sec = self.sections.get(self.hist_section) if self.hist_section else None
+        downloads = self.hist_mode == 'downloads'
+        recs, total = m['recs'][:limit], m['total']
+        if downloads:
+            head = f'「{sec["name"]}」分区 {total} 个下载好的视频' if sec else f'下载好的视频 {total} 个'
+        else:
+            kind = None if sec else self.hist_kind
+            what = {VIDEO: '视频', PAN: '网盘分享'}.get(kind, '')
+            head = (f'「{sec["name"]}」分区 {total} 个网盘分享，点一下重新解析' if sec else
+                    f'共 {total} 条{what}解析记录，点一下重新解析')
+        self.hist_count.setText(head + (f'；找到 {len(recs)}+ 条' if search and len(m['recs']) > limit else
+                                        f'；找到 {len(recs)} 条' if search else ''))
+        self.hist_clear_btn.setText('清空下载记录' if downloads else '清空历史')
+        self.hist_view.setVisible(False)
+        selected = self.hist_bounded_view.currentIndex().data(Qt.ItemDataRole.UserRole)
+        selected_id = selected.get('id') if selected else None
+        scroll = self.hist_bounded_view.verticalScrollBar().value()
+        self.hist_bounded_model.set_rows(recs)
+        self.hist_bounded_view.setItemDelegate(HistoryDelegate(downloads, self.hist_bounded_view))
+        row = next((i for i, item in enumerate(recs) if item.get('id') == selected_id), 0 if recs else -1)
+        if row >= 0:
+            self.hist_bounded_view.setCurrentIndex(self.hist_bounded_model.index(row, 0))
+        self.hist_bounded_view.verticalScrollBar().setValue(scroll)
+
+    def _bounded_history_menu(self, pos):
+        index = self.hist_bounded_view.indexAt(pos)
+        row = index.data(Qt.ItemDataRole.UserRole) if index.isValid() else None
+        if row:
+            self.hist_bounded_view.setCurrentIndex(index)
+            target = self.hist_bounded_view.viewport().mapToGlobal(pos)
+            (self._item_menu if self.hist_mode == 'downloads' else self._parse_menu)(row, target)
+
+    def _bounded_history_activated(self, index):
+        row = index.data(Qt.ItemDataRole.UserRole)
+        if not row:
+            return
+        if self.hist_mode == 'downloads' and row.get('filepath') and os.path.exists(row['filepath']):
+            os.startfile(row['filepath'])
+        elif self.hist_mode != 'downloads':
+            self._reparse_record(row)
 
     def _set_library_view(self, view):
         if view != self.settings.library_view:

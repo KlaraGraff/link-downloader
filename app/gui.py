@@ -60,6 +60,7 @@ from .sidebar_widgets import _NavFilter, AccountButton, _SideGrip
 from .update_mixin import UpdateMixin
 from .bili_mixin import BiliMixin
 from .history_page import HistoryPage
+from .history_bounded import enabled as bounded_history_enabled
 from .sidebar import SidebarMixin
 from .results_page import ResultsPage, PRESETS, AUDIO_PRESETS, PRESET_BY_KEY
 
