@@ -68,19 +68,23 @@ def run(data: Path, count: int, flag: int) -> None:
         QTimer.singleShot(0, lambda: start_measurement(window))
 
     def start_measurement(window):
-        if not window.windowHandle().isExposed():
-            QTimer.singleShot(10, lambda: start_measurement(window))
-            return
-        window.hist_mode = "downloads"
+        # Offscreen Qt windows do not become exposed.  The event loop is ready
+        # after show() returns, so starting here also exercises the headless
+        # startup path instead of polling an impossible window state.
+        window.hist_mode = "parses"
+        window.hist_kind = gui.VIDEO
         window._go("history")
         open_start = time.perf_counter()
-        QTimer.singleShot(20, lambda: wait_open(window, open_start))
+        deadline = open_start + 15
+        QTimer.singleShot(20, lambda: wait_open(window, open_start, deadline))
 
-    def wait_open(window, open_start):
+    def wait_open(window, open_start, deadline):
         view = getattr(window, "hist_bounded_view", None)
         rows = len(getattr(getattr(window, "hist_bounded_model", None), "rows", [])) if view else len(getattr(window, "hist_rows", []))
         if rows == 0:
-            QTimer.singleShot(20, lambda: wait_open(window, open_start))
+            if time.perf_counter() >= deadline:
+                fail("history page produced no rows before timeout")
+            QTimer.singleShot(20, lambda: wait_open(window, open_start, deadline))
             return
         open_ms = (time.perf_counter() - open_start) * 1000
         search_start = time.perf_counter()
