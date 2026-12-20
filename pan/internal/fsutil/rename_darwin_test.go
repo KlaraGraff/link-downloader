@@ -211,6 +211,27 @@ func TestCopyRetryUsesOriginalName(t *testing.T) {
 	}
 }
 
+func TestKilledWriterLeavesNoFinalBytes(t *testing.T) {
+	old, syncFn := renameNoReplace, syncCopy
+	defer func() { renameNoReplace, syncCopy = old, syncFn }()
+	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "stage"), filepath.Join(dir, "final")
+	if err := os.WriteFile(src, []byte("complete"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	syncCopy = func(f *os.File) error { return unix.EIO }
+	if err := RenameNew(src, dst); !errors.Is(err, unix.EIO) {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+		t.Fatal("partial final bytes visible")
+	}
+	if got, err := os.ReadFile(src); err != nil || string(got) != "complete" {
+		t.Fatal("source lost")
+	}
+}
+
 func TestLateDestinationWinsWithoutExclusiveRename(t *testing.T) {
 	oldRename, oldLink := renameNoReplace, linkNew
 	defer func() { renameNoReplace, linkNew = oldRename, oldLink }()

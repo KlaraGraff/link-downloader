@@ -60,6 +60,17 @@ class StagedPublishTest(unittest.TestCase):
             task_files._move_new(source, dest)
         self.assertEqual(source.read_bytes(), b'video')
 
+    def test_killed_writer_never_creates_partial_final(self):
+        source, dest = self.root / 'temp', self.root / 'killed.mp4'
+        source.write_bytes(b'complete')
+        def killed(reader, writer):
+            writer.write(reader.read(3))
+            raise OSError(errno.EIO, 'writer killed')
+        with patch('shutil.copyfileobj', side_effect=killed), self.assertRaises(OSError):
+            task_files._copy_new(str(source), str(dest))
+        self.assertFalse(dest.exists())
+        self.assertEqual(source.read_bytes(), b'complete')
+
     def test_audio_without_links(self):
         target = self.root / 'clip.m4a'
         target.write_bytes(b'personal')

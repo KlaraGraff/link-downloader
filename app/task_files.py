@@ -50,12 +50,20 @@ def _publish_hidden(hidden, dest, stamp, digest):
         except OSError as link_error:
             if link_error.errno not in _NO_LINK:
                 raise
-            # Reserve the name in the same operation that opens the writer.
-            with open(hidden, 'rb') as src, open(dest, 'xb') as dst:
-                shutil.copyfileobj(src, dst)
-                dst.flush()
-                os.fsync(dst.fileno())
-                stamp = _stamp(os.fstat(dst.fileno()))
+            # Reserve an empty inode, then replace only that inode with the
+            # verified hidden file. A killed copy never exposes final bytes.
+            with open(dest, 'xb') as placeholder:
+                reserved = _stamp(os.fstat(placeholder.fileno()))
+            try:
+                if signature(dest) != reserved or reserved[2] != 0:
+                    raise FileExistsError(dest)
+                os.rename(hidden, dest)
+            except OSError:
+                if signature(dest) == reserved:
+                    with contextlib.suppress(OSError):
+                        os.unlink(dest)
+                raise
+            stamp = _stamp(os.stat(dest))
     _require(dest, (stamp, digest))
     return stamp
 

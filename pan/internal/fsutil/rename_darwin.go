@@ -241,7 +241,28 @@ func copyFileNew(src, dst, rel string, before os.FileInfo, accept func(string, *
 			if !errors.Is(err, unix.EXDEV) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.ENOSYS) {
 				return nil, err
 			}
-			info, err = copyExclusive(hiddenPath, dst)
+			placeholder, openErr := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if openErr != nil {
+				return nil, openErr
+			}
+			reserved, statErr := placeholder.Stat()
+			closeErr := placeholder.Close()
+			if statErr != nil {
+				return nil, statErr
+			}
+			if closeErr != nil {
+				return nil, closeErr
+			}
+			if !unchanged(dst, reserved) || reserved.Size() != 0 {
+				return nil, os.ErrExist
+			}
+			if err = os.Rename(hiddenPath, dst); err != nil {
+				if now, statErr := os.Lstat(dst); statErr == nil && os.SameFile(now, reserved) && now.Size() == 0 {
+					_ = os.Remove(dst)
+				}
+				return nil, err
+			}
+			info, err = os.Lstat(dst)
 			if err != nil {
 				return nil, err
 			}

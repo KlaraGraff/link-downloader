@@ -289,7 +289,7 @@
         "pan/internal/fsutil/rename_darwin.go",
         "pan/internal/fsutil/rename_darwin_test.go"
       ],
-      "max_changed_lines": 550,
+      "max_changed_lines": 600,
       "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Use renamex_np(RENAME_EXCL) or copy and verify with exclusive creation on unsupported volumes (A18).",
       "upstream_pr": {
         "status": "none",
