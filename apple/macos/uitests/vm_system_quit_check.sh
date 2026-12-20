@@ -1,68 +1,106 @@
 #!/bin/bash
-# System quit checks for the installed Mac app. Run INSIDE a Tart VM with a logged-in GUI session (not on the host).
-#
-#   vm_system_quit_check.sh logout   kAEQuitApplication with keyAEQuitReason = kAELogOut, what loginwindow sends
-#                                    every app at logout. Qt then emits commitDataRequest (-> MainWindow._shutdown)
-#                                    before its own Quit event (-> _QuitFilter).
-#   vm_system_quit_check.sh dock     plain kAEQuitApplication, what the Dock menu "Quit" sends (-> _QuitFilter).
-#
-# The sandboxed XCUITest runner cannot send Apple Events, and the Dock menu is not in its AX tree, so this script
-# sends the event with osascript: launch the app with a temp APPDATA, delete config.json, quit, and check that the
-# app exits within 15 s, wrote config.json again with the window geometry, and left no crash report.
-# Exit 0 = pass. Uses only a mktemp data dir; refuses any other.
+# Run inside a logged-in Tart guest with Swift installed. Simulate the Dock quit
+# or loginwindow's logout reason without sending a system-wide logout event.
 set -euo pipefail
-MODE=${1:-logout}
-case "$MODE" in
-    logout) EVENT='«event aevtquit» given «class why?»:«constant ****logo»' ;;
-    dock) EVENT='«event aevtquit»' ;;
+case "${1:-logout}" in
+    logout|dock) ;;
     *) echo "usage: $0 logout|dock"; exit 2 ;;
 esac
-APP="/Applications/链接解析下载器.app"
-EXE="$APP/Contents/MacOS/LinkDownloader"
-ROOT=$(mktemp -d "${TMPDIR:-/tmp}/ld-logout.XXXXXX")
-case "$ROOT" in "${TMPDIR:-/tmp}"/ld-logout.*) ;; *) echo "FAIL: data dir $ROOT is not under the temp folder"; exit 2 ;; esac
-DATA="$ROOT/appdata/VideoDownloader"
-mkdir -p "$DATA" "$ROOT/downloads"
-printf '{"tour_shown": true, "download_dir": "%s"}\n' "$ROOT/downloads" > "$DATA/config.json"
-trap 'pkill -f "$EXE" 2>/dev/null || true; rm -rf "$ROOT"' EXIT
-
-pgrep -f "$EXE" >/dev/null && { echo "FAIL: the app is already running"; exit 2; }
-START=$(date +%s)
-touch "$ROOT/start"
-open -n -g --env "APPDATA=$ROOT/appdata" "$APP"
-for _ in $(seq 60); do
-    [ -f "$DATA/logs/app.log" ] && pgrep -f "$EXE" >/dev/null && break
-    sleep 0.5
-done
-pgrep -f "$EXE" >/dev/null || { echo "FAIL: app did not start"; exit 1; }
-sleep 4                                   # let the main window and the tray finish starting
-rm -f "$DATA/config.json"
-
-osascript -e "tell application id \"io.github.linkdownloader.mac\" to $EVENT" >/dev/null 2>"$ROOT/osascript.err" &
-for _ in $(seq 30); do
-    pgrep -f "$EXE" >/dev/null || break
-    sleep 0.5
-done
-if pgrep -f "$EXE" >/dev/null; then
-    echo "FAIL: app still running 15 s after the $MODE quit event"; cat "$ROOT/osascript.err"; exit 1
+if [[ $(/usr/sbin/sysctl -n hw.model) != VirtualMac* ||
+      $(/usr/sbin/sysctl -n kern.hv_vmm_present) != 1 ]]; then
+    echo "Refusing to run outside a virtual Mac" >&2
+    exit 2
 fi
-echo "ok: app exited after the $MODE quit event ($(( $(date +%s) - START )) s since launch)"
-wait || true
-[ -s "$ROOT/osascript.err" ] && { echo "osascript said:"; cat "$ROOT/osascript.err"; }
 
-python3 - "$DATA/config.json" <<'PY' || exit 1
-import json, sys
-try:
-    geometry = json.load(open(sys.argv[1], encoding="utf-8")).get("window_geometry")
-except OSError:
-    sys.exit("FAIL: config.json was not written again during the quit")
-if not geometry:
-    sys.exit("FAIL: window_geometry missing from config.json")
-print("ok: settings saved on the way out")
-PY
-sleep 3
-CRASH=$(find "$HOME/Library/Logs/DiagnosticReports" -name 'LinkDownloader*' -newer "$ROOT/start" 2>/dev/null || true)
-[ -z "$CRASH" ] || { echo "FAIL: crash report(s): $CRASH"; exit 1; }
-echo "ok: no crash report"
-tail -5 "$DATA/logs/app.log" || true
-echo "PASS $MODE quit"
+# Keep the child handle and the PID-addressed Apple event in the same process.
+exec /usr/bin/swift - "${1:-logout}" <<'SWIFT'
+import AppKit
+import Carbon
+
+enum Failure: Error {
+    case alreadyRunning, invalidBundle, startup, quitTimeout, settings, crashReport
+}
+
+func checkQuit(_ mode: String) throws {
+    let id = "io.github.linkdownloader.mac"
+    guard NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty else {
+        throw Failure.alreadyRunning
+    }
+    let app = URL(fileURLWithPath: "/Applications/链接解析下载器.app")
+    guard app.resolvingSymlinksInPath().path == app.path,
+          Bundle(url: app)?.bundleIdentifier == id else { throw Failure.invalidBundle }
+
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appendingPathComponent("ld-logout-" + UUID().uuidString)
+    try files.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: root) }
+    let data = root.appendingPathComponent("appdata/VideoDownloader")
+    let downloads = root.appendingPathComponent("downloads")
+    try files.createDirectory(at: data, withIntermediateDirectories: true)
+    try files.createDirectory(at: downloads, withIntermediateDirectories: false)
+    let config = data.appendingPathComponent("config.json")
+    let settings: [String: Any] = ["tour_shown": true, "download_dir": downloads.path]
+    try JSONSerialization.data(withJSONObject: settings).write(to: config)
+
+    let child = Process()
+    child.executableURL = app.appendingPathComponent("Contents/MacOS/LinkDownloader")
+    var environment = ProcessInfo.processInfo.environment
+    environment["APPDATA"] = root.appendingPathComponent("appdata").path
+    child.environment = environment
+    child.standardOutput = FileHandle.nullDevice
+    child.standardError = FileHandle.nullDevice
+    let start = Date()
+    try child.run()
+    defer { if child.isRunning { child.terminate() } }
+
+    let log = data.appendingPathComponent("logs/app.log")
+    for _ in 0..<60 {
+        if !child.isRunning || files.fileExists(atPath: log.path) { break }
+        Thread.sleep(forTimeInterval: 0.5)
+    }
+    guard child.isRunning, files.fileExists(atPath: log.path) else { throw Failure.startup }
+    Thread.sleep(forTimeInterval: 4)
+    try files.removeItem(at: config)
+
+    let pid = child.processIdentifier
+    guard child.isRunning, let running = NSRunningApplication(processIdentifier: pid),
+          running.bundleIdentifier == id, running.bundleURL?.path == app.path else { throw Failure.startup }
+    let event = NSAppleEventDescriptor(
+        eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEQuitApplication),
+        targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid),
+        returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID)
+    )
+    if mode == "logout" {
+        event.setParam(NSAppleEventDescriptor(enumCode: OSType(kAELogOut)), forKeyword: AEKeyword(kAEQuitReason))
+    }
+    _ = try event.sendEvent(options: .noReply, timeout: 15)
+    for _ in 0..<30 {
+        if !child.isRunning { break }
+        Thread.sleep(forTimeInterval: 0.5)
+    }
+    guard !child.isRunning else { throw Failure.quitTimeout }
+    guard let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: config)) as? [String: Any],
+          let geometry = saved["window_geometry"] as? String, !geometry.isEmpty else { throw Failure.settings }
+
+    Thread.sleep(forTimeInterval: 3)
+    let reports = files.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DiagnosticReports")
+    if files.fileExists(atPath: reports.path) {
+        for file in try files.contentsOfDirectory(at: reports, includingPropertiesForKeys: [.contentModificationDateKey])
+            where file.lastPathComponent.hasPrefix("LinkDownloader") {
+            if let date = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+               date >= start { throw Failure.crashReport }
+        }
+    }
+    print("PASS \(mode) quit")
+}
+
+do {
+    try checkQuit(CommandLine.arguments[1])
+} catch Failure.alreadyRunning {
+    print("Refusing to run because LinkDownloader is already running")
+    exit(2)
+} catch {
+    print("FAIL: \(error)")
+    exit(1)
+}
+SWIFT

@@ -47,10 +47,14 @@ enum CookieLoginGuard {
             }
         }
 
-        guard let guest = probe(), guest.model.hasPrefix("VirtualMac"), guest.vmmPresent == 1 else {
-            throw XCTSkip("Real browser tests require a disposable virtual Mac")
-        }
+        try requireGuest(probe: probe)
         return home
+    }
+
+    static func requireGuest(probe: () -> GuestInfo? = guestInfo) throws {
+        guard let guest = probe(), guest.model.hasPrefix("VirtualMac"), guest.vmmPresent == 1 else {
+            throw XCTSkip("UI tests require a disposable virtual Mac")
+        }
     }
 }
 
