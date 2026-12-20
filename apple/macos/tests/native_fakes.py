@@ -31,8 +31,12 @@ def browser_children():
 
     children = []
 
-    def launch(*args, **kwargs):
-        proc = subprocess.Popen(*args, **kwargs)
+    def launch(args, **kwargs):
+        # Python's Security denial cannot protect an external Chromium process.
+        # Insert the switch before the URL for plain, CDP and headless launches.
+        if '--use-mock-keychain' not in args:
+            args = [args[0], '--use-mock-keychain', *args[1:]]
+        proc = subprocess.Popen(args, **kwargs)
         children.append(proc)
         return proc
 

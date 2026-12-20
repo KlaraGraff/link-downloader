@@ -1,7 +1,19 @@
-"""Opt in to real browser launches only from an account's normal home."""
+"""Opt in to real browser launches only inside a Mac guest with its normal home."""
 
 import os
+import subprocess
+import sys
 import unittest
+
+
+def _mac_guest():
+    if sys.platform != 'darwin':
+        return False
+    try:
+        model = subprocess.check_output(['/usr/sbin/sysctl', '-n', 'hw.model'], text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return model.strip().startswith('VirtualMac')
 
 
 class HostBrowserTests:
@@ -28,5 +40,7 @@ class HostBrowserTests:
         # the browser profiles stay isolated. Never repair a caller's fake HOME.
         if os.environ.get('HOME') != os.path.join(isolation_root, 'home'):
             raise unittest.SkipTest('HOME changed after test isolation was installed')
+        if not _mac_guest():
+            raise unittest.SkipTest('Real browser tests require a disposable virtual Mac')
         add_cleanup(os.environ.__setitem__, 'HOME', os.environ['HOME'])
         os.environ['HOME'] = self.home

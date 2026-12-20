@@ -313,9 +313,18 @@ def install_test_isolation(
         # place through class cleanups, even after a per-test fake is restored.
         sys.modules["Security"] = None
         from apple.macos import mac_native
+        from types import SimpleNamespace
+        from unittest.mock import Mock
 
         if mac_native._keychain_api is None:
             mac_native._keychain_api = _DeniedSecurity()
+        # GUI adapter installation can precede creation of a smoke-test window
+        # with default settings. Replace only mac_native's Carbon loader.
+        carbon = Mock()
+        carbon.InstallEventHandler.return_value = 0
+        carbon.RegisterEventHotKey.return_value = 0
+        mac_native.ctypes = SimpleNamespace(**vars(mac_native.ctypes))
+        mac_native.ctypes.CDLL = Mock(return_value=carbon)
 
     if enable_qt:
         enable_qt_test_mode()

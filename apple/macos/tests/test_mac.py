@@ -8,6 +8,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -194,7 +195,7 @@ class Mac(unittest.TestCase):
             return 0
 
         carbon.RegisterEventHotKey.side_effect = register
-        with mock.patch.object(ctypes, 'CDLL', return_value=carbon):
+        with mock.patch.object(mac.ctypes, 'CDLL', return_value=carbon):
             h = mac.HotKey(lambda: None)
         self.assertTrue(h.register('Ctrl+Alt+Shift+F11'))
         carbon.RegisterEventHotKey.assert_called_once_with(
@@ -250,6 +251,15 @@ class Mac(unittest.TestCase):
     def test_stay_awake(self):
         """只启一个模拟 caffeinate，重复调用不重建；停止时不阻塞调用线程且后台回收进程"""
         proc = self.enterContext(fake_caffeinate())
+        waited = threading.Event()
+        reapers = []
+
+        def record_wait(timeout):
+            reapers.append(threading.current_thread())
+            waited.set()
+            return 0
+
+        proc.wait.side_effect = record_wait
         try:
             mac.stay_awake(True)
             first = mac._awake
@@ -262,7 +272,9 @@ class Mac(unittest.TestCase):
             mac.stay_awake(False)
             self.assertLess(time.monotonic() - t0, 0.5)
             self.assertIsNone(mac._awake)
-            self.assertTrue(wait_for(lambda: first.poll() is not None and first.wait.called, 5))
+            self.assertTrue(waited.wait(5))
+            self.assertIsNotNone(first.poll())
+            self.assertIsNot(reapers[0], threading.current_thread())
             mac.stay_awake(False)
             first.terminate.assert_called_once_with()
             first.wait.assert_called_once_with(timeout=5)
