@@ -176,6 +176,38 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertEqual(len(h.applied), 1)
         self.assertEqual(h.applied[0]['search'], 'new')
 
+    def test_refresh_generation_guard_calls_page_callback(self):
+        class Harness:
+            _refresh_history = HistoryPage._refresh_history
+            _history_scope = lambda self: ('parses', None, None, self.search)
+            _pick_history = lambda self, _active: None
+            _nav_push = lambda self: None
+            _apply_history = lambda self, result: self.applied.append(result)
+            page = 'parse'
+            hist_scope = None
+            hist_mode, hist_kind, hist_section = 'parses', None, None
+            _hist_limit = 150
+            _hist_gen = 0
+            history = None
+            def __init__(self):
+                from PySide6.QtWidgets import QLineEdit
+                self.hist_search = QLineEdit()
+                self.search = ''
+                self.jobs, self.applied = [], []
+            def _bg(self, work, done, _what):
+                self.jobs.append((work, done))
+        h = Harness()
+        h.history = self.db
+        h._refresh_history()
+        old_work, old_done = h.jobs[-1]
+        h.search = 'new'; h.hist_search.setText('new')
+        h._refresh_history()
+        new_work, new_done = h.jobs[-1]
+        new_done(new_work())
+        old_done(old_work())
+        self.assertEqual(len(h.applied), 1)
+        self.assertEqual(h.applied[0]['search'], 'new')
+
     def test_delete_while_scrolled(self):
         self.view.verticalScrollBar().setValue(self.view.verticalScrollBar().maximum())
         deleted = self.rows[-1]['id']
