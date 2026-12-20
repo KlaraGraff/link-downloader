@@ -49,6 +49,24 @@ final class LiveNetGuardAndPreferencesTests: XCTestCase {
         XCTFail("Timed out waiting for condition after \(timeout)s")
     }
 
+    func testFirstConfirmedWiFiWakesRecoveryDespiteMatchingPlaceholder() async throws {
+        let guardService = LiveNetGuard(policy: .wifiOnly, pathMonitor: FakeNetworkPathMonitor())
+        let network: any NetGuard = guardService
+        var events = await network.stateStream().makeAsyncIterator()
+        let initial = await events.next()
+        XCTAssertEqual(initial, .wifi)
+        let before = await network.canAutoResumeDownloads
+        XCTAssertFalse(before)
+
+        await guardService.simulatePathSnapshot(NetworkPathSnapshot(isSatisfied: true, usesWiFi: true))
+        let confirmed = await network.canAutoResumeDownloads
+        XCTAssertTrue(confirmed)
+        // A distinct second update keeps the test bounded if the first is lost.
+        await guardService.simulatePathState(.offline)
+        let first = await events.next()
+        XCTAssertEqual(first, .wifi)
+    }
+
     func testFakePathProviderClassifiesWiFiVariantsCellularAndInitialUnknownState() async throws {
         let monitor = FakeNetworkPathMonitor()
         let guardService = LiveNetGuard(

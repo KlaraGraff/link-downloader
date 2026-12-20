@@ -119,6 +119,10 @@ public actor LiveNetGuard: NetGuard {
         currentPolicy
     }
 
+    public var canAutoResumeDownloads: Bool {
+        hasReceivedPathUpdate && (pathState == .wifi || (pathState != .offline && currentPolicy == .allow))
+    }
+
     public var isBlocked: Bool {
         let metered = (pathState == .cellular || pathState == .constrained)
         guard metered else { return false }
@@ -207,8 +211,7 @@ public actor LiveNetGuard: NetGuard {
 
     /// Manually updates path state (primarily for deterministic unit tests when `startMonitor == false`).
     public func simulatePathState(_ newState: NetworkPathState) {
-        hasReceivedPathUpdate = true
-        applyPathState(newState)
+        receiveMonitorState(newState)
     }
 
     /// Manually injects a `NetworkPathSnapshot` (for deterministic unit tests).
@@ -219,12 +222,9 @@ public actor LiveNetGuard: NetGuard {
     // MARK: - Internals
 
     private func receiveMonitorState(_ newState: NetworkPathState) {
+        // The first real Wi-Fi report confirms the placeholder and must wake recovery.
+        let changed = !hasReceivedPathUpdate || newState != pathState
         hasReceivedPathUpdate = true
-        applyPathState(newState)
-    }
-
-    private func applyPathState(_ newState: NetworkPathState) {
-        let changed = (newState != pathState)
         pathState = newState
 
         if newState == .wifi {

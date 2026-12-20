@@ -682,9 +682,7 @@ final class AppEnvironment {
     // ownership, including user actions since the pause and cancellation races.
     private func resumePanIfAllowed() async {
         guard hasPanRecoveryWork, !isInBackground, !pausedPanForBackground else { return }
-        let state = await core.netGuard.currentState()
-        let policy = await core.netGuard.policy
-        guard state == .wifi || (state != .offline && policy == .allow),
+        guard await core.netGuard.canAutoResumeDownloads,
               !isInBackground, !pausedPanForBackground, hasPanRecoveryWork else { return }
         needsPanLaunchReconciliation = false
         let pending = systemPausedPanIDs
