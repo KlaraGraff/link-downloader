@@ -1,6 +1,14 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Off" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Off"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"关闭"}}}},
+    "Subtitles" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Subtitles"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"字幕"}}}},
+    "Chinese" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Chinese"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"中文"}}}},
+    "Simplified Chinese" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Simplified Chinese"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"简体中文"}}}},
+    "Traditional Chinese" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Traditional Chinese"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"繁体中文"}}}},
+    "English" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"English"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"英语"}}}},
+    "Japanese" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Japanese"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"日语"}}}},
+    "Korean" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Korean"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"韩语"}}}},
     "Block level" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Block level"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"屏蔽等级"}}}},
     "Show danmaku" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Show danmaku"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"显示弹幕"}}}},
     "Danmaku settings" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Danmaku settings"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"弹幕设置"}}}},
