@@ -714,20 +714,7 @@ final class HomeViewModel {
         defer { isSwitchingEpisodeSource = false }
         let entries = try await parseService.collectionSwitch(key: key, source: source)
         guard let current = activeEpisodeSheet else { return }
-        activeEpisodeSheet = PlaylistSheet(
-            key: current.key,
-            kind: current.kind,
-            title: current.title,
-            platform: current.platform,
-            uploader: current.uploader,
-            label: current.label,
-            summary: current.summary,
-            currentIndex: current.currentIndex,
-            entries: entries,
-            episodeCount: current.episodeCount,
-            activeSource: source,
-            sources: current.sources
-        )
+        activeEpisodeSheet = current.switchingSource(to: source, entries: entries)
     }
 
     /// Adds selected episodes from `EpisodePickerSheet` to Home cards and optionally auto-enqueues them.

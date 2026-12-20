@@ -1,6 +1,6 @@
 """iOS Python adapter layer (PLAN.md §5.1 / §5.3 / §8 / §15.1).
 
-Keeps upstream `app/*.py` and `android_bridge.py` completely unmodified:
+Bridge responsibilities:
 - Single JSON entrypoint `dispatch(fn, args_json)` with strict whitelist.
 - Reverse host callbacks via built-in `_ldhost.call(kind, payload_json)` (GIL released in PyHost.c).
 - Pure-Python `threading.Event` cancellation (zero cross-language polling overhead).
@@ -15,7 +15,9 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -86,9 +88,133 @@ def _ensure_bridge():
         import android_bridge  # type: ignore[import-not-found]
 
         # Enforce identity before the shared URL refresher overlays the old metadata.
+        from app import fastdl
+        fastdl.STRICT_RANGES = True
         android_bridge._verify_refresh_identity = True
+        android_bridge._guard_fallback_ranges = _guard_fallback_ranges
         _bridge = android_bridge
     return _bridge
+
+
+class _SizedResponse:
+    """HttpFD appends every read to its reusable .part. Verify EOF before its first read."""
+
+    def __init__(self, response, expected):
+        from app import fastdl
+
+        length = fastdl._header(response, "Content-Length")
+        if length and (not length.isascii() or not length.isdigit() or int(length) != expected):
+            raise fastdl.DownloadFailed("服务器返回的文件大小不对")
+        self._response = response
+        self._remaining = expected
+        self._verified = None
+
+    def __getattr__(self, name):
+        return getattr(self._response, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def close(self):
+        if self._verified is not None:
+            self._verified.close()
+        self._response.close()
+
+    def _stage(self):
+        from app import fastdl
+
+        # Open-ended resumes can span the entire file. Bound memory per response.
+        staged = tempfile.SpooledTemporaryFile(max_size=512 * 1024)
+        try:
+            left = self._remaining
+            while left:
+                block = self._response.read(min(left, 128 * 1024))
+                if not block or len(block) > left:
+                    raise fastdl.DownloadFailed("服务器返回的文件大小不对")
+                staged.write(block)
+                left -= len(block)
+            if self._response.read(1):
+                raise fastdl.DownloadFailed("服务器返回的文件大小不对")
+            staged.seek(0)
+            return staged
+        except BaseException:
+            staged.close()
+            raise
+        finally:
+            self._response.close()
+
+    def read(self, size=None):
+        if not self._remaining or size == 0:
+            return b""
+        if self._verified is None:
+            self._verified = self._stage()
+        block = self._verified.read(size)
+        self._remaining -= len(block)
+        if not self._remaining:
+            self._verified.close()
+        return block
+
+
+def _guard_fallback_ranges(ydl: Any, fmt: dict[str, Any]) -> None:
+    """Check requests from yt-dlp's single-connection and fragment downloaders before they read."""
+    from app import fastdl
+
+    send = ydl.urlopen
+    totals = {}
+    tags = {}
+    live_wrappers = []
+    add_close_hook = getattr(ydl, "add_close_hook", None)
+    if callable(add_close_hook):
+        def close_wrappers():
+            while live_wrappers:
+                live_wrappers.pop().close()
+        add_close_hook(close_wrappers)
+    if fmt.get("url") and fmt.get("filesize"):
+        totals[fmt["url"]] = int(fmt["filesize"])
+    lock = threading.Lock()
+
+    def checked(request):
+        requested = getattr(request, "headers", {}).get("Range")
+        response = send(request)
+        try:
+            status = fastdl._status(response)
+            content_range = fastdl._header(response, "Content-Range")
+            bounds = re.fullmatch(r"bytes=([0-9]+)-([0-9]*)", requested or "bytes=0-", re.I)
+            if not bounds:
+                raise fastdl.DownloadFailed("无效的分段请求")
+            start = int(bounds[1])
+            end = int(bounds[2]) + 1 if bounds[2] else None
+            url = getattr(request, "url", request)
+            with lock:
+                known = totals.get(url)
+                if status == 200 and not content_range and start == 0 and (end is None or end == known):
+                    length = fastdl._header(response, "Content-Length")
+                    if not known and length and length.isascii() and length.isdigit():
+                        known = int(length)
+                    wrapper = _SizedResponse(response, known) if known else response
+                    if isinstance(wrapper, _SizedResponse):
+                        live_wrappers.append(wrapper)
+                    return wrapper
+                span = fastdl._CONTENT_RANGE.fullmatch(content_range.strip())
+                if status != 206 or not span or span[3] == "*":
+                    raise fastdl.DownloadFailed("服务器没有按分段返回")
+                total = int(span[3])
+                fastdl._check_range(response, start, known, end if end is not None else total)
+                tag = fastdl._strong_tag(response)
+                if tag and not fastdl._same_tag(tags.setdefault(url, tag), tag):
+                    raise fastdl.DownloadFailed("服务器上的文件和刚才的不一样")
+                totals[url] = total
+            wrapper = _SizedResponse(response, int(span[2]) + 1 - start)
+            live_wrappers.append(wrapper)
+            return wrapper
+        except Exception:
+            response.close()
+            raise
+
+    ydl.urlopen = checked
 
 
 def _ok(data: Any) -> str:
@@ -553,7 +679,7 @@ def _subtract_intervals(
     return merged
 
 
-def _read_vdstate_remaining(state_path: str, stream_index: int) -> tuple[int, list[dict[str, Any]]]:
+def _read_vdstate_remaining(state_path: str, stream_index: int) -> tuple[int, list[dict[str, Any]], str]:
     with open(state_path, encoding="utf-8") as fh:
         st = json.load(fh)
     total = int(st.get("total") or 0)
@@ -571,7 +697,7 @@ def _read_vdstate_remaining(state_path: str, stream_index: int) -> tuple[int, li
                     "endOffset": end,
                 }
             )
-    return total, ranges
+    return total, ranges, str(st.get('etag') or st.get('handoff_etag') or '')
 
 
 def _cookie_header_for_url(ydl: Any, url: str) -> str:
@@ -670,6 +796,7 @@ def handoff_export(
                 state_path = part_path + ".vdstate"
 
                 total = 0
+                etag = ''
                 remaining: list[dict[str, Any]] = []
                 whole_file = False
                 exact_size = int(f.get("filesize") or 0)
@@ -677,7 +804,10 @@ def handoff_export(
 
                 if os.path.exists(state_path):
                     try:
-                        total, remaining = _read_vdstate_remaining(state_path, stream_idx)
+                        total, remaining, etag = _read_vdstate_remaining(state_path, stream_idx)
+                        if exact_size and total != exact_size:
+                            return {"taskID": task_id, "supportsBackgroundHandoff": False,
+                                    "reason": "服务器返回的文件大小不对", "streams": []}
                         if not remaining:
                             continue
                     except (OSError, ValueError, TypeError):
@@ -707,6 +837,8 @@ def handoff_export(
                             "reason": "没有可交接的剩余直链区间", "streams": []}
                 headers = dict(_bridge._headers(info, f))
                 headers.setdefault("Accept-Encoding", "identity")
+                if len(etag) >= 2 and etag.startswith('"') and etag.endswith('"'):
+                    headers["If-Match"] = etag
                 if ydl_ctx is not None:
                     cookie_val = _cookie_header_for_url(ydl_ctx, urls[0])
                     if cookie_val:
@@ -726,6 +858,7 @@ def handoff_export(
                         "totalBytes": total,
                         "maxChunkBytes": max_chunk,
                         "wholeFile": whole_file,
+                        "approximateSize": whole_file and exact_size <= 0,
                         "remainingRanges": remaining,
                     }
                 )
@@ -765,7 +898,7 @@ def handoff_export(
         state_path = os.path.join(resolved_work_dir, name)
         part_path = state_path[: -len(".vdstate")]
         try:
-            total, remaining = _read_vdstate_remaining(state_path, stream_idx)
+            total, remaining, _ = _read_vdstate_remaining(state_path, stream_idx)
         except (OSError, ValueError, TypeError):
             continue
         if not remaining:
@@ -857,11 +990,14 @@ def handoff_import(
                     pass
             new_segments = [[s, e, 0] for s, e in new_remaining]
             remaining_bytes += sum(e - s for s, e in new_remaining)
-            # Write only {total, segments}. iOS runs fastdl unbound with resource=None, so carrying fastdl's
-            # etag would make a CDN ETag change restart the part from 0 instead of a sampled `_matches`.
+            # Keep the handoff precondition independent of fastdl's foreground CDN sampling.
             from app import fsutil  # type: ignore[import-not-found]
 
-            fsutil.write_json(state_path, {"total": total, "segments": new_segments}, unique=True)
+            updated = {"total": total, "segments": new_segments}
+            tag = st.get("etag") or st.get("handoff_etag")
+            if isinstance(tag, str) and len(tag) >= 2 and tag.startswith('"') and tag.endswith('"'):
+                updated["handoff_etag"] = tag
+            fsutil.write_json(state_path, updated, unique=True)
 
     for raw_path in completed_whole_files or []:
         final_path = str(raw_path or "")
@@ -1094,6 +1230,23 @@ def _fn_parse(args: dict[str, Any]) -> Any:
                     _parse_cancels.pop(card_id, None)
 
 
+def _fn_dispose_task(args: dict[str, Any]) -> None:
+    task_id = str(args.get("task_id") or "")
+    work_dir = args.get("work_dir") or args.get("out_dir")
+    if task_id and work_dir:
+        _ensure_bridge()._halfway.pop(work_dir, None)
+        _clear_ranked_urls(task_id)
+
+
+def _fn_release_result(args: dict[str, Any]) -> None:
+    import parse_results
+
+    # A card supplies just the key. A caller discarding both owners may include the task.
+    if args.get("task_id"):
+        _fn_dispose_task(args)
+    parse_results.release_result(str(args.get("key") or ""))
+
+
 def _fn_cancel_parse(args: dict[str, Any]) -> Any:
     card_id = str(args.get("card_id") or "")
     with _state_lock:
@@ -1164,6 +1317,7 @@ def _fn_download(args: dict[str, Any]) -> Any:
             with _state_lock:
                 if _task_cancels.get(task_id) is cancel_ev:
                     _task_cancels.pop(task_id, None)
+                    _active_downloads.pop(task_id, None)
 
 
 def _fn_cancel_task(args: dict[str, Any]) -> Any:
@@ -1645,6 +1799,8 @@ DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
     "needs_queue": _fn_needs_queue,
     "parse": _fn_parse,
     "cancel_parse": _fn_cancel_parse,
+    "release_result": _fn_release_result,
+    "dispose_task": _fn_dispose_task,
     "collection_entries": _fn_collection_entries,
     "collection_switch": _fn_collection_switch,
     "bili_favorites": _fn_bili_favorites,

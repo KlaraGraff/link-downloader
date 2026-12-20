@@ -86,6 +86,8 @@ public enum PythonBridgeFunction {
     public static let noLinkReason = "no_link_reason"
     public static let needsQueue = "needs_queue"
     public static let parse = "parse"
+    public static let disposeTask = "dispose_task"
+    public static let releaseResult = "release_result"
     public static let cancelParse = "cancel_parse"
     public static let collectionEntries = "collection_entries"
     public static let collectionSwitch = "collection_switch"
@@ -309,6 +311,28 @@ public struct EpisodeSource: Identifiable, Sendable, Equatable, Codable {
     }
 }
 
+/// Copies of a card, sheet or queue handle share one Python reference. Ownership
+/// is process-local and does not participate in value equality or persistence.
+final class ParseResultOwner: Sendable, Equatable {
+    static let empty = ParseResultOwner()
+    private let release: (@Sendable () -> Void)?
+
+    private init() { release = nil }
+
+    init(runtime: any PythonRuntime, key: String) {
+        release = {
+            Task.detached(priority: .utility) {
+                let args = try PythonBridgeJSON.encode(["key": key])
+                _ = try await runtime.call(function: PythonBridgeFunction.releaseResult, argsJSON: args)
+            }
+        }
+    }
+
+    deinit { release?() }
+
+    static func == (_: ParseResultOwner, _: ParseResultOwner) -> Bool { true }
+}
+
 public struct PlaylistSheet: Sendable, Equatable, Codable {
     public let key: String
     public let kind: String
@@ -318,10 +342,24 @@ public struct PlaylistSheet: Sendable, Equatable, Codable {
     public let label: String
     public let summary: String
     public let currentIndex: Int
-    public let entries: [EpisodeEntry]
+    public private(set) var entries: [EpisodeEntry]
     public let episodeCount: Int
-    public let activeSource: String
+    public private(set) var activeSource: String
     public let sources: [EpisodeSource]
+
+    var parseOwner = ParseResultOwner.empty
+
+    private enum CodingKeys: String, CodingKey {
+        case key, kind, title, platform, uploader, label
+        case summary, currentIndex, entries, episodeCount, activeSource, sources
+    }
+
+    public func switchingSource(to source: String, entries: [EpisodeEntry]) -> Self {
+        var copy = self
+        copy.activeSource = source
+        copy.entries = entries
+        return copy
+    }
 
     public init(
         key: String,
@@ -372,6 +410,14 @@ public struct ParsedMedia: Identifiable, Sendable, Equatable, Codable {
     public let collection: CollectionSummary?
     public let gallerySummary: String
     public let galleryImages: [GalleryImageItem]
+
+    var parseOwner = ParseResultOwner.empty
+
+    private enum CodingKeys: String, CodingKey {
+        case id, key, videoKey, title, platform, uploader
+        case sourceURL, durationSeconds, coverURL, options, lockedFormatsNote, subtitles
+        case hasDanmaku, commentCount, historyHits, collection, gallerySummary, galleryImages
+    }
 
     public init(
         id: String,
@@ -914,6 +960,7 @@ public struct HandoffStreamPlan: Sendable, Equatable, Codable {
     public let partFilePath: String
     public let stateFilePath: String
     public let totalBytes: Int64
+    public let approximateSize: Bool?
     public let maxChunkBytes: Int64
     public let remainingRanges: [BackgroundChunkRange]
 
@@ -924,6 +971,7 @@ public struct HandoffStreamPlan: Sendable, Equatable, Codable {
         partFilePath: String,
         stateFilePath: String,
         totalBytes: Int64,
+        approximateSize: Bool? = nil,
         maxChunkBytes: Int64 = 8 * 1024 * 1024,
         remainingRanges: [BackgroundChunkRange]
     ) {
@@ -933,6 +981,7 @@ public struct HandoffStreamPlan: Sendable, Equatable, Codable {
         self.partFilePath = partFilePath
         self.stateFilePath = stateFilePath
         self.totalBytes = totalBytes
+        self.approximateSize = approximateSize
         self.maxChunkBytes = maxChunkBytes
         self.remainingRanges = remainingRanges
     }

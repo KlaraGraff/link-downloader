@@ -143,6 +143,68 @@ final class LiveBackgroundTransferTests: XCTestCase {
         XCTAssertEqual(small[2].length, 17)
     }
 
+    func testRangeRequiresMatchingHTTPStatusBoundsTotalAndIdentity() {
+        let url = URL(string: "https://example.invalid")!
+        func accepts(_ status: Int, _ range: String?, start: Int64 = 4, end: Int64 = 8,
+                     tag: String = "original") -> Bool {
+            let meta = ChunkTaskMetadata(chunkID: 1, taskID: "task", streamIndex: 0,
+                                         startOffset: start, endOffset: end, expectedTotal: 8,
+                                         partFilePath: "", headers: ["If-Match": "original"],
+                                         urlCandidates: [], urlIndex: 0)
+            var headers = ["ETag": tag]
+            headers["Content-Range"] = range
+            XCTAssertFalse(meta.accepts(nil))
+            return meta.accepts(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers))
+        }
+        XCTAssertTrue(accepts(206, "bytes 4-7/8"))
+        for range in [nil, "bytes 4-6/8", "bytes 4-7/9", "bytes 4-7/*", "bytes 0-3/8", "bytes 4-7/8 junk"] {
+            XCTAssertFalse(accepts(206, range))
+        }
+        XCTAssertFalse(accepts(206, "bytes 4-7/8", tag: "changed"))
+        XCTAssertFalse(accepts(200, nil, start: 0, end: 4))
+        XCTAssertFalse(accepts(200, nil))
+        XCTAssertTrue(accepts(200, nil, start: 0))
+        XCTAssertFalse(accepts(200, "bytes 0-3/8", start: 0))
+        XCTAssertFalse(accepts(206, "bytes 0-7/8", start: 0, end: -1))
+    }
+
+    func testRepeatedRangeNeverReachesPartOrReconciliation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths(applicationSupport: root.appendingPathComponent("support"),
+                                 documents: root.appendingPathComponent("docs"), caches: root.appendingPathComponent("cache"))
+        let store = try GRDBDownloadStore(paths: paths)
+        let id = "wrong-range"
+        let dir = paths.workDirectory(forTaskID: id)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let part = dir.appendingPathComponent("media.part")
+        let state = dir.appendingPathComponent("media.part.vdstate")
+        try Data("ABCD".utf8).write(to: part)
+        try VDStateFile.write(.init(total: 8, segments: [.init(start: 0, end: 8, done: 4)]), to: state)
+        try await store.upsertTask(DownloadTaskRecord(id: id, title: id, platform: "", optionLabel: "",
+                                                      status: .running, workDirectory: dir.path, totalBytes: 8))
+        let url = URL(string: "https://cdn.example.test/repeated")!
+        RangeMockURLProtocol.register(url: url, data: Data("ABCDWXYZ".utf8))
+        defer { RangeMockURLProtocol.unregister(url: url) }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RangeMockURLProtocol.self]
+        let runtime = HandoffMockPythonRuntime(partURL: part, stateURL: state, streamURL: url, maxChunkBytes: 4)
+        let transfer = LiveBackgroundTransfer(store: store, pythonRuntime: runtime, progressStore: LiveProgressStore(),
+            netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+            notifier: RecordingNotifier(), paths: paths, sessionConfiguration: config)
+        let scheduled = try await transfer.prepareHandoff(taskID: id)
+        XCTAssertEqual(scheduled.count, 1)
+        for _ in 0..<200 {
+            if try await !store.fetchChunks(taskID: id, states: [.failed, .completed]).isEmpty { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let failed = try await store.fetchChunks(taskID: id, states: [.failed])
+        XCTAssertEqual(failed.count, 1)
+        _ = try await transfer.reconcilePendingChunks(forTaskID: id)
+        XCTAssertEqual(try Data(contentsOf: part), Data("ABCD".utf8))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: state.path))
+    }
+
     /// Required WO-02 verification test:
     /// Constructs a real complete binary payload, writes a partially downloaded `.part` + `.part.vdstate`,
     /// delivers remaining chunk files via real `URLSessionDownloadDelegate` (HTTP 206 Range),
@@ -460,7 +522,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
             notifier: notifier
         )
 
-        let media = ParsedMedia(
+        var media = ParsedMedia(
             id: "p0-41-media",
             key: "BiliBili:BV41",
             title: "后台交接自毁回归测试",
@@ -468,7 +530,11 @@ final class LiveBackgroundTransferTests: XCTestCase {
             sourceURL: "https://www.bilibili.com/video/BV41",
             options: [MediaOption(id: 0, label: "1080P", container: "mp4", sizeBytes: Int64(totalSize), tag: "1080P")]
         )
+        media.parseOwner = ParseResultOwner(runtime: runtime, key: media.key)
+        weak var owner = media.parseOwner
         let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+        media.parseOwner = .empty
+        XCTAssertNotNil(owner)
         let workDir = paths.workDirectory(forTaskID: task.id)
 
         // Wait until Python has created `.part` + `.part.vdstate` and is actively downloading.
@@ -542,6 +608,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
         let finalTasks = await queue.tasks()
         let finalRecord = try XCTUnwrap(finalTasks.first(where: { $0.id == task.id }))
         XCTAssertEqual(finalRecord.status, .done)
+        XCTAssertNil(owner)
         XCTAssertNotNil(finalRecord.savedURI)
         let savedURL = try XCTUnwrap(finalRecord.savedURI.flatMap(URL.init(string:)))
         let savedBytes = try Data(contentsOf: savedURL)
@@ -1445,14 +1512,14 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
                    let start = Int(parts[0]),
                    let endInclusive = Int(parts[1]),
                    start >= 0, endInclusive < fullData.count, start <= endInclusive {
-                    let slice = fullData.subdata(in: start..<(endInclusive + 1))
+                    let slice = url.path == "/repeated" ? fullData.prefix(4) : fullData.subdata(in: start..<(endInclusive + 1))
                     let response = HTTPURLResponse(
                         url: url,
                         statusCode: 206,
                         httpVersion: "HTTP/1.1",
                         headerFields: [
                             "Content-Length": "\(slice.count)",
-                            "Content-Range": "bytes \(start)-\(endInclusive)/\(fullData.count)"
+                            "Content-Range": url.path == "/repeated" ? "bytes 0-3/8" : "bytes \(start)-\(endInclusive)/\(fullData.count)"
                         ]
                     )!
                     self.client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -1825,7 +1892,10 @@ private actor Tier2EndToEndMockRuntime: PythonRuntime {
 
         case PythonBridgeFunction.handoffExport:
             let taskID = (args["task_id"] as? String) ?? ""
-            guard let workDir = workDirByTask[taskID] else {
+            guard let workDir = workDirByTask[taskID],
+                  args["work_dir"] as? String == workDir.path,
+                  args["key"] as? String == "BiliBili:BV41",
+                  args["index"] as? Int == 0 else {
                 return "{\"ok\":true,\"data\":{\"taskID\":\"\(taskID)\",\"supportsBackgroundHandoff\":false,\"streams\":[]}}"
             }
             let partURL = workDir.appendingPathComponent("video.mp4.part", isDirectory: false)

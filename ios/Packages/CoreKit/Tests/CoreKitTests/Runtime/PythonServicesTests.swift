@@ -42,6 +42,29 @@ private actor StubPythonRuntime: PythonRuntime {
 }
 
 final class PythonServicesTests: XCTestCase {
+    func testParseOwnersReleaseEachDiscardedVideoAndPlaylistOnce() async throws {
+        let released = expectation(description: "all parse results released")
+        released.expectedFulfillmentCount = 3
+        let runtime = StubPythonRuntime(responses: [
+            "parse": #"{"ok":true,"data":{"videos":[{"key":"one"},{"key":"two"}],"playlist":{"key":"list"}}}"#
+        ], onCall: { function, _ in
+            if function == "release_result" { released.fulfill() }
+        })
+        let service = PythonParseService(runtime: runtime)
+        func discard() async throws {
+            let outcome = try await service.parseOutcome(url: "https://example.invalid", probeCollection: true,
+                                                        cardID: "card", onNote: { _ in true })
+            guard case let .videosAndPlaylist(videos, sheet) = outcome else { return XCTFail() }
+            let copy = sheet.switchingSource(to: "other", entries: [])
+            XCTAssertTrue(copy.parseOwner === sheet.parseOwner)
+            let encoded = try JSONEncoder().encode(videos)
+            XCTAssertEqual(try JSONDecoder().decode([ParsedMedia].self, from: encoded), videos)
+            XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("parseOwner"))
+        }
+        try await discard()
+        await fulfillment(of: [released], timeout: 2)
+    }
+
     func testParseServiceDecodesVideoGalleryCollectionAndError() async throws {
         let host = HostServicesImpl(keychainStore: KeychainStore.inMemory())
         let singleVideoEnvelope = """

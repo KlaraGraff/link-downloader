@@ -58,7 +58,7 @@ class RangeUnsupported(DownloadFailed):
 
 
 def _status(resp):
-    return getattr(resp, 'status', None) or getattr(resp, 'code', None) or 200
+    return getattr(resp, 'status', None) or getattr(resp, 'code', None) or (None if STRICT_RANGES else 200)
 
 
 def _header(resp, name):
@@ -197,9 +197,22 @@ def connect(urlopen, url, headers, is_cancelled):
 _CONTENT_RANGE = re.compile(r'bytes\s+(\d+)-(\d+)/(\d+|\*)', re.I)
 
 
-def _check_range(resp, start, total):
+STRICT_RANGES = False
+
+
+def _check_range(resp, start, total, end=None):
     """206 回来的是不是要的那一段：起点和文件总大小都要对上，不然写进去的是别的位置（大小对、内容错）。
-    没有 Content-Range 或格式看不懂时不拦（个别服务器不规范）。"""
+    非严格模式下容许缺失或不规范的 Content-Range。"""
+    if STRICT_RANGES:
+        span = _CONTENT_RANGE.fullmatch(_header(resp, 'Content-Range').strip())
+        if (not span or span[3] == '*' or int(span[1]) != start or end is None
+                or int(span[3]) <= start or (total and int(span[3]) != total)
+                or int(span[2]) + 1 != min(end, int(span[3]))):
+            raise DownloadFailed('服务器返回的分段位置不对')
+        length = _header(resp, 'Content-Length')
+        if length and (not length.isascii() or not length.isdigit() or int(length) != int(span[2]) + 1 - start):
+            raise DownloadFailed('服务器返回的分段长度不对')
+        return
     m = _CONTENT_RANGE.search(_header(resp, 'Content-Range'))
     if not m:
         return
@@ -480,10 +493,14 @@ class FastDownloader:
                 continue
             try:
                 code = _status(resp)
+                if STRICT_RANGES and code == 206:
+                    _check_range(resp, 0, self.expected_size, 1)
                 cr = _header(resp, 'Content-Range')
                 m = re.search(r'/(\d+)', cr)
                 final = getattr(resp, 'url', None) or url
-                if self.expected_size and (int(m[1]) if m else int(_header(resp, 'Content-Length') or 0)) != self.expected_size:
+                length = _header(resp, 'Content-Length')
+                defer_size = STRICT_RANGES and code == 200 and not length
+                if self.expected_size and not defer_size and (int(m[1]) if m else int(length or 0)) != self.expected_size:
                     self._error = ChangedStream('返回的文件大小与所选画质不符')
                     continue
                 if code == 206 and m and maybe_page(resp) and self._is_page(final):
@@ -575,7 +592,7 @@ class FastDownloader:
                     if got_page(resp):
                         raise DownloadFailed(PAGE_TEXT)
                     return False
-                _check_range(resp, offset, self.total)
+                _check_range(resp, offset, self.total, end)
                 match = _CONTENT_RANGE.search(_header(resp, 'Content-Range'))
                 if not match or not offset <= int(match.group(2)) < end:
                     return False
@@ -588,6 +605,8 @@ class FastDownloader:
                     if block != f.read(len(block)):
                         return False
                     offset += len(block)
+                if STRICT_RANGES and resp.read(1):
+                    return False
             finally:
                 resp.close()
         return True
@@ -679,6 +698,9 @@ class FastDownloader:
                     # 不能拿来判断下没下完：实际 17 字节、估算 19 时，下完了也会报「下载不完整」
                     length = _header(resp, 'Content-Length')
                     exact = int(length or 0)
+                    if STRICT_RANGES and _status(resp) != 206:
+                        if _status(resp) != 200 or _header(resp, 'Content-Range'):
+                            raise DownloadFailed('服务器没有返回完整文件')
                     if _status(resp) == 206:
                         # 顺序下载不再补下一段。即使这段的长度正确，也得覆盖整个文件。
                         span = _CONTENT_RANGE.fullmatch(_header(resp, 'Content-Range').strip())
@@ -686,6 +708,8 @@ class FastDownloader:
                                 or (length and exact != int(span[3]))):
                             raise DownloadFailed('服务器只返回了部分文件，无法顺序下载')
                         exact = int(span[3])
+                    if STRICT_RANGES and not length and _status(resp) == 200 and self.expected_size:
+                        exact = self.expected_size
                     if self.expected_size and exact != self.expected_size:
                         raise ChangedStream('返回的文件大小与所选画质不符')
                     if exact:
@@ -965,6 +989,9 @@ class FastDownloader:
             seg.fetch_start, seg.recv, seg.last_recv, seg.by = now, 0, now, me
         if start >= end:
             return
+        if STRICT_RANGES:
+            # 先核对完整响应，再让分段进度可见。每条连接只暂存至多 2 MiB。
+            end = min(end, start + 2 * MB)
         if self.max_request:
             end = min(end, start + self.max_request)    # 这次只要一块，下完这块再接着要（还是这条连接）
         try:
@@ -983,9 +1010,22 @@ class FastDownloader:
                 span = _CONTENT_RANGE.fullmatch(_header(resp, 'Content-Range').strip())
                 if not span or int(span[1]) != start or span[3] == '*' or int(span[3]) != self.expected_size:
                     raise ChangedStream('分段与所选画质不符')
-            _check_range(resp, start, self.total)
+            _check_range(resp, start, self.total, end)
             if self.etag and _strong_tag(resp) and not _same_tag(_strong_tag(resp), self.etag):
                 raise DownloadFailed('服务器上的文件和刚才的不一样')
+            if STRICT_RANGES:
+                body = bytearray()
+                while len(body) < end - start:
+                    if self._stopping() or me.dropped:
+                        return
+                    block = resp.read(min(128 * KB, end - start - len(body)))
+                    if not block:
+                        raise Broken('连接提前断开')
+                    body.extend(block)
+                    with self._lock:
+                        seg.last_recv = self._last_data = time.monotonic()
+                if len(body) != end - start or resp.read(1):
+                    raise DownloadFailed('服务器返回的分段长度不对')
             w_t, w_bytes = time.monotonic(), 0
             bs = 16 * KB                # 一块收完才算收到：从小块开始，网很慢时也看得出来有数据
             while True:
@@ -995,7 +1035,7 @@ class FastDownloader:
                     return
                 seg.want = bs
                 t_read = time.monotonic()
-                block = resp.read(bs)
+                block = body if STRICT_RANGES else resp.read(bs)
                 if not block:
                     break
                 dt = time.monotonic() - t_read

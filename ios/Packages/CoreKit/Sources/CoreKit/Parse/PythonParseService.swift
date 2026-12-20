@@ -107,19 +107,28 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
         let videosRaw = dict["videos"] as? [[String: Any]]
         let playlistRaw = dict["playlist"] as? [String: Any]
 
-        if let videosRaw, let playlistRaw {
-            let videos = videosRaw.map { Self.decodeMedia($0, fallbackURL: url) }
-            let playlist = Self.decodePlaylist(playlistRaw, fallbackKey: "")
-            return .videosAndPlaylist(videos, playlist)
-        }
-        if let videosRaw {
-            let videos = videosRaw.map { Self.decodeMedia($0, fallbackURL: url) }
-            return .multipleVideos(videos)
+        func media(_ raw: [String: Any]) -> ParsedMedia {
+            var value = Self.decodeMedia(raw, fallbackURL: url)
+            if !value.key.isEmpty {
+                value.parseOwner = ParseResultOwner(runtime: runtime, key: value.key)
+            }
+            return value
         }
         if let playlistRaw {
-            return .playlist(Self.decodePlaylist(playlistRaw, fallbackKey: ""))
+            let playlist = ownedPlaylist(playlistRaw, fallbackKey: "")
+            if let videosRaw { return .videosAndPlaylist(videosRaw.map(media), playlist) }
+            return .playlist(playlist)
         }
-        return .video(Self.decodeMedia(dict, fallbackURL: url))
+        if let videosRaw { return .multipleVideos(videosRaw.map(media)) }
+        return .video(media(dict))
+    }
+
+    private func ownedPlaylist(_ raw: [String: Any], fallbackKey: String) -> PlaylistSheet {
+        var sheet = Self.decodePlaylist(raw, fallbackKey: fallbackKey)
+        if let key = raw["key"] as? String, !key.isEmpty {
+            sheet.parseOwner = ParseResultOwner(runtime: runtime, key: key)
+        }
+        return sheet
     }
 
     public func cancel(cardID: String) async {
@@ -156,7 +165,7 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
         guard let playlistDict = dict["playlist"] as? [String: Any] else {
             throw PythonBridgeError.decodingFailed("bili_favorites: missing playlist object")
         }
-        return Self.decodePlaylist(playlistDict, fallbackKey: "bililist:favorites")
+        return ownedPlaylist(playlistDict, fallbackKey: "bililist:favorites")
     }
 
     public func downloadCover(mediaKey: String, outputDirectory: URL) async throws -> URL {

@@ -228,7 +228,7 @@ class RangeReader:
         try:
             if fastdl._status(resp) != 206:
                 raise fastdl.RangeUnsupported('服务器不支持只下载文件的一部分')
-            fastdl._check_range(resp, start, self.total)
+            fastdl._check_range(resp, start, self.total, end)
             m = fastdl._CONTENT_RANGE.search(fastdl._header(resp, 'Content-Range'))
             if m and m.group(3) != '*':
                 self.total = int(m.group(3))
@@ -241,6 +241,8 @@ class RangeReader:
                     break
                 got.append(block)
                 want -= len(block)
+            if fastdl.STRICT_RANGES and (want != 0 or resp.read(1)):
+                raise fastdl.DownloadFailed('服务器返回的分段长度不对')
         finally:
             resp.close()
         if want > 0 and self.total:
