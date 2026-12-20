@@ -2797,6 +2797,33 @@ extension LiveDownloadQueueTests {
         transfer.handleBackgroundSessionFinished(identifier: id)
     }
 
+    func testLateFinishAfterDeadlineCannotCompleteNextWake() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let store = try GRDBDownloadStore(paths: paths)
+        let transfer = LiveBackgroundTransfer(
+            store: store, pythonRuntime: FakePythonRuntime(), progressStore: LiveProgressStore(),
+            netGuard: GatedGuard(gate: nil), paths: paths, sessionConfiguration: .ephemeral)
+        let first = expectation(description: "first wake deadline")
+        let second = ActorBox(false)
+        let id = LiveBackgroundTransfer.defaultSessionIdentifier
+
+        transfer.registerBackgroundSessionEvents(identifier: id, deadline: .now + .milliseconds(40)) { first.fulfill() }
+        await fulfillment(of: [first], timeout: 2)
+        transfer.handleBackgroundSessionFinished(identifier: id)
+
+        transfer.registerBackgroundSessionEvents(identifier: id, deadline: .now + .seconds(2)) {
+            Task { await second.mutate { $0 = true } }
+        }
+        try await Task.sleep(for: .milliseconds(180))
+        let firedEarly = await second.value
+        XCTAssertFalse(firedEarly)
+
+        transfer.handleBackgroundSessionFinished(identifier: id, timeout: .milliseconds(40))
+        try await waitUntil(timeout: 2) { await second.value }
+    }
+
     func testOverlappingSessionRegistrationsBothComplete() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

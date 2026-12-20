@@ -57,6 +57,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     // Pair events and handlers FIFO in either order under stateLock.
     private var registrations: [SessionCompletion] = []
     private var earlyFinishes: [SessionCompletion] = []
+    private var didCompleteWake = false
     private var continuedTaskTitles: [String: String] = [:]
     private var taskIDByContinuedIdentifier: [String: String] = [:]
     private var customRegisteredContinuedIdentifiers: Set<String> = []
@@ -1168,12 +1169,19 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     internal func handleBackgroundSessionFinished(identifier: String, timeout: Duration = .seconds(25)) {
         let deadline = ContinuousClock.now + timeout
         guard identifier == sessionIdentifier else { return }
-        let completion = stateLock.withLock {
-            if !registrations.isEmpty { return registrations.removeFirst() }
+        let completion: SessionCompletion? = stateLock.withLock {
+            if !registrations.isEmpty {
+                didCompleteWake = true
+                return registrations.removeFirst()
+            }
+            // A finish delivered after the previous wake's deadline is stale. It
+            // must not become an unscoped token that a later wake can consume.
+            if didCompleteWake { return nil }
             let wake = SessionCompletion()
             earlyFinishes.append(wake)
             return wake
         }
+        guard let completion else { return }
         armDeadline(deadline, for: completion)
         Task.detached(priority: .utility) { [self] in
             let (_, readyTaskIDs) = (try? await reconcilePendingChunksInternal()) ?? (0, [])
@@ -1190,6 +1198,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             do { try await Task.sleep(until: deadline, clock: .continuous) }
             catch { return }
             self?.stateLock.withLock {
+                self?.didCompleteWake = true
                 self?.registrations.removeAll { $0 === completion }
                 self?.earlyFinishes.removeAll { $0 === completion }
             }
