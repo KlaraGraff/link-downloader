@@ -99,6 +99,8 @@ class BoundedHistoryTest(unittest.TestCase):
 
     @patch('app.history_page.reveal_in_explorer')
     def test_reveal_only_selected_existing_download(self, reveal):
+        # Reveal behavior is part of the bounded-list opt-in path.
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
         path = os.path.join(self.tmp.name, 'history.db')
@@ -117,6 +119,8 @@ class BoundedHistoryTest(unittest.TestCase):
         reveal.assert_called_once_with(path)
 
     def test_flag_on_page_search_accessibility_context_and_batch(self):
+        # Exercise the bounded list only when explicitly opted in. This protects its accessible rows, context menu, search, and batch selection.
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
         self.assertIsInstance(page.hist_bounded_view, QListView)
@@ -198,6 +202,8 @@ class BoundedHistoryTest(unittest.TestCase):
         self.app.processEvents()
 
     def test_insert_at_top_during_paging_keeps_complete_unique_ids(self):
+        # Paging and selection exercise the opt-in bounded list.
+        os.environ["LD_BOUNDED_HISTORY"] = "1"
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
         self._load_first_page(page)
@@ -213,6 +219,8 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertEqual(visible['id'], anchor)
 
     def test_delete_during_paging_uses_database_cursor(self):
+        # Paging and selection exercise the opt-in bounded list.
+        os.environ["LD_BOUNDED_HISTORY"] = "1"
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
         self._load_first_page(page)
@@ -224,6 +232,8 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
 
     def test_delete_loaded_row_before_next_page_is_removed(self):
+        # Paging and selection exercise the opt-in bounded list.
+        os.environ["LD_BOUNDED_HISTORY"] = "1"
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
         self._load_first_page(page)
@@ -233,6 +243,8 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertNotIn(deleted, [row['id'] for row in page.hist_bounded_model.rows])
 
     def test_delete_loaded_row_after_next_page_is_removed_directly(self):
+        # Paging and selection exercise the opt-in bounded list.
+        os.environ["LD_BOUNDED_HISTORY"] = "1"
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
         self._load_first_page(page)
@@ -243,6 +255,8 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertNotIn(deleted['id'], [row['id'] for row in page.hist_bounded_model.rows])
 
     def test_stale_next_page_is_dropped_after_search(self):
+        # Paging and selection exercise the opt-in bounded list.
+        os.environ["LD_BOUNDED_HISTORY"] = "1"
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
         self._load_first_page(page)
@@ -257,6 +271,8 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertEqual(current_ids, [row['id'] for row in page.hist_bounded_model.rows])
 
     def test_next_page_worker_uses_plain_snapshot_only(self):
+        # Paging and selection exercise the opt-in bounded list.
+        os.environ["LD_BOUNDED_HISTORY"] = "1"
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
         self._load_first_page(page)
@@ -276,6 +292,8 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertEqual(page.hist_bounded_model.rowCount(), 300)
 
     def test_selection_and_send_across_loaded_pages(self):
+        # Paging and selection exercise the opt-in bounded list.
+        os.environ["LD_BOUNDED_HISTORY"] = "1"
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
         self._load_first_page(page)
@@ -343,8 +361,9 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertNotIn(deleted, [self.model.index(i, 0).data(Qt.ItemDataRole.UserRole)['id'] for i in range(self.model.rowCount())])
         self.assertLessEqual(self.view.verticalScrollBar().value(), self.view.verticalScrollBar().maximum())
 
-    def test_default_bounded_and_explicit_mac_opt_out(self):
-        self.assertTrue(enabled(True))
+    def test_default_uses_legacy_list_and_flag_enables_bounded_on_all_platforms(self):
+        # Default coverage stays on the feature-complete legacy list; explicit opt-in is platform-independent.
+        self.assertFalse(enabled(True))
         self.assertFalse(enabled(False))
         os.environ['LD_BOUNDED_HISTORY'] = '1'
         self.assertTrue(enabled(True))
@@ -353,12 +372,18 @@ class BoundedHistoryTest(unittest.TestCase):
             os.environ['LD_BOUNDED_HISTORY'] = value
             self.assertFalse(enabled(True))
 
-    def test_flag_off_parity(self):
-        os.environ['LD_BOUNDED_HISTORY'] = '0'
-        page = HistoryHarness(self.db)
-        self.addCleanup(page.close)
-        self.assertIsNone(page.hist_bounded_view)
-        self.assertFalse(page.hist_scroll.isHidden())
+    def test_default_and_flag_off_use_legacy_list(self):
+        # Exercise both unset and explicit zero through the page UI to protect the legacy list default.
+        for flag in (None, '0'):
+            if flag is None:
+                os.environ.pop('LD_BOUNDED_HISTORY', None)
+            else:
+                os.environ['LD_BOUNDED_HISTORY'] = flag
+            self.assertFalse(enabled(True))
+            page = HistoryHarness(self.db)
+            self.addCleanup(page.close)
+            self.assertIsNone(page.hist_bounded_view)
+            self.assertFalse(page.hist_scroll.isHidden())
 
 
 if __name__ == '__main__':

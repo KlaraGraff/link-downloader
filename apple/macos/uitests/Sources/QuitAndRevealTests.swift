@@ -49,7 +49,8 @@ final class QuitAndRevealTests: XCTestCase {
     // MARK: - Reveal in Finder
 
     func testRevealFromHistoryRowSelectsFileInFinder() throws {
-        try revealFromHistory(legacy: ProcessInfo.processInfo.environment["LD_BOUNDED_HISTORY"] == "0")
+        data.configure(app, boundedHistory: true)
+        try revealFromHistory(legacy: false)
     }
 
     func testRevealFromLegacyHistoryRowSelectsFileInFinder() throws {
