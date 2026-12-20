@@ -141,7 +141,7 @@ final class MenuBarCloseTests: XCTestCase {
         // The external app and browser must use the account home, never the runner's.
         let runnerHome = home.appendingPathComponent(
             "Library/Containers/io.github.linkdownloader.mac.uitests.xctrunner/Data"
-        ).resolvingSymlinksInPath()
+        )
         for key in ["HOME", "CFFIXED_USER_HOME"] {
             if key == "CFFIXED_USER_HOME" && env[key] == nil { continue }
             guard let path = env[key], path.hasPrefix("/") else {
