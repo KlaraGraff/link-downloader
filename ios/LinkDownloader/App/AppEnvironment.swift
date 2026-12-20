@@ -267,7 +267,12 @@ final class AppEnvironment {
                     photoURL: pair.photoURL,
                     pairedVideoURL: pair.videoURL
                 )
-                return try await livePhotoWriter.saveLivePhoto(mediaPair)
+                do {
+                    let committer = SystemPhotosLivePhotoCommitter(recordPlaceholder: NativeMediaSaver.recordPlaceholder)
+                    return try await PhotosLivePhotoWriter(committer: committer).saveLivePhoto(mediaPair)
+                } catch is SystemPhotosLivePhotoCommitter.MissingIdentifier {
+                    throw MediaSaverError.photoCommitUncertain
+                }
             }
         )
 

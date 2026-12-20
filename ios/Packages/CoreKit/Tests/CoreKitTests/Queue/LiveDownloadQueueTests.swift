@@ -2,6 +2,77 @@ import XCTest
 @testable import CoreKit
 
 final class LiveDownloadQueueTests: XCTestCase {
+    func testRelaunchAfterPhotoCommitBeforeCompletionReusesPlaceholderOnSaveAgain() async throws {
+        try await exerciseRestoredPhotosChoices(hasPlaceholder: true)
+    }
+
+    func testRestoredPhotosChoiceConfirmsOrRetriesOnlyUnresolvedItem() async throws {
+        try await exerciseRestoredPhotosChoices(hasPlaceholder: false)
+    }
+
+    func testUnavailableFetchAfterRelaunchRequiresApprovalThenSavesOnce() async throws {
+        try await exerciseRestoredPhotosChoices(hasPlaceholder: true, unavailable: true)
+    }
+
+    private func exerciseRestoredPhotosChoices(hasPlaceholder: Bool, unavailable: Bool = false) async throws {
+        for gallery in [false, true] {
+            for choice: PhotosSaveChoice? in [.alreadySaved, .saveAgain, nil] {
+                if !hasPlaceholder && choice == nil { continue }
+                if unavailable && choice != .saveAgain { continue }
+                let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: root) }
+                let paths = StoragePaths.temporary(root: root)
+                let store = try GRDBDownloadStore(paths: paths)
+                let runtime = PhotoChoiceRuntime(gallery: gallery)
+                let backend = UncertainPhotos(hasPlaceholder: hasPlaceholder, unavailable: unavailable)
+                func makeQueue() -> LiveDownloadQueue {
+                    LiveDownloadQueue(store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
+                        mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: backend, playabilityChecker: { _ in true }),
+                        library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+                        netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                        preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .photos)),
+                        paths: paths, notifier: NoopNotifier())
+                }
+                let queue = makeQueue()
+                let media = ParsedMedia(id: "test", key: "parse:1", videoKey: "Fixture:A", title: "A", platform: "Fixture",
+                    sourceURL: "https://example.invalid/A", options: [MediaOption(id: 0, label: "720P", container: "mp4", tag: "720P")])
+                let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+                try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .failed }
+                let restored = makeQueue()
+                await restored.recoverAfterLaunch()
+                let pending = await restored.tasks().first
+                XCTAssertTrue(pending?.needsPhotoConfirmation == true)
+                if unavailable {
+                    let receipt = NativeMediaSaver.receiptDirectory(paths: paths, taskID: task.id)
+                        .appendingPathComponent(gallery ? "file-1" : "primary")
+                    let expected = gallery ? "pending:b.jpg" : "pending:b.mp4"
+                    XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), expected)
+                    await restored.retry(taskID: task.id)
+                    try await waitUntil(timeout: 5) { await restored.tasks().first?.needsPhotoConfirmation == true }
+                    XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), expected)
+                }
+                if let choice {
+                    await restored.resolvePhotosSave(taskID: task.id, choice: choice)
+                } else {
+                    await restored.retry(taskID: task.id)
+                }
+                try await waitUntil(timeout: 5) { await restored.tasks().first?.status == .done }
+                let done = await restored.tasks().first
+                XCTAssertEqual(done?.status, .done)
+                XCTAssertNil(done?.errorMessage)
+                let calls = await backend.calls
+                let original = gallery ? ["a.jpg", "b.jpg"] : ["b.mp4"]
+                let retry = (!hasPlaceholder || unavailable) && choice == .saveAgain
+                XCTAssertEqual(calls, retry ? original + original.suffix(1) : original)
+                let checked = await backend.checked
+                let verifiable = hasPlaceholder ? original : Array(original.dropLast())
+                XCTAssertEqual(checked, choice == .alreadySaved ? [] : (unavailable ? original + original : verifiable))
+                XCTAssertEqual(done?.needsPhotoConfirmation, false)
+                XCTAssertEqual(done?.savedURI, choice == .alreadySaved ? nil : (gallery ? "photos://a.jpg" : "photos://b.mp4"))
+            }
+        }
+    }
+
     func testSchedulerReservesSlotAcrossGuardAndRunningWrite() async throws {
         for blockGuard in [true, false] {
             let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -35,6 +106,58 @@ final class LiveDownloadQueueTests: XCTestCase {
             try await waitUntil(timeout: 4) { await queue.tasks().allSatisfy { $0.status == .done } }
             let peak = await runtime.peakConcurrentDownloads
             XCTAssertEqual(peak, 1)
+        }
+    }
+
+    func testRestoredPendingPhotoCommitTakesPriorityOverExpiredSelection() async throws {
+        for (item, merged) in [("primary", false), ("primary", true), ("file-0", false), ("live-0", false)] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = StoragePaths.temporary(root: root)
+            let store = try GRDBDownloadStore(paths: paths)
+            let work = paths.workDirectory(forTaskID: "A")
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+            let source = work.appendingPathComponent(item == "primary" ? "video.mp4" : "photo.jpg")
+            try Data([1]).write(to: source)
+            if merged {
+                let manifest: [String: Any] = [
+                    "taskID": "A", "mediaKey": "Fixture:A", "sourceURL": "https://example.invalid/A",
+                    "filename": source.lastPathComponent, "fileSizeBytes": 1, "title": "A", "tag": "360P",
+                    "usedIndex": 0, "fileExtension": "mp4", "subs": [], "burnedDanmaku": false, "notes": []
+                ]
+                try JSONSerialization.data(withJSONObject: manifest).write(to: work.appendingPathComponent(".merged_ready.json"))
+            }
+            let directory = NativeMediaSaver.receiptDirectory(paths: paths, taskID: "A")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let intent = directory.appendingPathComponent(item)
+            try Data().write(to: intent)
+            try await store.upsertTask(DownloadTaskRecord(
+                id: "A", title: "A", platform: "Fixture", optionLabel: "360P", status: .saving,
+                mediaKey: "Fixture:A", sourceURL: "https://example.invalid/A", workDirectory: work.path
+            ))
+            let runtime = SelectionRuntime(response: "{}")
+            let queue = LiveDownloadQueue(
+                store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
+                mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend(), playabilityChecker: { _ in true }),
+                library: FakeLibrary(),
+                backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .photos)),
+                paths: paths, notifier: NoopNotifier()
+            )
+            await queue.recoverAfterLaunch()
+            for attempt in 0..<2 {
+                if attempt == 0 { await queue.resume(taskID: "A") }
+                else { await queue.retry(taskID: "A") }
+                try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .failed }
+                let row = await queue.tasks().first
+                XCTAssertEqual(row?.errorMessage, MediaSaverError.photoCommitUncertain.localizedDescription, item)
+                XCTAssertNil(row?.savedURI)
+                XCTAssertEqual(try Data(contentsOf: source), Data([1]))
+                XCTAssertEqual(try Data(contentsOf: intent), Data())
+            }
+            let calls = await runtime.calls
+            XCTAssertTrue(calls.isEmpty)
         }
     }
 
@@ -346,6 +469,8 @@ final class LiveDownloadQueueTests: XCTestCase {
             await runtime.startedCount >= 1
         }
 
+        let receipts = NativeMediaSaver.receiptDirectory(paths: paths, taskID: task.id)
+        try FileManager.default.createDirectory(at: receipts, withIntermediateDirectories: true)
         // Pause while running -> work dir preserved.
         await queue.pause(taskID: task.id, reason: .user)
         try await waitUntil(timeout: 3.0) {
@@ -355,12 +480,14 @@ final class LiveDownloadQueueTests: XCTestCase {
 
         let beforeCancel = await runtime.disposed
         XCTAssertTrue(beforeCancel.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: receipts.path))
         // Cancel paused task -> work dir deleted.
         await queue.cancel(taskID: task.id)
         let disposed = await runtime.disposed
         XCTAssertEqual(disposed, [task.id: task.workDirectory])
         let cancelled = await queue.tasks().first(where: { $0.id == task.id })
         XCTAssertEqual(cancelled?.status, .cancelled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receipts.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: paths.workDirectory(forTaskID: task.id).path))
     }
 
@@ -2063,6 +2190,58 @@ private actor SelectionRuntime: PythonRuntime {
     func call(function: String, argsJSON: String) async throws -> String {
         calls.append(function)
         return response
+    }
+}
+
+private actor UncertainPhotos: PhotoLibraryBackend, PhotoReceiptLookup {
+    let hasPlaceholder: Bool
+    let unavailable: Bool
+    init(hasPlaceholder: Bool, unavailable: Bool) {
+        self.hasPlaceholder = hasPlaceholder
+        self.unavailable = unavailable
+    }
+    func lookupReceipt(_ id: String) async -> Bool? {
+        if unavailable {
+            checked.append(id)
+            return nil
+        }
+        return await assetExists(localIdentifier: id)
+    }
+    private(set) var calls: [String] = []
+    func saveImage(at fileURL: URL, originalFilename: String?) async throws -> String { try await saveVideo(at: fileURL, originalFilename: originalFilename) }
+    func saveVideo(at fileURL: URL, originalFilename: String?) async throws -> String {
+        let name = fileURL.lastPathComponent
+        // Simulate the change block, then commit and lose completion.
+        if hasPlaceholder { NativeMediaSaver.recordPlaceholder?(name) }
+        calls.append(name)
+        if name.hasPrefix("b.") && calls.filter({ $0 == name }).count == 1 { throw MediaSaverError.photoCommitUncertain }
+        return name
+    }
+    private(set) var checked: [String] = []
+    func assetExists(localIdentifier: String) async -> Bool {
+        checked.append(localIdentifier)
+        return calls.contains(localIdentifier)
+    }
+}
+
+private actor PhotoChoiceRuntime: PythonRuntime {
+    let gallery: Bool
+    init(gallery: Bool) { self.gallery = gallery }
+    func start() async throws {}
+    func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
+    func diagnostics() async -> RuntimeDiagnostics { RuntimeDiagnostics(pythonVersion: "3.13", ytdlpVersion: "test", extractorCount: 1, preloadDurationMs: 1, isReady: true) }
+    func call(function: String, argsJSON: String) async throws -> String {
+        guard function == PythonBridgeFunction.download else { return "{}" }
+        let args = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any])
+        let directory = URL(fileURLWithPath: try XCTUnwrap(args["out_dir"] as? String))
+        let names = gallery ? ["a.jpg", "b.jpg"] : ["b.mp4"]
+        let files = try names.map { name -> String in
+            let url = directory.appendingPathComponent(name)
+            try Data([1]).write(to: url)
+            return url.path
+        }
+        let data: [String: Any] = ["files": files, "video_key": "Fixture:A", "title": "A", "gallery": gallery, "ext": "mp4"]
+        return String(decoding: try JSONSerialization.data(withJSONObject: ["ok": true, "data": data]), as: UTF8.self)
     }
 }
 

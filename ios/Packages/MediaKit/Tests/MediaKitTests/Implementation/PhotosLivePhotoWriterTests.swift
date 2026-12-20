@@ -6,6 +6,15 @@ import XCTest
 @testable import MediaKit
 
 final class PhotosLivePhotoWriterTests: XCTestCase {
+    func testCommittedLivePhotoWithoutIdentifierIsUncertain() throws {
+        for identifier: String? in [nil, ""] {
+            XCTAssertThrowsError(try SystemPhotosLivePhotoCommitter.committedURI(identifier: identifier)) {
+                XCTAssertTrue($0 is SystemPhotosLivePhotoCommitter.MissingIdentifier)
+            }
+        }
+        XCTAssertEqual(try SystemPhotosLivePhotoCommitter.committedURI(identifier: "asset"), "photos://asset")
+    }
+
     private var workDir: URL!
 
     override func setUpWithError() throws {

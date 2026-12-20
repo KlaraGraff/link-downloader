@@ -7,6 +7,34 @@ final class NavigationSwipeUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    func testDownloadsUncertainPhotosChoices() {
+        for choice in ["已在相册里", "重新保存"] {
+            let app = XCUIApplication()
+            app.launchArguments = ["-LD_UITEST_ISOLATED", "-LD_UITEST_UNCERTAIN_PHOTOS", "-AppleLanguages", "(zh-Hans)"]
+            app.launch()
+            let downloads = app.buttons["下载列表"]
+            XCTAssertTrue(downloads.waitForExistence(timeout: 10))
+            downloads.tap()
+            let alert = app.alerts.firstMatch
+            XCTAssertTrue(alert.waitForExistence(timeout: Self.uiTimeout))
+            XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "相册测试")).firstMatch.exists)
+            XCTAssertTrue(alert.buttons["已在相册里"].exists)
+            XCTAssertTrue(alert.buttons["重新保存"].exists)
+            if choice == "已在相册里" {
+                let attachment = XCTAttachment(screenshot: app.screenshot())
+                attachment.name = "uncertain-photos-save-alert"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+            }
+            alert.buttons[choice].tap()
+            let status = choice == "已在相册里" ? "已完成 · 已保存到 系统相册" : "排队"
+            XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", status))
+                .firstMatch.waitForExistence(timeout: Self.uiTimeout))
+            XCTAssertFalse(alert.exists)
+            app.terminate()
+        }
+    }
+
     // MARK: - 1. Home -> Downloads -> left-edge swipe returns Home without opening sidebar (N1)
 
     func testHomeToDownloadsLeftEdgeSwipeReturnsHomeWithoutOpeningSidebar() {

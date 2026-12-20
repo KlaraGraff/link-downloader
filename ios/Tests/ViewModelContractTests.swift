@@ -71,6 +71,34 @@ final class ViewModelContractTests: XCTestCase {
         XCTAssertEqual(vm.totalSpeedBytesPerSecond, 2048)
     }
 
+    func testTasksViewModelHandlesUncertainPhotosSaveChoices() async throws {
+        func failedTask(_ id: String) -> DownloadTaskRecord {
+            DownloadTaskRecord(
+                id: id, title: "相册测试", platform: "B站", optionLabel: "1080P", status: .failed,
+                errorMessage: MediaSaverError.photoCommitUncertain.localizedDescription
+            )
+        }
+
+        let retryQueue = FakeDownloadQueue(initialTasks: [failedTask("retry")])
+        let retryVM = TasksViewModel(downloadQueue: retryQueue)
+        await retryVM.reload()
+        let retryRow = try XCTUnwrap(retryVM.uncertainPhotoCommitRow)
+        await retryVM.resolvePhotosSave(row: retryRow, choice: .saveAgain)
+        let retried = await retryQueue.tasks().first
+        XCTAssertEqual(retried?.status, .queued)
+        XCTAssertNil(retryVM.uncertainPhotoCommitRow)
+
+        let acknowledgeQueue = FakeDownloadQueue(initialTasks: [failedTask("acknowledge")])
+        let acknowledgeVM = TasksViewModel(downloadQueue: acknowledgeQueue)
+        await acknowledgeVM.reload()
+        let acknowledgeRow = try XCTUnwrap(acknowledgeVM.uncertainPhotoCommitRow)
+        await acknowledgeVM.resolvePhotosSave(row: acknowledgeRow, choice: .alreadySaved)
+        let completed = await acknowledgeQueue.tasks().first
+        XCTAssertEqual(completed?.status, .done)
+        XCTAssertEqual(completed?.savedWhere, "系统相册")
+        XCTAssertNil(completed?.errorMessage)
+    }
+
     func testLibraryPanTelegramLoginSettingsQRAndHelpViewModels() async throws {
         let core = CoreServices.populatedPreview
         let pan = FakePanEngine()

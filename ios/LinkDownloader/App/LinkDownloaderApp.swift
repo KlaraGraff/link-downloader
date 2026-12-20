@@ -28,7 +28,11 @@ struct LinkDownloaderApp: App {
             fatalError("Refusing to start \(uiTestIsolatedArgument) outside isolated temporary storage")
         }
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        let tasks = [DownloadTaskRecord(id: "uitest-task-1", title: "示例已完成视频", platform: "B站", optionLabel: "1080P 高清", status: .done, downloadedBytes: 38_400_000, totalBytes: 38_400_000)]
+        var tasks = [DownloadTaskRecord(id: "uitest-task-1", title: "示例已完成视频", platform: "B站", optionLabel: "1080P 高清", status: .done, downloadedBytes: 38_400_000, totalBytes: 38_400_000)]
+        if ProcessInfo.processInfo.arguments.contains("-LD_UITEST_UNCERTAIN_PHOTOS") {
+            tasks = [DownloadTaskRecord(id: "pending", title: "相册测试", platform: "B站", optionLabel: "720P",
+                                        status: .failed, errorMessage: MediaSaverError.photoCommitUncertain.localizedDescription)]
+        }
         let p = CoreServices.populatedPreview
         let core = CoreServices(
             paths: .temporary(root: dataDir), pythonRuntime: p.pythonRuntime, parseService: p.parseService,

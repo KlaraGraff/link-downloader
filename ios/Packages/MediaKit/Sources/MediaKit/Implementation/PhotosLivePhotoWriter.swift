@@ -28,7 +28,18 @@ public protocol LivePhotoCommitter: Sendable {
 
 /// Production Photos library committer using `.addOnly` authorization and `PHAssetCreationRequest`.
 public struct SystemPhotosLivePhotoCommitter: LivePhotoCommitter, Sendable {
-    public init() {}
+    private let recordPlaceholder: (@Sendable (String) -> Void)?
+    public init(recordPlaceholder: (@Sendable (String) -> Void)? = nil) {
+        self.recordPlaceholder = recordPlaceholder
+    }
+
+    /// PhotoKit committed the change, but the placeholder did not supply a usable ID.
+    public struct MissingIdentifier: Error, Sendable {}
+
+    static func committedURI(identifier: String?) throws -> String {
+        guard let identifier, !identifier.isEmpty else { throw MissingIdentifier() }
+        return "photos://\(identifier)"
+    }
 
     public func commit(_ prepared: PreparedLivePhotoPair) async throws -> String {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
@@ -53,15 +64,13 @@ public struct SystemPhotosLivePhotoCommitter: LivePhotoCommitter, Sendable {
                 request.addResource(with: .pairedVideo, fileURL: prepared.pairedVideoURL, options: videoOptions)
 
                 box.localIdentifier = request.placeholderForCreatedAsset?.localIdentifier
+                if let id = box.localIdentifier, !id.isEmpty { recordPlaceholder?(id) }
             }
         } catch {
             throw MediaKitError.livePhotoFailed(error.localizedDescription)
         }
 
-        guard let localID = box.localIdentifier, !localID.isEmpty else {
-            throw MediaKitError.livePhotoFailed("系统相册未返回资产标识")
-        }
-        return "photos://\(localID)"
+        return try Self.committedURI(identifier: box.localIdentifier)
     }
 }
 
