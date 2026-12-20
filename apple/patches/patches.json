@@ -54,7 +54,7 @@
         "tools/offline/updates.py"
       ],
       "max_changed_lines": 120,
-      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 120 includes the P18 membership index and registration before UI callbacks, plus P22 audio publication.",
+      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks.",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Pure stdlib '.exe' if os.name == 'nt' else '' and module-level DANMAKU_FONT constant; also fixes upstream ubuntu-latest CI skipping ffmpeg tests."
@@ -278,7 +278,7 @@
     },
     {
       "id": "P12",
-      "title": "Go fsutil.RenameNew for darwin/ios (renamex_np RENAME_EXCL with exclusive verified copy fallback)",
+      "title": "Go fsutil.RenameNew for darwin/ios (renamex_np RENAME_EXCL with check-then-rename fallback)",
       "category": "b_upstream_pr",
       "platforms": [
         "macos",
@@ -290,7 +290,7 @@
         "pan/internal/fsutil/rename_darwin_test.go"
       ],
       "max_changed_lines": 600,
-      "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Use renamex_np(RENAME_EXCL) or copy and verify with exclusive creation on unsupported volumes (A18).",
+      "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Mirrors rename_linux.go with renamex_np(RENAME_EXCL).",
       "upstream_pr": {
         "status": "none",
         "pitch": "Same shape as rename_linux.go; fixes pan finishing on macOS/iOS and the darwin test run."
@@ -358,8 +358,13 @@
       "id": "P15",
       "title": "Publish only complete legacy imports (A03)",
       "category": "b_upstream_pr",
-      "platforms": ["macos"],
-      "files": ["app/config.py", "tools/test_gui_smoke.py"],
+      "platforms": [
+        "macos"
+      ],
+      "files": [
+        "app/config.py",
+        "tools/test_gui_smoke.py"
+      ],
       "max_changed_lines": 100,
       "reason": "A failed copy left a partial import that startup silently applied. Stage in a sibling directory, verify a ready manifest and quarantine unmarked or incomplete generations. Includes the P01 executable suffix in config.py because each file maps to one patch.",
       "upstream_pr": {
@@ -401,8 +406,12 @@
       "id": "P17",
       "title": "Reject a different media item before overlaying metadata during phone URL refresh",
       "category": "b_upstream_pr",
-      "platforms": ["ios"],
-      "files": ["android/app/src/main/python/bridge_download.py"],
+      "platforms": [
+        "ios"
+      ],
+      "files": [
+        "android/app/src/main/python/bridge_download.py"
+      ],
       "max_changed_lines": 12,
       "reason": "A refreshed stream can belong to another video with the same format ID. The iOS adapter cannot check the fresh ID once the shared bridge has replaced it with the old one.",
       "upstream_pr": {
@@ -410,15 +419,25 @@
         "pitch": "Allow phone clients to require the same source URL and video key on refresh before reusing work. Stop before quality fallback can clear the directory."
       },
       "conflict_risk": "low",
-      "verified_by": ["python ios/LinkDownloader/Python/test_ios_bridge.py", "python tools/test_core_offline.py"],
+      "verified_by": [
+        "python ios/LinkDownloader/Python/test_ios_bridge.py",
+        "python tools/test_core_offline.py"
+      ],
       "removal_condition": "Merged upstream"
     },
     {
       "id": "P18",
       "title": "Batch desktop task restore and index queue membership",
       "category": "b_upstream_pr",
-      "platforms": ["macos", "windows"],
-      "files": ["app/task_events.py", "tools/guikit.py", "tools/offline/tasks.py"],
+      "platforms": [
+        "macos",
+        "windows"
+      ],
+      "files": [
+        "app/task_events.py",
+        "tools/guikit.py",
+        "tools/offline/tasks.py"
+      ],
       "max_changed_lines": 195,
       "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors.",
       "upstream_pr": {
@@ -426,31 +445,46 @@
         "pitch": "Avoid quadratic startup work in both desktop clients while preserving live events and failure alerts."
       },
       "conflict_risk": "low",
-      "verified_by": ["python tools/test_core_offline.py RestoreBatchTest TaskEventsTest TaskStoreTest"],
+      "verified_by": [
+        "python tools/test_core_offline.py RestoreBatchTest TaskEventsTest TaskStoreTest"
+      ],
       "removal_condition": "Merged upstream"
     },
     {
       "id": "P19",
       "title": "Encode desktop task snapshots in bounded chunks",
       "category": "b_upstream_pr",
-      "platforms": ["macos"],
-      "files": ["app/task_store.py", "tools/offline/boundaries.py"],
-      "max_changed_lines": 115,
+      "platforms": [
+        "macos"
+      ],
+      "files": [
+        "app/task_store.py",
+        "tools/offline/boundaries.py"
+      ],
+      "max_changed_lines": 120,
       "reason": "Streaming every JSON token through a wrapped temporary file costs millions of writes for large queues. Encode 128 rows per chunk inside the same atomic replacement.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Reduce desktop task save time while preserving the exact recovery file format."
       },
       "conflict_risk": "low",
-      "verified_by": ["python tools/test_core_offline.py SavedFileTest TaskStoreTest", "python tools/test_audit_281.py -k R1_ -k R4_"],
+      "verified_by": [
+        "python tools/test_core_offline.py SavedFileTest TaskStoreTest",
+        "python tools/test_audit_281.py -k R1_ -k R4_"
+      ],
       "removal_condition": "Merged upstream"
     },
     {
       "id": "P20",
       "title": "Run CoreKit tests on pull requests targeting apple (#51)",
       "category": "c_local_only",
-      "platforms": ["ios", "macos"],
-      "files": [".github/workflows/ci.yml"],
+      "platforms": [
+        "ios",
+        "macos"
+      ],
+      "files": [
+        ".github/workflows/ci.yml"
+      ],
       "max_changed_lines": 21,
       "reason": "The Apple fork runs the serial CoreKit debug suite on Xcode 27.3 to match local verification and avoid a Swift task allocator abort on 26.6. P25 exercises the Qt viewport offscreen in the existing desktop job.",
       "upstream_pr": {
@@ -458,15 +492,22 @@
         "pitch": "The apple branch and its CoreKit package are specific to this fork."
       },
       "conflict_risk": "low",
-      "verified_by": ["swift test --package-path ios/Packages/CoreKit -c debug --no-parallel"],
+      "verified_by": [
+        "swift test --package-path ios/Packages/CoreKit -c debug --no-parallel"
+      ],
       "removal_condition": "Equivalent CoreKit coverage moves to an Apple-owned workflow"
     },
     {
       "id": "P21",
       "title": "Make the temporary transfer lifecycle test deterministic on Windows (#52)",
       "category": "b_upstream_pr",
-      "platforms": ["windows", "linux"],
-      "files": ["pan/internal/queue/transfer_test.go"],
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "files": [
+        "pan/internal/queue/transfer_test.go"
+      ],
       "max_changed_lines": 18,
       "reason": "Task B could finish before the test observed progress and paused it. Hold the final chunk until cancellation and check pause and removal errors.",
       "upstream_pr": {
@@ -474,15 +515,23 @@
         "pitch": "Remove timing dependence from TestTempTransferLifecycle across Go CI runners."
       },
       "conflict_risk": "low",
-      "verified_by": ["go -C pan test ./internal/queue -run TestTempTransferLifecycle"],
+      "verified_by": [
+        "go -C pan test ./internal/queue -run TestTempTransferLifecycle"
+      ],
       "removal_condition": "Merged upstream"
     },
     {
       "id": "P22",
       "title": "Opt in to strict byte range checks before accepting media",
       "category": "b_upstream_pr",
-      "platforms": ["ios"],
-      "files": ["app/fastdl.py", "app/clip.py", "android/app/src/main/python/bridge_clip.py"],
+      "platforms": [
+        "ios"
+      ],
+      "files": [
+        "app/fastdl.py",
+        "app/clip.py",
+        "android/app/src/main/python/bridge_clip.py"
+      ],
       "max_changed_lines": 65,
       "reason": "The shared downloader and clip reader know the requested end offset. The iOS adapter cannot check it after bytes have been written. Budget 65 covers bounded staging until EOF, exact-size checks and clip reads. The yt-dlp fallback hook and exact-size argument count under P17.",
       "upstream_pr": {
@@ -490,31 +539,49 @@
         "pitch": "Support strict Content-Range checks on clients that require exact chunks."
       },
       "conflict_risk": "low",
-      "verified_by": ["python ios/LinkDownloader/Python/test_ios_bridge.py"],
+      "verified_by": [
+        "python ios/LinkDownloader/Python/test_ios_bridge.py"
+      ],
       "removal_condition": "Merged upstream"
     },
     {
-      "id": "P27",
+      "id": "P23",
       "title": "Resume only system-paused Pan transfers after mobile interruptions",
       "category": "b_upstream_pr",
-      "platforms": ["ios"],
-      "files": ["pan/internal/queue/manager.go", "pan/internal/queue/manager_test.go", "pan/internal/queue/types.go", "pan/internal/queue/system_pause_test.go"],
+      "platforms": [
+        "ios"
+      ],
+      "files": [
+        "pan/internal/queue/manager.go",
+        "pan/internal/queue/manager_test.go",
+        "pan/internal/queue/types.go",
+        "pan/internal/queue/system_pause_test.go"
+      ],
       "max_changed_lines": 325,
-      "reason": "Only the queue can atomically distinguish user pauses from running transfers still cancelling and preserve failed jobs. This budget also counts P22 publication retries in manager.go.",
+      "reason": "Only the queue can atomically distinguish user pauses from running transfers still cancelling and preserve failed jobs. The shared manager budget also covers A18 publication collision retries.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Provide durable system pause and resume operations for mobile network and lifecycle interruptions."
       },
       "conflict_risk": "low",
-      "verified_by": ["cd pan && go test ./internal/queue"],
+      "verified_by": [
+        "cd pan && go test ./internal/queue"
+      ],
       "removal_condition": "Merged upstream"
     },
     {
       "id": "P24",
       "title": "Defer hidden download cards behind a macOS opt-in",
       "category": "c_local_only",
-      "platforms": ["macos"],
-      "files": ["app/task_cards.py", "app/pan_ui.py", "app/task_views.py", "app/widgets.py"],
+      "platforms": [
+        "macos"
+      ],
+      "files": [
+        "app/task_cards.py",
+        "app/pan_ui.py",
+        "app/task_views.py",
+        "app/widgets.py"
+      ],
       "max_changed_lines": 195,
       "reason": "Keep manager notifications independent of mounted cards. Preserve ordering with netdisk batches and tag settings across deferred mounts. Ignore malformed thumbnail entries. Includes P25 viewport registration. GUI delegation counts under P07 and event dispatch under P18.",
       "upstream_pr": {
@@ -522,15 +589,21 @@
         "pitch": "Experimental macOS-only flag LD_DEFER_TASK_CARDS=1."
       },
       "conflict_risk": "medium",
-      "verified_by": ["python -m unittest apple.macos.tests.test_task_cards"],
+      "verified_by": [
+        "python -m unittest apple.macos.tests.test_task_cards"
+      ],
       "removal_condition": "Replaced by native macOS task rendering or equivalent upstream support"
     },
     {
       "id": "P25",
       "title": "Window the macOS Downloads task cards",
       "category": "c_local_only",
-      "platforms": ["macos"],
-      "files": ["app/task_viewport.py"],
+      "platforms": [
+        "macos"
+      ],
+      "files": [
+        "app/task_viewport.py"
+      ],
       "max_changed_lines": 205,
       "reason": "Limit Qt card allocation to the visible range plus overscan. Integration counts under P07 and P24.",
       "upstream_pr": {
@@ -538,43 +611,60 @@
         "pitch": "Part of the macOS LD_DEFER_TASK_CARDS experiment."
       },
       "conflict_risk": "medium",
-      "verified_by": ["QT_QPA_PLATFORM=offscreen python -m unittest apple.macos.tests.test_task_viewport"],
+      "verified_by": [
+        "QT_QPA_PLATFORM=offscreen python -m unittest apple.macos.tests.test_task_viewport"
+      ],
       "removal_condition": "Equivalent upstream viewport or native macOS Downloads list"
     },
     {
       "id": "P26",
-      "title": "Publish staged files without hard links or overwrites",
+      "title": "Publish staged files safely without hard links",
       "category": "b_upstream_pr",
-      "platforms": ["macos", "ios"],
-      "files": ["app/task_files.py", "pan/internal/fsutil/publish_other.go", "pan/internal/queue/manager.go"],
+      "platforms": [
+        "macos",
+        "ios"
+      ],
+      "files": [
+        "app/task_files.py",
+        "pan/internal/fsutil/publish_other.go"
+      ],
       "max_changed_lines": 160,
-      "reason": "A18 exclusive publication on unsupported volumes with verified identities and no-overwrite guarantees.",
-      "upstream_pr": {"status": "none", "pitch": "Preserve user files during staged publication on removable volumes."},
-      "max_changed_lines": 280,
-      "reason": "A18 requires exclusive publication on volumes without hard links and updated file identities after a verified copy. P01 includes audio, P16 gallery and P12 Darwin rename.",
-      "files": ["app/task_files.py", "pan/internal/fsutil/publish_other.go"],
-      "max_changed_lines": 160,
-      "reason": "A18 requires exclusive publication on volumes without hard links and updated file identities after a verified copy. P01 includes audio, P16 gallery, P12 Darwin rename and P23 queue publication.",
+      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Preserve user files during staged publication on removable volumes."
       },
       "conflict_risk": "low",
-      "verified_by": ["python -m unittest apple.macos.tests.test_staged_publish", "cd pan && go test ./internal/fsutil ./internal/queue"],
+      "verified_by": [
+        "python -m unittest apple.macos.tests.test_staged_publish",
+        "cd pan && go test ./internal/fsutil ./internal/queue"
+      ],
       "removal_condition": "Merged upstream"
     },
     {
       "id": "P27",
-      "id": "P25",
       "title": "Keep verified torrent identities across fallback moves",
       "category": "b_upstream_pr",
-      "platforms": ["macos", "ios"],
-      "files": ["pan/internal/engine/types.go", "pan/internal/provider/torrent/workfiles.go", "pan/internal/queue/torrent_files.go", "pan/internal/queue/torrent_legacy_test.go"],
+      "platforms": [
+        "macos",
+        "ios"
+      ],
+      "files": [
+        "pan/internal/engine/types.go",
+        "pan/internal/provider/torrent/workfiles.go",
+        "pan/internal/queue/torrent_files.go",
+        "pan/internal/queue/torrent_legacy_test.go"
+      ],
       "max_changed_lines": 130,
       "reason": "A18 copy fallback changes file identity at torrent completion, migration and rollback. Only transfer ownership from verified copies.",
-      "upstream_pr": {"status": "none", "pitch": "Preserve torrent resume and cleanup after non-atomic moves."},
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Preserve torrent resume and cleanup after non-atomic moves."
+      },
       "conflict_risk": "low",
-      "verified_by": ["bash apple/macos/tests/test_pan_publish.sh"],
+      "verified_by": [
+        "bash apple/macos/tests/test_pan_publish.sh"
+      ],
       "removal_condition": "Merged upstream"
     }
   ]

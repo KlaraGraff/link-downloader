@@ -29,16 +29,9 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P20** | `c_local_only` | `.github/workflows/ci.yml` | 21 | low | none (CoreKit PR job, #51, and P25 offscreen tests) | Equivalent Apple-owned workflow |
 | **P21** | `b_upstream_pr` | `pan/internal/queue/transfer_test.go` | 18 | low | upstream PR candidate (Windows transfer lifecycle test, #52) | Merged upstream |
 | **P22** | `b_upstream_pr` | `app/fastdl.py`, `app/clip.py`, `android/app/src/main/python/bridge_clip.py` | 65 | low | upstream PR candidate for strict iOS range validation | Merged upstream |
-| **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 310 | low | system-owned mobile pauses (A14) | Merged upstream |
+| **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 325 | low | system-owned mobile pauses (A14, plus A18 publication retries) | Merged upstream |
 | **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py` | 195 | medium | macOS opt-in `LD_DEFER_TASK_CARDS=1` (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
 | **P25** | `c_local_only` | new `app/task_viewport.py` | 205 | medium | macOS viewport behind P24 flag (integration in P07 and P24) | Native macOS list or upstream equivalent |
-| **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py` | 185 | medium | macOS opt-in `LD_DEFER_TASK_CARDS=1` (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
-| **P26** | `b_upstream_pr` | `app/task_files.py`, `pan/internal/fsutil/publish_other.go`, `pan/internal/queue/manager.go` | 160 | low | A18 exclusive publication on unsupported volumes | Merged upstream |
-| **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 315 | low | system-owned mobile pauses (A14) | Merged upstream |
-| **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py` | 185 | medium | macOS opt-in `LD_DEFER_TASK_CARDS=1` (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
-| **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 325 | low | system-owned mobile pauses (A14) | Merged upstream |
-| **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py` | 185 | medium | macOS opt-in `LD_DEFER_TASK_CARDS=1` (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
-| **P25** | `b_upstream_pr` | `pan/internal/engine/types.go`, `pan/internal/provider/torrent/workfiles.go`, `pan/internal/queue/torrent_files.go`, `pan/internal/queue/torrent_legacy_test.go` | 130 | low | A18 verified torrent identities | Merged upstream |
 
 ### P16 notes
 
@@ -63,3 +56,6 @@ The desktop manager reserves a name before starting gallery workers, checks post
 - Upstream split `app/core.py` into `app/core/`: P01 `_EXE` lives in `core/options.py` and `core/manager.py`, P04 `DESKTOP` in `core/errors.py`.
 - Upstream split `app/gui.py`: the sidebar margins and collapsed width (P07) are in `app/sidebar.py`, the `.app` relaunch in `app/update_mixin.py`. The macOS quit handling (`_QuitFilter`, `os._exit(0)` after `_shutdown()` for a system quit) stays in `app/gui.py`.
 - `apple/macos/bootstrap.py` patches `APP_VERSION` in `app/update_mixin.py` and `reveal_in_explorer` in every module listed in `REVEAL_MODULES`; `apple/macos/tests/test_mac_port_contracts.py` fails if upstream binds either name somewhere new.
+
+| **P26** | `b_upstream_pr` | `app/task_files.py`, `pan/internal/fsutil/publish_other.go` | 160 | low | A18 exclusive publication on unsupported volumes | Merged upstream |
+| **P27** | `b_upstream_pr` | `pan/internal/engine/types.go`, `pan/internal/provider/torrent/workfiles.go`, `pan/internal/queue/torrent_files.go`, `pan/internal/queue/torrent_legacy_test.go` | 130 | low | A18 verified torrent identities | Merged upstream |
