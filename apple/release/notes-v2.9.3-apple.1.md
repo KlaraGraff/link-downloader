@@ -8,7 +8,6 @@
 
 ### 改进
 
-- [Mac 版] 任务很多时，打开和滚动任务列表都快了很多。
 
 ### 新功能
 
@@ -60,7 +59,6 @@
 
 #### Improvements
 
-- **[macOS]** The task list opens and scrolls much faster when you have many downloads.
 
 #### New Features
 
