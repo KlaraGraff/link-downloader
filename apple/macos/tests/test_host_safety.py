@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import unittest
@@ -35,6 +36,27 @@ class HostSafetyTests(unittest.TestCase):
             with self.assertRaises(iso.TestIsolationError):
                 mac_native.forget_key()
 
+    def test_browser_discovery_tracks_only_owned_live_handles(self):
+        from apple.shared.test_isolation import install_test_isolation
+
+        install_test_isolation()
+        from apple.macos import bootstrap
+        from apple.macos.tests.native_fakes import browser_children
+
+        bootstrap.install_core_adapters()
+        from app import browser
+
+        args = ['fixture', f'--user-data-dir={browser.PROFILE_DIR}']
+        child = mock.Mock(args=args, pid=123)
+        child.poll.return_value = None
+        with mock.patch.object(subprocess, 'Popen', return_value=child), browser_children():
+            self.assertEqual(browser.profile_processes(), [])
+            browser.subprocess.Popen(args)
+            self.assertEqual(browser.profile_processes(), [(123, True)])
+            self.assertEqual(browser._platform.profile_processes('/unrelated'), [])
+            child.poll.return_value = 0
+            self.assertEqual(browser.profile_processes(), [])
+
 
 def guard_host_services():
     """Deny at the native boundary and record even attempts swallowed by adapters."""
@@ -43,6 +65,11 @@ def guard_host_services():
     def deny(service):
         attempts.append(service)
         raise AssertionError(f'Unexpected host access: {service}')
+
+    def check_shell(command):
+        match = re.search(r'(?:^|[\s/;|&($])(ps|pgrep|caffeinate|security)(?:$|[\s;|&)])', os.fsdecode(command))
+        if match:
+            deny(match.group(1))
 
     def audit(event, args):
         if event == 'import' and args[0].split('.')[0] == 'Security':
@@ -53,11 +80,15 @@ def guard_host_services():
                 deny(library)
         if event == 'ctypes.dlsym' and args[1] == 'RegisterEventHotKey':
             deny('RegisterEventHotKey')
+        if event == 'os.system':
+            check_shell(args[0])
         if event in ('subprocess.Popen', 'os.posix_spawn', 'os.exec'):
             program = os.path.basename(os.fsdecode(args[0]))
             if program in ('ps', 'pgrep', 'caffeinate', 'security', 'open', 'Google Chrome',
                            'Microsoft Edge', 'Brave Browser', 'chrome-headless-shell'):
                 deny(program)
+            if program in ('sh', 'bash', 'zsh') and len(args[1]) > 2 and args[1][1] == '-c':
+                check_shell(args[1][2])
 
     sys.addaudithook(audit)
     try:

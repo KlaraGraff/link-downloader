@@ -213,7 +213,9 @@ class Mac(unittest.TestCase):
             'print(name.value.decode())')])
         watch = mac._WATCH.replace('ps -ww -o comm= -p', name_query)
         self.assertNotIn('ps ', watch)
-        code = ('import subprocess, sys, time\nfrom apple.macos import bootstrap, mac_native\n'
+        code = ('import subprocess, sys, time\nfrom apple.shared.test_isolation import install_test_isolation\n'
+                f'install_test_isolation(base_dir={_ISO_ROOT!r}, enable_qt=False)\n'
+                'from apple.macos import bootstrap, mac_native\n'
                 f'mac_native._WATCH = {watch!r}\nbootstrap.install_core_adapters()\n'
                 'from app import proc_job\nproc_job.install()\n'
                 'a = subprocess.Popen(["/bin/sleep", "60"])\n'
