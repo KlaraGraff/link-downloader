@@ -1,4 +1,4 @@
-"""Bounded native history list enabled by default on macOS."""
+"""Bounded native history list enabled by explicit opt-in on all platforms."""
 import os
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QSize, Qt

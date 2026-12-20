@@ -99,6 +99,8 @@ class BoundedHistoryTest(unittest.TestCase):
 
     @patch('app.history_page.reveal_in_explorer')
     def test_reveal_only_selected_existing_download(self, reveal):
+        # Reveal behavior is part of the bounded-list opt-in path.
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
         path = os.path.join(self.tmp.name, 'history.db')
@@ -371,14 +373,17 @@ class BoundedHistoryTest(unittest.TestCase):
             self.assertFalse(enabled(True))
 
     def test_default_and_flag_off_use_legacy_list(self):
-        # The unset default and explicit zero preserve the feature-complete legacy History list.
-        os.environ.pop('LD_BOUNDED_HISTORY', None)
-        self.assertFalse(enabled(True))
-        os.environ['LD_BOUNDED_HISTORY'] = '0'
-        page = HistoryHarness(self.db)
-        self.addCleanup(page.close)
-        self.assertIsNone(page.hist_bounded_view)
-        self.assertFalse(page.hist_scroll.isHidden())
+        # Exercise both unset and explicit zero through the page UI to protect the legacy list default.
+        for flag in (None, '0'):
+            if flag is None:
+                os.environ.pop('LD_BOUNDED_HISTORY', None)
+            else:
+                os.environ['LD_BOUNDED_HISTORY'] = flag
+            self.assertFalse(enabled(True))
+            page = HistoryHarness(self.db)
+            self.addCleanup(page.close)
+            self.assertIsNone(page.hist_bounded_view)
+            self.assertFalse(page.hist_scroll.isHidden())
 
 
 if __name__ == '__main__':
