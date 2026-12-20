@@ -10,6 +10,7 @@ from . import comments, core, icons, ui
 from .folder_dialog import FolderDialog, TextDialog
 from .history import PAN, VIDEO
 from .theme import c
+from .titlebar import MAC
 from .ui import Chip, HLine
 from .fmt import fmt_ago
 from .ui_kit import COLUMN, reveal_in_explorer, button, label, clear_widget, centered, scroll_area
@@ -283,7 +284,7 @@ class HistoryPage:
         lane = ui.SCROLL_LANE           # 和上面的标题、搜索框左右对齐
         self.hist_scroll = scroll_area(centered(col, COLUMN, (32 - lane, 0, 32 - lane, 0)), bar='fluent_center')
         self.hist_bounded_view = None
-        if bounded_history_enabled():
+        if bounded_history_enabled(MAC):
             self.hist_bounded_view = QListView()
             self.hist_bounded_view.setUniformItemSizes(True)
             self.hist_bounded_view.setSelectionMode(QListView.SelectionMode.ExtendedSelection)
