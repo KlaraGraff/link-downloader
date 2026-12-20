@@ -10,16 +10,21 @@ final class LiveDownloadQueueTests: XCTestCase {
         try await exerciseRestoredPhotosChoices(hasPlaceholder: false)
     }
 
-    private func exerciseRestoredPhotosChoices(hasPlaceholder: Bool) async throws {
+    func testUnavailableFetchAfterRelaunchRequiresApprovalThenSavesOnce() async throws {
+        try await exerciseRestoredPhotosChoices(hasPlaceholder: true, unavailable: true)
+    }
+
+    private func exerciseRestoredPhotosChoices(hasPlaceholder: Bool, unavailable: Bool = false) async throws {
         for gallery in [false, true] {
             for choice: PhotosSaveChoice? in [.alreadySaved, .saveAgain, nil] {
                 if !hasPlaceholder && choice == nil { continue }
+                if unavailable && choice != .saveAgain { continue }
                 let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
                 defer { try? FileManager.default.removeItem(at: root) }
                 let paths = StoragePaths.temporary(root: root)
                 let store = try GRDBDownloadStore(paths: paths)
                 let runtime = PhotoChoiceRuntime(gallery: gallery)
-                let backend = UncertainPhotos(hasPlaceholder: hasPlaceholder)
+                let backend = UncertainPhotos(hasPlaceholder: hasPlaceholder, unavailable: unavailable)
                 func makeQueue() -> LiveDownloadQueue {
                     LiveDownloadQueue(store: store, progressStore: LiveProgressStore(), pythonRuntime: runtime,
                         mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: backend, playabilityChecker: { _ in true }),
@@ -37,6 +42,15 @@ final class LiveDownloadQueueTests: XCTestCase {
                 await restored.recoverAfterLaunch()
                 let pending = await restored.tasks().first
                 XCTAssertTrue(pending?.needsPhotoConfirmation == true)
+                if unavailable {
+                    let receipt = NativeMediaSaver.receiptDirectory(paths: paths, taskID: task.id)
+                        .appendingPathComponent(gallery ? "file-1" : "primary")
+                    let expected = gallery ? "pending:b.jpg" : "pending:b.mp4"
+                    XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), expected)
+                    await restored.retry(taskID: task.id)
+                    try await waitUntil(timeout: 5) { await restored.tasks().first?.needsPhotoConfirmation == true }
+                    XCTAssertEqual(try String(contentsOf: receipt, encoding: .utf8), expected)
+                }
                 if let choice {
                     await restored.resolvePhotosSave(taskID: task.id, choice: choice)
                 } else {
@@ -48,11 +62,12 @@ final class LiveDownloadQueueTests: XCTestCase {
                 XCTAssertNil(done?.errorMessage)
                 let calls = await backend.calls
                 let original = gallery ? ["a.jpg", "b.jpg"] : ["b.mp4"]
-                let retry = !hasPlaceholder && choice == .saveAgain
+                let retry = (!hasPlaceholder || unavailable) && choice == .saveAgain
                 XCTAssertEqual(calls, retry ? original + original.suffix(1) : original)
                 let checked = await backend.checked
                 let verifiable = hasPlaceholder ? original : Array(original.dropLast())
-                XCTAssertEqual(checked, choice == .alreadySaved ? [] : verifiable)
+                XCTAssertEqual(checked, choice == .alreadySaved ? [] : (unavailable ? original + original : verifiable))
+                XCTAssertEqual(done?.needsPhotoConfirmation, false)
                 XCTAssertEqual(done?.savedURI, choice == .alreadySaved ? nil : (gallery ? "photos://a.jpg" : "photos://b.mp4"))
             }
         }
@@ -2178,9 +2193,20 @@ private actor SelectionRuntime: PythonRuntime {
     }
 }
 
-private actor UncertainPhotos: PhotoLibraryBackend {
+private actor UncertainPhotos: PhotoLibraryBackend, PhotoReceiptLookup {
     let hasPlaceholder: Bool
-    init(hasPlaceholder: Bool) { self.hasPlaceholder = hasPlaceholder }
+    let unavailable: Bool
+    init(hasPlaceholder: Bool, unavailable: Bool) {
+        self.hasPlaceholder = hasPlaceholder
+        self.unavailable = unavailable
+    }
+    func lookupReceipt(_ id: String) async -> Bool? {
+        if unavailable {
+            checked.append(id)
+            return nil
+        }
+        return await assetExists(localIdentifier: id)
+    }
     private(set) var calls: [String] = []
     func saveImage(at fileURL: URL, originalFilename: String?) async throws -> String { try await saveVideo(at: fileURL, originalFilename: originalFilename) }
     func saveVideo(at fileURL: URL, originalFilename: String?) async throws -> String {

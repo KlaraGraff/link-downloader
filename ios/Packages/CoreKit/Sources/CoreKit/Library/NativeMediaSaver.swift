@@ -39,8 +39,13 @@ public protocol PhotoLibraryBackend: Sendable {
     func assetExists(localIdentifier: String) async -> Bool
 }
 
+protocol PhotoReceiptLookup: PhotoLibraryBackend {
+    /// nil means Photos cannot verify presence or absence.
+    func lookupReceipt(_ id: String) async -> Bool?
+}
+
 /// Default `PHPhotoLibrary` implementation requesting `.addOnly` authorization (PLAN.md §7 / §15.4).
-public struct SystemPhotoLibraryBackend: PhotoLibraryBackend {
+public struct SystemPhotoLibraryBackend: PhotoLibraryBackend, PhotoReceiptLookup {
     public init() {}
 
     public func saveVideo(at fileURL: URL, originalFilename: String?) async throws -> String {
@@ -80,9 +85,8 @@ public struct SystemPhotoLibraryBackend: PhotoLibraryBackend {
         #endif
     }
 
-    // A placeholder alone is not proof of a commit. With restricted visibility
-    // only a confirmed receipt is sufficient when a fetch cannot find the asset.
-    fileprivate func canReuseReceipt(_ id: String, confirmed: Bool) async throws -> Bool {
+    // A limited-library miss cannot establish deletion.
+    func lookupReceipt(_ id: String) async -> Bool? {
         #if canImport(Photos)
         let access = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         if access == .authorized || access == .limited {
@@ -92,8 +96,7 @@ public struct SystemPhotoLibraryBackend: PhotoLibraryBackend {
             if found || access == .authorized { return found }
         }
         #endif
-        guard confirmed else { throw MediaSaverError.photoCommitUncertain }
-        return true
+        return nil
     }
 
     #if canImport(Photos)
@@ -251,13 +254,16 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                 let pending = value.hasPrefix(provisional)
                 let id = pending ? String(value.dropFirst(provisional.count)) : value
                 guard !id.isEmpty else { throw MediaSaverError.photoCommitUncertain }
-                let found: Bool
-                if let system = library as? SystemPhotoLibraryBackend {
-                    found = try await system.canReuseReceipt(id, confirmed: !pending)
+                let found: Bool?
+                if let lookup = library as? any PhotoReceiptLookup {
+                    found = await lookup.lookupReceipt(id)
                 } else {
                     found = await library.assetExists(localIdentifier: id)
                 }
-                if found {
+                // A confirmed receipt survives restricted visibility. Only explicit
+                // Save Again approval may replace an unverifiable placeholder.
+                if found == nil && pending && !approved { throw MediaSaverError.photoCommitUncertain }
+                if found ?? !pending {
                     if pending { try Data(id.utf8).write(to: url, options: .atomic) }
                     return id
                 }
