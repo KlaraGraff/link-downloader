@@ -18,7 +18,11 @@ Two independent test methods so Cmd-Q termination does not depend on whether a C
    - If no supported browser (Edge, Chrome, or Brave) is installed in the VM, verifies the button exists and is disabled, closes Settings, terminates cleanly via `Cmd+Q`, and marks the browser-window portion as `XCTSkip`.
    - If a supported browser is installed, clicks login, asserts both the in-window `LoginDialog` (`取消`) and the spawned browser window appear, closes the browser window, dismisses `LoginDialog` and Settings, asserts the browser window is gone while the main window remains, and terminates via `Cmd+Q`.
 
-Every step records a full-screen screenshot attachment (`lifetime = .keepAlways`) inside `XCTContext.runActivity(named:)` for inspection in the `.xcresult` bundle.
+## Disposable runners and results
+
+The manual GitHub Actions workflow requires a GitHub-hosted macOS runner before checkout or browser discovery. Use trusted refs and public HTTPS DMG links without credentials, query strings or fragments. The installer checks the bundle ID and signature integrity before installation and refuses an existing target. Ad hoc signatures do not authenticate the publisher.
+
+Use synthetic data and a fresh disposable desktop without personal accounts. Local result bundles can contain full-display screenshots even for passing tests, accessibility trees and login details. Keep them inside the guest and discard the guest after testing. CI publishes counts and status only. On xcodebuild failure it exports only failure attachments and uploads only images for one day. It never uploads the raw bundle, logs or passing-test screenshots.
 
 ## What `QuitAndRevealTests` and `vm_system_quit_check.sh` verify
 
@@ -80,6 +84,12 @@ Or mount the directory read-only when starting the VM (`tart run --no-graphics -
 ### 3. Enable UI automation mode and run `test-without-building` (inside the VM)
 
 ```bash
+# Run this entire block in a fresh disposable Tart guest.
+(
+set -euo pipefail
+[[ "$(/usr/sbin/sysctl -n hw.model)" == VirtualMac* ]] || exit 1
+[[ "$(/usr/sbin/sysctl -n kern.hv_vmm_present)" == 1 ]] || exit 1
+
 # Enable passwordless UI automation in the VM session
 sudo automationmodetool enable-automationmode-without-authentication
 
@@ -96,6 +106,7 @@ TEST_RUNNER_LD_HOST_BROWSER_TESTS=1 xcodebuild test-without-building \
   -destination 'platform=macOS,arch=arm64' \
   -only-testing:LinkDownloaderMacUITests/MenuBarCloseTests \
   -resultBundlePath /tmp/MenuBarCloseTests.xcresult
+)
 ```
 
 Only opt in inside the VM. The cookie-login UI test and Python browser tests skip
@@ -106,7 +117,7 @@ and `LD_HOST_BROWSER_TESTS=1 python apple/macos/tests/test_page_sniff_headless.p
 separately in the VM checkout. The latter needs Playwright's Chromium headless
 shell or a browser executable specified by `VD_TEST_CHROMIUM`.
 
-To inspect failure details or extract step screenshots from `/tmp/MenuBarCloseTests.xcresult`:
+To inspect the result inside the guest, read the summary from `/tmp/MenuBarCloseTests.xcresult`:
 
 ```bash
 xcrun xcresulttool get test-results summary --path /tmp/MenuBarCloseTests.xcresult
@@ -114,9 +125,9 @@ xcrun xcresulttool get test-results summary --path /tmp/MenuBarCloseTests.xcresu
 
 ## Non-deterministic / VM environment notes
 
-- **Notification banners**: the VM shows persistent banners at the top right: Chrome's first-run notification prompts and "Data Access Blocked" (the app reading the runner's container temp folder). They catch hovers and clicks on the right part of the window. Run `killall NotificationCenter` before the suite. The history test also seeds two newer records, so its row sits below the banners.
+- **Notification banners**: the VM shows persistent banners at the top right: Chrome's first-run notification prompts and "Data Access Blocked" (the app reading the runner's container temp folder). They catch hovers and clicks on the right part of the window. Wait for banners to clear or dismiss them in the guest. The history test also seeds two newer records, so its row sits below the banners.
 - **Do not send Apple Events to System Events from `vm-ssh`**: that opens a TCC consent dialog that nobody can answer, and later UI tests fail behind it.
 
 - **First-run browser / Keychain prompts**: On a fresh macOS VM with Edge, Chrome, or Brave installed, launching the browser for the first time via `browser.open_plain` may trigger a macOS Keychain access dialog (e.g. `Chrome Safe Storage`) or OS notification/TCC prompt until pre-approved in the VM image.
 - **No supported Chromium browser installed**: When none of Edge, Chrome, or Brave is installed, `testCloseToMenuBarReopenAndQuit` still runs in full and passes, while `testCookieLoginWindow` asserts the site login button exists and is disabled, closes cleanly with `Cmd+Q`, and skips the external browser sub-check via `XCTSkip`.
-- **App settings state**: `testCloseToMenuBarReopenAndQuit` assumes `close_to_tray` is `true` (the default in `app/config.py`). If a VM image has persisted `config.json` with `close_to_tray: false`, reset `~/Library/Application Support/VideoDownloader/config.json` before running.
+- **App settings state**: `testCloseToMenuBarReopenAndQuit` assumes `close_to_tray` is `true` (the default in `app/config.py`). Use the settings seeded by `TempAppData` for each launch. Never reset the account’s settings or data directory.

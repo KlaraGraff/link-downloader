@@ -15,52 +15,23 @@ def _xcresult_json(subcommand: str, xcresult_path: pathlib.Path) -> dict[str, An
     out = subprocess.check_output(
         ["xcrun", "xcresulttool", "get", "test-results", subcommand, "--path", str(xcresult_path)],
         text=True,
+        stderr=subprocess.DEVNULL,
     )
     return json.loads(out)
 
 
-def collect_test_cases(tests_data: dict[str, Any]) -> list[dict[str, str]]:
-    cases: list[dict[str, str]] = []
-
-    def walk(nodes: list[dict[str, Any]], suite_prefix: str = "") -> None:
-        for node in nodes:
-            node_type = node.get("nodeType", "")
-            name = str(node.get("name", ""))
-            children = node.get("children") or []
-            if node_type == "Test Case":
-                ident = str(node.get("nodeIdentifier") or (f"{suite_prefix}/{name}" if suite_prefix else name))
-                notes: list[str] = []
-                for child in children:
-                    ctype = child.get("nodeType", "")
-                    if ctype in ("Failure Message", "Skip Message"):
-                        msg = str(child.get("name") or child.get("details") or "").strip()
-                        if msg:
-                            notes.append(msg.replace("\n", " "))
-                cases.append(
-                    {
-                        "name": ident,
-                        "result": str(node.get("result", "unknown")),
-                        "duration": str(node.get("duration", "-")),
-                        "notes": "; ".join(notes),
-                    }
-                )
-            else:
-                next_prefix = name if node_type == "Test Suite" else suite_prefix
-                if children:
-                    walk(children, next_prefix)
-
-    walk(tests_data.get("testNodes") or [])
-    return cases
+def _result(summary: dict[str, Any]) -> str:
+    result = summary.get("result")
+    return result if result in ("Passed", "Failed", "Succeeded", "Skipped") else "unknown"
 
 
 def render_markdown(
     summary: dict[str, Any],
-    cases: list[dict[str, str]],
     *,
     xcodebuild_outcome: str,
     fail_on_skip: bool,
 ) -> str:
-    result = summary.get("result", "unknown")
+    result = _result(summary)
     total = int(summary.get("totalTestCount", 0))
     passed = int(summary.get("passedTests", 0))
     failed = int(summary.get("failedTests", 0))
@@ -74,24 +45,6 @@ def render_markdown(
         f"- **Counts**: total `{total}` | passed `{passed}` | failed `{failed}` | skipped `{skipped}` | expected failures `{expected_failures}`",
         f"- **Browser skip gate**: `{'strict (fail on skip)' if fail_on_skip else 'relaxed (no supported browser detected)'}`",
     ]
-    env_desc = str(summary.get("environmentDescription") or "").strip()
-    if env_desc:
-        lines.append(f"- **Environment**: {env_desc}")
-
-    if cases:
-        lines.extend(["", "| Test Case | Result | Duration | Notes |", "| --- | --- | --- | --- |"])
-        for case in cases:
-            note = case["notes"].replace("|", "\\|")
-            lines.append(f"| `{case['name']}` | `{case['result']}` | {case['duration']} | {note} |")
-
-    failures = summary.get("testFailures") or []
-    if failures:
-        lines.extend(["", "#### Failures", ""])
-        for item in failures:
-            ident = item.get("testIdentifierString") or item.get("testName") or "unknown"
-            text = str(item.get("failureText") or "").strip().replace("\n", " ")
-            lines.append(f"- `{ident}`: {text}")
-
     lines.append("")
     return "\n".join(lines)
 
@@ -106,7 +59,7 @@ def evaluate_gate(
     total = int(summary.get("totalTestCount", 0))
     failed = int(summary.get("failedTests", 0))
     skipped = int(summary.get("skippedTests", 0))
-    result = str(summary.get("result", "unknown"))
+    result = _result(summary)
 
     if xcodebuild_outcome and xcodebuild_outcome != "success":
         errors.append(f"xcodebuild step outcome was '{xcodebuild_outcome}'.")
@@ -134,7 +87,7 @@ def _write_summary(summary_file: str | None, markdown: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Summarize .xcresult and enforce XCUITest pass/no-skip gate.")
     parser.add_argument("--xcresult", required=True, help="Path to the .xcresult bundle")
-    parser.add_argument("--xcodebuild-outcome", default="", help="Outcome of the xcodebuild step")
+    parser.add_argument("--xcodebuild-outcome", default="", choices=("", "success", "failure", "cancelled", "skipped"), help="Outcome of the xcodebuild step")
     parser.add_argument("--fail-on-skip", action="store_true", help="Fail if any test reports XCTSkip")
     parser.add_argument("--summary-file", default="", help="Optional Markdown file (e.g. GITHUB_STEP_SUMMARY)")
     args = parser.parse_args()
@@ -143,7 +96,7 @@ def main() -> int:
     if not xcresult_path.exists():
         msg = (
             "### macOS XCUITest Summary (`LinkDownloaderMacUITests`)\n\n"
-            f"- **Result**: `Failed` (no `.xcresult` bundle found at `{xcresult_path}`; "
+            f"- **Result**: `Failed` (no `.xcresult` bundle found; "
             f"xcodebuild step: `{args.xcodebuild_outcome or 'unknown'}`)\n"
         )
         print(msg)
@@ -152,21 +105,14 @@ def main() -> int:
 
     try:
         summary = _xcresult_json("summary", xcresult_path)
-    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
-        msg = f"ERROR: failed to read summary from {xcresult_path}: {exc}\n"
-        print(msg, file=sys.stderr)
-        _write_summary(args.summary_file, f"### macOS XCUITest Summary\n\n- **Error**: `{exc}`\n")
-        return 1
-
-    try:
-        tests_data = _xcresult_json("tests", xcresult_path)
-        cases = collect_test_cases(tests_data)
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
-        cases = []
+        msg = "### macOS XCUITest Summary\n\nFailed to read the result bundle.\n"
+        print(msg, file=sys.stderr)
+        _write_summary(args.summary_file, msg)
+        return 1
 
     markdown = render_markdown(
         summary,
-        cases,
         xcodebuild_outcome=args.xcodebuild_outcome,
         fail_on_skip=args.fail_on_skip,
     )
