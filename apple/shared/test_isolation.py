@@ -25,6 +25,13 @@ class TestIsolationError(AssertionError):
     """Raised when a test resolves a data path or keychain service to real user data."""
 
 
+class _DeniedSecurity:
+    """Tests that need Keychain semantics must supply their own in-memory backend."""
+
+    def __getattr__(self, name):
+        raise TestIsolationError(f"Unexpected Security.{name} in an isolated test")
+
+
 _ISOLATION_ENV_KEY = "LD_TEST_ISOLATION_ROOT"
 _PROD_KEYCHAIN_SERVICE = "LinkDownloader"
 
@@ -300,6 +307,15 @@ def install_test_isolation(
         os.environ["HOMEPATH"] = home_tail
     os.environ[_ISOLATION_ENV_KEY] = root
     _ACTIVE_ROOT = root
+
+    if sys.platform == "darwin":
+        # Direct scripts and unittest don't load conftest. Keep the denial in
+        # place through class cleanups, even after a per-test fake is restored.
+        sys.modules["Security"] = None
+        from apple.macos import mac_native
+
+        if mac_native._keychain_api is None:
+            mac_native._keychain_api = _DeniedSecurity()
 
     if enable_qt:
         enable_qt_test_mode()

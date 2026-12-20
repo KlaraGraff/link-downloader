@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import atexit
 import glob
 import http.server
 import importlib.util
@@ -31,14 +30,12 @@ def _headless_shell():  # 在换掉 HOME 之前找
 
 
 _SHELL = _headless_shell()
-_TMP = tempfile.mkdtemp(prefix='vd-headless-sniff-test-')
-atexit.register(shutil.rmtree, _TMP, True)
 
 from apple.macos.tests.host_browser import HostBrowserTests  # noqa: E402
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation  # noqa: E402
 
 _HOST_BROWSER = HostBrowserTests()
-_ISO_ROOT = install_test_isolation(base_dir=_TMP, enable_qt=False)
+_ISO_ROOT = install_test_isolation(prefix='vd-headless-sniff-test-', enable_qt=False)
 
 from app import browser, page_sniff  # noqa: E402
 
@@ -70,7 +67,7 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
 
     def _sniff_headless(self, url, **kwargs):
         orig_cls = browser.Browser
-        profile_dir = tempfile.mkdtemp(dir=_TMP, prefix='prof-')
+        profile_dir = tempfile.mkdtemp(dir=_ISO_ROOT, prefix='prof-')
         self.addCleanup(shutil.rmtree, profile_dir, True)
 
         class _TestBrowser(orig_cls):

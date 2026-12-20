@@ -34,13 +34,6 @@ class UpstreamContractTests(unittest.TestCase):
     def setUp(self):
         assert_runtime_isolated()
 
-    @classmethod
-    def tearDownClass(cls):
-        if sys.platform == "darwin":
-            from apple.macos import mac_native
-
-            mac_native.forget_key()
-
     def test_core_upstream_signatures(self):
         from app import app_update, core, danmaku, gdrive, help_guide, logsafe, proc_job, runtime_update, secure_store
 
@@ -77,7 +70,9 @@ class UpstreamContractTests(unittest.TestCase):
         from app import proc_job
         from apple.macos import mac_native
         from apple.macos.adapters import proc_job as pj_adapter
+        from apple.macos.tests.native_fakes import fake_caffeinate
 
+        proc = self.enterContext(fake_caffeinate())
         try:
             pj_adapter.stay_awake(idle_timeout=0.35)
             self.assertIsNotNone(mac_native._awake)
@@ -88,6 +83,7 @@ class UpstreamContractTests(unittest.TestCase):
             pj_adapter.stay_awake(idle_timeout=0.25)
             time.sleep(0.45)
             self.assertIsNone(mac_native._awake)
+            proc.terminate.assert_called_once_with()
         finally:
             proc_job.stay_awake(False)
 
@@ -128,11 +124,21 @@ class UpstreamContractTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "macOS only")
     def test_browser_backend_and_runtime_hooks_installed(self):
         from app import browser, runtime_update
+        from apple.macos.adapters import browser as adapter
 
         self.assertIsNotNone(browser._platform)
+        self.assertIsInstance(browser._platform, adapter.MacBrowserBackend)
         self.assertTrue(callable(browser.set_platform_backend))
         self.assertIsInstance(browser.installed(), list)
-        self.assertIsInstance(browser.profile_processes(), list)
+        exe = "/fixtures/Browser"
+        profile = f"--user-data-dir={browser.PROFILE_DIR}"
+        rows = f"11 {exe} {profile}\n12 {exe} {profile} --type=renderer\n13 {exe} {profile}-page-1\n"
+        with mock.patch.object(browser._platform, "installed", return_value=[("Chrome", exe)]), \
+                mock.patch.object(adapter, "subprocess") as discovery:
+            discovery.run.return_value.stdout = rows
+            processes = browser.profile_processes()
+        self.assertIsInstance(processes, list)
+        self.assertEqual(processes, [(11, True), (12, False)])
         self.assertIn("apple-darwin", runtime_update._asset_name())
         self.assertTrue(runtime_update.supported())
 

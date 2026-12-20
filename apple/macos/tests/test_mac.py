@@ -1,6 +1,8 @@
 """macOS 移植部分的测试（只在 macOS 上跑）：.venv/bin/python apple/macos/tests/test_mac.py
-数据目录指到临时文件夹，钥匙串里用的也是另一把密钥，跑完删掉，不碰正式的数据。"""
+数据目录指到临时文件夹，钥匙串只用内存替身。"""
+import ctypes
 import os
+import shlex
 import shutil
 import ssl
 import subprocess
@@ -17,6 +19,7 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from apple.macos.tests.host_browser import HostBrowserTests  # noqa: E402
+from apple.macos.tests.native_fakes import browser_children, fake_caffeinate  # noqa: E402
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation  # noqa: E402
 
 _HOST_BROWSER = HostBrowserTests()
@@ -34,8 +37,11 @@ assert_runtime_isolated()
 
 
 def alive(pid):
-    out = subprocess.run(['/bin/ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip()
-    return bool(out) and not out.startswith('Z')
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
 
 
 def wait_for(cond, timeout):
@@ -180,13 +186,35 @@ class Mac(unittest.TestCase):
         self.assertEqual(mac.parse_hotkey('Cmd+Shift+1'), (18, 0x300))
         for bad in ('D', 'Shift+D', 'Foo+D', 'Ctrl+', ''):
             self.assertIsNone(mac.parse_hotkey(bad), bad)
-        h = mac.HotKey(lambda: None)
+        carbon = mock.Mock()
+        carbon.InstallEventHandler.return_value = 0
+
+        def register(code, modifiers, key_id, target, options, out):
+            ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = 42
+            return 0
+
+        carbon.RegisterEventHotKey.side_effect = register
+        with mock.patch.object(ctypes, 'CDLL', return_value=carbon):
+            h = mac.HotKey(lambda: None)
         self.assertTrue(h.register('Ctrl+Alt+Shift+F11'))
+        carbon.RegisterEventHotKey.assert_called_once_with(
+            103, 0x1a00, mock.ANY, carbon.GetEventDispatcherTarget.return_value, 0, mock.ANY)
         h.unregister()
+        carbon.UnregisterEventHotKey.assert_called_once()
+        self.assertEqual(carbon.UnregisterEventHotKey.call_args.args[0].value, 42)
 
     def test_watchdog(self):
         """软件被强制结束时，它启动的子进程也要结束；用 detached() 启动的留下"""
-        code = ('import subprocess, sys, time\nfrom apple.macos import bootstrap\nbootstrap.install_core_adapters()\n'
+        # Keep the watchdog's PID/name check, but query only the child's name
+        # via libproc so even the shell watchdog never invokes ps in this test.
+        name_query = shlex.join([sys.executable, '-c', (
+            'import ctypes, sys; name = ctypes.create_string_buffer(256); '
+            'ctypes.CDLL("/usr/lib/libproc.dylib").proc_name(int(sys.argv[1]), name, len(name)); '
+            'print(name.value.decode())')])
+        watch = mac._WATCH.replace('ps -ww -o comm= -p', name_query)
+        self.assertNotIn('ps ', watch)
+        code = ('import subprocess, sys, time\nfrom apple.macos import bootstrap, mac_native\n'
+                f'mac_native._WATCH = {watch!r}\nbootstrap.install_core_adapters()\n'
                 'from app import proc_job\nproc_job.install()\n'
                 'a = subprocess.Popen(["/bin/sleep", "60"])\n'
                 'with proc_job.detached():\n    b = subprocess.Popen(["/bin/sleep", "61"])\n'
@@ -218,20 +246,24 @@ class Mac(unittest.TestCase):
         three.close()
 
     def test_stay_awake(self):
-        """只启一个长驻 caffeinate，重复调用不重建；停止时不阻塞调用线程且进程干净退出"""
+        """只启一个模拟 caffeinate，重复调用不重建；停止时不阻塞调用线程且后台回收进程"""
+        proc = self.enterContext(fake_caffeinate())
         try:
             mac.stay_awake(True)
             first = mac._awake
             self.assertIsNotNone(first)
-            self.assertTrue(alive(first.pid))
+            self.assertIs(first, proc)
+            self.assertIsNone(first.poll())
             mac.stay_awake(True)
             self.assertIs(mac._awake, first)
             t0 = time.monotonic()
             mac.stay_awake(False)
             self.assertLess(time.monotonic() - t0, 0.5)
             self.assertIsNone(mac._awake)
-            self.assertTrue(wait_for(lambda: not alive(first.pid), 5))
+            self.assertTrue(wait_for(lambda: first.poll() is not None and first.wait.called, 5))
             mac.stay_awake(False)
+            first.terminate.assert_called_once_with()
+            first.wait.assert_called_once_with(timeout=5)
         finally:
             mac.stay_awake(False)
 
@@ -279,6 +311,7 @@ class Mac(unittest.TestCase):
     def test_browser_window(self):
         """最小化算开着；关掉窗口以后浏览器还在运行，也要看得出来"""
         _HOST_BROWSER.require(self.addCleanup, _ISO_ROOT)
+        self.enterContext(browser_children())
         if not browser.available():
             self.skipTest('没有 Edge / Chrome / Brave')
         browser._plain_seen.clear()
@@ -299,6 +332,7 @@ class Mac(unittest.TestCase):
     def test_browser(self):
         """登录用的浏览器：窗口开着、关掉窗口（浏览器还在运行）、正常关闭、无界面读 Cookie"""
         _HOST_BROWSER.require(self.addCleanup, _ISO_ROOT)
+        self.enterContext(browser_children())
         if not browser.available():
             self.skipTest('没有 Edge / Chrome / Brave')
         proc_job.install()
