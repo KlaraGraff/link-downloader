@@ -315,7 +315,7 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertFalse(enabled(False))
         os.environ['LD_BOUNDED_HISTORY'] = '1'
         self.assertTrue(enabled(True))
-        self.assertFalse(enabled(False))
+        self.assertTrue(enabled(False))
         for value in ('0', 'false', 'off', ''):
             os.environ['LD_BOUNDED_HISTORY'] = value
             self.assertFalse(enabled(True))

@@ -9,7 +9,7 @@ from . import core
 
 
 def enabled(mac):
-    return mac and os.environ.get('LD_BOUNDED_HISTORY', '1') == '1'
+    return os.environ.get('LD_BOUNDED_HISTORY', '1' if mac else '0') == '1'
 
 
 class HistoryModel(QAbstractListModel):
