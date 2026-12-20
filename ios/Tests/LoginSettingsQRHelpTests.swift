@@ -452,10 +452,10 @@ final class LoginSettingsQRHelpTests: XCTestCase {
         XCTAssertEqual(checkedBuild, "3")
         XCTAssertEqual(vm.statusMessage, "发现新版本 v0.2.0，可通过发布页或 AltStore / SideStore 源更新")
 
-        // Verify up-to-date toast uses full v2.8.1-apple.<build> display version
+        // Verify up-to-date toast shows the installed build without inventing a release tag
         await updater.setNextRelease(AppReleaseInfo(version: ""))
         await vm.checkAppUpdate(currentVersion: "2.8.1", buildVersion: "4")
-        XCTAssertEqual(vm.statusMessage, "当前 App（v2.8.1-apple.4）已是最新版本")
+        XCTAssertEqual(vm.statusMessage, "当前 App（v2.8.1 (4)）已是最新版本")
         let upToDateBuild = await updater.lastCheckedBuild
         XCTAssertEqual(upToDateBuild, "4")
 
