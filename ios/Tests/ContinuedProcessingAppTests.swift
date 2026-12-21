@@ -288,7 +288,13 @@ final class ContinuedProcessingAppTests: XCTestCase {
         )
     }
 
-    // MARK: - Info.plist Dead BGProcessingTask Cleanup Verification
+    // MARK: - Info.plist
+
+    func testBuiltAppDeclaresExemptEncryption() throws {
+        let value = try XCTUnwrap(Bundle.main.infoDictionary?["ITSAppUsesNonExemptEncryption"] as? NSNumber)
+        XCTAssertEqual(CFGetTypeID(value), CFBooleanGetTypeID())
+        XCTAssertFalse(value.boolValue)
+    }
 
     func testInfoPlistRetainsContinuedProcessingWildcardAndDropsDeadProcessingIdentifier() throws {
         let infoPlistURL = URL(fileURLWithPath: #filePath)

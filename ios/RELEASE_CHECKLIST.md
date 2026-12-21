@@ -52,7 +52,7 @@ TESTFLIGHT_SHARE_PROFILE = linkdownloader.ShareExtension AppStore 1220
 ### 4. 配置 TestFlight 内部测试组（Internal Testing，免审核）
 
 1. 上传完成后，在 App Store Connect → 对应 App → **TestFlight** 页等待约 5–15 分钟完成构建处理。
-2. 若系统提示「出口合规信息（Export Compliance）」：本应用仅使用系统 HTTPS / TLS 与本地钥匙串加密，按标准加密豁免申报（或在下次构建前按需在 `Info.plist` 补 `ITSAppUsesNonExemptEncryption = NO`）。
+2. 主应用的 `Info.plist` 已设置 `ITSAppUsesNonExemptEncryption = NO`，声明仅使用系统 HTTPS / TLS 与本地钥匙串加密，符合标准加密豁免条件。若仍提示「出口合规信息（Export Compliance）」，请核对本次构建中的该字段。
 3. 在左侧 **内部测试（Internal Testing）** 新建测试组（例如「自用真机测试」），勾选刚才处理完成的构建版本。
 4. **内部测试不需要苹果审核**，添加你自己及最多 100 名团队成员的 Apple ID 邮箱，手机端打开 **TestFlight** App 即可直接安装使用（每个构建有效期 90 天；进入「设置 → 关于与开源许可」可确认显示为 **TestFlight 版**，且「内核自检」内无在线更新入口）。
 
