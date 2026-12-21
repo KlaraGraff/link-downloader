@@ -2,6 +2,7 @@ import AVKit
 
 final class PlayerWindow: NSWindow {
     private let view = AVPlayerView()
+    let overlay = OverlayView(frame: .zero)
     private let player = AVPlayer()
     private var loading: Task<Void, Never>?
     private var observations: [NSKeyValueObservation] = []
@@ -51,6 +52,7 @@ final class PlayerWindow: NSWindow {
         focus()
         guard let target else { return fail(.unplayable) }
         if movie?.updateIfSameVideo(target) == true {
+            if player.currentItem != nil { overlay.install(target.movie, on: view) }
             if opened { send(Event(type: .opened, id: id)) }
             return
         }
@@ -106,6 +108,7 @@ final class PlayerWindow: NSWindow {
                 }
             }
         player.play()
+        if let movie { overlay.install(movie.movie, on: view) }
     }
 
     private func update(_ item: AVPlayerItem) {
@@ -134,6 +137,7 @@ final class PlayerWindow: NSWindow {
     }
 
     func reset() {
+        overlay.stop()
         loading?.cancel()
         loading = nil
         observations.removeAll()
