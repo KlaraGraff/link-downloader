@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,13 +45,16 @@ def probe(root):
         loop.exec()
 
     pump(700)
-    enabled = os.getenv("LD_MAC_PLAYER") == "1"
-    movie = "/private/tmp/link-player-fixture/A.v2 中文 (2).mp4"
-    assert Path(movie).is_file()
+    enabled = os.getenv("LD_MAC_PLAYER") != "0"
+    source = Path("/private/tmp/link-player-fixture/A.v2 中文 (2).mp4")
+
+    def movie(name):
+        return str(shutil.copyfile(source, root / f"{name}.mp4"))
+
     video = core.ParsedVideo("https://example.invalid/test", {}, "Fixture", "YouTube", 29, "", [])
     option = core.QualityOption("540p", "540p", "best", "video")
     record = dict(id=1, kind="video", url=video.url, title=video.title, platform=video.platform,
-                  quality="540p", size=100, ts=time.time(), filepath=movie, exists=True)
+                  quality="540p", size=100, ts=time.time(), filepath=movie("history"), exists=True)
     point = QPoint(10, 10)
     opened = []
     captured = []
@@ -73,21 +77,21 @@ def probe(root):
         if original:
             assert labels[:1 + enabled] == (["播放"] if enabled else []) + [original], labels
 
-    def check(show, original):
+    def check(show, original, expected):
         before = len(captured)
         menu(show, original, "播放" if enabled else original)
         if enabled:
-            assert len(captured) == before + 1 and captured[-1].filepath == movie
+            assert len(captured) == before + 1 and captured[-1].filepath == expected
         else:
-            assert opened.pop() == movie
+            assert opened.pop() == expected
 
     with patch.object(os, "startfile", opened.append), patch.object(
         player, "_play", lambda window, snapshot: captured.append(snapshot)
     ):
         win._go("tasks")
-        for _ in range(36):
+        for index in range(36):
             task = core.DownloadTask(video, option, str(root))
-            task.status, task.filepath = core.DONE, movie
+            task.status, task.filepath = core.DONE, movie(f"task-{index}")
             win.manager.register_restored(task, win._prev_status)
             win._task_cards.ensure(task)
         pump()
@@ -98,20 +102,26 @@ def probe(root):
             assert task.id not in win.task_views
             viewport.bar.setValue(0)
             pump(400)
-        check(lambda: win.task_views[task.id].customContextMenuRequested.emit(point), "打开文件")
+        task_path = task.filepath
+        check(lambda: win.task_views[task.id].customContextMenuRequested.emit(point), "打开文件", task_path)
+        win._task_primary(task)
+        assert opened.pop() == task_path
         task.status = core.EXISTS
         compact = gui.TaskView(win, task, compact=True)
-        check(lambda: compact.customContextMenuRequested.emit(point), "打开文件")
-        win._task_primary(task)
-        assert opened.pop() == movie
+        compact_path = movie("compact")
+        compact.task.filepath = compact_path
+        check(lambda: compact.customContextMenuRequested.emit(point), "打开文件", compact_path)
         row = gui.HistoryRow(win, record)
-        check(lambda: row.customContextMenuRequested.emit(point), "打开")
-        check(lambda: row.ops.layout().itemAt(4).widget().click(), "打开")
-        card = library_ui.VideoCard(win, library_ui.LibraryCovers(win.thumbs, win), record, {}, [])
-        check(lambda: card.customContextMenuRequested.emit(point), "打开")
-        check(card.more.click, "打开")
+        record_path = record["filepath"]
+        check(lambda: row.customContextMenuRequested.emit(point), "打开", record_path)
+        check(lambda: row.ops.layout().itemAt(4).widget().click(), "打开", record_path)
+        card_record = dict(record, filepath=movie("cover"))
+        card = library_ui.VideoCard(win, library_ui.LibraryCovers(win.thumbs, win), card_record, {}, [])
+        card_path = card_record["filepath"]
+        check(lambda: card.customContextMenuRequested.emit(point), "打开", card_path)
+        check(card.more.click, "打开", card_path)
         menu(lambda: win._item_menu(dict(record, kind="pan"), point))
-        menu(lambda: win._item_menu(dict(record, filepath=movie + ".missing"), point))
+        menu(lambda: win._item_menu(dict(record, filepath=str(root / "absent.mp4")), point))
         for kind in ("video", "pan"):
             menu(lambda: win._parse_menu(dict(record, kind=kind), point))
         if os.getenv("LD_BOUNDED_HISTORY") == "1":
@@ -119,14 +129,15 @@ def probe(root):
             pump(600)
             view = win.hist_bounded_view
             model = win.hist_bounded_model
-            model.set_rows([dict(record, id=i) for i in range(2, 102)])
-            model.append_rows([record])
+            model.set_rows([dict(record, id=i, filepath=movie(f"bounded-{i}")) for i in range(2, 102)])
+            bounded_path = movie("appended")
+            model.append_rows([dict(record, filepath=bounded_path)])
             last = model.index(100, 0)
             view.scrollTo(last)
-            check(lambda: win._bounded_history_menu(view.visualRect(last).center()), "打开")
+            check(lambda: win._bounded_history_menu(view.visualRect(last).center()), "打开", bounded_path)
             assert view.currentIndex() == last
             win._bounded_history_activated(last)
-            assert opened.pop() == movie
+            assert opened.pop() == bounded_path
     if enabled:
         messages = []
         with patch.object(player_client, "_executable", lambda: root / "absent"), patch.object(

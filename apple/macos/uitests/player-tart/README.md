@@ -3,7 +3,7 @@
 Run only in a fresh disposable macOS guest with a logged-in desktop, no personal
 accounts, no running downloader or player, and clean player defaults. Keep the
 browser test opt-in unset. Run one clone at a time under
-`MAC_CI_VM_MAX=1 mac-ci-turn --vm --vm-name link-player9`. Stop and delete it
+`MAC_CI_VM_MAX=1 mac-ci-turn --vm --vm-name link-player10`. Stop and delete it
 before 30 minutes, including on failure. Split longer sessions across clones.
 Keep all screenshots, xcresults, paths, process IDs and raw logs inside the VM.
 
@@ -56,7 +56,9 @@ LD_BOUNDED_HISTORY=1 probe
 LD_DEFER_TASK_CARDS=1 LD_BOUNDED_HISTORY=1 probe
 ```
 
-Require six PASS lines. The enabled runs cover normal and compact tasks,
+Require six PASS lines. Only 0 disables Play. Every task and history row uses
+a separate copy of a verified silent clip. Check the captured path against
+the clicked row, including the appended row. The enabled runs cover tasks,
 scroll remount with deferred cards, rows, covers, More, appended bounded
 history selection and parse/cloud/missing-file negatives.
 
@@ -74,7 +76,7 @@ xcodebuild test -project PlayerTart.xcodeproj -scheme PlayerTart \
   -only-testing:PlayerTart/PlayerChecks
 ```
 
-Require two passes and no skips. Each test opts in, inherits the disposable
+Require two passes and no skips. Both leave LD_MAC_PLAYER unset. Each inherits the disposable
 guest and SQLite ownership checks, and verifies the foreground helper before
 sending input. History replaces the placeholder with real media and XML. The
 task starts paused, downloads over loopback and must match the served bytes.
@@ -100,3 +102,11 @@ observer and layer counts, and verify no orphan on close, crash recovery,
 parent loss and confirmed quit. Tray close and cancelled quit must preserve
 playback. Record any unverified cases separately. Guest timing only compares
 the two configurations. It cannot establish physical display performance.
+
+In a temporary guest Release copy, check full screen with both landscape and
+portrait clips. At 2×, infer the media time from a moving layer’s horizontal
+position using its sprite origins one media second apart. Compare that time
+with AVPlayer.currentTime(). Sample active plus pooled layers and sprite
+counts throughout a long dense clip. Delay a loopback media response and
+observe waiting and recovery via timeControlStatus KVO. Check display-link
+teardown and restart without calling refresh manually.

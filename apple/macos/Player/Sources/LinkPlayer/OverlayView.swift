@@ -164,9 +164,10 @@ final class OverlayView: NSView {
             let result = await source.fittingTimeline(data, pixels: size, options: options)
             guard !Task.isCancelled, let self else { return }
             self.timeline = result?.0
-            if let (_, stride) = result, !self.available || stride != self.options.stride {
-                // Preserve any opacity or visibility edits made while building.
-                self.options.stride = stride
+            if result != nil, !self.available {
+                // Keep the preferred density in options.  A fallback only
+                // affects this timeline and must not become the next movie's
+                // saved preference when another setting is edited.
                 self.available = true
                 self.availabilityChanged(true)
             }

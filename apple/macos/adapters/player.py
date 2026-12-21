@@ -70,6 +70,6 @@ def _stop_player(self):
 
 
 def install(window_class):
-    if sys.platform == "darwin" and os.environ.get("LD_MAC_PLAYER") == "1":
+    if sys.platform == "darwin" and os.environ.get("LD_MAC_PLAYER") != "0":
         window_class._add_play_action = _add_play_action
         window_class._stop_player = _stop_player
