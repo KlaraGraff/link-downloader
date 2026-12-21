@@ -22,6 +22,17 @@
 | 软件更新 | 没有自动更新；解析内核（yt-dlp）和 YouTube 组件（Deno）照常在线更新 |
 | Telegram | 自己编译的没有内置 API 凭据，要在登录窗口里填，申请方法见 [开发说明](开发说明.md#telegram-的-api-凭据) |
 
+## 播放器和弹幕
+
+Mac 版在任务和历史记录的菜单里默认提供「播放」。内置播放器读取视频旁边
+`弹幕数据/<视频文件主名>.xml` 的 XML 弹幕数据，弹幕默认显示，可在工具栏开关和调整，播放器会记住上次选择。
+使用 IINA、VLC 等外部播放器时，请加载同名的 `.danmaku.ass` 文件。文件名带
+`[弹幕版]` 的视频已经把弹幕画进画面，内置播放器不会再读取 XML。
+
+内置播放器使用 macOS 的 AVKit，只播放系统支持的本地视频。没有可用的 XML 时仍可播放视频。播放器不可用或格式不支持时，请用原有的「打开文件」或「打开」交给外部播放器。双击行为不变。
+
+启动前设置 `LD_MAC_PLAYER=0` 可隐藏「播放」，恢复原有的外部打开方式。其他系统不受这个变量影响。
+
 ## 自己打包
 
 1. Python 3.13：`python3.13 -m venv .venv`，再 `.venv/bin/python -m pip install -r requirements.txt -r apple/macos/requirements-mac.txt`

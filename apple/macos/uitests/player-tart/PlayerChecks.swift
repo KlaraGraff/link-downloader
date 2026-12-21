@@ -21,7 +21,7 @@ final class PlayerChecks: GuestAppTestCase {
         try FileManager.default.copyItem(at: fixture.appendingPathComponent("弹幕数据"),
                                          to: file.deletingLastPathComponent().appendingPathComponent("弹幕数据"))
         try data.writeConfig(["library_view": "list"])
-        app.launchEnvironment["LD_MAC_PLAYER"] = "1"
+        app.launchEnvironment["LD_MAC_PLAYER"] = nil
         app.launchEnvironment["LD_BOUNDED_HISTORY"] = nil
         try launchOwnedApp()
         try element("title == %@ AND identifier ENDSWITH 'NavItem'", "历史记录").click()
@@ -43,7 +43,7 @@ final class PlayerChecks: GuestAppTestCase {
             "out_dir": data.downloads.path,
         ]
         try JSONSerialization.data(withJSONObject: [task]).write(to: data.dataDir.appendingPathComponent("tasks.json"))
-        app.launchEnvironment["LD_MAC_PLAYER"] = "1"
+        app.launchEnvironment["LD_MAC_PLAYER"] = nil
         app.launchEnvironment["LD_DEFER_TASK_CARDS"] = "1"
         try launchOwnedApp()
         try element("title == %@ AND identifier ENDSWITH 'NavItem'", "下载").click()

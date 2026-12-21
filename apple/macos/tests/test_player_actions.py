@@ -68,7 +68,7 @@ class PlayerActionsTests(unittest.TestCase):
         self.real_client = player_client.PlayerClient
         self.factory = self.enterContext(patch.object(player_client, "PlayerClient"))
         self.client = self.factory.return_value
-        os.environ["LD_MAC_PLAYER"] = "1"
+        os.environ.pop("LD_MAC_PLAYER", None)
         folder = self.enterContext(tempfile.TemporaryDirectory(dir=ROOT))
         path = Path(folder) / "sample.mp4"
         path.write_bytes(b"sample")
@@ -118,19 +118,25 @@ class PlayerActionsTests(unittest.TestCase):
                 window._stop_player()
                 self.client.stop.assert_called_once_with()
 
-    def test_disabled_has_no_hooks_or_player_work(self):
+    def test_default_zero_and_non_mac_gate_player_hooks(self):
         original = self.menus(Window())
-        for platform, flag in (("darwin", None), ("darwin", "0"), ("darwin", "yes"), ("linux", "1")):
+        cases = (("darwin", None, True), ("darwin", "0", False), ("darwin", "1", True), ("darwin", "yes", True),
+                 ("linux", None, False), ("linux", "1", False))
+        for platform, flag, enabled in cases:
             with self.subTest(platform=platform, flag=flag), patch.object(sys, "platform", platform):
                 os.environ.pop("LD_MAC_PLAYER", None)
                 if flag:
                     os.environ["LD_MAC_PLAYER"] = flag
                 with patch.object(player_target, "candidate") as candidate:
                     window = self.window()
-                    self.assertFalse(hasattr(window, "_add_play_action"))
-                    self.assertFalse(hasattr(window, "_stop_player"))
-                    self.assertEqual([m.names() for m in self.menus(window)], [m.names() for m in original])
-                    candidate.assert_not_called()
+                    self.assertEqual(hasattr(window, "_add_play_action"), enabled)
+                    self.assertEqual(hasattr(window, "_stop_player"), enabled)
+                    expected = [["播放", *menu.names()] for menu in original] if enabled else [m.names() for m in original]
+                    self.assertEqual([m.names() for m in self.menus(window)], expected)
+                    if enabled:
+                        self.assertEqual(candidate.call_count, 2)
+                    else:
+                        candidate.assert_not_called()
         self.factory.assert_not_called()
 
     def test_snapshot_survives_record_reuse(self):

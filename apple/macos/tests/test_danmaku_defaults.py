@@ -53,9 +53,10 @@ class DanmakuDefaultsTests(unittest.TestCase):
         title = "B站 视频带不带弹幕，在哪里改？"
         faq = dict(help_guide.items(help_guide.FAQ, "pc"))[title]
         self.assertIn("Mac 默认下载原视频和单独的 .danmaku.ass", faq)
+        self.assertIn("内置播放器读取同名 XML", faq)
         self.assertIn("打开「生成『弹幕版』视频」", faq)
         self.assertIn("弹幕版和原视频都要：再打开", faq)
-        self.assertIn("可用 IINA 或 VLC 加载", faq)
+        self.assertIn("外部播放器（如 IINA、VLC）加载 .danmaku.ass", faq)
         original = next(item for item in help_guide.FAQ if item["t"] == title)
         self.assertEqual(dict(help_guide.items(help_guide.FAQ, "phone"))[title], original["phone"])
 
@@ -75,6 +76,7 @@ class DanmakuDefaultsTests(unittest.TestCase):
             self.assertEqual(label, "弹幕")
             for text in (tip, module.danmaku_chip_tip(settings)):
                 self.assertIn(".danmaku.ass", text)
-                self.assertIn("可用 IINA 或 VLC 加载", text)
+                self.assertIn("内置播放器读取同名 XML", text)
+                self.assertIn("外部播放器（如 IINA、VLC）加载该 .danmaku.ass 文件", text)
             self.assertEqual(module.danmaku_tag(config.Settings(burn_danmaku=True))[0], "弹幕版")
             self.assertEqual(module.danmaku_tag(config.Settings(save_danmaku=False))[0], "有弹幕")
