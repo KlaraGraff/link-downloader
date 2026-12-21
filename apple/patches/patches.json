@@ -760,7 +760,7 @@
         "pan/internal/queue/single_file_test.go",
         "pan/internal/queue/single_hardexit_test.go"
       ],
-      "max_changed_lines": 704,
+      "max_changed_lines": 709,
       "reason": "Use stdin fixtures, redact diagnostics, isolate opt-in output and require one-use queue child markers.",
       "upstream_pr": {
         "status": "none",

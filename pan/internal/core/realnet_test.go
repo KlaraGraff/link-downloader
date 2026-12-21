@@ -27,6 +27,7 @@ const sintel = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=
 	"&xs=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2Fsintel.torrent"
 
 func TestRealTorrent(t *testing.T) {
+	defer testiso.DiagnosticLogs()()
 	link := os.Getenv("VD_TORRENT")
 	if link == "" {
 		link = sintel

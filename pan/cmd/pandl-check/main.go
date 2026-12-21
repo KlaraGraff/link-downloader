@@ -49,6 +49,7 @@ func safeError(err error) string {
 }
 
 func main() {
+	testiso.DiagnosticLogs()
 	os.Exit(run())
 }
 

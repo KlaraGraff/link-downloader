@@ -33,6 +33,7 @@ var (
 type commandExit int
 
 func main() {
+	testiso.DiagnosticLogs()
 	defer func() {
 		if r := recover(); r != nil {
 			if code, ok := r.(commandExit); ok {

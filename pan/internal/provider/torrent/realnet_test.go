@@ -24,6 +24,7 @@ import (
 )
 
 func TestRealSpeed(t *testing.T) {
+	defer testiso.DiagnosticLogs()()
 	dir := testiso.OutputDir(t, "VD_BTDIR")
 	hashes := strings.Fields(os.Getenv("VD_HASHES"))
 	for _, h := range hashes {

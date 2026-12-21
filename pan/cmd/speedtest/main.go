@@ -21,6 +21,7 @@ import (
 )
 
 func main() {
+	testiso.DiagnosticLogs()
 	fs := flag.NewFlagSet("speedtest", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	conns := fs.Int("conns", 8, "连接数")
