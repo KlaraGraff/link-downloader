@@ -438,7 +438,7 @@
         "tools/guikit.py",
         "tools/offline/tasks.py"
       ],
-      "max_changed_lines": 205,
+      "max_changed_lines": 220,
       "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors. GUI smoke also verifies offscreen mode and stubs native effects.",
       "upstream_pr": {
         "status": "none",

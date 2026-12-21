@@ -176,6 +176,47 @@ def assert_isolated_path(
     return resolved
 
 
+def output_path(path):
+    """Exclude login and checkout paths lexically, before any metadata probe."""
+    from pathlib import Path
+    from app import config
+
+    target = Path(_lexical(path))
+    forbidden = {"cookies", "library", "videodownloader", "linkdownloader", "pandl"}
+    if (any(part.rstrip(" .").casefold() in forbidden for part in target.parts)
+            or _is_same_or_child(str(target).casefold(), _lexical(config.ROOT).casefold())
+            or ":" in target.name):
+        raise TestIsolationError("Protected output path")
+    return Path(assert_isolated_path(target, "output"))
+
+
+def create_output(path, *, empty_parent=False):
+    """Create only. Never follow or overwrite a pre-existing report or screenshot."""
+    target = output_path(path)
+    if not target.name or str(target.parent) == _temp_parent():
+        raise TestIsolationError("Expected a disposable output directory")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if os.name == "nt":
+        # assert_isolated_path rejected reparse points under the user's Temp.
+        if empty_parent and os.listdir(target.parent):
+            raise TestIsolationError("Expected an empty report directory")
+        fd = os.open(target, flags | os.O_BINARY, 0o600)
+    else:
+        parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for part in target.parts[1:-1]:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                os.close(parent)
+                parent = child
+            info = os.fstat(parent)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077 or (empty_parent and os.listdir(parent)):
+                raise TestIsolationError("Expected a private disposable directory")
+            fd = os.open(target.name, flags | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        finally:
+            os.close(parent)
+    return os.fdopen(fd, "wb")
+
+
 def assert_keychain_service_isolated(
     service: str | None,
     label: str = "macOS Keychain service",

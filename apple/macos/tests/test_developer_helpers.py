@@ -167,6 +167,117 @@ runpy.run_path('main.py', run_name='__main__')
             self.child('-c', stub, str(alias), expected=1)
             self.child('main.py', 'private-sentinel', '--selftest', expected=2)
 
+    def test_smoke_child_cannot_activate_windows_owner(self):
+        # Exercise the actual child setup, stopping at runpy before any window.
+        output = self.child('-c', """
+import ctypes, runpy, sys
+from unittest.mock import Mock, patch
+sys.path.insert(0, 'tools')
+from test_gui_smoke import START
+from app import single_instance
+shell = Mock()
+shell.shell32.SHGetFolderPathW.side_effect = OSError('redirected profile')
+kernel = Mock()
+def check(*args, **kwargs):
+    with patch.object(sys, 'platform', 'win32'), patch.object(ctypes, 'windll', shell, create=True), \\
+            patch.object(ctypes, 'WinDLL', kernel, create=True):
+        assert single_instance.default_name() == 'VideoDownloader.App'
+        instance = single_instance.SingleInstance()
+        assert instance.primary and not instance.activation_requested()
+        instance.close()
+        shell.shell32.SHGetFolderPathW.assert_called_once()
+        shell.user32.AllowSetForegroundWindow.assert_not_called()
+        kernel.assert_not_called()
+        kernel.return_value.SetEvent.assert_not_called()
+    print('instance isolated')
+runpy.run_path = check
+exec(START, {})
+""")
+        self.assertIn('instance isolated', output)
+
+    def test_report_and_screenshots_refuse_login_paths_and_existing_files(self):
+        from app import config
+        from main import _write_report
+        with tempfile.TemporaryDirectory(dir=BOX) as folder:
+            checkout = Path(folder, 'checkout')
+            login = checkout / 'cookies' / 'bilibili.txt'
+            login.parent.mkdir(parents=True, mode=0o700)
+            with patch.object(config, 'ROOT', str(checkout)):
+                for exists in (False, True):
+                    if exists:
+                        login.touch(mode=0o600)
+                    with self.assertRaises(iso.TestIsolationError):
+                        _write_report(str(login), ['unsafe'])
+                    self.assertEqual(login.exists(), exists)
+                self.assertEqual(login.read_bytes(), b'')
+                with self.assertRaises(iso.TestIsolationError):
+                    iso.output_path(checkout / 'shots')
+            shots = Path(folder, 'shots')
+            shots.mkdir(mode=0o700)
+            predictable = shots / '001-window.png'
+            predictable.symlink_to(login)
+            with self.assertRaises(iso.TestIsolationError):
+                iso.create_output(predictable)
+            self.assertEqual(login.read_bytes(), b'')
+            predictable.unlink()
+            with iso.create_output(predictable) as stream:
+                stream.write(b'fixture')
+            with self.assertRaises(FileExistsError):
+                iso.create_output(predictable)
+            self.assertEqual(predictable.read_bytes(), b'fixture')
+            with self.assertRaises(iso.TestIsolationError):
+                _write_report(str(shots / 'other.txt'), ['unsafe'])
+
+    def test_smoke_screenshots_use_new_directory_and_exclusive_files(self):
+        with tempfile.TemporaryDirectory(dir=BOX) as folder:
+            self.child('-c', """
+import os, sys
+from pathlib import Path
+from unittest.mock import Mock
+sys.path.insert(0, 'tools')
+os.environ['VD_SHOTS'] = sys.argv[1]
+import guikit as kit
+from apple.shared.test_isolation import TestIsolationError
+shots = Path(kit.SHOTS)
+assert shots.parent == Path(sys.argv[1]) and not list(shots.iterdir())
+window = Mock()
+window.grab.return_value.isNull.return_value = False
+def save(buffer, fmt):
+    assert fmt == 'PNG'
+    return buffer.write(b'fixture') == 7
+window.grab.return_value.save.side_effect = save
+kit.words = kit.loose = lambda _: []
+kit.look(window, 'safe', now=True)
+assert (shots / '001-safe.png').read_bytes() == b'fixture'
+target = shots / 'sentinel'
+target.write_bytes(b'unchanged')
+(shots / '002-linked.png').symlink_to(target)
+try:
+    kit.look(window, 'linked', now=True)
+except TestIsolationError:
+    pass
+else:
+    raise AssertionError('accepted screenshot link')
+assert target.read_bytes() == b'unchanged'
+""", folder)
+
+    def test_telegram_uses_shared_guest_probe_without_legacy_import(self):
+        from apple.macos import bootstrap
+        from tools import tg_live, tg_rpc
+        # Simulate #81 with the old module unavailable. Stop at engine
+        # discovery so even the accepted guest case cannot create a window.
+        with patch.dict(sys.modules, {'apple.macos.tests.host_browser': None}), \
+                patch.object(bootstrap, 'is_virtual_mac', create=True) as probe, \
+                patch.object(tg_rpc, 'engine_path', side_effect=FileNotFoundError) as engine:
+            probe.return_value = False
+            with self.assertRaises(RuntimeError):
+                tg_live.telegram(str(BOX), True)
+            engine.assert_not_called()
+            probe.return_value = True
+            with self.assertRaises(FileNotFoundError):
+                tg_live.telegram(str(BOX), True)
+            engine.assert_called_once()
+
     def test_refuse_stale_paths_and_native_platform(self):
         from app import config
         with patch.object(config, 'DATA', str(BOX.parent / 'another-store')):

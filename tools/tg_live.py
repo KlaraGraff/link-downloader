@@ -16,8 +16,11 @@ def telegram(root, live):
     if not live:
         return int(tg.is_tg_url('https://t.me/example/42')), 1
 
-    from apple.macos.tests.host_browser import _mac_guest
-    if not _mac_guest():
+    from apple.macos import bootstrap
+    probe = getattr(bootstrap, 'is_virtual_mac', None)
+    if probe is None:  # Before the shared probe in #81.
+        from apple.macos.tests.host_browser import _mac_guest as probe
+    if not probe():
         raise RuntimeError
     from tools.tg_rpc import engine_path
     exe = engine_path()

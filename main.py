@@ -11,39 +11,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 def _write_report(path, lines):
-    """Create a private report without following links or truncating user data."""
-    from pathlib import Path
-    import stat
-
-    target = Path(os.path.abspath(path))
-    if any(part.casefold() in {'library', 'videodownloader', 'linkdownloader', 'pandl'}
-           for part in target.parts):
-        raise ValueError
-    if os.name == 'nt':
-        # No dir_fd on Windows. Reject junctions too and require a new file.
-        for directory in reversed(target.parents):
-            if os.lstat(directory).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-                raise ValueError
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    else:
-        if sys.platform == 'darwin' and target.parts[1:2] in (('tmp',), ('var',)):
-            target = Path('/private', *target.parts[1:])
-        parent = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            for part in target.parts[1:-1]:
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-                os.close(parent)
-                parent = child
-            flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-            fd = os.open(target.name, flags, 0o600, dir_fd=parent)
-        finally:
-            os.close(parent)
-    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size
-                or (os.name != 'nt' and (info.st_uid != os.getuid() or info.st_mode & 0o077))):
-            raise ValueError
-        stream.write('\n'.join(lines) + '\n')
+    """Require a new file in an empty private directory under system temp."""
+    from apple.shared.test_isolation import create_output
+    with create_output(path, empty_parent=True) as stream:
+        stream.write(('\n'.join(lines) + '\n').encode('utf-8'))
 
 
 def selftest(args):

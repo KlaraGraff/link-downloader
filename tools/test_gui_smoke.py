@@ -1643,8 +1643,9 @@ socket.socket.connect = socket.socket.connect_ex = socket.getaddrinfo = no
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 from apple.shared.test_isolation import require_offscreen
-from app import gui, pan, titlebar, ui
+from app import gui, pan, titlebar, ui, single_instance
 from unittest.mock import Mock
+single_instance.SingleInstance = Mock(return_value=Mock(primary=True, **{'activation_requested.return_value': False}))
 titlebar.Frameless.apply = ui._dwm = Mock()
 gui.MainWindow._tray_message = QApplication.beep = Mock()
 if sys.platform == 'darwin':

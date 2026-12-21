@@ -32,6 +32,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -66,8 +67,10 @@ WORDS = {}              # 这一条测试里看得见的：(在哪一类东西�
 if HAVE_QT:
     from apple.shared.test_isolation import require_offscreen
     if SHOTS:
-        from apple.shared.test_isolation import assert_isolated_path
-        SHOTS = assert_isolated_path(SHOTS, 'VD_SHOTS')
+        from apple.shared.test_isolation import output_path
+        parent = output_path(SHOTS)
+        parent.mkdir(parents=True, exist_ok=True)
+        SHOTS = tempfile.mkdtemp(prefix='vd-shots-', dir=parent)
         os.environ['QT_QPA_FONTDIR'] = os.path.join(os.environ.get('WINDIR', ''), 'Fonts')      # 存图时要有中文字
     os.makedirs(DATA, exist_ok=True)
     os.makedirs(SAVE, exist_ok=True)
@@ -669,8 +672,14 @@ def look(w, name='', now=False):
         trouble('没接线', f'{type(w).__name__} 上的{x}：动了没反应')
     if SHOTS:
         _shots.append(name or type(w).__name__)
-        os.makedirs(SHOTS, exist_ok=True)
-        pm.save(os.path.join(SHOTS, f'{len(_shots):03d}-{_shots[-1]}.png'))
+        from apple.shared.test_isolation import create_output
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        if not pm.save(buf, 'PNG'):
+            raise AssertionError('Screenshot encoding failed')
+        label = re.sub(r'[^\w.-]', '_', _shots[-1])
+        with create_output(os.path.join(SHOTS, f'{len(_shots):03d}-{label}.png')) as stream:
+            stream.write(bytes(buf.data()))
 
 
 def _plain(text):
