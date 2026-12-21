@@ -32,6 +32,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -50,7 +51,7 @@ SHOTS = os.environ.get('VD_SHOTS', '')          # 设成一个文件夹：看过
 HAVE_QT = bool(importlib.util.find_spec('PySide6'))     # 没装时这个模块也能 import，用它的测试自己写 @needs('PySide6') 跳过
 
 QUIET = {'hotkey': '', 'tour_shown': True, 'check_app_update': False, 'check_core_update': False, 'download_dir': SAVE,
-         'close_to_tray': False}                # 不抢快捷键、不弹新手引导；点关闭就是退出，不缩到托盘里
+         'notify_done': False, 'notify_sound': False, 'close_to_tray': False}                # 不抢快捷键、不弹新手引导；点关闭就是退出，不缩到托盘里
 POPEN = subprocess.Popen.__init__               # 搭台以后不许开程序；真的要开的测试用它换回来
 
 APP = WIN = ENGINE = None
@@ -64,8 +65,12 @@ SAVE_LIST = os.environ.get('VD_ITEMS') == 'save'
 WORDS = {}              # 这一条测试里看得见的：(在哪一类东西上, 按钮 / 菜单 / 文字……, 字)。用字典，记得先后
 
 if HAVE_QT:
-    os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+    from apple.shared.test_isolation import require_offscreen
     if SHOTS:
+        from apple.shared.test_isolation import output_path
+        parent = output_path(SHOTS)
+        parent.mkdir(parents=True, exist_ok=True)
+        SHOTS = tempfile.mkdtemp(prefix='vd-shots-', dir=parent)
         os.environ['QT_QPA_FONTDIR'] = os.path.join(os.environ.get('WINDIR', ''), 'Fonts')      # 存图时要有中文字
     os.makedirs(DATA, exist_ok=True)
     os.makedirs(SAVE, exist_ok=True)
@@ -667,8 +672,14 @@ def look(w, name='', now=False):
         trouble('没接线', f'{type(w).__name__} 上的{x}：动了没反应')
     if SHOTS:
         _shots.append(name or type(w).__name__)
-        os.makedirs(SHOTS, exist_ok=True)
-        pm.save(os.path.join(SHOTS, f'{len(_shots):03d}-{_shots[-1]}.png'))
+        from apple.shared.test_isolation import create_output
+        buf = QBuffer()
+        buf.open(QIODevice.WriteOnly)
+        if not pm.save(buf, 'PNG'):
+            raise AssertionError('Screenshot encoding failed')
+        label = re.sub(r'[^\w.-]', '_', _shots[-1])
+        with create_output(os.path.join(SHOTS, f'{len(_shots):03d}-{label}.png')) as stream:
+            stream.write(bytes(buf.data()))
 
 
 def _plain(text):
@@ -1377,10 +1388,20 @@ def start():
     faulthandler.enable()           # 崩了（不是报错）：打出停在哪里
     faulthandler.dump_traceback_later(int(os.environ.get('VD_HANG') or 900), exit=True)     # 卡死了（弹窗没人关）：打出停在哪里再退出
     ENGINE = FakeEngine()
+    require_offscreen(QGuiApplication.instance())
     APP = gui.setup_app(sys.argv[:1])
+    require_offscreen(APP)
+    # Qt's offscreen plugin owns an in-memory clipboard, including native
+    # widget copy/paste. Block the remaining OS calls even with sound enabled.
+    mock.patch.object(gui.QApplication, 'beep').start()
+    mock.patch.object(gui.MainWindow, '_tray_message').start()
+    if sys.platform == 'darwin':
+        mock.patch('apple.macos.mac_native.activate').start()
     APP.setQuitOnLastWindowClosed(False)
     # 问系统信息，电脑忙的时候等不到回答，Python 会改成运行「ver」。换成什么都不运行：它会改用别的办法
     platform._syscmd_ver = lambda system='', release='', version='', *_a, **_k: (system, release, version)
+    if not hasattr(os, 'startfile'):
+        mock.patch.object(os, 'startfile', create=True).start()
     for obj, name, new in guard():
         mock.patch.object(obj, name, same_args(obj, name, new)).start()
     for mod in app_modules().values():

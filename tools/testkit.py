@@ -1,12 +1,10 @@
 """几份离线测试共用的小工具（自己不是测试）。"""
-import atexit
 import functools
 import importlib.util
 import os
 import re
 import shutil
 import sys
-import tempfile
 import traceback
 import unittest
 
@@ -18,27 +16,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _EXE = '.exe' if os.name == 'nt' else ''
 PROGRAMS = {'ffmpeg': os.path.join(ROOT, 'ffmpeg', 'ffmpeg' + _EXE), 'node': shutil.which('node') or r'D:\AI\nodejs\node.exe'}
 BRIDGE = os.path.join(ROOT, 'android', 'app', 'src', 'main', 'python')       # 手机版的 Python（android_bridge、cloud_bridge）
-_box = None
 
 
 def sandbox():
     """把数据文件夹换成临时的（不碰本机的设置、历史、登录），跑完自己删掉。返回这个文件夹。
     要在 import app 之前调用：app/config.py 一导入，数据文件夹就定下来了。一个进程里只建一次，几份测试一起跑也用同一个"""
-    global _box
-    if _box is None:
-        _box = tempfile.mkdtemp(prefix='vd-test-')
-        atexit.register(shutil.rmtree, _box, True)
-        os.environ['APPDATA'] = _box
-        if ROOT not in sys.path:
-            sys.path.insert(0, ROOT)
-        # 项目文件夹里可能有旧版留下的数据。数据文件夹是空的，config.py 就会去那里搬；B站 登录的旧文件搬完还会删掉。
-        # 先放一份空的设置，再让它别看那个地方
-        os.mkdir(os.path.join(_box, 'VideoDownloader'))
-        with open(os.path.join(_box, 'VideoDownloader', 'config.json'), 'w', encoding='utf-8') as f:
-            f.write('{}')
-        from app import bilibili
-        bilibili._OLD_PATHS = [p for p in bilibili._OLD_PATHS if p.startswith(_box)]
-    return _box
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from apple.shared.test_isolation import install_test_isolation
+    install_test_isolation(prefix='vd-test-')
+    return os.environ['APPDATA']
 
 
 def needs(*mods):

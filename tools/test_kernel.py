@@ -13,6 +13,7 @@ from unittest import mock
 from testkit import ROOT, sandbox
 
 _BOX = sandbox()
+from apple.shared.test_isolation import child_code
 from app import core_update as cu
 
 
@@ -65,7 +66,7 @@ core.preload()
 assert not cu.override_active()
 assert cu.current_version() not in ('2099.01.01', '未知', '（加载中）')
 """
-            p = subprocess.run([sys.executable, '-B', '-c', code], cwd=ROOT, timeout=40,
+            p = subprocess.run([sys.executable, '-B', '-c', child_code(code, appdata)], cwd=ROOT, timeout=40,
                                env=dict(os.environ, APPDATA=appdata), capture_output=True)
             self.assertEqual(p.returncode, 0, p.stderr[-600:])
             self.assertFalse((root / 'executed').exists(), '查版本时已执行损坏的更新包')
@@ -95,7 +96,7 @@ with core.new_ydl({'quiet': True}) as y:
 assert not cu.override_active()
 assert cu.current_version() != '2099.01.01'
 """
-                p = subprocess.run([sys.executable, '-c', code], cwd=ROOT, timeout=40,
+                p = subprocess.run([sys.executable, '-c', child_code(code, appdata)], cwd=ROOT, timeout=40,
                                    env=dict(os.environ, APPDATA=appdata), capture_output=True)
                 self.assertEqual(p.returncode, 0, p.stderr[-600:])
                 self.assertEqual(neighbor.read_bytes(), b'mine')
@@ -132,7 +133,7 @@ assert cu.current_version() == '2099.01.01'
 with core.new_ydl({'quiet': True}) as y:
     assert y.get_info_extractor('Generic')
 """
-            p = subprocess.run([sys.executable, '-c', code], cwd=ROOT, timeout=60,
+            p = subprocess.run([sys.executable, '-c', child_code(code, appdata)], cwd=ROOT, timeout=60,
                                env=dict(os.environ, APPDATA=appdata), capture_output=True)
             self.assertEqual(p.returncode, 0, p.stderr[-600:])
 
@@ -216,7 +217,7 @@ with core.new_ydl(dict(quiet=True, cachedir=False, continuedl=True, vd_connectio
     assert Path(single + '.saved').read_bytes() == partial
 """
         with tempfile.TemporaryDirectory(dir=_BOX) as folder:
-            p = subprocess.run([sys.executable, '-c', code, folder], cwd=ROOT, timeout=40, capture_output=True)
+            p = subprocess.run([sys.executable, '-c', child_code(code), folder], cwd=ROOT, timeout=40, capture_output=True)
             self.assertEqual(p.returncode, 0, p.stderr[-600:])
 
     def test_optional_patch(self):
@@ -242,7 +243,7 @@ with patch.object(extractors, '_patch_instagram', side_effect=RuntimeError('brok
 assert HlsFD.can_download is not old
 ffdl.install()
 """
-        p = subprocess.run([sys.executable, '-c', code], cwd=ROOT, timeout=40, capture_output=True)
+        p = subprocess.run([sys.executable, '-c', child_code(code)], cwd=ROOT, timeout=40, capture_output=True)
         self.assertEqual(p.returncode, 0, p.stderr[-600:])
         for name in (b'extract_formats', b'_write_ytdl_file', b'_call_downloader', b'broken patch'):
             self.assertIn(name, p.stderr)
