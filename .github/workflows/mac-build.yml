@@ -134,7 +134,10 @@ jobs:
       !cancelled() &&
       (github.event_name == 'pull_request' ||
        (github.event_name == 'push' && needs.validate.result == 'success'))
-    runs-on: macos-26
+    # Nuke 14 requires Swift tools 6.4. Match the CoreKit CI toolchain.
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
@@ -162,6 +165,8 @@ jobs:
           PAN_TARGET: ios/arm64
         run: |
           sysctl hw.memsize hw.ncpu
+          xcodebuild -version
+          swift --version
           /usr/bin/time -l ios/Scripts/build_pan.sh
       - name: Build and check unsigned IPA
         timeout-minutes: 30
