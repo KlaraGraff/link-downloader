@@ -106,6 +106,7 @@ python3 "$IOS_DIR/PanBridge/prepare_pan.py" "$PAN_BUILD_DIR"
 # ---------------------------------------------------------------------------
 cd "$PAN_BUILD_DIR"
 
+echo "Resolving Pan dependencies..."
 go get \
   golang.org/x/mobile/bind@v0.0.0-20261210021432-8278c22f72ca \
   github.com/bluenviron/mediacommon/v2@v2.10.1 \
@@ -114,6 +115,7 @@ go get \
   github.com/bluenviron/mediacommon/v2/pkg/formats/fmp4@v2.10.1 \
   github.com/Eyevinn/mp4ff@v0.65.0
 
+echo "Vetting Pan packages..."
 go vet -tags nowebtorrent,purego_utp ./mobile ./mobile/remux
 
 # ---------------------------------------------------------------------------
@@ -165,9 +167,11 @@ EOF
 chmod +x "$SHIM_DIR/go"
 
 rm -rf "$XCFRAMEWORK_OUT"
+PAN_TARGET="${PAN_TARGET:-ios,iossimulator}"
+echo "Binding Pan.xcframework for $PAN_TARGET..."
 REAL_GO_BIN="$GO_BIN" PAN_COPY_DIR="$PAN_BUILD_DIR" PATH="$SHIM_DIR:$PATH" \
-  gomobile bind \
-    -target ios,iossimulator \
+  gomobile bind -v \
+    -target "$PAN_TARGET" \
     -iosversion 17.0 \
     -tags nowebtorrent,purego_utp \
     -trimpath \

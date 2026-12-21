@@ -2,6 +2,12 @@ name: 打包 macOS 版
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [apple]
+    paths:
+      - .github/workflows/mac-build.yml
+      - ios/Scripts/build_pan.sh
+      - ios/Scripts/package_sideload.sh
   push:
     tags: ['v*-apple.*']
 
@@ -123,7 +129,11 @@ jobs:
 
   sideload:
     needs: validate
-    if: github.event_name == 'push'
+    # PRs skip validate and all release jobs. Tag builds still require validation.
+    if: >-
+      !cancelled() &&
+      (github.event_name == 'pull_request' ||
+       (github.event_name == 'push' && needs.validate.result == 'success'))
     runs-on: macos-26
     timeout-minutes: 90
     steps:
@@ -144,11 +154,26 @@ jobs:
           echo '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip' | shasum -a 256 -c -
           unzip -q xcodegen.zip
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
-      - name: Build and check unsigned IPA
+      # gomobile compiles each target concurrently. An IPA only needs the device
+      # slice. Bare "ios" would also build both simulator architectures.
+      - name: Build Pan.xcframework for iOS devices
+        timeout-minutes: 20
+        env:
+          PAN_TARGET: ios/arm64
         run: |
-          ios/Scripts/build_pan.sh
+          sysctl hw.memsize hw.ncpu
+          /usr/bin/time -l ios/Scripts/build_pan.sh
+      - name: Build and check unsigned IPA
+        timeout-minutes: 30
+        run: |
           ios/Scripts/package_sideload.sh --no-update-source
           ipa="ios/Build/${{ needs.validate.outputs.ipa }}"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            packages=(ios/Build/LinkDownloader-*-ios.*-unsigned.ipa)
+            test "${#packages[@]}" -eq 1
+            ipa="${packages[0]}"
+          fi
+          test -s "$ipa"
           unzip -q "$ipa" -d "$RUNNER_TEMP/ipa"
           app="$RUNNER_TEMP/ipa/Payload/LinkDownloader.app"
           for bundle in "$app" "$app/PlugIns/ShareExtension.appex"; do
@@ -160,13 +185,17 @@ jobs:
               exit 1
             fi
           done
-          python3 apple/release/update_altstore_source.py --apple-release "${{ needs.validate.outputs.apple_release }}" --plist "$app/Info.plist" --size "$(stat -f%z "$ipa")"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            python3 apple/release/update_altstore_source.py --apple-release "${{ needs.validate.outputs.apple_release }}" --plist "$app/Info.plist" --size "$(stat -f%z "$ipa")"
+          fi
       - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
         with:
           name: sideload
           path: ios/Build/${{ needs.validate.outputs.ipa }}
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
+        if: github.event_name == 'push'
         with:
           name: altstore-review
           path: ios/altstore-source.json
