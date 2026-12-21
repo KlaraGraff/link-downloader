@@ -44,6 +44,55 @@ def describe_parse(rec, sections):
                           f'{rec["title"]}\n{rec["url"]}\n点击重新解析', '  ·  '.join(filter(None, bits)))
 
 
+def copy_parse_link(win, rec):
+    QGuiApplication.clipboard().setText(rec['url'])
+    win.notify('已复制链接')
+
+
+def row_action_specs(win, row, downloads):
+    """Return the shared History row actions for the legacy and bounded lists."""
+    if downloads:
+        exists = row.get('exists') if 'exists' in row else bool(row['filepath']) and os.path.exists(row['filepath'])
+        return (
+            ('play_circle', '打开', lambda: os.startfile(row['filepath']), exists),
+            ('folder', '打开所在文件夹', lambda: reveal_in_explorer(row['filepath']), exists),
+            ('refresh', '重新解析', lambda: win._reparse_url(row['url']), True),
+            ('trash', '删除这条记录（不删文件）', lambda: win._delete_history(row['id']), True),
+            ('more', '详细信息、重命名、移至分区…', None, True),
+        )
+    return (
+        ('refresh', '重新解析', lambda: win._reparse_record(row), True),
+        ('copy', '复制链接', lambda: copy_parse_link(win, row), True),
+        ('trash', '删除这条记录', lambda: win._delete_parse(row), True),
+        ('more', '重命名、移至分区…', None, True),
+    )
+
+
+def build_row_actions(win, row, downloads, parent=None):
+    actions = clear_widget()
+    if parent is not None:
+        actions.setParent(parent)
+    layout = QHBoxLayout(actions)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(2)
+    buttons = {}
+    for icon, tip, slot, enabled in row_action_specs(win, row, downloads):
+        button = IconButton(icon, tip, size=30, icon_size=17)
+        button.setAccessibleName(tip)
+        button.setObjectName('historyRowAction')
+        if slot:
+            button.clicked.connect(slot)
+        else:
+            menu = win._item_menu if downloads else win._parse_menu
+            button.clicked.connect(lambda _=False, b=button, open_menu=menu:
+                                   open_menu(row, b.mapToGlobal(QPoint(0, b.height() + 4))))
+        button.setEnabled(enabled)
+        buttons[tip] = button
+        layout.addWidget(button)
+    actions.buttons = buttons
+    return actions
+
+
 class HistoryRow(QWidget):
     """历史记录里的一行：平台、标题、清晰度 · 大小 · 时间；悬停时出现操作按钮。"""
 
@@ -51,6 +100,7 @@ class HistoryRow(QWidget):
         super().__init__()
         self.win, self.h = win, h
         self.setAttribute(Qt.WA_Hover)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setFixedHeight(62)
         # 文件还在不在：历史页是后台线程查好放在 h['exists'] 里的（下载目录在机械盘 / 移动硬盘 / 网络位置时查起来慢）
         exists = h['exists'] if 'exists' in h else (bool(h['filepath']) and os.path.exists(h['filepath']))
@@ -78,23 +128,7 @@ class HistoryRow(QWidget):
         win.cloud_watch_record(h['id'], meta, lambda t: meta.set_full_text(
             desc.metadata(not t and win.cloud_uploaded(h['filepath']), t)))
         lay.addLayout(col, 1)
-        self.ops = clear_widget()
-        oh = QHBoxLayout(self.ops)
-        oh.setContentsMargins(0, 0, 0, 0)
-        oh.setSpacing(2)
-        for icon, tip, slot, ok in (
-                ('play_circle', '打开', lambda: os.startfile(h['filepath']), exists),
-                ('folder', '打开所在文件夹', lambda: reveal_in_explorer(h['filepath']), exists),
-                ('refresh', '重新解析', lambda: win._reparse_url(h['url']), True),
-                ('trash', '删除这条记录（不删文件）', lambda: win._delete_history(h['id']), True),
-                ('more', '详细信息、重命名、移至分区…', None, True)):
-            b = IconButton(icon, tip, size=30, icon_size=17)
-            if slot:
-                b.clicked.connect(slot)
-            else:
-                b.clicked.connect(lambda _=False, bb=b: win._item_menu(h, bb.mapToGlobal(QPoint(0, bb.height() + 4))))
-            b.setEnabled(ok)
-            oh.addWidget(b)
+        self.ops = build_row_actions(win, h, True)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(lambda pos: win._item_menu(h, self.mapToGlobal(pos)))
         self.ops.setVisible(False)
@@ -108,6 +142,10 @@ class HistoryRow(QWidget):
     def leaveEvent(self, e):
         self.ops.setVisible(False)
         super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        self.setFocus(Qt.FocusReason.MouseFocusReason)
+        super().mousePressEvent(e)
 
     def mouseDoubleClickEvent(self, e):
         if self.exists:
@@ -153,21 +191,7 @@ class ParseRow(QWidget):
         col.addWidget(title)
         col.addWidget(ElidedLabel(desc.secondary, 'meta'))
         lay.addLayout(col, 1)
-        self.ops = clear_widget()
-        oh = QHBoxLayout(self.ops)
-        oh.setContentsMargins(0, 0, 0, 0)
-        oh.setSpacing(2)
-        for icon, tip, slot in (
-                ('refresh', '重新解析', lambda: win._reparse_record(rec)),
-                ('copy', '复制链接', lambda: (QGuiApplication.clipboard().setText(rec['url']), win.notify('已复制链接'))),
-                ('trash', '删除这条记录', lambda: win._delete_parse(rec)),
-                ('more', '重命名、移至分区…', None)):
-            b = IconButton(icon, tip, size=30, icon_size=17)
-            if slot:
-                b.clicked.connect(slot)
-            else:
-                b.clicked.connect(lambda _=False, bb=b: win._parse_menu(rec, bb.mapToGlobal(QPoint(0, bb.height() + 4))))
-            oh.addWidget(b)
+        self.ops = build_row_actions(win, rec, False)
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(lambda pos: self.pick.isHidden() and win._parse_menu(rec, self.mapToGlobal(pos)))
         self.ops.setVisible(False)
