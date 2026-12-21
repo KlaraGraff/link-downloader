@@ -131,6 +131,9 @@ class UpstreamContractTests(unittest.TestCase):
         self.assertTrue(callable(browser.set_platform_backend))
         from apple.macos.tests.native_fakes import browser_children
 
+        with mock.patch.object(adapter, "subprocess") as commands:
+            self.assertEqual(browser._platform.profile_processes(browser.PROFILE_DIR), [])
+            commands.run.assert_not_called()
         with browser_children(), mock.patch.object(adapter, "subprocess") as commands:
             self.assertEqual(browser.installed(), [])
             self.assertEqual(browser.profile_processes(), [])

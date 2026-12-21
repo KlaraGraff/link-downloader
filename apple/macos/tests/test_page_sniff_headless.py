@@ -6,8 +6,8 @@ import http.server
 import importlib.util
 import os
 from pathlib import Path
-import runpy
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -21,18 +21,11 @@ if _ROOT not in sys.path:
 
 from apple.macos.tests.host_browser import HostBrowserTests  # noqa: E402
 from apple.macos.tests.native_fakes import browser_children  # noqa: E402
-from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation  # noqa: E402
 
 _HOST_BROWSER = HostBrowserTests()
-_ISO_ROOT = install_test_isolation(prefix='vd-headless-sniff-test-', enable_qt=False)
-
-from app import browser, page_sniff  # noqa: E402
-
-assert_runtime_isolated()
 
 
-def _headless_shell(add_cleanup):
-    _HOST_BROWSER.require(add_cleanup, _ISO_ROOT)
+def _headless_shell():
     # Only Playwright's bundled shell. Never accept an executable from the environment.
     cache = Path.home().resolve() / 'Library/Caches/ms-playwright'
     if cache.resolve() != cache:
@@ -49,19 +42,34 @@ def _headless_shell(add_cleanup):
 
 class HeadlessDiscoveryTests(unittest.TestCase):
     def test_import_never_searches_for_a_shell(self):
-        with mock.patch('glob.glob') as glob_search, mock.patch.object(Path, 'glob') as path_search:
-            runpy.run_path(__file__)
-        glob_search.assert_not_called()
-        path_search.assert_not_called()
+        code = r"""
+from contextlib import ExitStack
+from pathlib import Path
+import runpy, sys
+from unittest import mock
+from apple.macos.tests.host_browser import synthetic_account
+
+with ExitStack() as stack:
+    attempts = synthetic_account(stack)
+    glob_search = stack.enter_context(mock.patch('glob.glob'))
+    path_search = stack.enter_context(mock.patch.object(Path, 'glob'))
+    runpy.run_path(sys.argv[1])
+    assert not attempts, attempts
+    assert 'apple.shared.test_isolation' not in sys.modules
+    assert 'app.browser' not in sys.modules
+    glob_search.assert_not_called()
+    path_search.assert_not_called()
+"""
+        subprocess.run([sys.executable, '-c', code, __file__], cwd=_ROOT, check=True, timeout=15)
 
     def test_skip_precedes_cache_lookup(self):
-        with mock.patch.object(_HOST_BROWSER, 'require', side_effect=unittest.SkipTest), \
+        with mock.patch.object(_HOST_BROWSER, 'verify_guest', side_effect=unittest.SkipTest), \
                 mock.patch.object(Path, 'home') as home, self.assertRaises(unittest.SkipTest):
-            _headless_shell(self.addCleanup)
+            PageSniffHeadlessFixtureTest.setUpClass()
         home.assert_not_called()
 
     def test_shell_ignores_override_and_symlinks(self):
-        with tempfile.TemporaryDirectory(dir=_ISO_ROOT) as root:
+        with tempfile.TemporaryDirectory() as root:
             home = Path(root).resolve()
             other = home / 'other'
             other.touch(mode=0o700)
@@ -69,12 +77,12 @@ class HeadlessDiscoveryTests(unittest.TestCase):
                      / 'chrome-headless-shell-mac-arm64/chrome-headless-shell')
             shell.parent.mkdir(parents=True)
             shell.symlink_to(other)
-            with mock.patch.object(_HOST_BROWSER, 'require'), mock.patch.object(Path, 'home', return_value=home), \
+            with mock.patch.object(Path, 'home', return_value=home), \
                     mock.patch.dict(os.environ, VD_TEST_CHROMIUM=str(other), VD_TEST_CHROME=str(other)):
-                self.assertEqual(_headless_shell(self.addCleanup), '')
+                self.assertEqual(_headless_shell(), '')
                 shell.unlink()
                 shell.touch(mode=0o700)
-                self.assertEqual(_headless_shell(self.addCleanup), str(shell))
+                self.assertEqual(_headless_shell(), str(shell))
 
 
 class PageSniffHeadlessFixtureTest(unittest.TestCase):
@@ -84,7 +92,16 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        shell = _headless_shell(cls.addClassCleanup)
+        _HOST_BROWSER.verify_guest()
+        from apple.shared.test_isolation import install_test_isolation
+
+        cls.root = install_test_isolation(prefix='vd-headless-sniff-test-', enable_qt=False)
+        from app import browser, page_sniff
+
+        cls.browser = browser
+        cls.page_sniff = page_sniff
+        _HOST_BROWSER.require(cls.addClassCleanup, cls.root)
+        shell = _headless_shell()
         if not importlib.util.find_spec('websockets'):
             raise unittest.SkipTest('无头浏览器测试需要安装 websockets')
         if not shell:
@@ -101,8 +118,9 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
             raise unittest.SkipTest('当前平台没有浏览器后端')
 
     def _sniff_headless(self, url, **kwargs):
+        browser = self.browser
         orig_cls = browser.Browser
-        profile_dir = tempfile.mkdtemp(dir=_ISO_ROOT, prefix='prof-')
+        profile_dir = tempfile.mkdtemp(dir=self.root, prefix='prof-')
         self.addCleanup(shutil.rmtree, profile_dir, True)
 
         class _TestBrowser(orig_cls):
@@ -112,7 +130,7 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
                 super().__init__(*a, profile=profile or profile_dir, extra=extra, **kw)
 
         with mock.patch.object(browser, 'Browser', _TestBrowser):
-            return page_sniff.sniff_dynamic(url, **kwargs)
+            return self.page_sniff.sniff_dynamic(url, **kwargs)
 
     def setUp(self):
         m3u8 = self.M3U8.encode('utf-8')
@@ -196,7 +214,7 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
 
     def test_headless_placeholder_then_delayed_hls(self):
         sn, _ = self._sniff_headless(f'{self.base}/placeholder-then-hls', max_wait=16, quiet=1.5)
-        ranked = page_sniff.ordered(sn.resources)
+        ranked = self.page_sniff.ordered(sn.resources)
         self.assertTrue(ranked)
         self.assertEqual(ranked[0].kind, 'hls')
         self.assertIn('/stream/chunklist.m3u8?token=abc', ranked[0].url)
@@ -204,7 +222,7 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
 
     def test_headless_js_only_hls(self):
         sn, _ = self._sniff_headless(f'{self.base}/js-only-hls', max_wait=14, quiet=1.5)
-        ranked = page_sniff.ordered(sn.resources)
+        ranked = self.page_sniff.ordered(sn.resources)
         self.assertTrue(ranked)
         self.assertEqual(ranked[0].kind, 'hls')
         self.assertIn('/stream/ep.m3u8?id=7', ranked[0].url)
@@ -213,7 +231,7 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
         t0 = time.monotonic()
         sn, _ = self._sniff_headless(f'{self.base}/large-mp4', max_wait=16, quiet=1.5)
         elapsed = time.monotonic() - t0
-        ranked = page_sniff.ordered(sn.resources)
+        ranked = self.page_sniff.ordered(sn.resources)
         self.assertTrue(ranked)
         self.assertEqual(ranked[0].kind, 'file')
         self.assertIn('/media/movie.mp4', ranked[0].url)
@@ -228,7 +246,7 @@ class PageSniffHeadlessFixtureTest(unittest.TestCase):
         urls = ' '.join(r.url for r in sn.resources)
         self.assertIn('/media/clip.mp4', urls)
         self.assertIn('/assets/javascript/empty2.mp4', urls)
-        self.assertFalse(page_sniff.has_main(sn.resources))         # 只有小文件和占位：等满 max_wait
+        self.assertFalse(self.page_sniff.has_main(sn.resources))         # 只有小文件和占位：等满 max_wait
 
 
 if __name__ == '__main__':

@@ -112,11 +112,13 @@ class _FakeTrashFileManager:
 
 
 class SelfTestCliTests(unittest.TestCase):
-    def test_offline_cli_isolates_before_import_and_skips_lock(self):
+    def run_cli(self, *args, guest=False):
         code = r"""
 import os, runpy, sys
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
+from apple.macos.tests.host_browser import synthetic_account
 
 inherited = os.environ['APPDATA']
 roots = set()
@@ -133,23 +135,72 @@ class CheckImports:
 
 sys.meta_path.insert(0, CheckImports())
 sys.frozen = True
-sys.argv = ['apple/macos/main_mac.py', '--selftest']
-with mock.patch('subprocess.Popen', side_effect=AssertionError('unexpected launch')):
-    runpy.run_path(sys.argv[0], run_name='__main__')
+guest = sys.argv.pop(1) == 'True'
+sys.argv[0] = 'apple/macos/main_mac.py'
+with ExitStack() as stack:
+    attempts = synthetic_account(stack)
+    stack.enter_context(mock.patch('subprocess.Popen', side_effect=AssertionError('unexpected launch')))
+    stack.enter_context(mock.patch('subprocess.check_output', return_value='Mac16,1\n0'))
+    stack.enter_context(mock.patch('socket.socket.connect', side_effect=AssertionError('unexpected network')))
+    if guest:
+        main = runpy.run_path(sys.argv[0])['main']
+        diagnostics = main.__globals__['_diagnostics']
+        def stubbed(urls):
+            from app import core
+            from apple.macos import bootstrap
+            with mock.patch.object(bootstrap, 'is_virtual_mac', return_value=True), mock.patch.object(core, 'Parser') as parser:
+                def submit(url, ok, err, expand):
+                    ok(url, mock.Mock(options=[1], title='private'))
+                parser.return_value.submit.side_effect = submit
+                report = diagnostics(urls)
+                parser.return_value.submit.assert_called_once()
+                return report
+        main.__globals__['_diagnostics'] = stubbed
+        main()
+    else:
+        try:
+            runpy.run_path(sys.argv[0], run_name='__main__')
+        except SystemExit as exc:
+            if exc.__context__:
+                raise exc.__context__
+            raise
+    assert not attempts, attempts
 assert len(roots) == 1 and not roots.pop().exists()
 """
-        result = subprocess.run([sys.executable, '-c', code], cwd=ROOT, capture_output=True, text=True, timeout=45)
+        result = subprocess.run([sys.executable, '-c', code, str(guest), '--selftest', *args],
+                                cwd=ROOT, capture_output=True, text=True, timeout=45)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), 'offline self-test passed')
+        return result.stdout.strip()
 
-    def test_legacy_cli_arguments_cannot_overwrite_or_launch(self):
-        with tempfile.NamedTemporaryFile(dir=_ISO_ROOT) as report:
-            for args in (['--selftest', report.name, 'https://example.invalid/private'], ['other', '--selftest']):
-                result = subprocess.run([sys.executable, 'apple/macos/main_mac.py', *args], cwd=ROOT,
-                                        capture_output=True, text=True, timeout=10)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(result.stderr.strip(), 'Usage: LinkDownloader --selftest')
-                self.assertEqual(os.stat(report.name).st_size, 0)
+    def test_offline_cli_isolates_before_import_and_skips_lock(self):
+        self.assertEqual(self.run_cli(), 'offline self-test passed')
+
+    def test_report_cli_with_and_without_urls(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory(dir=_ISO_ROOT) as directory:
+            for name, guest, urls in [('bare', False, []), ('offline', False, ['https://example.invalid/private']),
+                                      ('guest', True, ['https://example.invalid/private'])]:
+                path = Path(directory) / name
+                self.run_cli(str(path), *urls, guest=guest)
+                report = path.read_text()
+                self.assertIn('secure store: ok', report)
+                self.assertNotIn('private', report)
+                if urls:
+                    self.assertIn('OK (1 options)' if guest else 'URL 1: recognized', report)
+
+    def test_report_does_not_overwrite_or_follow_links(self):
+        from pathlib import Path
+        from apple.macos.main_mac import _write_report
+
+        with tempfile.TemporaryDirectory(dir=_ISO_ROOT) as directory:
+            target = Path(directory) / 'existing'
+            target.write_text('keep')
+            link = Path(directory) / 'link'
+            link.symlink_to(target)
+            for path in (target, link):
+                with self.assertRaises((OSError, ValueError)):
+                    _write_report(str(path), ['changed'])
+            self.assertEqual(target.read_text(), 'keep')
 
 
 class BrowserGuardTests(unittest.TestCase):

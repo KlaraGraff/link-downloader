@@ -31,8 +31,75 @@ def _prepare_core() -> None:
         core_policy.enforce_core_update_disabled(core_update)
 
 
-def selftest() -> None:
-    """Offline packaged smoke check. Only the exit status and fixed labels leave the process."""
+def _diagnostics(urls: list[str]) -> list[str]:
+    """Keep diagnostic fields useful without echoing user URLs, titles or errors."""
+    from app import config, core, core_update
+    from apple.macos import bootstrap
+
+    lines = [
+        f"ffmpeg: {'available' if config.ffmpeg_dir() else 'missing'}",
+        f"js runtimes: {', '.join(core._js_runtimes())}",
+        "browser: disabled",
+        "secure store: ok (temporary key)",
+        f"yt-dlp: {core_update.current_version()}",
+    ]
+    if not urls:
+        return lines
+    if not bootstrap.is_virtual_mac():
+        for index, url in enumerate(urls, 1):
+            status = "recognized" if core.extract_urls(url) else "unrecognized"
+            lines.append(f"URL {index}: {status} (offline, live parsing requires a virtual Mac)")
+        return lines
+
+    # Join both parser queues before the temporary storage is removed.
+    settings = config.Settings()
+    parser = core.Parser(lambda: settings, lambda level, msg: None)
+    results = ["FAIL"] * len(urls)
+    try:
+        for index, url in enumerate(urls):
+            parser.submit(
+                url,
+                lambda _, video, i=index: results.__setitem__(i, f"OK ({len(video.options)} options)"),
+                lambda *_: None,
+                lambda _, subs, i=index: results.__setitem__(i, f"EXPAND ({len(subs)} items)"),
+            )
+    finally:
+        parser.pool.shutdown()
+        parser.slow.shutdown()
+    return lines + [f"{result} URL {index}" for index, result in enumerate(results, 1)]
+
+
+def _write_report(path: str, lines: list[str]) -> None:
+    """Allow a new report or a private empty file, never truncate an unrelated file."""
+    import stat
+    from pathlib import Path
+
+    target = Path(os.path.abspath(path))
+    if any(part.casefold() == "library" for part in target.parts):
+        raise ValueError("Private report destination")
+    # macOS exposes /tmp and /var as symlinks. Walk the rest without following links.
+    if target.parts[1:2] in (("tmp",), ("var",)):
+        target = Path("/private", *target.parts[1:])
+    parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in target.parts[1:-1]:
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(target.name, flags, 0o600, dir_fd=parent)
+    finally:
+        os.close(parent)
+    with os.fdopen(fd, "w", encoding="utf-8") as report:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_size or info.st_mode & 0o077):
+            raise ValueError("Unsafe report destination")
+        report.write("\n".join(lines) + "\n")
+
+
+def selftest(out_path: str | None, urls: list[str]) -> None:
+    """Run the offline smoke check and optionally write a diagnostic report."""
     import tempfile
     from pathlib import Path
 
@@ -41,13 +108,16 @@ def selftest() -> None:
         raise RuntimeError("Self-test requires a fresh interpreter")
     with tempfile.TemporaryDirectory(prefix="ld-selftest-", dir="/private/tmp") as directory:
         root = Path(directory)
-        if root.resolve() != root or root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
+        if root.parent != Path("/private/tmp") or root.resolve(strict=True) != root:
+            raise RuntimeError("Invalid self-test directory")
+        info = root.stat()
+        if not root.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise RuntimeError("Invalid self-test directory")
         os.environ["APPDATA"] = directory
         os.environ["LD_TEST_ISOLATION_ROOT"] = directory
-        from apple.shared.test_isolation import _DeniedSecurity, assert_isolated_path
+        from apple.shared.test_isolation import _DeniedSecurity
 
-        if assert_isolated_path(os.environ["APPDATA"]) != directory:
+        if os.environ["APPDATA"] != directory:
             raise RuntimeError("Invalid self-test APPDATA")
         # A blank fixture prevents app.config from auto-importing legacy data.
         expected = root / "VideoDownloader"
@@ -60,7 +130,8 @@ def selftest() -> None:
         bootstrap.install_core_adapters()
         from app import browser, config, core, secure_store
 
-        if any(Path(path).resolve() != expected for path in (config.DATA, mac_native.DATA)):
+        if (os.environ["APPDATA"] != directory or config.DATA != str(expected)
+                or mac_native.DATA != str(expected) or expected.resolve(strict=True) != expected):
             raise RuntimeError("Unexpected self-test data path")
         fixture = "https://example.invalid/video"
         core.preload()
@@ -68,17 +139,20 @@ def selftest() -> None:
         if (core.extract_urls(fixture) != [fixture] or browser.available()
                 or secure_store.unprotect(blob) != b"selftest" or b"selftest" in blob):
             raise RuntimeError("Self-test failed")
-        print("offline self-test passed")
+        if out_path is None:
+            print("offline self-test passed")
+        else:
+            _write_report(out_path, _diagnostics(urls))
 
 
 def main() -> None:
     if "--selftest" in sys.argv[1:]:
-        if sys.argv[1:] != ["--selftest"]:
-            raise SystemExit("Usage: LinkDownloader --selftest")
+        if sys.argv[1] != "--selftest":
+            raise SystemExit("Usage: LinkDownloader --selftest [out_file [urls...]]")
         try:
-            selftest()
+            selftest(sys.argv[2] if len(sys.argv) > 2 else None, sys.argv[3:])
         except Exception:
-            raise SystemExit("Offline self-test failed") from None
+            raise SystemExit("Self-test failed") from None
         return
 
     from apple.macos import bootstrap

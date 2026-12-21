@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib
 import os
 import platform
+import subprocess
 import sys
 
 _env_prepared = False
@@ -18,6 +19,18 @@ _gui_installed = False
 # Upstream defines reveal_in_explorer in app/ui_kit.py (Windows `explorer /select`); these modules bind it by
 # name at import time, so each one is patched. library_ui imports it from ui_kit at call time.
 REVEAL_MODULES = ("app.ui_kit", "app.gui", "app.history_page", "app.history_rows", "app.task_views")
+
+
+def is_virtual_mac():
+    if sys.platform != 'darwin':
+        return False
+    try:
+        model, guest = subprocess.check_output(
+            ['/usr/sbin/sysctl', '-n', 'hw.model', 'kern.hv_vmm_present'], text=True, timeout=5
+        ).splitlines()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return model.startswith('VirtualMac') and guest == '1'
 
 
 def prepare_environment() -> None:
