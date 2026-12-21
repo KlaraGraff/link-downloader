@@ -19,10 +19,14 @@ def telegram(root, live):
     from apple.macos.tests.host_browser import _mac_guest
     if not _mac_guest():
         raise RuntimeError
+    from tools.tg_rpc import engine_path
+    exe = engine_path()
     from app import browser, config, pan
+    pan.engine_path = lambda: exe
     pan._extra_env = lambda: dict(os.environ, PAN_ENGINE_KEY=os.urandom(32).hex())
     text = sys.stdin.read().strip()
-    if text and (not tg.is_tg_url(text) or len(text.split()) != 1):
+    login = '--login' in sys.argv
+    if not (text or login) or (text and (not tg.is_tg_url(text) or len(text.split()) != 1)):
         raise ValueError
     download = Path(root, 'download')
     download.mkdir()
@@ -39,18 +43,21 @@ def telegram(root, live):
     window = gui.MainWindow()
     window.show()
 
+    started = False
+
     def start():
+        nonlocal started
         if not window.pan.alive:
             QTimer.singleShot(200, start)
             return
         if text:
             window.composer.edit.setPlainText(text)
             window._parse_input()
-        if '--login' in sys.argv:
-            window.tg_login()
+        started = not login or window.tg_login()
 
     QTimer.singleShot(500, start)
-    return int(app.exec() == 0), 1
+    QTimer.singleShot(20000, lambda: None if started else app.exit(1))
+    return int(app.exec() == 0 and started), 1
 
 
 if __name__ == '__main__':

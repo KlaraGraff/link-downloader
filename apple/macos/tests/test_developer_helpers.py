@@ -40,29 +40,132 @@ assert all(os.path.dirname(p) == config.DATA for p in bilibili._OLD_PATHS)
 assert os.path.isfile(config.CONFIG_PATH)
 """)
 
-    def test_refuse_sandbox_before_writing(self):
+    def test_checkout_login_is_never_probed_in_parent_or_children(self):
+        with tempfile.TemporaryDirectory(dir=BOX) as checkout:
+            # A synthetic frozen executable makes config.ROOT point at a
+            # disposable checkout. A metadata probe alone fails this test.
+            sentinel = Path(checkout, 'cookies', 'bilibili.txt')
+            sentinel.parent.mkdir()
+            sentinel.write_text('private-sentinel', encoding='utf-8')
+            guard = f"""
+import os, sys
+from pathlib import Path
+sys.frozen = True
+sys.executable = {str(Path(checkout, 'fixture'))!r}
+protected = {str(sentinel.parent)!r}
+def trap(path):
+    if isinstance(path, (str, bytes, os.PathLike)) and os.path.abspath(os.fsdecode(path)).startswith(protected):
+        os._exit(91)
+def wrap(fn):
+    def checked(path, *args, **kwargs):
+        trap(path)
+        return fn(path, *args, **kwargs)
+    return checked
+os.stat = wrap(os.stat)
+os.lstat = wrap(os.lstat)
+def audit(event, args):
+    if event in ('open', 'os.remove', 'os.rename', 'os.listdir') and args:
+        trap(args[0])
+sys.addaudithook(audit)
+"""
+            probe = f"""
+from app import bilibili, config
+assert config.ROOT == {checkout!r}
+assert not bilibili.is_logged_in()
+bilibili.load_cookies()
+"""
+            with tempfile.TemporaryDirectory(dir=BOX) as fixture:
+                data = Path(fixture, 'VideoDownloader')
+                data.mkdir()
+                (data / 'config.json').write_text('{}', encoding='utf-8')
+                for bootstrap in ('from tools.testkit import sandbox; sandbox()\n',
+                                  iso.child_code(''), iso.child_code('', fixture)):
+                    with self.subTest(bootstrap=bootstrap):
+                        self.child('-c', guard + bootstrap + probe)
+            self.assertEqual(sentinel.read_text(encoding='utf-8'), 'private-sentinel')
+
+    def test_no_private_metadata_lookups(self):
         self.child('-c', """
 import os
 from pathlib import Path
-from apple.shared import test_isolation as iso
+from contextlib import ExitStack
+from unittest.mock import patch
+from tempfile import TemporaryDirectory
 home = Path(os.environ['HOME'])
-data = home / 'Library' / 'Application Support' / 'VideoDownloader'
-data.mkdir(parents=True)
-link = home / 'alias'
-link.symlink_to(data)
-try:
-    for path in (data, data / 'missing', link):
-        try:
-            iso.install_test_isolation(base_dir=path)
-        except iso.TestIsolationError:
-            continue
-        raise AssertionError('accepted user data')
-finally:
-    link.unlink()
-    data.rmdir()
-    data.parent.rmdir()
-    data.parent.parent.rmdir()
+library = home / 'Library'
+import pwd
+account_library = Path(pwd.getpwuid(os.getuid()).pw_dir, 'Library')
+store = library / 'Application Support' / 'VideoDownloader'
+store.parent.mkdir(parents=True)
+os.environ['LD_TEST_ISOLATION_ROOT'] = str(store)
+with TemporaryDirectory(dir=home) as relocated, TemporaryDirectory(dir=home) as safe:
+    alias = home / 'into-library'
+    alias.symlink_to(store)
+    store.symlink_to(relocated)
+    def guard(fn):
+        def checked(path, *args, **kwargs):
+            if not isinstance(path, int):
+                name = os.path.abspath(os.fsdecode(path))
+                if (name.startswith((str(library), str(account_library))) or
+                        name.startswith('/outside-temp') or name.startswith(str(alias) + '/') or
+                        (name == str(alias) and fn is not original_lstat)):
+                    raise AssertionError('unexpected metadata lookup')
+            return fn(path, *args, **kwargs)
+        return checked
+    original_lstat = os.lstat
+    with ExitStack() as stack:
+        for module, name in ((os, 'lstat'), (os, 'stat'), (os.path, 'realpath')):
+            stack.enter_context(patch.object(module, name, guard(getattr(module, name))))
+        from apple.shared import test_isolation as iso
+        for path in (store, store / 'missing', alias, alias / 'missing', '/outside-temp'):
+            try:
+                iso.install_test_isolation(base_dir=path)
+            except iso.TestIsolationError:
+                continue
+            raise AssertionError('unsafe parent accepted')
+        root = iso.install_test_isolation(enable_qt=False)
+        iso.assert_runtime_isolated()
+        assert Path(root).parent == Path(iso._temp_parent())
+        assert iso.assert_isolated_path(safe) == safe
+        with patch.dict(os.environ, APPDATA=str(store)):
+            try:
+                iso.assert_runtime_isolated()
+            except iso.TestIsolationError:
+                pass
+            else:
+                raise AssertionError('unsafe APPDATA accepted')
+    alias.unlink()
+    store.unlink()
+store.parent.rmdir()
+library.rmdir()
 """)
+
+    def test_generic_selftest_does_not_lock_launch_or_connect(self):
+        stub = """
+import os, runpy, sys
+def guard(event, args):
+    if event in ('socket.connect', 'socket.getaddrinfo', 'subprocess.Popen'):
+        os._exit(92)
+    if event == 'import' and args[0] in ('app.single_instance', 'app.gui'):
+        os._exit(93)
+sys.addaudithook(guard)
+sys.argv = ['main.py', '--selftest'] + sys.argv[1:]
+runpy.run_path('main.py', run_name='__main__')
+"""
+        self.assertIn('Fixture 1/1 passed', self.child('-c', stub))
+        with tempfile.TemporaryDirectory(dir=BOX) as folder:
+            report = Path(folder, 'report.txt')
+            self.child('-c', stub, str(report), 'https://example.invalid/private-sentinel')
+            text = report.read_text(encoding='utf-8')
+            self.assertIn('URL 1: recognized (offline)', text)
+            self.assertIn('browser: disabled', text)
+            self.assertNotIn('private-sentinel', text)
+            self.child('-c', stub, str(report), expected=1)
+            self.assertEqual(report.read_text(encoding='utf-8'), text)
+            alias = Path(folder, 'link')
+            alias.symlink_to(report)
+            self.child('-c', stub, str(alias), expected=1)
+            self.child('main.py', 'private-sentinel', '--selftest', expected=2)
 
     def test_refuse_stale_paths_and_native_platform(self):
         from app import config
@@ -75,7 +178,7 @@ finally:
             iso.require_offscreen(native)
 
     def test_offline_defaults_and_old_arguments(self):
-        for cmd in (('tools/tg_live.py',), ('tools/tg_rpc.py',), ('tools/check_links.py',), ('main.py', '--selftest')):
+        for cmd in (('tools/tg_live.py',), ('tools/tg_rpc.py',), ('tools/check_links.py',)):
             with self.subTest(cmd=cmd):
                 output = self.child(*cmd, stdin='private-sentinel')
                 self.assertRegex(output, r'^Fixture [1-9]\d*/[1-9]\d* passed\n$')

@@ -110,7 +110,6 @@ class TestIsolationGuardTests(unittest.TestCase):
                 iso.assert_isolated_path(link, label="symlinked data dir")
 
     def test_guard_allows_temp_paths_with_app_names(self) -> None:
-        real_home = iso.real_home_dirs()[0]
         with tempfile.TemporaryDirectory(dir=_ISO_ROOT) as td:
             for ok_path in (
                 os.path.join(td, "VideoDownloader"),
@@ -118,8 +117,8 @@ class TestIsolationGuardTests(unittest.TestCase):
                 os.path.join(td, "Library", "Preferences", "io.github.linkdownloader.mac.plist"),
                 os.path.join(td, ".config", "LinkDownloader"),
                 # Windows runners put %TEMP% under %USERPROFILE%\AppData\Local\Temp
-                os.path.join(real_home, "AppData", "Local", "Temp", "vd-test-123", "appdata", "VideoDownloader"),
-                os.path.join(real_home, "AppData", "Local", "Temp", "vd-test-123", "home", "Downloads", "链接解析下载器"),
+                os.path.join(td, "AppData", "Local", "Temp", "vd-test-123", "appdata", "VideoDownloader"),
+                os.path.join(td, "AppData", "Local", "Temp", "vd-test-123", "home", "Downloads", "链接解析下载器"),
             ):
                 resolved = iso.assert_isolated_path(ok_path, label="temp candidate")
                 self.assertTrue(resolved)

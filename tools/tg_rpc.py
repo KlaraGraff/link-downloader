@@ -64,6 +64,15 @@ def exchange(proc, requests):
     return passed, len(requests)
 
 
+def engine_path():
+    exe = Path(ROOT, 'pan', 'bin', 'pan-engine.exe' if os.name == 'nt' else 'pan-engine')
+    if sys.platform == 'darwin' and not exe.is_file():
+        exe = Path(ROOT, 'build', 'pan-engine')
+    if not exe.is_file():
+        raise FileNotFoundError
+    return str(exe)
+
+
 def rpc(root, live):
     examples = {m['request']['method']: m for m in
                 json.loads(Path(ROOT, 'pan', 'protocol.json').read_text(encoding='utf-8'))['methods']
@@ -87,7 +96,7 @@ def rpc(root, live):
     data = Path(root, 'pan')
     data.mkdir()
     download.mkdir()
-    exe = Path(ROOT, 'pan', 'bin', 'pan-engine.exe' if os.name == 'nt' else 'pan-engine')
+    exe = engine_path()
     env = dict(os.environ, PAN_ENGINE_KEY=os.urandom(32).hex())
     with subprocess.Popen([exe, '-data', str(data), '-download', str(download)],
                           cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:

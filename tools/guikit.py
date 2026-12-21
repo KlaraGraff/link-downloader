@@ -66,6 +66,8 @@ WORDS = {}              # 这一条测试里看得见的：(在哪一类东西�
 if HAVE_QT:
     from apple.shared.test_isolation import require_offscreen
     if SHOTS:
+        from apple.shared.test_isolation import assert_isolated_path
+        SHOTS = assert_isolated_path(SHOTS, 'VD_SHOTS')
         os.environ['QT_QPA_FONTDIR'] = os.path.join(os.environ.get('WINDIR', ''), 'Fonts')      # 存图时要有中文字
     os.makedirs(DATA, exist_ok=True)
     os.makedirs(SAVE, exist_ok=True)

@@ -9,8 +9,10 @@ real user data location on the host machine.
 from __future__ import annotations
 
 import atexit
+from functools import cache
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from typing import Iterable
@@ -37,16 +39,12 @@ _PROD_KEYCHAIN_SERVICE = "LinkDownloader"
 
 # Subtrees under the real user home where NO test path may ever land (exact or child).
 _FORBIDDEN_SUBTREES: tuple[tuple[str, ...], ...] = (
-    ("Library", "Application Support", "VideoDownloader"),
-    ("Library", "Application Support", "LinkDownloader"),
-    ("Library", "Application Support", "PanDL"),
-    ("Library", "Preferences"),
-    ("Library", "Containers"),
-    ("Library", "Group Containers"),
+    ("Library",),
     ("AppData", "Roaming", "VideoDownloader"),
     ("AppData", "Roaming", "LinkDownloader"),
     ("AppData", "Roaming", "PanDL"),
     ("VideoDownloader",),
+    ("LinkDownloader",),
     ("PanDL",),
     (".config", "VideoDownloader"),
     (".config", "LinkDownloader"),
@@ -57,8 +55,6 @@ _FORBIDDEN_SUBTREES: tuple[tuple[str, ...], ...] = (
 # Exact directories under the real user home that must never be used as a root env var.
 _FORBIDDEN_EXACT_ROOTS: tuple[tuple[str, ...], ...] = (
     (),
-    ("Library", "Application Support"),
-    ("Library", "Caches"),
     ("AppData", "Roaming"),
     ("AppData", "Local"),
     (".config",),
@@ -67,48 +63,39 @@ _FORBIDDEN_EXACT_ROOTS: tuple[tuple[str, ...], ...] = (
 )
 
 
-def _norm(path: str | os.PathLike[str]) -> str:
-    return os.path.realpath(os.path.abspath(os.path.expanduser(os.fspath(path))))
+def _lexical(path):
+    raw = os.fspath(path)
+    if ".." in raw.replace(os.altsep or os.sep, os.sep).split(os.sep):
+        raise TestIsolationError("Parent traversal in test path")
+    value = os.path.abspath(raw)
+    if sys.platform == "darwin" and (value == "/tmp" or value.startswith("/tmp/")):
+        return "/private" + value
+    return value
 
 
 def _capture_real_homes() -> tuple[str, ...]:
-    """Record the real host user home(s) before any test mutates HOME."""
-    homes: list[str] = []
-
-    def _add(candidate: str | None) -> None:
-        if not candidate:
-            return
-        resolved = os.path.realpath(os.path.abspath(candidate))
-        if resolved and resolved not in homes:
-            homes.append(resolved)
-
-    # Prefer OS account database (immune to HOME env overrides in subprocesses).
+    # Environment markers are never authority to ignore a protected location.
+    homes = []
     if pwd is not None:
         try:
-            _add(pwd.getpwuid(os.getuid()).pw_dir)
+            homes.append(pwd.getpwuid(os.getuid()).pw_dir)
         except KeyError:
             pass
+    homes.extend([os.environ.get("HOME"), os.environ.get("USERPROFILE")])
+    if os.environ.get("HOMEPATH"):
+        homes.append(os.path.join(os.environ.get("HOMEDRIVE", ""), os.environ["HOMEPATH"]))
+    return tuple(dict.fromkeys(_lexical(h) for h in homes if h))
 
-    # Also capture current HOME / USERPROFILE / HOMEDRIVE+HOMEPATH unless already redirected by our guard.
-    iso_root = os.environ.get(_ISOLATION_ENV_KEY)
-    candidates: list[str | None] = [
-        os.environ.get("HOME"),
-        os.environ.get("USERPROFILE"),
-    ]
-    homepath = os.environ.get("HOMEPATH")
-    if homepath:
-        candidates.append(os.path.join(os.environ.get("HOMEDRIVE", ""), homepath))
 
-    for cur_home in candidates:
-        if not cur_home:
-            continue
-        cur_norm = os.path.realpath(os.path.abspath(cur_home))
-        if not iso_root or not _is_same_or_child(cur_norm, _norm(iso_root)):
-            _add(cur_norm)
-
-    if not homes:
-        _add(os.path.expanduser("~"))
-    return tuple(homes)
+@cache
+def _temp_parent():
+    if os.name != "nt":
+        return _lexical("/tmp")
+    import ctypes
+    local = ctypes.create_unicode_buffer(260)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x1C, None, 0, local):
+        raise TestIsolationError("Cannot locate local app data")
+    return _lexical(os.path.join(local.value, "Temp"))
 
 
 def _is_same_or_child(candidate: str, root: str) -> bool:
@@ -125,7 +112,7 @@ _ACTIVE_ROOT: str | None = None
 
 
 def real_home_dirs() -> tuple[str, ...]:
-    """Return canonical real host user home directory path(s)."""
+    """Return lexical host home paths captured before redirection."""
     return _REAL_HOMES
 
 
@@ -139,17 +126,17 @@ def assert_isolated_path(
     if path is None or not str(path).strip():
         raise TestIsolationError(f"Test isolation violation: {label} is empty or unset.")
 
-    resolved = _norm(path)
+    resolved = _lexical(path)
     homes = list(_REAL_HOMES)
     for h in extra_real_homes:
-        nh = _norm(h)
+        nh = _lexical(h)
         if nh not in homes:
             homes.append(nh)
 
     for home in homes:
         for parts in _FORBIDDEN_SUBTREES:
             forbidden = os.path.join(home, *parts)
-            if _is_same_or_child(resolved, forbidden):
+            if _is_same_or_child(resolved.casefold(), forbidden.casefold()):
                 raise TestIsolationError(
                     f"Test isolation violation: {label} resolved to real user data path "
                     f"{resolved!r} (inside forbidden {forbidden!r})."
@@ -161,6 +148,21 @@ def assert_isolated_path(
                     f"Test isolation violation: {label} resolved to real user root "
                     f"{resolved!r} (matches forbidden {forbidden_exact!r})."
                 )
+    parent = _temp_parent()
+    if not _is_same_or_child(resolved, parent):
+        raise TestIsolationError(f"{label} outside system temp")
+    # Never follow a supplied component, including a dangling symlink or
+    # Windows junction. Missing tails are fine for paths not yet created.
+    current = parent
+    for part in os.path.relpath(resolved, parent).split(os.sep):
+        if part != ".":
+            current = os.path.join(current, part)
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise TestIsolationError(f"Link in {label}")
     return resolved
 
 
@@ -200,9 +202,9 @@ def assert_runtime_isolated(
 ) -> None:
     """Verify environment variables and all loaded app modules point away from real user data."""
     def check(path, label):
-        resolved = assert_isolated_path(path, label, extra_real_homes=extra_real_homes)
-        if not _ACTIVE_ROOT or not _is_same_or_child(resolved, _ACTIVE_ROOT):
+        if not path or not _ACTIVE_ROOT or not _is_same_or_child(_lexical(path), _ACTIVE_ROOT):
             raise TestIsolationError(f"{label} outside active test root")
+        assert_isolated_path(path, label, extra_real_homes=extra_real_homes)
 
     for var in ("APPDATA", "HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
         check(os.environ.get(var), f"env {var}")
@@ -240,6 +242,7 @@ def install_test_isolation(
     base_dir: str | os.PathLike[str] | None = None,
     prefix: str = "ld-test-isolation-",
     enable_qt: bool = True,
+    _prepared: str | None = None,
 ) -> str:
     """Redirect APPDATA, HOME, and XDG_* into an isolated temp directory and verify immediately.
 
@@ -250,7 +253,8 @@ def install_test_isolation(
 
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
-    if base_dir is None and _ACTIVE_ROOT and os.path.isdir(_ACTIVE_ROOT):
+    if base_dir is None and _ACTIVE_ROOT:
+        assert_isolated_path(_ACTIVE_ROOT, "active root")
         if enable_qt:
             enable_qt_test_mode()
         assert_runtime_isolated(check_loaded_modules=True)
@@ -261,14 +265,7 @@ def install_test_isolation(
 
     # Ignore inherited TMPDIR on Unix. Even tempfile.gettempdir() probes
     # candidate directories by creating files before returning a path.
-    if os.name == "nt":
-        import ctypes
-        local = ctypes.create_unicode_buffer(260)
-        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x1C, None, 0, local):
-            raise TestIsolationError("Cannot locate local app data")
-        parent = _norm(os.path.join(local.value, "Temp"))
-    else:
-        parent = _norm("/tmp")
+    parent = _temp_parent()
     assert_isolated_path(parent, "system temp")
     if not prefix or os.path.basename(prefix) != prefix or os.path.splitdrive(prefix)[0]:
         raise TestIsolationError("Invalid isolation prefix")
@@ -276,17 +273,26 @@ def install_test_isolation(
         base = assert_isolated_path(base_dir, "sandbox parent")
         if base == parent or not _is_same_or_child(base, parent) or not os.path.isdir(base):
             raise TestIsolationError("Expected a private directory under system temp")
-        stat = os.stat(base)
-        if os.name != "nt" and (stat.st_uid != os.getuid() or stat.st_mode & 0o077):
+        info = os.lstat(base)
+        if os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077):
             raise TestIsolationError("Sandbox parent must be private and owned by this user")
         parent = base
-    # Never adopt caller-supplied contents, even from an inherited test root.
-    root = tempfile.mkdtemp(dir=parent, prefix=prefix)
-    atexit.register(shutil.rmtree, root, True)
+    if _prepared is None:
+        root = tempfile.mkdtemp(dir=parent, prefix=prefix)
+        atexit.register(shutil.rmtree, root, True)
+    else:
+        # Only child_code passes a prepared directory, as a literal checked
+        # in the parent. Never take the fixture or its root from the child env.
+        if base_dir is None or not _is_same_or_child(_prepared, parent) or _prepared == parent:
+            raise TestIsolationError("Invalid child fixture")
+        root = assert_isolated_path(_prepared, "child fixture")
+        config = assert_isolated_path(os.path.join(root, "VideoDownloader", "config.json"))
+        if not os.path.isfile(config) or os.path.lexists(os.path.join(root, "VideoDownloader", "import_pending")):
+            raise TestIsolationError("Missing or unsafe child config")
 
     home_dir = os.path.join(root, "home")
     subdirs = {
-        "APPDATA": os.path.join(root, "appdata"),
+        "APPDATA": root if _prepared else os.path.join(root, "appdata"),
         "LOCALAPPDATA": os.path.join(root, "localappdata"),
         "HOME": home_dir,
         "USERPROFILE": home_dir,
@@ -295,6 +301,7 @@ def install_test_isolation(
         "XDG_CACHE_HOME": os.path.join(root, "xdg_cache"),
     }
     for env_key, sub in subdirs.items():
+        assert_isolated_path(sub, env_key)
         os.makedirs(sub, exist_ok=True)
         os.environ[env_key] = sub
     drive, home_tail = os.path.splitdrive(home_dir)
@@ -310,9 +317,10 @@ def install_test_isolation(
     assert_runtime_isolated()
     # A fresh store would otherwise discover and import checkout data.
     data = os.path.join(subdirs["APPDATA"], "VideoDownloader")
-    os.mkdir(data)
-    with open(os.path.join(data, "config.json"), "x", encoding="utf-8") as stream:
-        stream.write("{}")
+    if not _prepared:
+        os.mkdir(data)
+        with open(os.path.join(data, "config.json"), "x", encoding="utf-8") as stream:
+            stream.write("{}")
 
     if sys.platform == "darwin":
         # Direct scripts and unittest don't load conftest. Keep the denial in
@@ -340,3 +348,15 @@ def install_test_isolation(
 
     assert_runtime_isolated(check_loaded_modules=True)
     return root
+
+
+def child_code(code, fixture=None):
+    """Bootstrap a fresh interpreter, optionally using a parent-created test store."""
+    args = ""
+    if fixture is not None:
+        if not _ACTIVE_ROOT or not _is_same_or_child(_lexical(fixture), _ACTIVE_ROOT):
+            raise TestIsolationError("Child fixture outside test root")
+        fixture = assert_isolated_path(fixture)
+        args = f"base_dir={_ACTIVE_ROOT!r}, _prepared={fixture!r}"
+    return ("from apple.shared.test_isolation import install_test_isolation\n"
+            f"install_test_isolation({args})\n" + code)

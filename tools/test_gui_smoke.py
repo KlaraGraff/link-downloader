@@ -27,6 +27,7 @@ from unittest import mock
 
 import guikit as kit
 from testkit import BRIDGE, ROOT, needs
+from apple.shared.test_isolation import child_code
 
 if kit.HAVE_QT:
     from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
@@ -1641,7 +1642,23 @@ def no(*a, **k): raise OSError('测试里不许连网')
 socket.socket.connect = socket.socket.connect_ex = socket.getaddrinfo = no
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
-from app import pan
+from apple.shared.test_isolation import require_offscreen
+from app import gui, pan, titlebar, ui
+from unittest.mock import Mock
+titlebar.Frameless.apply = ui._dwm = Mock()
+gui.MainWindow._tray_message = QApplication.beep = Mock()
+if sys.platform == 'darwin':
+    from apple.macos import mac_native
+    mac_native.activate = mac_native.translate_menu = mac_native.hide_title = Mock()
+if sys.platform == 'win32':
+    import winsound
+    winsound.MessageBeep = Mock()
+original_setup = gui.setup_app
+def offscreen(argv):
+    app = original_setup(argv)
+    require_offscreen(app)
+    return app
+gui.setup_app = offscreen
 pan.Engine.start = lambda self, _dir: None
 real = QApplication.exec
 def wait_and_quit(*_a):
@@ -1683,7 +1700,7 @@ def wrap(argv):
 gui.setup_app = wrap
 sys.argv = ['main.py']
 ''')
-            r = subprocess.run([sys.executable, '-c', code], cwd=ROOT, env=env, capture_output=True, timeout=35)
+            r = subprocess.run([sys.executable, '-c', child_code(code, box)], cwd=ROOT, env=env, capture_output=True, timeout=35)
             end = time.monotonic()
             said = (r.stdout + r.stderr).decode('utf-8', 'replace')
             self.assertEqual(r.returncode, 0, said)
@@ -1762,7 +1779,7 @@ sys.argv = ['main.py']
             with open(os.path.join(data, 'config.json'), 'w', encoding='utf-8') as f:
                 json.dump(kit.QUIET, f)
             env = {**os.environ, 'APPDATA': box, 'QT_QPA_PLATFORM': 'offscreen', 'PYTHONIOENCODING': 'utf-8'}
-            r = subprocess.run([sys.executable, '-c', START], cwd=ROOT, env=env, capture_output=True, timeout=120)
+            r = subprocess.run([sys.executable, '-c', child_code(START, box)], cwd=ROOT, env=env, capture_output=True, timeout=120)
             said = (r.stdout + r.stderr).decode('utf-8', 'replace')
             self.assertEqual((r.returncode, '主窗口出来了' in said), (0, True), said)
             with open(os.path.join(data, 'logs', 'app.log'), encoding='utf-8') as f:

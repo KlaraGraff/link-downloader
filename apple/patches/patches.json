@@ -365,8 +365,8 @@
         "app/config.py",
         "tools/test_gui_smoke.py"
       ],
-      "max_changed_lines": 100,
-      "reason": "A failed copy left a partial import that startup silently applied. Stage in a sibling directory, verify a ready manifest and quarantine unmarked or incomplete generations. Includes the P01 executable suffix in config.py because each file maps to one patch.",
+      "max_changed_lines": 125,
+      "reason": "A failed copy left a partial import that startup silently applied. Stage in a sibling directory, verify a ready manifest and quarantine unmarked or incomplete generations. Includes the P01 executable suffix in config.py and P30 cold-start isolation in the GUI smoke tests.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Upstream PR candidate: a failed desktop import must never replace live data on restart."
@@ -722,9 +722,9 @@
       "title": "Isolate standalone diagnostics and redact results",
       "category": "c_local_only",
       "platforms": ["macos", "windows"],
-      "files": ["main.py", "tools/check_links.py", "tools/tg_live.py", "tools/tg_rpc.py"],
-      "max_changed_lines": 650,
-      "reason": "The generic frozen entry point imports installed overrides before dispatch. Route selftest through the isolated link checker first. Developer diagnostics default to fixtures and accept private live inputs only via stdin.",
+      "files": ["main.py", "tools/check_links.py", "tools/tg_live.py", "tools/tg_rpc.py", "tools/test_kernel.py"],
+      "max_changed_lines": 715,
+      "reason": "The generic frozen entry point imports installed overrides before dispatch. Route selftest through the isolated link checker first. Keep legacy selftest reports offline. Developer diagnostics accept private live inputs only via stdin. Kernel tests reinstall isolation in fresh interpreters.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Share the isolated selftest entry point upstream."
