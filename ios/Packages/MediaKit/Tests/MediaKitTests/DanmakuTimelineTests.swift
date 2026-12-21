@@ -23,6 +23,8 @@ final class DanmakuTimelineTests: XCTestCase {
         XCTAssertEqual(rawLayout.items.map(\.kind), [.scroll, .scroll, .top])
         options.blockLevel = 5
         options.stride = 2
+        let sampled = try DanmakuTimeline(data: raw, pixels: CGSize(width: 640, height: 360), options: options).layout
+        XCTAssertEqual(sampled.items.map(\.text), ["equal"])
         let segmentTimeline = try DanmakuTimeline(data: segment, pixels: CGSize(width: 640, height: 360), options: options)
         XCTAssertEqual(segmentTimeline.layout.items.map(\.text), ["真快<啊"])
         options.blockLevel = 10

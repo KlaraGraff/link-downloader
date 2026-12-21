@@ -18,7 +18,7 @@ public extension DanmakuLayout {
 
 public struct LiveSprite: Sendable {
     public let image: CGImage
-    public let start, end: CGPoint
+    let start, end: CGPoint
 
     public func origin(at time: Double, item: DanmakuItem, layout: DanmakuLayout) -> CGPoint {
         let progress = (time - item.startTime) / item.duration(in: layout)
