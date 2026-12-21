@@ -7,11 +7,9 @@
     <key>ProgramArguments</key>
     <array>
         <string>/bin/bash</string>
-        <string>/Users/OA/Creation/link/apple/sync/sync_upstream.sh</string>
+        <string>/REPLACE/WITH/PRIVATE/COPY/sync_upstream.sh</string>
         <string>--watch</string>
     </array>
-    <key>WorkingDirectory</key>
-    <string>/Users/OA/Creation/link</string>
     <key>StartCalendarInterval</key>
     <array>
         <dict>
@@ -27,10 +25,6 @@
             <integer>0</integer>
         </dict>
     </array>
-    <key>StandardOutPath</key>
-    <string>/tmp/link-upstream-watch.log</string>
-    <key>StandardErrorPath</key>
-    <string>/tmp/link-upstream-watch.err</string>
     <key>RunAtLoad</key>
     <false/>
 </dict>

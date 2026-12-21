@@ -6,7 +6,12 @@ set -euo pipefail
 # installs pure-Python wheels for CPython 3.13, precompiles .pyc bytecode, and optionally copies
 # into an Xcode app bundle ($CODESIGNING_FOLDER_PATH/python or --dest <dir>).
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+unset CDPATH
+if [[ -L "${BASH_SOURCE[0]}" ]]; then
+  echo "Error: refusing symlinked staging script" >&2
+  exit 1
+fi
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$IOS_DIR/.." && pwd)"
 
@@ -51,7 +56,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --dest)
-      DEST_PYTHON_DIR="$2"
+      DEST_PYTHON_DIR="${2:?Error: --dest requires a nonempty bundle path}"
       shift 2
       ;;
     *)
@@ -97,14 +102,102 @@ PACKAGES_DIR="$STAGE_ROOT/app_packages"
 STAMP_FILE="$PACKAGES_DIR/.packages-stamp"
 
 # Start src/ from scratch so files upstream deleted or moved (e.g. app/core.py -> app/core/) are not bundled.
-# SYNC_PYTHON_STAGE_ROOT (tests use a temp dir) must not make this delete anything but a tree staged here before.
-if [[ -n "${SYNC_PYTHON_STAGE_ROOT:-}" ]]; then
-  case "$STAGE_ROOT" in /|"$HOME"|"$HOME"/) echo "Error: SYNC_PYTHON_STAGE_ROOT=$STAGE_ROOT is not a stage dir." >&2; exit 1 ;; esac
-  if [[ -e "$SRC_DIR" && ! -f "$SRC_DIR/ios_bridge.py" ]]; then
-    echo "Error: $SRC_DIR exists but was not staged by sync_python.sh (no ios_bridge.py); not deleting it." >&2
-    exit 1
-  fi
-fi
+# Check both trees before any mutation, including during --sources-only.
+validate_paths() {
+  python3 -I -B - "$IOS_DIR" "$STAGE_ROOT" "$DEST_PYTHON_DIR" <<'PY'
+import os
+import plistlib
+import pwd
+import re
+import stat
+import sys
+from pathlib import Path
+
+ios = Path(sys.argv[1])
+build = ios / "Build"
+stage = build / "python"
+dest = sys.argv[3]
+owned_roots = [build]
+
+
+def refuse(path):
+    sys.exit(f"Error: refusing unsafe Python staging path {path!s}. "
+             "Use ios/Build/python and a LinkDownloader Xcode build product without symlinks.")
+
+
+def check(path, *, directory=True):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if directory:
+        if not stat.S_ISDIR(info.st_mode):
+            refuse(path)
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        refuse(path)
+    if info.st_uid != os.getuid() and any(
+        path == root or root in path.parents for root in owned_roots
+    ):
+        refuse(path)
+
+
+def check_tree(root):
+    check(root)
+    if root.exists():
+        for child in root.iterdir():
+            if stat.S_ISDIR(child.lstat().st_mode):
+                check_tree(child)
+            else:
+                check(child, directory=False)
+
+
+if ios.name != "ios" or str(stage) != sys.argv[2]:
+    refuse(sys.argv[2])
+check(build)
+check(build / ".metadata_never_index", directory=False)
+check_tree(stage)
+if dest:
+    roots = [build / "DerivedData", build / "DerivedData-TestFlight"]
+    # For ordinary Xcode builds verify the project recorded by Xcode itself.
+    standard = Path(pwd.getpwuid(os.getuid()).pw_dir) / "Library/Developer/Xcode/DerivedData"
+    if dest.startswith(str(standard) + "/"):
+        name = dest[len(str(standard)) + 1:].split("/")[0]
+        if not re.fullmatch(r"LinkDownloader-[a-z]{28}", name):
+            refuse(dest)
+        root = standard / name
+        owned_roots.append(root)
+        for parent in reversed(root.parents):
+            check(parent)
+        check(root)
+        info = root / "info.plist"
+        check(info, directory=False)
+        try:
+            with info.open("rb") as stream:
+                workspace = plistlib.load(stream)["WorkspacePath"]
+        except (OSError, ValueError, KeyError, TypeError, plistlib.InvalidFileException):
+            refuse(info)
+        project = ios / "LinkDownloader.xcodeproj"
+        if workspace not in (str(project), str(project / "project.xcworkspace")):
+            refuse(info)
+        roots.append(root)
+
+    allowed = set()
+    for root in roots:
+        products = root / "Build/Products"
+        for config in ("Debug", "Release", "DebugTestFlight", "ReleaseTestFlight"):
+            for platform in ("iphoneos", "iphonesimulator"):
+                allowed.add(products / f"{config}-{platform}")
+        archives = root / "Build/Intermediates.noindex/ArchiveIntermediates"
+        for scheme in ("LinkDownloader", "LinkDownloader-TestFlight"):
+            allowed.add(archives / scheme / "InstallationBuildProductsLocation/Applications")
+    if dest not in {str(p / "LinkDownloader.app/python") for p in allowed}:
+        refuse(dest)
+    for parent in reversed(Path(dest).parents):
+        check(parent)
+    check_tree(Path(dest))
+PY
+}
+validate_paths
 rm -rf "$SRC_DIR"
 mkdir -p "$IOS_DIR/Build" "$APP_DST/fonts" "$PACKAGES_DIR"
 touch "$IOS_DIR/Build/.metadata_never_index"
@@ -156,7 +249,7 @@ for rel in "${APP_FILES[@]}"; do
   fi
   dst_file="$APP_DST/$rel"
   mkdir -p "$(dirname "$dst_file")"
-  rsync -au "$src_file" "$dst_file"
+  rsync -rtu "$src_file" "$dst_file"
 done
 
 # 1b. Sync apple/shared modules declared in python_core_manifest.json
@@ -176,7 +269,7 @@ while IFS= read -r rel; do
   fi
   dst_file="$SRC_DIR/$rel"
   mkdir -p "$(dirname "$dst_file")"
-  rsync -au "$src_file" "$dst_file"
+  rsync -rtu "$src_file" "$dst_file"
 done <<< "$APPLE_SHARED_RAW"
 
 # 2. Generate app/_bundled.py
@@ -208,10 +301,10 @@ if [[ ! -f "$IOS_HELP" ]]; then
   exit 1
 fi
 for src_file in "$BRIDGE_DIR"/*.py; do
-  rsync -au "$src_file" "$SRC_DIR/$(basename "$src_file")"
+  rsync -rtu "$src_file" "$SRC_DIR/$(basename "$src_file")"
 done
-rsync -au "$IOS_BRIDGE" "$SRC_DIR/ios_bridge.py"
-rsync -au "$IOS_HELP" "$SRC_DIR/ios_help.py"
+rsync -rtu "$IOS_BRIDGE" "$SRC_DIR/ios_bridge.py"
+rsync -rtu "$IOS_HELP" "$SRC_DIR/ios_help.py"
 
 if [[ "$SOURCES_ONLY" -eq 1 ]]; then
   echo "sync_python.sh: staged sources only -> $SRC_DIR"
@@ -230,6 +323,7 @@ has_required_packages() {
 }
 
 if [[ ! -f "$STAMP_FILE" ]] || [[ "$(cat "$STAMP_FILE")" != "$PACKAGES_STAMP" ]] || ! has_required_packages "$PACKAGES_DIR"; then
+  validate_paths
   rm -rf "$PACKAGES_DIR"
   mkdir -p "$PACKAGES_DIR"
 
@@ -246,7 +340,7 @@ if [[ ! -f "$STAMP_FILE" ]] || [[ "$(cat "$STAMP_FILE")" != "$PACKAGES_STAMP" ]]
   for candidate in "${LOCAL_PKG_CANDIDATES[@]}"; do
     if [[ -d "$candidate" ]] && has_required_packages "$candidate"; then
       echo "Copying pure-Python app_packages from local cache: $candidate"
-      rsync -a --exclude 'bin' --exclude 'share' --exclude '__pycache__' "$candidate/" "$PACKAGES_DIR/"
+      rsync -rt --exclude 'bin' --exclude 'share' --exclude '__pycache__' "$candidate/" "$PACKAGES_DIR/"
       COPIED_PKGS=1
       break
     fi
@@ -269,9 +363,11 @@ if [[ ! -f "$STAMP_FILE" ]] || [[ "$(cat "$STAMP_FILE")" != "$PACKAGES_STAMP" ]]
       charset-normalizer \
       certifi \
       segno
+    validate_paths
     rm -rf "$PACKAGES_DIR/bin" "$PACKAGES_DIR/share"
   fi
 
+  validate_paths
   printf '%s\n' "$PACKAGES_STAMP" > "$STAMP_FILE"
 fi
 
@@ -287,6 +383,7 @@ fi
 
 # 6. Copy staged src/ and app_packages/ into target bundle directory if requested
 if [[ -n "$DEST_PYTHON_DIR" ]]; then
+  validate_paths
   echo "Syncing Python src and app_packages -> $DEST_PYTHON_DIR"
   mkdir -p "$DEST_PYTHON_DIR/src" "$DEST_PYTHON_DIR/app_packages"
   rsync -a --delete "$SRC_DIR/" "$DEST_PYTHON_DIR/src/"
