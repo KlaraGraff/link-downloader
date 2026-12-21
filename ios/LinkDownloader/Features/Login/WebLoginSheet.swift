@@ -18,7 +18,7 @@ struct WebLoginSheet: View {
     @State private var didSaveSuccessfully: Bool = false
 
     private var startURL: URL {
-        guard LinkDownloaderApp.isUITestIsolated else { return preset.loginURL }
+        guard AppLaunchMode.current == .uiTest else { return preset.loginURL }
         return URL(string: "data:text/html;charset=utf-8,%3Ch1%3EOffline%20login%20fixture%3C/h1%3E")!
     }
 
@@ -300,7 +300,7 @@ private struct WebLoginWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = LinkDownloaderApp.isUITestIsolated ? .nonPersistent() : .default()
+        config.websiteDataStore = AppLaunchMode.current == .live ? .default() : .nonPersistent()
         config.allowsInlineMediaPlayback = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 

@@ -190,6 +190,53 @@ enum AppTestIsolationGuard {
 }
 
 final class AppTestIsolationGuardTests: XCTestCase {
+    func testLaunchModeForEveryBuildAndMarkerCombination() {
+        for allowsTesting in [false, true] {
+            for ui in [false, true] {
+                for configuration in [false, true] {
+                    for testClass in [false, true] {
+                        let mode = AppLaunchMode.resolve(
+                            allowsTesting: allowsTesting,
+                            arguments: ui ? ["-LD_UITEST_ISOLATED"] : [],
+                            environment: configuration ? ["XCTestConfigurationFilePath": ""] : [:],
+                            hasXCTestCase: testClass
+                        )
+                        let expected: AppLaunchMode
+                        if allowsTesting && ui {
+                            expected = .uiTest
+                        } else if allowsTesting && (configuration || testClass) {
+                            expected = .testHost
+                        } else {
+                            expected = .live
+                        }
+                        XCTAssertEqual(mode, expected, "testing=\(allowsTesting), UI=\(ui), config=\(configuration), class=\(testClass)")
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testIsolatedRouterUsesSuiteAndTemporaryCachesWithoutRestoring() throws {
+        XCTAssertEqual(AppLaunchMode.current, .testHost)
+        let classOnly = AppLaunchMode.resolve(
+            allowsTesting: true, arguments: [], environment: [:], hasXCTestCase: true
+        )
+        for mode in [classOnly, .uiTest] {
+            let (suite, defaults) = try AppTestIsolationGuard.makeIsolatedUserDefaults(prefix: "router")
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let key = AppRouter.persistedDestinationKey
+            defaults.set(try JSONEncoder().encode(AppDestination.tasks.persistedState), forKey: key)
+            let router = LinkDownloaderApp.makeRouter(mode: mode, suiteName: suite)
+            XCTAssertEqual(router.destination, .home)
+            XCTAssertEqual(router.torrentCachesDirectory, AppEnvironment.sharedLive.core.paths.caches)
+            try AppTestIsolationGuard.assertIsolatedURL(router.torrentCachesDirectory)
+            router.navigate(to: .pan)
+            let saved = try XCTUnwrap(defaults.data(forKey: key))
+            XCTAssertEqual(try JSONDecoder().decode(AppDestination.PersistedState.self, from: saved), AppDestination.pan.persistedState)
+        }
+    }
+
     @MainActor
     func testSharedLiveTestHostEnvironmentIsIsolated() throws {
         let env = AppEnvironment.sharedLive

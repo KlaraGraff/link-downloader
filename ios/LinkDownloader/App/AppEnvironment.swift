@@ -93,11 +93,12 @@ final class AppEnvironment {
     /// Under XCTest, boots into a fresh temporary directory with an isolated UserDefaults suite
     /// and in-memory Keychain so the test host never reads or writes persistent app state.
     static let sharedLive: AppEnvironment = {
-        if LinkDownloaderApp.isUITestIsolated {
+        switch AppLaunchMode.current {
+        case .live:
+            return AppEnvironment.live()
+        case .uiTest:
             return LinkDownloaderApp.makeUITestIsolatedEnvironment()
-        }
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ||
-            NSClassFromString("XCTestCase") != nil {
+        case .testHost:
             let tempRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("ld-testhost-\(UUID().uuidString)", isDirectory: true)
             let suiteName = "io.github.klaragraff.linkdownloader.testhost.\(UUID().uuidString)"
@@ -154,7 +155,6 @@ final class AppEnvironment {
                 endBackgroundTask: { _ in }
             )
         }
-        return AppEnvironment.live()
     }()
 
     init(
