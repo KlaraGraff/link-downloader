@@ -1,0 +1,147 @@
+import AVKit
+
+final class PlayerWindow: NSWindow {
+    private let view = AVPlayerView()
+    private let player = AVPlayer()
+    private var loading: Task<Void, Never>?
+    private var observations: [NSKeyValueObservation] = []
+    private var notifications: [NSObjectProtocol] = []
+    private var movie: Movie?
+    private var opened = false
+    private var lastState: Event.State?
+    private(set) var requestID = 0
+    var send: (Event) -> Void = { _ in }
+
+    init() {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 880, height: 495),
+                   styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                   backing: .buffered, defer: true)
+        isReleasedWhenClosed = false
+        title = "播放器"
+        collectionBehavior = [.fullScreenPrimary]
+        contentMinSize = NSSize(width: 360, height: 220)
+        view.controlsStyle = .floating
+        view.showsFullScreenToggleButton = true
+        view.allowsPictureInPicturePlayback = false
+        view.player = player
+        contentView = view
+        center()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        switch (flags, event.charactersIgnoringModifiers) {
+        case (.command, "w"): performClose(nil)
+        case (.command, "q"): send(Event(type: .requestQuit, id: requestID))
+        case ([.control, .command], "f"): toggleFullScreen(nil)
+        default: return super.performKeyEquivalent(with: event)
+        }
+        return true
+    }
+
+    func focus() {
+        if isMiniaturized { deminiaturize(nil) }
+        NSApp.activate()
+        makeKeyAndOrderFront(nil)
+        makeFirstResponder(view)
+    }
+
+    func open(_ target: Movie, id: Int) {
+        requestID = id
+        focus()
+        if movie == target {
+            if opened { send(Event(type: .opened, id: id)) }
+            return
+        }
+        reset()
+        movie = target
+        loading = Task { [weak self] in
+            do {
+                let asset = try await Self.load(target.url)
+                try Task.checkCancellation()
+                self?.attach(AVPlayerItem(asset: asset))
+            } catch {
+                if !Task.isCancelled { self?.fail(.unplayable) }
+            }
+        }
+    }
+
+    private nonisolated static func load(_ url: URL) async throws -> AVURLAsset {
+        guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
+        else { throw CocoaError(.fileReadUnknown) }
+        let asset = AVURLAsset(url: url, options: [
+            AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
+        ])
+        guard try await asset.load(.isPlayable),
+              try await !asset.loadTracks(withMediaType: .video).isEmpty
+        else { throw CocoaError(.fileReadCorruptFile) }
+        return asset
+    }
+
+    private func attach(_ item: AVPlayerItem) {
+        player.replaceCurrentItem(with: item)
+        let update = { [weak self, weak item] in
+            DispatchQueue.main.async {
+                guard let self, let item, self.player.currentItem === item else { return }
+                self.update(item)
+            }
+        }
+        observations = [
+            item.observe(\.status, options: .initial) { _, _ in update() },
+            player.observe(\.timeControlStatus) { _, _ in update() }
+        ]
+        notifications = [AVPlayerItem.didPlayToEndTimeNotification, AVPlayerItem.failedToPlayToEndTimeNotification]
+            .map { name in
+                NotificationCenter.default.addObserver(forName: name, object: item, queue: .main) {
+                    [weak self, weak item] _ in
+                    MainActor.assumeIsolated {
+                        guard let self, let item, self.player.currentItem === item else { return }
+                        if name == AVPlayerItem.didPlayToEndTimeNotification {
+                            self.state(.ended)
+                        } else {
+                            self.fail(.playbackFailed)
+                        }
+                    }
+                }
+            }
+        player.play()
+    }
+
+    private func update(_ item: AVPlayerItem) {
+        if item.status == .failed { return fail(.playbackFailed) }
+        guard item.status == .readyToPlay else { return }
+        if !opened {
+            opened = true
+            send(Event(type: .opened, id: requestID))
+        }
+        switch player.timeControlStatus {
+        case .playing: state(.playing)
+        case .paused where lastState != .ended: state(.paused)
+        default: break
+        }
+    }
+
+    private func state(_ value: Event.State) {
+        guard lastState != value else { return }
+        lastState = value
+        send(Event(type: .state, id: requestID, state: value))
+    }
+
+    private func fail(_ code: Event.Code) {
+        reset()
+        send(Event(type: .error, id: requestID, code: code))
+    }
+
+    func reset() {
+        loading?.cancel()
+        loading = nil
+        observations.removeAll()
+        notifications.forEach(NotificationCenter.default.removeObserver)
+        notifications.removeAll()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        movie = nil
+        opened = false
+        lastState = nil
+    }
+}
