@@ -190,6 +190,16 @@ class PlayerActionsTests(unittest.TestCase):
         window.notify.assert_called_once()
         self.open.assert_not_called()
 
+    def test_unavailable_player_names_both_open_actions(self):
+        window = self.window()
+        task, history = self.menus(window)
+        history.items[0].trigger()
+        status = self.factory.call_args.args[1]
+        status("unavailable")
+        message = window.notify.call_args.args[0]
+        self.assertIn(f"任务列表中选择「{task.items[1].name}」", message)
+        self.assertIn(f"历史记录中选择「{history.items[1].name}」", message)
+
     def test_status_routes_quit_and_errors_without_external_launch(self):
         window = self.window()
         self.menus(window)[0].items[0].trigger()
