@@ -51,12 +51,17 @@ xcrun notarytool store-credentials "$NOTARY_PROFILE" --keychain "$SIGNING_KEYCHA
     --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" \
     >/dev/null 2>&1 || fail "Cannot validate Apple notarization credentials"
 unset APPLE_ID APPLE_PASSWORD
-bash apple/macos/sign_and_notarize.sh >/dev/null 2>&1 || {
+# Credential setup is finished. Keep tool diagnostics visible, including the
+# failing path, but redact fingerprints and Developer ID certificate names.
+redact() {
+    sed -E 's/[[:xdigit:]]{40}/***/g; s/Developer ID Application: [^(]*\([^)]*\)/Developer ID Application: ***/g'
+}
+bash apple/macos/sign_and_notarize.sh 2>&1 | redact || {
     if [[ $? == 42 ]]; then fail "Apple notarization failed or was not Accepted. No draft created."; fi
     fail "Developer ID signing, stapling or Gatekeeper verification failed. No draft created."
 }
 for item in dist/链接解析下载器.app "$2"; do
-    codesign --verify --strict "$item" >/dev/null 2>&1 || fail "Invalid release signature"
+    codesign --verify --strict "$item" 2>&1 | redact || fail "Invalid release signature"
     info=$(codesign -dv --verbose=4 "$item" 2>&1)
     grep -Fxq "TeamIdentifier=$APPLE_TEAM_ID" <<< "$info" || fail "Wrong signing team"
     grep -q '^Authority=Developer ID Application:' <<< "$info" || fail "Wrong certificate type"

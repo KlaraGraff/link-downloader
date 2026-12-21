@@ -74,8 +74,28 @@ if [[ -n "${SIGNING_KEYCHAIN:-}" ]]; then
     keychain_args=(--keychain "$SIGNING_KEYCHAIN")
 fi
 
+# A missing timestamp is transient. Retry only the affected signature, never
+# drop --timestamp or rerun notarization. Keep stderr for other failures.
+timestamp_sign() {
+    local attempt rc
+    for attempt in 1 2 3; do
+        if codesign --force --timestamp "$@" 2>"$TMP_DIR/codesign.err"; then
+            cat "$TMP_DIR/codesign.err" >&2
+            return 0
+        else
+            rc=$?
+        fi
+        cat "$TMP_DIR/codesign.err" >&2
+        if [[ $attempt == 3 ]] || ! grep -Fq 'A timestamp was expected but was not found' "$TMP_DIR/codesign.err"; then
+            return "$rc"
+        fi
+        echo "Retrying timestamped signature after attempt $attempt" >&2
+        sleep "$attempt"
+    done
+}
+
 sign_item() {
-    codesign --force --timestamp --options runtime \
+    timestamp_sign --options runtime \
         --entitlements "$ENTITLEMENTS" \
         --sign "$SIGN_ID" ${keychain_args[@]+"${keychain_args[@]}"} \
         "$1"
@@ -133,7 +153,7 @@ DMG="dist/LinkDownloader-$VER-mac.$APPLE_REL-macos-$ARCH.dmg"
 hdiutil create -quiet -volname "$VOL_NAME" -srcfolder "$TMP_DIR/dmg" -fs HFS+ -format UDZO -ov "$DMG"
 
 echo "签名 DMG …"
-codesign --timestamp --sign "$SIGN_ID" ${keychain_args[@]+"${keychain_args[@]}"} "$DMG"
+timestamp_sign --sign "$SIGN_ID" ${keychain_args[@]+"${keychain_args[@]}"} "$DMG"
 
 echo "提交 Apple 公证（使用钥匙串凭据：${NOTARY_PROFILE}）…"
 NOTARY_OUT="$TMP_DIR/notary.log"
