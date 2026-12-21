@@ -1,6 +1,7 @@
 #!/bin/bash
 # 使用 Apple Developer ID 对 macOS 版进行签名、重新打包 DMG、公证并装订票据
 # 用法：SIGN_ID='Developer ID Application: 名称 (TEAMID)' apple/macos/sign_and_notarize.sh [dist/链接解析下载器.app]
+set +x
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -74,8 +75,52 @@ if [[ -n "${SIGNING_KEYCHAIN:-}" ]]; then
     keychain_args=(--keychain "$SIGNING_KEYCHAIN")
 fi
 
+# Fail closed on any additional diagnostic, even on the same line.
+only_missing_timestamp() {
+    local line seen=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            "$1: A timestamp was expected but was not found."|"A timestamp was expected but was not found.") seen=1 ;;
+            "$1: replacing existing signature"|"") ;;
+            *) return 1 ;;
+        esac
+    done < "$TMP_DIR/codesign.err"
+    [[ $seen == 1 ]]
+}
+
+checked() {
+    local operation=$1 target=$2 rc
+    shift 2
+    "$@" || {
+        rc=$?
+        echo "$operation failed ($rc): $target" >&2
+        return "$rc"
+    }
+}
+
+# A missing timestamp can be transient. Retry only the affected signature, never
+# drop --timestamp or rerun notarization. Keep stderr for other failures.
+timestamp_sign() {
+    local attempt rc
+    for attempt in 1 2 3; do
+        if codesign --force --timestamp "$@" 2>"$TMP_DIR/codesign.err"; then
+            cat "$TMP_DIR/codesign.err" >&2
+            return 0
+        else
+            rc=$?
+        fi
+        cat "$TMP_DIR/codesign.err" >&2
+        echo "codesign failed ($rc): ${!#}" >&2
+        if [[ $attempt == 3 ]] || ! only_missing_timestamp "${!#}"; then
+            return "$rc"
+        fi
+        echo "Retrying timestamped signature after attempt $attempt" >&2
+        sleep "$attempt"
+    done
+}
+
 sign_item() {
-    codesign --force --timestamp --options runtime \
+    timestamp_sign --options runtime \
         --entitlements "$ENTITLEMENTS" \
         --sign "$SIGN_ID" ${keychain_args[@]+"${keychain_args[@]}"} \
         "$1"
@@ -122,7 +167,7 @@ echo "签名应用包：${APP_PATH} …"
 sign_item "$APP_PATH"
 
 echo "校验应用签名 …"
-codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+checked "codesign deep verification" "$APP_PATH" codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
 echo "重新生成 DMG …"
 mkdir -p dist "$TMP_DIR/dmg"
@@ -133,7 +178,7 @@ DMG="dist/LinkDownloader-$VER-mac.$APPLE_REL-macos-$ARCH.dmg"
 hdiutil create -quiet -volname "$VOL_NAME" -srcfolder "$TMP_DIR/dmg" -fs HFS+ -format UDZO -ov "$DMG"
 
 echo "签名 DMG …"
-codesign --timestamp --sign "$SIGN_ID" ${keychain_args[@]+"${keychain_args[@]}"} "$DMG"
+timestamp_sign --sign "$SIGN_ID" ${keychain_args[@]+"${keychain_args[@]}"} "$DMG"
 
 echo "提交 Apple 公证（使用钥匙串凭据：${NOTARY_PROFILE}）…"
 NOTARY_OUT="$TMP_DIR/notary.log"
@@ -155,10 +200,10 @@ if [ "$NOTARY_RC" -ne 0 ] || [ "$NOTARY_STATUS" != "Accepted" ]; then
 fi
 
 echo "装订公证票据到 DMG …"
-xcrun stapler staple "$DMG"
-xcrun stapler validate "$DMG"
+checked "stapler staple" "$DMG" xcrun stapler staple "$DMG"
+checked "stapler validate" "$DMG" xcrun stapler validate "$DMG"
 
 echo "校验 Gatekeeper 签名评估 …"
-spctl -a -t open --context context:primary-signature -vv "$DMG"
+checked "spctl assessment" "$DMG" spctl -a -t open --context context:primary-signature -vv "$DMG"
 
 echo "完成：$DMG"

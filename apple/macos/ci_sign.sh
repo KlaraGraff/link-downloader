@@ -23,41 +23,78 @@ for key in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD 
 done
 
 fail() { echo "::error::$1" >&2; exit 1; }
+# Feed one command to security's stdin parser. Never put its password in argv.
+private_security() {
+    local arg
+    for arg in "$@"; do
+        [[ "$arg" != *$'\n'* && "$arg" != *$'\r'* ]] || return 1
+    done
+    {
+        for arg in "$@"; do
+            arg=${arg//\\/\\\\}
+            printf '"%s" ' "${arg//\"/\\\"}"
+        done
+        printf '\n'
+    } | security -i >/dev/null 2>&1
+}
+
+# Keep credentials out of unrelated child environments.
+export -n APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_PASSWORD APPLE_ID
 mkdir "$dir"
 password=$(uuidgen)
 echo "::add-mask::$password"
 printf %s "$APPLE_CERTIFICATE" | base64 -D > "$cert" 2>/dev/null || fail "Invalid base64 APPLE_CERTIFICATE"
 unset APPLE_CERTIFICATE
-security create-keychain -p "$password" "$SIGNING_KEYCHAIN"
+private_security create-keychain -p "$password" "$SIGNING_KEYCHAIN" || fail "Cannot create signing keychain"
 security set-keychain-settings -lut 7200 "$SIGNING_KEYCHAIN"
-security unlock-keychain -p "$password" "$SIGNING_KEYCHAIN"
-security import "$cert" -k "$SIGNING_KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign \
-    >/dev/null 2>&1 || fail "Cannot import Developer ID .p12. Check certificate and password."
+private_security unlock-keychain -p "$password" "$SIGNING_KEYCHAIN" || fail "Cannot unlock signing keychain"
+private_security import "$cert" -k "$SIGNING_KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign \
+    || fail "Cannot import Developer ID .p12. Check certificate and password."
 rm -f "$cert"
 unset APPLE_CERTIFICATE_PASSWORD
-security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$SIGNING_KEYCHAIN" >/dev/null 2>&1 \
+private_security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$SIGNING_KEYCHAIN" \
     || fail "Cannot grant codesign access to private key"
 unset password
 
 # Select by fingerprint and use explicit --keychain throughout, leaving login defaults alone.
-SIGN_ID=$(security find-identity -v -p codesigning "$SIGNING_KEYCHAIN" |
-    awk -F '"' -v team="$APPLE_TEAM_ID" '$2 ~ /^Developer ID Application: / && $2 ~ ("\\(" team "\\)$") {print $1}' |
-    awk '{print $2}')
+identity=$(security find-identity -v -p codesigning "$SIGNING_KEYCHAIN" |
+    awk -F '"' -v team="$APPLE_TEAM_ID" '$2 ~ /^Developer ID Application: / && $2 ~ ("\\(" team "\\)$") {print}')
+SIGN_ID=$(awk '{print $2}' <<< "$identity")
 [[ $SIGN_ID =~ ^[A-Fa-f0-9]{40}$ ]] || fail "Expected one valid Developer ID Application identity for APPLE_TEAM_ID"
 echo "::add-mask::$SIGN_ID"
 export SIGN_ID
 export NOTARY_PROFILE="link-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-xcrun notarytool store-credentials "$NOTARY_PROFILE" --keychain "$SIGNING_KEYCHAIN" \
-    --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" \
+# With Apple ID and team specified, omitting --password reads the secure prompt from stdin.
+printf '%s\n' "$APPLE_PASSWORD" | xcrun notarytool store-credentials "$NOTARY_PROFILE" --keychain "$SIGNING_KEYCHAIN" \
+    --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" \
     >/dev/null 2>&1 || fail "Cannot validate Apple notarization credentials"
 unset APPLE_ID APPLE_PASSWORD
-bash apple/macos/sign_and_notarize.sh >/dev/null 2>&1 || {
+# Credential setup is finished. Keep tool diagnostics visible, including the
+# failing path, but redact fingerprints and Developer ID certificate names.
+redact() {
+    SIGNING_SUBJECT="$identity" python3 -u -c '
+import os, re, sys
+subject = os.environ["SIGNING_SUBJECT"].partition("\"")[2].rpartition("\"")[0]
+name = subject.removeprefix("Developer ID Application: ").rsplit(" (", 1)[0]
+for line in sys.stdin:
+    line = re.sub(r"[0-9a-f]{40,}|Developer ID Application:.*", "***", line, flags=re.I)
+    if name:
+        line = re.sub(re.escape(name), "***", line, flags=re.I)
+    line = line.replace(os.environ["APPLE_TEAM_ID"], "***")
+    sys.stdout.write(line)
+'
+}
+bash apple/macos/sign_and_notarize.sh 2>&1 | redact || {
     if [[ $? == 42 ]]; then fail "Apple notarization failed or was not Accepted. No draft created."; fi
     fail "Developer ID signing, stapling or Gatekeeper verification failed. No draft created."
 }
 for item in dist/链接解析下载器.app "$2"; do
-    codesign --verify --strict "$item" >/dev/null 2>&1 || fail "Invalid release signature"
-    info=$(codesign -dv --verbose=4 "$item" 2>&1)
+    codesign --verify --strict "$item" 2>&1 | redact || fail "codesign verify failed ($?) for $item"
+    info=$(codesign -dv --verbose=4 "$item" 2>&1) || {
+        rc=$?
+        printf '%s\n' "$info" | redact >&2
+        fail "codesign display failed ($rc) for $item"
+    }
     grep -Fxq "TeamIdentifier=$APPLE_TEAM_ID" <<< "$info" || fail "Wrong signing team"
     grep -q '^Authority=Developer ID Application:' <<< "$info" || fail "Wrong certificate type"
 done
