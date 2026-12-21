@@ -6,7 +6,7 @@ final class PlayerWindow: NSWindow {
     private var loading: Task<Void, Never>?
     private var observations: [NSKeyValueObservation] = []
     private var notifications: [NSObjectProtocol] = []
-    private var movie: Movie?
+    private var movie: ResolvedMovie?
     private var opened = false
     private var lastState: Event.State?
     private(set) var requestID = 0
@@ -46,9 +46,10 @@ final class PlayerWindow: NSWindow {
         makeFirstResponder(view)
     }
 
-    func open(_ target: Movie, id: Int) {
+    func open(_ target: ResolvedMovie?, id: Int) {
         requestID = id
         focus()
+        guard let target else { return fail(.unplayable) }
         if movie?.updateIfSameVideo(target) == true {
             if opened { send(Event(type: .opened, id: id)) }
             return
@@ -57,7 +58,7 @@ final class PlayerWindow: NSWindow {
         movie = target
         loading = Task { [weak self] in
             do {
-                let asset = try await Self.load(target.url)
+                let asset = try await Self.load(target)
                 try Task.checkCancellation()
                 self?.attach(AVPlayerItem(asset: asset))
             } catch {
@@ -66,14 +67,14 @@ final class PlayerWindow: NSWindow {
         }
     }
 
-    private nonisolated static func load(_ url: URL) async throws -> AVURLAsset {
-        guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
-        else { throw CocoaError(.fileReadUnknown) }
+    private nonisolated static func load(_ target: ResolvedMovie) async throws -> AVURLAsset {
+        let url = target.movie.url
         let asset = AVURLAsset(url: url, options: [
             AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue
         ])
         guard try await asset.load(.isPlayable),
-              try await !asset.loadTracks(withMediaType: .video).isEmpty
+              try await !asset.loadTracks(withMediaType: .video).isEmpty,
+              try VideoIdentity(url) == target.identity
         else { throw CocoaError(.fileReadCorruptFile) }
         return asset
     }

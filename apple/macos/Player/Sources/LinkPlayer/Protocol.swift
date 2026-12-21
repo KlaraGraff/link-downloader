@@ -1,13 +1,44 @@
+import Darwin
 import Foundation
 
 struct Movie: Equatable {
     let url: URL
     let xml: URL?
     let burned: Bool
+}
+
+// Capture all fields in a single fresh stat, never by re-reading the old URL.
+struct VideoIdentity: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let seconds: time_t
+    let nanoseconds: Int
+
+    init(_ url: URL) throws {
+        var info = stat()
+        guard stat(url.path, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG else { throw CocoaError(.fileReadUnknown) }
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        seconds = info.st_mtimespec.tv_sec
+        nanoseconds = info.st_mtimespec.tv_nsec
+    }
+}
+
+struct ResolvedMovie: Equatable {
+    let movie: Movie
+    let identity: VideoIdentity
+
+    init(_ movie: Movie) throws {
+        self.movie = movie
+        identity = try VideoIdentity(movie.url)
+    }
 
     // A later open can discover or disable XML without changing the player item.
-    mutating func updateIfSameVideo(_ target: Movie) -> Bool {
-        guard url == target.url else { return false }
+    mutating func updateIfSameVideo(_ target: ResolvedMovie) -> Bool {
+        guard identity == target.identity else { return false }
         self = target
         return true
     }

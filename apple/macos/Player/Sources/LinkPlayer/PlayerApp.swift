@@ -33,22 +33,29 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func listen() {
         DispatchQueue.global(qos: .userInitiated).async {
             Input.listen(on: .standardInput) { command in
+                // Resolve before crossing to AppKit, in request order.
+                let target: ResolvedMovie?
+                if case .open(_, let movie) = command {
+                    target = try? ResolvedMovie(movie)
+                } else {
+                    target = nil
+                }
                 // Apply backpressure on the reader, never on AppKit.
-                DispatchQueue.main.sync { self.handle(command) }
+                return DispatchQueue.main.sync { self.handle(command, target: target) }
             }
         }
     }
 
-    private func handle(_ command: Command) -> Bool {
+    private func handle(_ command: Command, target: ResolvedMovie?) -> Bool {
         guard !closing else { return false }
         switch command {
-        case .open(let id, let movie):
+        case .open(let id, _):
             if window == nil {
                 window = PlayerWindow()
                 window?.delegate = self
                 window?.send = { [weak self] in self?.send($0) }
             }
-            window?.open(movie, id: id)
+            window?.open(target, id: id)
         case .focus(let id):
             if let window {
                 window.focus()

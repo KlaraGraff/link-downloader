@@ -32,42 +32,93 @@ final class ProtocolTests: XCTestCase {
         return commands
     }
 
-    private func request(_ path: String, xml: String? = nil, burned: Bool = false) throws -> Data {
-        var fields: [String: Any] = ["v": 1, "id": 7, "type": "open", "videoPath": path, "burned": burned]
+    private func request(_ path: String, xml: String? = nil, burned: Bool = false, id: Int = 7) throws -> Data {
+        var fields: [String: Any] = ["v": 1, "id": id, "type": "open", "videoPath": path, "burned": burned]
         fields["xmlPath"] = xml
         return try JSONSerialization.data(withJSONObject: fields)
     }
 
-    private func movie(_ frame: Data) throws -> Movie {
-        guard case .open(_, let movie) = Command.decode(frame) else {
+    private func fixture() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("clip.mp4")
+        try Data([1, 2, 3]).write(to: url)
+        return url
+    }
+
+    private func resolve(_ url: URL, id: Int, xml: String? = nil, burned: Bool = false) throws -> ResolvedMovie {
+        let data = try request(url.path, xml: xml, burned: burned, id: id)
+        guard case .open(let decodedID, let movie) = Command.decode(data) else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        return movie
+        XCTAssertEqual(decodedID, id)
+        return try ResolvedMovie(movie)
     }
 
     func testSameVideoWithNewXMLKeepsPlayback() throws {
-        var current = try movie(request("/D/clip.mp4"))
-        let updated = try movie(request("/D/clip.mp4", xml: "/D/弹幕数据/clip.xml"))
-        XCTAssertTrue(current.updateIfSameVideo(updated))
-        XCTAssertEqual(current.xml?.path, "/D/弹幕数据/clip.xml")
+        let url = try fixture()
+        let xml = url.deletingLastPathComponent().appendingPathComponent("弹幕数据/clip.xml").path
+        var current = try resolve(url, id: 1)
+        XCTAssertTrue(current.updateIfSameVideo(try resolve(url, id: 2, xml: xml)))
+        XCTAssertEqual(current.movie.xml?.path, xml)
     }
 
     func testSameVideoWithBurnedFlipKeepsPlayback() throws {
-        var current = try movie(request("/D/clip.mp4"))
-        let burned = try movie(request("/D/clip.mp4", burned: true))
-        XCTAssertTrue(current.updateIfSameVideo(burned))
-        XCTAssertTrue(current.burned)
-        XCTAssertNil(current.xml)
-        XCTAssertTrue(current.updateIfSameVideo(try movie(request("/D/clip.mp4"))))
-        XCTAssertFalse(current.burned)
+        let url = try fixture()
+        var current = try resolve(url, id: 1)
+        XCTAssertTrue(current.updateIfSameVideo(try resolve(url, id: 2, burned: true)))
+        XCTAssertTrue(current.movie.burned)
+        XCTAssertNil(current.movie.xml)
+        XCTAssertTrue(current.updateIfSameVideo(try resolve(url, id: 3)))
+        XCTAssertFalse(current.movie.burned)
     }
 
     func testDifferentVideoRequiresReplacement() throws {
-        let original = try movie(request("/D/clip.mp4"))
+        let original = try resolve(fixture(), id: 1)
         var current = original
-        let other = try movie(request("/E/clip.mp4"))
+        let other = try resolve(fixture(), id: 2)
         XCTAssertFalse(current.updateIfSameVideo(other))
         XCTAssertEqual(current, original)
+    }
+
+    func testHardLinkKeepsPlaybackAndUpdatesMetadata() throws {
+        let url = try fixture()
+        var current = try resolve(url, id: 1)
+        let alias = url.deletingLastPathComponent().appendingPathComponent("alias.mp4")
+        try FileManager.default.linkItem(at: url, to: alias)
+        let linked = try resolve(alias, id: 2, burned: true)
+        XCTAssertTrue(current.updateIfSameVideo(linked))
+        XCTAssertEqual(current.movie.url, alias)
+        XCTAssertTrue(current.movie.burned)
+    }
+
+    func testReplacementAtSamePathWithMatchingSizeAndDate() throws {
+        let url = try fixture()
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        var current = try resolve(url, id: 1)
+        try Data([4, 5, 6]).write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        let replacement = try resolve(url, id: 2)
+        XCTAssertNotEqual(current.identity.inode, replacement.identity.inode)
+        XCTAssertFalse(current.updateIfSameVideo(replacement))
+    }
+
+    func testInPlaceSizeOrModificationChangeRequiresReplacement() throws {
+        let url = try fixture()
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        var current = try resolve(url, id: 1)
+        try FileManager.default.setAttributes([.modificationDate: date.addingTimeInterval(1)], ofItemAtPath: url.path)
+        XCTAssertFalse(current.updateIfSameVideo(try resolve(url, id: 2)))
+        let file = try FileHandle(forWritingTo: url)
+        try file.truncate(atOffset: 1)
+        try file.close()
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+        let shorter = try resolve(url, id: 3)
+        XCTAssertEqual(current.identity.inode, shorter.identity.inode)
+        XCTAssertFalse(current.updateIfSameVideo(shorter))
     }
 
     func testSplitUTF8AndCoalescedLines() throws {
