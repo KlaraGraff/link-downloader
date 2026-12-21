@@ -6,7 +6,30 @@ umask 077
 dir="${RUNNER_TEMP:?}/link-signing"
 export SIGNING_KEYCHAIN="$dir/release.keychain-db"
 cert="$dir/developer.p12"
+saved="$dir/user-search-list"
+fail() { echo "::error::$1" >&2; exit 1; }
+
+# security prints one quoted path per line. Keep order and spaces without eval.
+set_search_list() {
+    local path
+    while read -r path; do
+        [[ -n "$path" ]] || continue
+        [[ "$path" == \"/*\" ]] || return 1
+        path=${path#\"}
+        path=${path%\"}
+        [[ "$path" == "$SIGNING_KEYCHAIN" ]] || set -- "$@" "$path"
+    done < "$saved"
+    security list-keychains -d user -s "$@" >/dev/null 2>&1
+}
+
+restore_search_list() {
+    [[ -f "$saved" ]] || return 0
+    set_search_list || fail "Cannot restore user keychain search list"
+    rm -f "$saved"
+}
+
 if [[ $1 == cleanup ]]; then
+    restore_search_list
     rm -f "$cert"
     if [[ -e "$SIGNING_KEYCHAIN" ]]; then
         security delete-keychain "$SIGNING_KEYCHAIN"
@@ -22,7 +45,6 @@ for key in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD 
     fi
 done
 
-fail() { echo "::error::$1" >&2; exit 1; }
 # Feed one command to security's stdin parser. Never put its password in argv.
 private_security() {
     local arg
@@ -55,6 +77,16 @@ unset APPLE_CERTIFICATE_PASSWORD
 private_security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$SIGNING_KEYCHAIN" \
     || fail "Cannot grant codesign access to private key"
 unset password
+
+# codesign also consults the user search list when given --keychain.
+# Save atomically for the separate always-run cleanup step after a hard kill.
+security list-keychains -d user > "$saved.tmp" 2>/dev/null || fail "Cannot read user keychain search list"
+mv "$saved.tmp" "$saved"
+trap 'restore_search_list' EXIT
+trap 'exit $?' ERR
+trap 'exit 130' INT
+trap 'exit 143' TERM
+set_search_list "$SIGNING_KEYCHAIN" || fail "Cannot add signing keychain to user search list"
 
 # Select by fingerprint and use explicit --keychain throughout, leaving login defaults alone.
 identity=$(security find-identity -v -p codesigning "$SIGNING_KEYCHAIN" |
