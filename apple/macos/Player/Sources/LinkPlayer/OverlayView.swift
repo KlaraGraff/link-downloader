@@ -1,6 +1,22 @@
 import AVKit
 import MediaKit
 
+struct OverlayScale {
+    private(set) var pointsPerPixel: CGFloat = 0
+
+    // A paused resize can reuse the capped raster and every active layer.
+    mutating func update(width: CGFloat, pixelWidth: CGFloat) -> Bool {
+        let next = width / pixelWidth
+        guard next != pointsPerPixel else { return false }
+        pointsPerPixel = next
+        return true
+    }
+
+    func size(for image: CGImage) -> CGSize {
+        CGSize(width: CGFloat(image.width) * pointsPerPixel, height: CGFloat(image.height) * pointsPerPixel)
+    }
+}
+
 final class OverlayView: NSView {
     private let source = OverlaySource()
     private weak var video: AVPlayerView?
@@ -10,6 +26,7 @@ final class OverlayView: NSView {
     private var revision = OverlayRevision()
     private var data: Data?
     private var pixels = CGSize.zero
+    private var scale = OverlayScale()
     private var timeline: DanmakuTimeline?
     private var link: CADisplayLink?
     private var sprites: [Int: LiveSprite] = [:]
@@ -130,8 +147,12 @@ final class OverlayView: NSView {
             let result = await source.timeline(data, pixels: size, options: options)
             guard !Task.isCancelled, let self else { return }
             self.timeline = result
-            self.available = result != nil
-            self.availabilityChanged(self.available)
+            // A denser layout may exceed the budget. Keep settings accessible
+            // for a previously validated source until stop() changes the movie.
+            if result != nil, !self.available {
+                self.available = true
+                self.availabilityChanged(true)
+            }
             self.refresh()
         }
     }
@@ -188,7 +209,7 @@ final class OverlayView: NSView {
         }
         let layout = timeline.layout
         let visible = layout.visibleIndices(at: time)
-        let scale = bounds.width / pixels.width
+        let resized = scale.update(width: bounds.width, pixelWidth: pixels.width)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         recycle(except: Set(visible))
@@ -196,15 +217,17 @@ final class OverlayView: NSView {
             guard let sprite = sprites[index] else { continue }
             let point = sprite.origin(at: time, item: layout.items[index], layout: layout)
             let tile = active[index] ?? pool.popLast() ?? CALayer()
-            if tile.superlayer == nil {
+            let attaching = tile.superlayer == nil
+            if attaching || resized {
+                tile.bounds.size = scale.size(for: sprite.image)
+            }
+            if attaching {
                 active[index] = tile
                 tile.contents = sprite.image
                 tile.anchorPoint = .zero
-                tile.bounds.size = CGSize(width: CGFloat(sprite.image.width) * scale,
-                                          height: CGFloat(sprite.image.height) * scale)
                 layer?.addSublayer(tile)
             }
-            tile.position = CGPoint(x: point.x * scale, y: point.y * scale)
+            tile.position = CGPoint(x: point.x * scale.pointsPerPixel, y: point.y * scale.pointsPerPixel)
         }
         CATransaction.commit()
     }

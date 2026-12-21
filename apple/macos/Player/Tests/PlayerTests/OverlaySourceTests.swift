@@ -101,6 +101,26 @@ final class OverlaySourceTests: XCTestCase {
         XCTAssertEqual(filtered?.layout.hasSourceItems, true)
     }
 
+    func testPausedResizeReusesRasterButScalesBottomSprite() async throws {
+        let pixels = CGSize(width: 1920, height: 1080)
+        let data = xml(#"<d p="0,4,25,1">bottom</d>"#)
+        let result = await OverlaySource().timeline(data, pixels: pixels, options: DanmakuOptions())
+        let timeline = try XCTUnwrap(result)
+        let sprites = await timeline.sprites(at: 1)
+        let sprite = try XCTUnwrap(sprites[0])
+        let origin = sprite.origin(at: 1, item: timeline.layout.items[0], layout: timeline.layout)
+        var scale = OverlayScale()
+        XCTAssertTrue(scale.update(width: 1600, pixelWidth: pixels.width))
+        let before = scale.size(for: sprite.image)
+        let bottom = origin.y * scale.pointsPerPixel + before.height
+        XCTAssertTrue(scale.update(width: 1280, pixelWidth: pixels.width))
+        let after = scale.size(for: sprite.image)
+        XCTAssertEqual(after.width, before.width * 0.8, accuracy: 0.001)
+        XCTAssertEqual(after.height, before.height * 0.8, accuracy: 0.001)
+        XCTAssertEqual(origin.y * scale.pointsPerPixel + after.height, bottom * 0.8, accuracy: 0.001)
+        XCTAssertFalse(scale.update(width: 1280, pixelWidth: pixels.width))
+    }
+
     func testDenseWindowBudget() async {
         let text = String(repeating: "W", count: 220)
         let data = xml(String(repeating: #"<d p="0,5,64,1">\#(text)</d>"#, count: 50))
