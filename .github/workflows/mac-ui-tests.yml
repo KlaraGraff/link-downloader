@@ -5,12 +5,12 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Git ref (branch, tag, or SHA) to check out and test'
+        description: 'Trusted app source ref (branch, tag, or SHA), ignored for DMG'
         required: false
         default: 'apple'
         type: string
       dmg_url:
-        description: 'Optional HTTPS URL to a prebuilt macOS DMG (skips building the app)'
+        description: 'Optional public HTTPS DMG URL (no credentials or query strings)'
         required: false
         default: ''
         type: string
@@ -23,19 +23,48 @@ jobs:
     name: macOS XCUITest (LinkDownloaderMacUITests)
     runs-on: macos-latest
     timeout-minutes: 45
+    # Repeat the guest probe so each shell block also refuses a physical Mac when copied alone.
     steps:
-      - name: Check out repository
+      - name: Require a disposable GitHub-hosted Mac
+        id: disposable
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          model="$(/usr/sbin/sysctl -n hw.model)"
+          guest="$(/usr/sbin/sysctl -n kern.hv_vmm_present)"
+          [[ "$model" == VirtualMac* && "$guest" == 1 ]] || exit 1
+          if [[ "${GITHUB_ACTIONS:-}" != true || "${RUNNER_OS:-}" != macOS || "${RUNNER_KIND:-}" != github-hosted ]]; then
+            echo "::error::UI tests require a GitHub-hosted macOS runner."
+            exit 1
+          fi
+          echo "LD_DISPOSABLE_MAC=1" >> "$GITHUB_ENV"
+
+      - name: Check out the reviewed UI harness and publisher
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: harness
+          persist-credentials: false
+
+      - name: Check out the app under test
+        if: inputs.dmg_url == ''
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || 'apple' }}
+          path: app-under-test
+          persist-credentials: false
 
       - name: Inspect runner environment and supported browsers
         run: |
           set -euo pipefail
+          model="$(/usr/sbin/sysctl -n hw.model)"
+          guest="$(/usr/sbin/sysctl -n kern.hv_vmm_present)"
+          [[ "$model" == VirtualMac* && "$guest" == 1 ]] || exit 1
+          [[ "${LD_DISPOSABLE_MAC:-}" == 1 ]] || exit 1
           ARCH="$(uname -m)"
           echo "ARCH=${ARCH}" >> "$GITHUB_ENV"
           echo "RESULT_BUNDLE=${RUNNER_TEMP}/LinkDownloaderMacUITests.xcresult" >> "$GITHUB_ENV"
-          echo "RESULT_ZIP=${RUNNER_TEMP}/LinkDownloaderMacUITests.xcresult.zip" >> "$GITHUB_ENV"
           echo "macOS: $(sw_vers -productVersion) ($(sw_vers -buildVersion)), arch=${ARCH}"
           echo "Launchd session: $(launchctl managername || true)"
           xcodebuild -version
@@ -64,27 +93,37 @@ jobs:
           python-version: '3.13'
           cache: pip
           cache-dependency-path: |
-            requirements.txt
-            apple/macos/requirements-mac.txt
+            app-under-test/requirements.txt
+            app-under-test/apple/macos/requirements-mac.txt
 
       - name: Set up Go
         if: inputs.dmg_url == ''
         uses: actions/setup-go@v5
         with:
-          go-version-file: pan/go.mod
-          cache-dependency-path: pan/go.sum
+          go-version-file: app-under-test/pan/go.mod
+          cache-dependency-path: app-under-test/pan/go.sum
 
       - name: Create venv and install Python dependencies
         if: inputs.dmg_url == ''
+        working-directory: app-under-test
         run: |
           set -euo pipefail
+          model="$(/usr/sbin/sysctl -n hw.model)"
+          guest="$(/usr/sbin/sysctl -n kern.hv_vmm_present)"
+          [[ "$model" == VirtualMac* && "$guest" == 1 ]] || exit 1
+          [[ "${LD_DISPOSABLE_MAC:-}" == 1 ]] || exit 1
           python -m venv .venv
           .venv/bin/python -m pip install -r requirements.txt -r apple/macos/requirements-mac.txt pyinstaller
 
       - name: Download static ffmpeg and ffprobe
         if: inputs.dmg_url == ''
+        working-directory: app-under-test
         run: |
           set -euo pipefail
+          model="$(/usr/sbin/sysctl -n hw.model)"
+          guest="$(/usr/sbin/sysctl -n kern.hv_vmm_present)"
+          [[ "$model" == VirtualMac* && "$guest" == 1 ]] || exit 1
+          [[ "${LD_DISPOSABLE_MAC:-}" == 1 ]] || exit 1
           FFMPEG_ARCH="arm64"
           if [ "${ARCH}" = "x86_64" ]; then
             FFMPEG_ARCH="amd64"
@@ -98,60 +137,70 @@ jobs:
           chmod +x ffmpeg/ffmpeg ffmpeg/ffprobe
           ./ffmpeg/ffmpeg -version
 
-      - name: Build unsigned app and install into /Applications
+      - name: Build unsigned app
         if: inputs.dmg_url == ''
+        working-directory: app-under-test
         run: |
           set -euo pipefail
+          model="$(/usr/sbin/sysctl -n hw.model)"
+          guest="$(/usr/sbin/sysctl -n kern.hv_vmm_present)"
+          [[ "$model" == VirtualMac* && "$guest" == 1 ]] || exit 1
+          [[ "${LD_DISPOSABLE_MAC:-}" == 1 ]] || exit 1
           bash apple/macos/package.sh
-          rm -rf "/Applications/链接解析下载器.app"
-          ditto "dist/链接解析下载器.app" "/Applications/链接解析下载器.app"
-          # Remove workspace copy so LaunchServices resolves io.github.linkdownloader.mac solely to /Applications.
-          rm -rf dist
-          xattr -dr com.apple.quarantine "/Applications/链接解析下载器.app" 2>/dev/null || true
-          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/链接解析下载器.app"
 
-      - name: Download prebuilt DMG and install into /Applications
-        if: inputs.dmg_url != ''
+      - name: Verify and install the test app
         env:
           DMG_URL: ${{ inputs.dmg_url }}
         run: |
           set -euo pipefail
-          DMG_PATH="${RUNNER_TEMP}/LinkDownloader.dmg"
-          MOUNT_DIR="${RUNNER_TEMP}/dmg-mount"
-          mkdir -p "$MOUNT_DIR"
-          cleanup() {
-            hdiutil detach "$MOUNT_DIR" -force >/dev/null 2>&1 || true
-            rm -f "$DMG_PATH"
-          }
-          trap cleanup EXIT
-          curl -fsSL --proto '=https' --tlsv1.2 "$DMG_URL" -o "$DMG_PATH"
-          hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_DIR"
-          APP_SRC="$MOUNT_DIR/链接解析下载器.app"
-          if [ ! -d "$APP_SRC" ]; then
-            APP_SRC="$(find "$MOUNT_DIR" -maxdepth 1 -name '*.app' -print -quit)"
-          fi
-          if [ -z "$APP_SRC" ] || [ ! -d "$APP_SRC" ]; then
-            echo "::error::No .app bundle found inside DMG"
+          model="$(/usr/sbin/sysctl -n hw.model)"
+          guest="$(/usr/sbin/sysctl -n kern.hv_vmm_present)"
+          [[ "$model" == VirtualMac* && "$guest" == 1 ]] || exit 1
+          [[ "${LD_DISPOSABLE_MAC:-}" == 1 ]] || exit 1
+          TARGET="/Applications/链接解析下载器.app"
+          if [[ -e "$TARGET" || -L "$TARGET" ]]; then
+            echo "::error::Refusing to replace an existing application."
             exit 1
           fi
-          rm -rf "/Applications/链接解析下载器.app"
-          ditto "$APP_SRC" "/Applications/链接解析下载器.app"
-          xattr -dr com.apple.quarantine "/Applications/链接解析下载器.app" 2>/dev/null || true
-          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "/Applications/链接解析下载器.app"
-
-      - name: Verify installed app bundle and reset app state
-        run: |
-          set -euo pipefail
-          BUNDLE_ID="$(plutil -extract CFBundleIdentifier raw "/Applications/链接解析下载器.app/Contents/Info.plist")"
-          echo "Installed bundle identifier: ${BUNDLE_ID}"
-          test "${BUNDLE_ID}" = "io.github.linkdownloader.mac"
-          codesign --verify --deep --strict "/Applications/链接解析下载器.app"
-          # Ensure default close_to_tray=true and a clean browser profile directory before testing.
-          rm -rf "$HOME/Library/Application Support/VideoDownloader"
+          APP_SRC="app-under-test/dist/链接解析下载器.app"
+          if [[ -n "$DMG_URL" ]]; then
+            if [[ ! "$DMG_URL" =~ ^https://[a-zA-Z0-9.-]+/[^[:space:]?#]+$ ]]; then
+              echo "::error::Provide a public HTTPS DMG URL without credentials, query or fragment."
+              exit 1
+            fi
+            DMG_PATH="${RUNNER_TEMP}/LinkDownloader.dmg"
+            MOUNT_DIR="$(mktemp -d "${RUNNER_TEMP}/dmg-mount.XXXXXX")"
+            curl -fsSL --proto '=https' --tlsv1.2 -o "$DMG_PATH" -- "$DMG_URL"
+            hdiutil attach "$DMG_PATH" -nobrowse -readonly -mountpoint "$MOUNT_DIR"
+            trap 'hdiutil detach "$MOUNT_DIR" -force' EXIT
+            APP_SRC="$MOUNT_DIR/链接解析下载器.app"
+            if [[ ! -d "$APP_SRC" ]]; then
+              APP_SRC="$(find "$MOUNT_DIR" -maxdepth 1 -name '*.app' -print -quit)"
+            fi
+          fi
+          verify_app() {
+            [[ -d "$1" && ! -L "$1" ]] || return 1
+            [[ "$(plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist")" == io.github.linkdownloader.mac ]] || return 1
+            codesign --verify --deep --strict "$1"
+          }
+          verify_app "$APP_SRC"
+          if [[ -n "$DMG_URL" ]]; then
+            ditto "$APP_SRC" "$TARGET"
+          else
+            # Leave only one copy for LaunchServices to resolve.
+            mv "$APP_SRC" "$TARGET"
+          fi
+          verify_app "$TARGET"
+          xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET"
 
       - name: Install XcodeGen if missing
         run: |
           set -euo pipefail
+          model="$(/usr/sbin/sysctl -n hw.model)"
+          guest="$(/usr/sbin/sysctl -n kern.hv_vmm_present)"
+          [[ "$model" == VirtualMac* && "$guest" == 1 ]] || exit 1
+          [[ "${LD_DISPOSABLE_MAC:-}" == 1 ]] || exit 1
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
           fi
@@ -160,13 +209,17 @@ jobs:
       - name: Generate and build XCUITest bundle
         run: |
           set -euo pipefail
-          xcodegen generate --spec apple/macos/uitests/project.yml --project apple/macos/uitests
+          model="$(/usr/sbin/sysctl -n hw.model)"
+          guest="$(/usr/sbin/sysctl -n kern.hv_vmm_present)"
+          [[ "$model" == VirtualMac* && "$guest" == 1 ]] || exit 1
+          [[ "${LD_DISPOSABLE_MAC:-}" == 1 ]] || exit 1
+          xcodegen generate --spec harness/apple/macos/uitests/project.yml --project harness/apple/macos/uitests
           xcodebuild build-for-testing \
-            -project apple/macos/uitests/LinkDownloaderMacUITests.xcodeproj \
+            -project harness/apple/macos/uitests/LinkDownloaderMacUITests.xcodeproj \
             -scheme LinkDownloaderMacUITests \
             -configuration Debug \
             -destination "platform=macOS,arch=${ARCH}" \
-            -derivedDataPath apple/macos/uitests/DerivedData.noindex
+            -derivedDataPath harness/apple/macos/uitests/DerivedData.noindex
 
       # GitHub-hosted macOS runners keep SIP enabled, so /Library/Application Support/com.apple.TCC/TCC.db
       # cannot be modified directly. Enabling passwordless Automation Mode via `automationmodetool`
@@ -179,6 +232,10 @@ jobs:
       - name: Enable macOS UI automation mode
         run: |
           set -euo pipefail
+          model="$(/usr/sbin/sysctl -n hw.model)"
+          guest="$(/usr/sbin/sysctl -n kern.hv_vmm_present)"
+          [[ "$model" == VirtualMac* && "$guest" == 1 ]] || exit 1
+          [[ "${LD_DISPOSABLE_MAC:-}" == 1 ]] || exit 1
           sudo DevToolsSecurity -enable || true
           sudo automationmodetool enable-automationmode-without-authentication
           automationmodetool || true
@@ -188,8 +245,11 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          rm -rf "$RESULT_BUNDLE" "$RESULT_ZIP"
-          XCTESTRUN="$(find apple/macos/uitests/DerivedData.noindex/Build/Products -maxdepth 1 -name '*.xctestrun' -print -quit)"
+          model="$(/usr/sbin/sysctl -n hw.model)"
+          guest="$(/usr/sbin/sysctl -n kern.hv_vmm_present)"
+          [[ "$model" == VirtualMac* && "$guest" == 1 ]] || exit 1
+          [[ "${LD_DISPOSABLE_MAC:-}" == 1 ]] || exit 1
+          XCTESTRUN="$(find harness/apple/macos/uitests/DerivedData.noindex/Build/Products -maxdepth 1 -name '*.xctestrun' -print -quit)"
           if [ -z "$XCTESTRUN" ]; then
             echo "::error::No .xctestrun file found in DerivedData.noindex/Build/Products"
             exit 1
@@ -199,34 +259,48 @@ jobs:
             -xctestrun "$XCTESTRUN" \
             -destination "platform=macOS,arch=${ARCH}" \
             -only-testing:LinkDownloaderMacUITests \
-            -resultBundlePath "$RESULT_BUNDLE"
+            -resultBundlePath "$RESULT_BUNDLE" >"$RUNNER_TEMP/xcuitest.log" 2>&1
 
-      - name: Archive xcresult bundle
-        if: always() && steps.run_tests.outcome != 'skipped'
+      # Keep raw logs, AX trees, manifest and the complete result bundle on the runner.
+      - name: Export failure attachments
+        id: export_failures
+        if: always() && steps.disposable.outcome == 'success' && steps.run_tests.outcome == 'failure'
         run: |
           set -euo pipefail
-          if [ -d "$RESULT_BUNDLE" ]; then
-            (cd "$(dirname "$RESULT_BUNDLE")" && zip -ryq "$(basename "$RESULT_ZIP")" "$(basename "$RESULT_BUNDLE")")
-            ls -lh "$RESULT_ZIP"
-          else
-            echo "::warning::Result bundle not found at ${RESULT_BUNDLE}"
+          model="$(/usr/sbin/sysctl -n hw.model)"
+          guest="$(/usr/sbin/sysctl -n kern.hv_vmm_present)"
+          [[ "$model" == VirtualMac* && "$guest" == 1 ]] || exit 1
+          [[ "${LD_DISPOSABLE_MAC:-}" == 1 ]] || exit 1
+          if [[ -d "$RESULT_BUNDLE" ]]; then
+            images="$(mktemp -d "$RUNNER_TEMP/failure-attachments.XXXXXX")"
+            xcrun xcresulttool export attachments --only-failures \
+              --path "$RESULT_BUNDLE" --output-path "$images" >/dev/null
+            echo "images=$images" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Upload xcresult artifact
-        if: always() && steps.run_tests.outcome != 'skipped'
+      - name: Upload failure images only
+        if: always() && steps.disposable.outcome == 'success' && steps.run_tests.outcome == 'failure' && steps.export_failures.outcome == 'success' && steps.export_failures.outputs.images != ''
         uses: actions/upload-artifact@v4
         with:
-          name: LinkDownloaderMacUITests-xcresult
-          path: ${{ runner.temp }}/LinkDownloaderMacUITests.xcresult.zip
-          retention-days: 14
-          if-no-files-found: warn
+          name: LinkDownloaderMacUITests-failure-images
+          path: |
+            ${{ steps.export_failures.outputs.images }}/*.png
+            ${{ steps.export_failures.outputs.images }}/*.jpg
+            ${{ steps.export_failures.outputs.images }}/*.jpeg
+            ${{ steps.export_failures.outputs.images }}/*.heic
+          retention-days: 1
+          if-no-files-found: ignore
 
       - name: Summarize test results and enforce pass / no-skip gate
-        if: always() && steps.run_tests.outcome != 'skipped'
+        if: always() && steps.disposable.outcome == 'success' && (steps.run_tests.outcome == 'success' || steps.run_tests.outcome == 'failure')
         env:
           XCODEBUILD_OUTCOME: ${{ steps.run_tests.outcome }}
         run: |
           set -euo pipefail
+          model="$(/usr/sbin/sysctl -n hw.model)"
+          guest="$(/usr/sbin/sysctl -n kern.hv_vmm_present)"
+          [[ "$model" == VirtualMac* && "$guest" == 1 ]] || exit 1
+          [[ "${LD_DISPOSABLE_MAC:-}" == 1 ]] || exit 1
           ARGS=(
             --xcresult "$RESULT_BUNDLE"
             --xcodebuild-outcome "$XCODEBUILD_OUTCOME"
@@ -235,4 +309,4 @@ jobs:
           if [ "${HAS_SUPPORTED_BROWSER:-0}" = "1" ]; then
             ARGS+=(--fail-on-skip)
           fi
-          python3 apple/macos/uitests/summarize_xcresult.py "${ARGS[@]}"
+          python3 harness/apple/macos/uitests/summarize_xcresult.py "${ARGS[@]}"
