@@ -1,11 +1,11 @@
 #!/bin/bash
 # 使用 Apple Developer ID 对 macOS 版进行签名、重新打包 DMG、公证并装订票据
-# 用法：SIGN_ID='Developer ID Application: 名称 (TEAMID)' apple/macos/sign_and_notarize.sh [dist/链接解析下载器.app]
+# 用法：SIGN_ID='Developer ID Application: 名称 (TEAMID)' apple/macos/sign_and_notarize.sh
 set +x
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
 ENTITLEMENTS="$SCRIPT_DIR/entitlements.plist"
 
 SIGN_ID="${SIGN_ID:-}"
@@ -25,22 +25,8 @@ if [ -z "$SIGN_ID" ]; then
     exit 1
 fi
 
-if [ $# -ge 1 ]; then
-    case "$1" in
-        /*) APP_PATH="$1" ;;
-        *)
-            if [ -e "$1" ]; then
-                APP_PATH="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
-            else
-                APP_PATH="$ROOT_DIR/$1"
-            fi
-            ;;
-    esac
-else
-    APP_PATH="$ROOT_DIR/dist/链接解析下载器.app"
-fi
-APP_PATH="${APP_PATH%/}"
-
+[[ $# == 0 ]] || { echo "Only the packaged app in dist can be signed" >&2; exit 1; }
+APP_PATH="$ROOT_DIR/dist/链接解析下载器.app"
 cd "$ROOT_DIR"
 
 if [ ! -d "$APP_PATH/Contents" ]; then
@@ -63,7 +49,45 @@ ARCH=$(uname -m)
 APP_NAME=$(basename "$APP_PATH")
 VOL_NAME="${APP_NAME%.app}"
 
-TMP_DIR=$(mktemp -d)
+[[ $VER =~ ^[0-9]+(\.[0-9]+)+$ && $APPLE_REL =~ ^[0-9]+$ && $ARCH =~ ^[a-zA-Z0-9_]+$ ]] || exit 1
+OUTPUT="dist/LinkDownloader-$VER-mac.$APPLE_REL-macos-$ARCH.dmg"
+
+# PyInstaller frameworks use internal symlinks. Reject links out of the bundle,
+# hard-linked binaries and substituted staging directories before codesign.
+python3 - "$APP_PATH" "$OUTPUT" <<'PYTHON'
+import os, stat, sys
+from pathlib import Path
+
+app, dmg = map(Path, sys.argv[1:])
+
+
+def check(path, kind):
+    info = path.lstat()
+    if (not kind(info.st_mode) or info.st_uid != os.getuid()
+            or (kind == stat.S_ISREG and info.st_nlink != 1)):
+        raise SystemExit(f"Unsafe release artifact: {path}")
+
+
+def abort(error):
+    raise error
+
+
+for directory in (app.parent, app, app / "Contents"):
+    check(directory, stat.S_ISDIR)
+if dmg.exists() or dmg.is_symlink():
+    check(dmg, stat.S_ISREG)
+
+for root, dirs, files in os.walk(app, onerror=abort):
+    for name in dirs + files:
+        path = Path(root, name)
+        if path.is_symlink():
+            if not path.resolve(strict=True).is_relative_to(app):
+                raise SystemExit(f"External bundle link: {path}")
+        else:
+            check(path, stat.S_ISDIR if path.is_dir() else stat.S_ISREG)
+PYTHON
+
+TMP_DIR=$(mktemp -d "$ROOT_DIR/dist/.release.XXXXXXXX")
 cleanup() {
     rm -rf "$TMP_DIR"
 }
@@ -170,11 +194,11 @@ echo "校验应用签名 …"
 checked "codesign deep verification" "$APP_PATH" codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
 echo "重新生成 DMG …"
-mkdir -p dist "$TMP_DIR/dmg"
-touch dist/.metadata_never_index "$TMP_DIR/dmg/.metadata_never_index"
+mkdir "$TMP_DIR/dmg"
+touch "$TMP_DIR/dmg/.metadata_never_index"
 ditto "$APP_PATH" "$TMP_DIR/dmg/$APP_NAME"
 ln -s /Applications "$TMP_DIR/dmg/Applications"
-DMG="dist/LinkDownloader-$VER-mac.$APPLE_REL-macos-$ARCH.dmg"
+DMG="$TMP_DIR/${OUTPUT##*/}"
 hdiutil create -quiet -volname "$VOL_NAME" -srcfolder "$TMP_DIR/dmg" -fs HFS+ -format UDZO -ov "$DMG"
 
 echo "签名 DMG …"
@@ -206,4 +230,5 @@ checked "stapler validate" "$DMG" xcrun stapler validate "$DMG"
 echo "校验 Gatekeeper 签名评估 …"
 checked "spctl assessment" "$DMG" spctl -a -t open --context context:primary-signature -vv "$DMG"
 
-echo "完成：$DMG"
+mv -f "$DMG" "$OUTPUT"
+echo "完成：$OUTPUT"

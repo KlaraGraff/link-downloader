@@ -3,11 +3,52 @@ set +x
 set -euo pipefail
 umask 077
 
-dir="${RUNNER_TEMP:?}/link-signing"
+fail() { echo "::error::$1" >&2; exit 1; }
+
+# Both steps must fail before even inspecting a path on a non-release runner.
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted &&
+   ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} =~ ^refs/tags/v[0-9]+(\.[0-9]+)*-apple\.[0-9]+$ &&
+   ${RUNNER_TEMP:-} == /* && $RUNNER_TEMP != / &&
+   ${GITHUB_RUN_ID:-} =~ ^[0-9]+$ && ${GITHUB_RUN_ATTEMPT:-} =~ ^[0-9]+$ ]] ||
+    fail "Signing requires a GitHub-hosted Apple release tag push"
+[[ -d "$RUNNER_TEMP" && -O "$RUNNER_TEMP" && ! -L "$RUNNER_TEMP" ]] || fail "Invalid runner temp"
+
+# Keep credentials out of unrelated child environments.
+export -n APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_PASSWORD APPLE_ID
+prefix="link-signing-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+case ${1:-} in
+    sign)
+        : "${GITHUB_OUTPUT:?}"
+        dir=$(mktemp -d "$RUNNER_TEMP/$prefix.XXXXXXXX")
+        # Publish before touching the search list, so even SIGKILL is recoverable.
+        inode=$(python3 -c 'import os, sys; print(os.lstat(sys.argv[1]).st_ino)' "$dir")
+        printf 'state=%s:%s\n' "${dir##*/}" "$inode" >> "$GITHUB_OUTPUT"
+        ;;
+    cleanup)
+        [[ -n ${SIGNING_STATE:-} ]] || exit 0  # setup never ran
+        leaf=${SIGNING_STATE%:*}
+        [[ $leaf == "$prefix."* && ${leaf#"$prefix."} =~ ^[a-zA-Z0-9]{8}$ ]] || fail "Invalid signing state"
+        dir="$RUNNER_TEMP/$leaf"
+        python3 - "$dir" "${SIGNING_STATE##*:}" <<'PYTHON' || fail "Invalid signing directory"
+import os, stat, sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+info = directory.lstat()
+if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+        or info.st_uid != os.getuid() or str(info.st_ino) != sys.argv[2]):
+    sys.exit(1)
+for child in directory.iterdir():
+    item = child.lstat()
+    if not stat.S_ISREG(item.st_mode) or item.st_uid != os.getuid() or item.st_nlink != 1:
+        sys.exit(1)
+PYTHON
+        ;;
+    *) fail "Expected sign or cleanup" ;;
+esac
 export SIGNING_KEYCHAIN="$dir/release.keychain-db"
 cert="$dir/developer.p12"
 saved="$dir/user-search-list"
-fail() { echo "::error::$1" >&2; exit 1; }
 
 # Capture before create-keychain can affect the list. A JSON array also makes
 # truncation at a complete line boundary detectable during crash recovery.
@@ -75,10 +116,10 @@ if [[ $1 == cleanup ]]; then
     fi
     [[ $restore_failed == 0 ]] || fail "Cannot restore user keychain search list"
     [[ $cleanup_failed == 0 ]] || fail "Cannot remove temporary signing files or keychain"
+    python3 -c 'import os, sys; os.rmdir(sys.argv[1])' "$dir"
     exit 0
 fi
 
-[[ $1 == sign && ${GITHUB_EVENT_NAME:-} == push && ${GITHUB_REF:-} == refs/tags/v*-apple.* ]] || exit 1
 for key in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
     if [[ -z ${!key:-} ]]; then
         echo "::error::Missing Actions secret $key"
@@ -101,9 +142,6 @@ private_security() {
     } | security -i >/dev/null 2>&1
 }
 
-# Keep credentials out of unrelated child environments.
-export -n APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_PASSWORD APPLE_ID
-mkdir "$dir"
 search_list save || fail "Cannot read or validate user keychain search list"
 trap 'restore_search_list || fail "Cannot restore user keychain search list"' EXIT
 trap 'exit $?' ERR

@@ -2,6 +2,7 @@
 # 打包 macOS 版：生成 dist/链接解析下载器.app 和 dist/LinkDownloader-版本-mac.N-macos-芯片.dmg（N 来自 apple/version.json 的 apple_release）
 # 先准备好（见 使用文档/Mac版说明.md）：.venv（Python 3.13）、Go、ffmpeg/ 里的 ffmpeg 和 ffprobe
 set -euo pipefail
+unset SIGN_ID
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$ROOT_DIR"
@@ -57,7 +58,7 @@ LD_MAC_APP="dist/$NAME.app" "$PY" apple/macos/tests/test_mac_bundle.py -q || { e
 ditto apple/macos/resources "dist/$NAME.app/Contents/Resources"
 
 # 没有苹果开发者证书：用临时签名（Apple 芯片的 Mac 上没有签名的程序不能运行）
-codesign --force --deep --sign "${SIGN_ID:--}" "dist/$NAME.app"
+codesign --force --deep --sign - "dist/$NAME.app"
 codesign --verify --deep --strict "dist/$NAME.app"
 
 echo "生成 DMG …"

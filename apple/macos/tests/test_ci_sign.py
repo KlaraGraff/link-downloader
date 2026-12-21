@@ -21,12 +21,10 @@ class SigningSearchListTests(unittest.TestCase):
                 second = root / "other"
                 first.touch()
                 second.touch()
-                directory = root / "link-signing"
-                keychain = directory / "release.keychain-db"
-                snapshot = directory / "user-search-list"
+                output = root / "output"
                 tools = root / "bin"
                 tools.mkdir()
-                for name in ("bash", "mkdir", "mv", "rm", "awk", "grep"):
+                for name in ("bash", "mkdir", "mv", "rm", "awk", "grep", "mktemp"):
                     (tools / name).symlink_to("/bin/" + name if name in ("bash", "mkdir", "mv", "rm")
                                               else "/usr/bin/" + name)
                 (tools / "python3").symlink_to(sys.executable)
@@ -92,19 +90,24 @@ fi
                 inner.parent.mkdir(parents=True)
                 inner.write_text('codesign --sign "$SIGN_ID" mock.app\n')
                 env = dict(PATH=str(tools), RUNNER_TEMP=tmp, MODE=mode,
-                           GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v1-apple.1",
+                           GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
+                           GITHUB_OUTPUT=str(output), GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v1-apple.1",
                            GITHUB_RUN_ID="1", GITHUB_RUN_ATTEMPT="1", APPLE_TEAM_ID="TEAM",
                            APPLE_CERTIFICATE="mock", APPLE_CERTIFICATE_PASSWORD="mock",
                            APPLE_ID="mock", APPLE_PASSWORD="mock")
                 script = str(Path(__file__).resolve().parents[1] / "ci_sign.sh")
                 # Signal only the child shell we start, after it sets the search list.
                 if mode == "corrupt_saved":
-                    inner.write_text('printf "[" >"$RUNNER_TEMP/link-signing/user-search-list"\n')
+                    inner.write_text('printf "[" >"${SIGNING_KEYCHAIN%/*}/user-search-list"\n')
                 if mode in ("TERM", "INT", "KILL"):
                     inner.write_text('kill -' + mode + ' "$SIGN_PID"\n')
                 command = 'export SIGN_PID=$$; exec bash "$@"'
                 result = subprocess.run(["bash", "-c", command, "_", script, "sign", "mock.dmg"],
                                         cwd=root, env=env, capture_output=True, timeout=15)
+                env["SIGNING_STATE"] = output.read_text().strip().split("=", 1)[1]
+                directory = root / env["SIGNING_STATE"].split(":")[0]
+                keychain = directory / "release.keychain-db"
+                snapshot = directory / "user-search-list"
                 expected = dict(success=0, ERR=9, TERM=143, INT=130, KILL=-signal.SIGKILL)
                 self.assertEqual(result.returncode, expected.get(mode, 1))
                 calls = root / "calls"
