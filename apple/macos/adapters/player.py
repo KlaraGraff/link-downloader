@@ -33,7 +33,7 @@ def _status(window, status):
     elif status == "missing":
         window.notify("无法读取视频，请检查文件是否已移动或删除", "error")
     elif status in ("unavailable", "invalidRequest", "noMovie", "unplayable", "playbackFailed"):
-        window.notify("播放器不可用，请用「打开文件」", "error")
+        window.notify("播放器不可用，请在任务列表中选择「打开文件」，或在历史记录中选择「打开」", "error")
 
 
 def _play(window, snapshot):
