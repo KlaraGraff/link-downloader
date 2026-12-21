@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -509,20 +510,32 @@ func TestDecryptWhileDownloading(t *testing.T) {
 }
 
 func TestRateLimit(t *testing.T) {
-	ts := &testServer{data: randomData(t, 4<<20)}
-	srv := httptest.NewServer(ts)
-	defer srv.Close()
+	const conns, chunk, rate = 4, 256 << 10, 2 << 20
+	data := randomData(t, 4<<20)
 	path := filepath.Join(t.TempDir(), "a.pandl")
-	start := time.Now()
-	if _, err := run(t, Options{Path: path, Conns: 4, MinSplit: 256 << 10, Limiter: NewRateLimiter(2 << 20)}, staticSource(srv.URL, -1), State{}); err != nil {
-		t.Fatal(err)
+	// 内存源配合虚拟时钟，固定每次读取的大小，不受 HTTP 分包和机器负载影响。
+	src := func(context.Context, bool) (*Source, error) {
+		return &Source{Size: int64(len(data)), Open: func(_ context.Context, off, end int64) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(data[off:end])), nil
+		}}, nil
 	}
-	el := time.Since(start)
-	checkFile(t, path, ts.data)
-	// 4MB / 2MB/s = 2 秒，减去突发额度（0.25 秒）和最后 4 条连接欠的账（各 256KB，共 0.5 秒）
-	if el < 1200*time.Millisecond || el > 4*time.Second {
-		t.Fatalf("限速不准确：用时 %v", el)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		limiter := NewRateLimiter(rate)
+		opts := Options{Path: path, Conns: conns, MinSplit: 1 << 20, BufSize: chunk, Limiter: limiter}
+		start := time.Now()
+		if _, err := run(t, opts, src, State{}); err != nil {
+			t.Fatal(err)
+		}
+		elapsed := time.Since(start)
+		// 桶从空开始。每段最后一块只记账不等，结束时至少欠最后一块，至多欠每条连接一块。
+		want := time.Duration(len(data)) * time.Second / rate
+		const perChunk = chunk * time.Second / rate
+		debt := limiter.Take(0)
+		if debt < perChunk || debt > conns*perChunk || elapsed+debt != want {
+			t.Fatalf("限速不准确：用时 %v，欠账 %v，合计应为 %v", elapsed, debt, want)
+		}
+	})
+	checkFile(t, path, data)
 }
 
 func TestEmptyFile(t *testing.T) {
