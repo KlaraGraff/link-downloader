@@ -2,10 +2,37 @@ import CoreKit
 import PanKit
 import SwiftUI
 
+enum AppLaunchMode: Sendable {
+    case live, testHost, uiTest
+
+    // Distribution binaries never inspect process markers or look up XCTest classes.
+    #if DEBUG
+    static let current = resolve(
+        allowsTesting: true,
+        arguments: ProcessInfo.processInfo.arguments,
+        environment: ProcessInfo.processInfo.environment,
+        hasXCTestCase: NSClassFromString("XCTestCase") != nil
+    )
+    #else
+    static let current = AppLaunchMode.live
+    #endif
+
+    static func resolve(
+        allowsTesting: Bool,
+        arguments: [String],
+        environment: [String: String],
+        hasXCTestCase: Bool
+    ) -> Self {
+        guard allowsTesting else { return .live }
+        if arguments.contains("-LD_UITEST_ISOLATED") { return .uiTest }
+        if environment["XCTestConfigurationFilePath"] != nil || hasXCTestCase { return .testHost }
+        return .live
+    }
+}
+
 @main
 struct LinkDownloaderApp: App {
-    static let uiTestIsolatedArgument = "-LD_UITEST_ISOLATED"
-    static var isUITestIsolated: Bool { ProcessInfo.processInfo.arguments.contains(uiTestIsolatedArgument) }
+    static var isUITestIsolated: Bool { AppLaunchMode.current == .uiTest }
 
     static func resolveUITestDataDirectory(
         overridePath: String? = ProcessInfo.processInfo.environment["LD_UITEST_DATA_DIR"],
@@ -25,7 +52,7 @@ struct LinkDownloaderApp: App {
         guard let dataDir = resolveUITestDataDirectory(overridePath: overridePath),
               let defaults = UserDefaults(suiteName: suite),
               let prefs = UserDefaultsPreferencesStore(suiteName: suite) else {
-            fatalError("Refusing to start \(uiTestIsolatedArgument) outside isolated temporary storage")
+            fatalError("Refusing to start UI tests outside isolated temporary storage")
         }
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         var tasks = [DownloadTaskRecord(id: "uitest-task-1", title: "示例已完成视频", platform: "B站", optionLabel: "1080P 高清", status: .done, downloadedBytes: 38_400_000, totalBytes: 38_400_000)]
@@ -49,23 +76,24 @@ struct LinkDownloaderApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @Environment(\.scenePhase) private var scenePhase
 
-    @State private var router: AppRouter = {
-        if Self.isUITestIsolated || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
-            let suiteName = "io.github.klaragraff.linkdownloader.testhost.router.\(UUID().uuidString)"
-            let tempCaches = Self.isUITestIsolated
-                ? AppEnvironment.sharedLive.core.paths.caches
-                : FileManager.default.temporaryDirectory.appendingPathComponent("ld-testhost-caches-\(UUID().uuidString)", isDirectory: true)
-            return AppRouter(
-                userDefaults: UserDefaults(suiteName: suiteName),
-                restorePersistedDestination: false,
-                torrentCachesDirectory: tempCaches
-            )
+    static func makeRouter(
+        mode: AppLaunchMode = .current,
+        suiteName: String = "io.github.klaragraff.linkdownloader.testhost.router.\(UUID().uuidString)"
+    ) -> AppRouter {
+        if mode == .live {
+            return AppRouter(userDefaults: .standard, restorePersistedDestination: true)
+        }
+        guard let defaults = UserDefaults(suiteName: suiteName) else {
+            fatalError("Refusing to run tests with standard router defaults")
         }
         return AppRouter(
-            userDefaults: .standard,
-            restorePersistedDestination: true
+            userDefaults: defaults,
+            restorePersistedDestination: false,
+            torrentCachesDirectory: AppEnvironment.sharedLive.core.paths.caches
         )
-    }()
+    }
+
+    @State private var router = LinkDownloaderApp.makeRouter()
     @State private var environment = AppEnvironment.sharedLive
 
     var body: some Scene {

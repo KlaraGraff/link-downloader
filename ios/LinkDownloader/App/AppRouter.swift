@@ -208,7 +208,7 @@ final class AppRouter {
 
     private let persistenceDefaults: UserDefaults?
     private let persistenceKey: String
-    private let torrentCachesDirectory: URL
+    let torrentCachesDirectory: URL
     private var toastTask: Task<Void, Never>?
     private var queuedPanPayload: String = ""
     private var queuedTelegramPayload: String = ""

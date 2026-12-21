@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import WebKit
 import XCTest
 @testable import CoreKit
 
@@ -87,11 +88,28 @@ final class PageFetcherTests: XCTestCase {
 
     // MARK: - Local HTTP Server + WKWebView Fixture Tests
 
+    private static func isolatedFetcher() -> PageFetcher {
+        PageFetcher(makeDataStore: { .nonPersistent() }, makeProbeConfiguration: { .ephemeral })
+    }
+
+    func testFetchUsesInjectedWebsiteDataStore() async throws {
+        let server = try LocalFixtureHTTPServer()
+        defer { server.stop() }
+        let created = expectation(description: "Fetch requests an isolated store")
+        let fetcher = PageFetcher(makeDataStore: {
+            created.fulfill()
+            return .nonPersistent()
+        }, makeProbeConfiguration: { .ephemeral })
+        let html = try await fetcher.fetch(url: "\(server.baseURL)/js-only-hls", marks: ["JSOnlyHLS"])
+        XCTAssertTrue(html?.contains("JSOnlyHLS") == true)
+        await fulfillment(of: [created], timeout: 1)
+    }
+
     func testWatchPlaceholderThenDelayedHLSWins() async throws {
         let server = try LocalFixtureHTTPServer()
         defer { server.stop() }
 
-        let fetcher = PageFetcher()
+        let fetcher = Self.isolatedFetcher()
         let pageURL = "\(server.baseURL)/placeholder-then-hls"
         let start = Date()
         let raw = try await fetcher.watch(
@@ -116,7 +134,7 @@ final class PageFetcherTests: XCTestCase {
         let server = try LocalFixtureHTTPServer()
         defer { server.stop() }
 
-        let fetcher = PageFetcher()
+        let fetcher = Self.isolatedFetcher()
         let pageURL = "\(server.baseURL)/js-only-hls"
         let raw = try await fetcher.watch(
             url: pageURL,
@@ -136,7 +154,7 @@ final class PageFetcherTests: XCTestCase {
         let server = try LocalFixtureHTTPServer()
         defer { server.stop() }
 
-        let fetcher = PageFetcher()
+        let fetcher = Self.isolatedFetcher()
         let pageURL = "\(server.baseURL)/large-mp4"
         let start = Date()
         let raw = try await fetcher.watch(
@@ -159,7 +177,7 @@ final class PageFetcherTests: XCTestCase {
         let server = try LocalFixtureHTTPServer()
         defer { server.stop() }
 
-        let fetcher = PageFetcher()
+        let fetcher = Self.isolatedFetcher()
         let pageURL = "\(server.baseURL)/timeout-weak"
         let start = Date()
         let raw = try await fetcher.watch(
@@ -184,7 +202,7 @@ final class PageFetcherTests: XCTestCase {
         let server = try LocalFixtureHTTPServer()
         defer { server.stop() }
 
-        let fetcher = PageFetcher()
+        let fetcher = Self.isolatedFetcher()
         let pageURL = "\(server.baseURL)/timeout-weak"
         let start = Date()
         let task = Task {

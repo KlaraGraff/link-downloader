@@ -250,6 +250,7 @@ final class NavigationSwipeUITests: XCTestCase {
 
         let webNavBar = app.navigationBars["登录 B站"]
         XCTAssertTrue(webNavBar.waitForExistence(timeout: Self.uiTimeout), "WebLoginSheet should present over LoginView")
+        XCTAssertTrue(app.webViews.staticTexts["Offline login fixture"].waitForExistence(timeout: Self.uiTimeout))
         assertSidebarClosed(in: app, context: "when WebLoginSheet opens")
 
         // Left-edge swipe inside WebLoginSheet must never leak through to SidebarContainer

@@ -17,6 +17,11 @@ struct WebLoginSheet: View {
     @State private var isSaving: Bool = false
     @State private var didSaveSuccessfully: Bool = false
 
+    private var startURL: URL {
+        guard AppLaunchMode.current == .uiTest else { return preset.loginURL }
+        return URL(string: "data:text/html;charset=utf-8,%3Ch1%3EOffline%20login%20fixture%3C/h1%3E")!
+    }
+
     private var isBilibili: Bool {
         preset.site.lowercased() == "bilibili.com"
     }
@@ -36,7 +41,7 @@ struct WebLoginSheet: View {
                 }
 
                 WebLoginWebView(
-                    initialURL: preset.loginURL,
+                    initialURL: startURL,
                     domainsToClear: clearExistingCookies ? LoginViewModel.domains(for: preset.site) : [],
                     controller: webController
                 )
@@ -92,7 +97,7 @@ struct WebLoginSheet: View {
                     Button {
                         Task {
                             await webController.clearCookies(forDomains: LoginViewModel.domains(for: preset.site))
-                            webController.load(url: preset.loginURL)
+                            webController.load(url: startURL)
                             bannerText = "已清除网页旧登录缓存，请重新登录"
                         }
                     } label: {
@@ -295,7 +300,7 @@ private struct WebLoginWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default()
+        config.websiteDataStore = AppLaunchMode.current == .live ? .default() : .nonPersistent()
         config.allowsInlineMediaPlayback = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 

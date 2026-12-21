@@ -4,6 +4,7 @@ import MediaKit
 import Observation
 import PanKit
 import UIKit
+import WebKit
 import os
 
 /// Dependency container holding protocol-typed services so SwiftUI views stay decoupled for Previews (PLAN.md §4).
@@ -92,24 +93,68 @@ final class AppEnvironment {
     /// Under XCTest, boots into a fresh temporary directory with an isolated UserDefaults suite
     /// and in-memory Keychain so the test host never reads or writes persistent app state.
     static let sharedLive: AppEnvironment = {
-        if LinkDownloaderApp.isUITestIsolated {
+        switch AppLaunchMode.current {
+        case .live:
+            return AppEnvironment.live()
+        case .uiTest:
             return LinkDownloaderApp.makeUITestIsolatedEnvironment()
-        }
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+        case .testHost:
             let tempRoot = FileManager.default.temporaryDirectory
                 .appendingPathComponent("ld-testhost-\(UUID().uuidString)", isDirectory: true)
             let suiteName = "io.github.klaragraff.linkdownloader.testhost.\(UUID().uuidString)"
-            let isolatedDefaults = UserDefaults(suiteName: suiteName) ?? .standard
-            let prefsStore: any PreferencesStore = UserDefaultsPreferencesStore(suiteName: suiteName)
-                ?? UserDefaultsPreferencesStore.inMemory()
-            return AppEnvironment.live(
-                paths: .temporary(root: tempRoot),
-                keychainStore: KeychainStore.inMemory(),
-                preferencesStore: prefsStore,
-                onboardingDefaults: isolatedDefaults
+            guard let defaults = UserDefaults(suiteName: suiteName),
+                  let preferences = UserDefaultsPreferencesStore(suiteName: suiteName) else {
+                fatalError("Refusing to run XCTest with standard defaults")
+            }
+
+            // Integration tests share the process-wide CPython and Pan runtimes.
+            // Keep queue, Photos, notifications and background work inside test doubles.
+            let paths = StoragePaths.temporary(root: tempRoot)
+            let keychain = KeychainStore.inMemory()
+            let host = HostServicesImpl(
+                keychainStore: keychain,
+                pageFetcher: PageFetcher(makeDataStore: { .nonPersistent() }, makeProbeConfiguration: { .ephemeral })
+            )
+            let runtime = EmbeddedPythonRuntime(
+                transport: CPythonHostTransport(),
+                paths: paths,
+                pythonHome: CPythonHostTransport.defaultPythonHome(),
+                hostServices: host
+            )
+            let pan = PanEngineSeam.make(
+                paths: paths,
+                keychainStore: keychain,
+                muxer: AVFoundationMuxer(),
+                appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.8.1"
+            )
+            let core = CoreServices(
+                paths: paths,
+                pythonRuntime: runtime,
+                parseService: PythonParseService(runtime: runtime, hostServices: host),
+                downloadQueue: FakeDownloadQueue(),
+                progressStore: FakeProgressStore(),
+                backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: FakeNetGuard(),
+                mediaSaver: FakeMediaSaver(),
+                library: FakeLibrary(),
+                hostServices: host,
+                helpService: PythonHelpService(runtime: runtime),
+                preferencesStore: preferences
+            )
+            return AppEnvironment(
+                core: core,
+                panEngine: pan.engine,
+                media: .preview,
+                isPanEngineLive: pan.isLive,
+                initiallyReady: false,
+                keychainStore: keychain,
+                notifier: NoopNotifier(),
+                onboardingDefaults: defaults,
+                setIdleTimerDisabled: { _ in },
+                beginBackgroundTask: { _, _ in .invalid },
+                endBackgroundTask: { _ in }
             )
         }
-        return AppEnvironment.live()
     }()
 
     init(
