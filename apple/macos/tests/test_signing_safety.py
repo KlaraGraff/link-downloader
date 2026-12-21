@@ -1,0 +1,179 @@
+"""Exercise the release scripts with a private allowlisted PATH and dummy inputs."""
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+MAC = Path(__file__).resolve().parents[1]
+APP = "链接解析下载器.app"
+DMG = "dist/LinkDownloader-1.2-mac.1-macos-arm64.dmg"
+
+FAKE = r'''#!/bin/bash
+set -eu
+tool=${0##*/}
+echo "$tool $*" >> "$LOG"
+case "$tool" in
+    security)
+        case "$1" in
+            -i)
+                read -r command rest
+                case "$command" in
+                    '"create-keychain"') : > "$SIGNING_KEYCHAIN" ;;
+                    '"import"') [[ $rest == *p12-secret* ]] ;;
+                esac ;;
+            list-keychains)
+                if [[ $# == 3 ]]; then printf '"%s/login"\n' "$RUNNER_TEMP"; fi ;;
+            find-identity)
+                echo '1) 0123456789abcdef0123456789abcdef01234567 "Developer ID Application: Demo (TEAM)"' ;;
+            delete-keychain) rm "$2" ;;
+            set-keychain-settings) ;;
+            *) exit 1 ;;
+        esac ;;
+    codesign)
+        if [[ $1 == -dv ]]; then
+            echo 'TeamIdentifier=TEAM'
+            echo 'Authority=Developer ID Application: Demo (TEAM)'
+        elif [[ $2 == --timestamp && ! -e retried ]]; then
+            touch retried
+            echo 'A timestamp was expected but was not found.' >&2
+            exit 1
+        fi ;;
+    xcrun) if [[ $1 == notarytool ]]; then exec "$@"; fi ;;
+    notarytool)
+        if [[ $1 == store-credentials ]]; then
+            read -r password
+            [[ $password == apple-secret ]]
+        else
+            echo 'status: Accepted'
+        fi ;;
+    uuidgen) echo generated-secret ;;
+    base64) cat ;;
+    uname) echo arm64 ;;
+    hdiutil) touch "${!#}" ;;
+    ffmpeg) echo ' ass ' ;;
+    builder)
+        case "$1" in
+            -c) echo 1 ;;
+            -m) mkdir -p dist/链接解析下载器.app/Contents ;;
+        esac ;;
+esac
+'''
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS signing scripts")
+class SigningSafetyTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        tools = self.root / "bin"
+        for folder in ("bin", "apple/macos", "app", "ffmpeg", "pan"):
+            (self.root / folder).mkdir(parents=True)
+        for script in ("package.sh", "sign_and_notarize.sh", "ci_sign.sh", "entitlements.plist"):
+            shutil.copy(MAC / script, self.root / "apple/macos")
+        (self.root / "app/__init__.py").write_text("APP_VERSION = '1.2'\n")
+        (self.root / "apple/version.json").write_text('{"apple_release": 1}')
+        (self.root / "login").touch()
+        for name in "bash mkdir mv rm awk grep find sed cat ln tee dirname basename mktemp touch".split():
+            (tools / name).symlink_to(shutil.which(name, path="/bin:/usr/bin"))
+        (tools / "python3").symlink_to(sys.executable)
+        for name in ("security codesign xcrun notarytool uuidgen base64 uname ditto hdiutil "
+                     "spctl iconutil builder go sleep file").split():
+            tool = tools / name
+            tool.write_text(FAKE)
+            tool.chmod(0o700)
+        for name in ("ffmpeg", "ffprobe"):
+            (self.root / "ffmpeg" / name).symlink_to(tools / "builder")
+        self.log = self.root / "argv"
+        self.output = self.root / "output"
+        self.app = self.root / "dist" / APP
+        (self.app / "Contents").mkdir(parents=True)
+        self.env = dict(PATH=str(tools), LOG=str(self.log), SIGN_ID="inherited", PY=str(tools / "builder"))
+        self.hosted = dict(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
+                           RUNNER_TEMP=str(self.root), GITHUB_OUTPUT=str(self.output),
+                           GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", GITHUB_EVENT_NAME="push",
+                           GITHUB_REF="refs/tags/v1.2-apple.1", APPLE_TEAM_ID="TEAM",
+                           APPLE_ID="fixture@example.invalid", APPLE_PASSWORD="apple-secret",
+                           APPLE_CERTIFICATE="certificate-secret", APPLE_CERTIFICATE_PASSWORD="p12-secret")
+
+    def invoke(self, script, *args, extra=None, success=True):
+        result = subprocess.run(["bash", f"apple/macos/{script}.sh", *args], cwd=self.root,
+                                env={**self.env, **(extra or {})}, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode == 0, success, result.stderr)
+        return result
+
+    def test_missing_or_wrong_runner_refuses_both_modes(self):
+        old = self.hosted.copy()
+        del old["GITHUB_ACTIONS"], old["RUNNER_ENVIRONMENT"]
+        for env in (old, *({**self.hosted, key: value} for key, value in (
+                ("GITHUB_ACTIONS", "false"), ("RUNNER_ENVIRONMENT", "self-hosted"),
+                ("RUNNER_TEMP", ""), ("RUNNER_TEMP", "."), ("GITHUB_EVENT_NAME", "pull_request"),
+                ("GITHUB_REF", "refs/heads/apple"), ("GITHUB_REF", "refs/tags/v1-apple.bad")))):
+            for mode in ("sign", "cleanup"):
+                with self.subTest(mode=mode, ref=env["GITHUB_REF"]):
+                    self.invoke("ci_sign", mode, extra=env, success=False)
+                    self.assertFalse(self.log.exists())
+                    self.assertFalse(self.output.exists())
+                    self.assertFalse(list(self.root.glob("link-signing*")))
+
+    def test_package_only_ad_hoc(self):
+        self.invoke("package")
+        self.assertIn(f"codesign --force --deep --sign - dist/{APP}", self.log.read_text())
+        self.assertNotIn("inherited", self.log.read_text())
+
+    def test_local_profile_and_timestamp_retry(self):
+        binary = self.app / "Contents/lib.so"
+        binary.touch()
+        (self.app / "Contents/current").symlink_to("lib.so")
+        self.invoke("sign_and_notarize")
+        calls = self.log.read_text()
+        self.assertIn("--keychain-profile linkdownloader-notary --wait", calls)
+        self.assertNotIn("store-credentials", calls)
+        self.assertNotIn("security ", calls)
+        self.assertEqual(calls.count(str(binary)), 2)
+        self.assertEqual(calls.count("codesign --force --timestamp"), 4)
+        self.assertTrue((self.root / DMG).is_file())
+
+    def test_reject_unstaged_and_linked_artifacts(self):
+        outside = self.root / "installed.app"
+        (outside / "Contents").mkdir(parents=True)
+        self.invoke("sign_and_notarize", str(outside), success=False)
+        for path, target in ((self.app / "Contents/escape", outside),
+                             (self.root / DMG, self.root / "login")):
+            path.symlink_to(target)
+            self.invoke("sign_and_notarize", success=False)
+            path.unlink()
+        binary = self.app / "Contents/lib.so"
+        binary.hardlink_to(self.root / "login")
+        self.invoke("sign_and_notarize", success=False)
+        binary.unlink()
+        shutil.rmtree(self.app)
+        self.app.symlink_to(outside)
+        self.invoke("sign_and_notarize", success=False)
+        self.assertEqual({line.split()[0] for line in self.log.read_text().splitlines()}, {"uname"})
+
+    def test_passwords_and_cleanup(self):
+        self.invoke("ci_sign", "sign", DMG, extra=self.hosted)
+        state = self.output.read_text().strip().split("=")[1]
+        directory = self.root / state.split(":")[0]
+        before = self.log.read_text()
+        cleanup = {**self.hosted, "SIGNING_STATE": state}
+        for invalid in (state + "0", "../" + state):
+            self.invoke("ci_sign", "cleanup", extra={**cleanup, "SIGNING_STATE": invalid}, success=False)
+        swapped = directory.with_suffix(".moved")
+        directory.rename(swapped)
+        directory.symlink_to(swapped)
+        self.invoke("ci_sign", "cleanup", extra=cleanup, success=False)
+        directory.unlink()
+        swapped.rename(directory)
+        self.assertEqual(self.log.read_text(), before)
+        self.invoke("ci_sign", "cleanup", extra=cleanup)
+        calls = self.log.read_text()
+        self.assertNotIn("-secret", calls)
+        self.assertIn("notarytool store-credentials", calls)
+        self.assertIn("--keychain-profile link-123-1 --keychain", calls)
+        self.assertIn(f"security list-keychains -d user -s {self.root}/login\nsecurity delete-keychain", calls)
+        self.assertFalse(directory.exists())
