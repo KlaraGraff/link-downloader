@@ -494,8 +494,17 @@ else:
         app/core/*.py, fsutil.py, task_files.py, ffprog.py missing from the bundle."""
         import subprocess
 
-        script = REPO_ROOT / "ios" / "Scripts" / "sync_python.sh"
-        with tempfile.TemporaryDirectory() as stage:
+        import shutil
+
+        # Use a disposable checkout layout with the production build path.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            script = root / "ios" / "Scripts" / "sync_python.sh"
+            script.parent.mkdir(parents=True)
+            shutil.copyfile(REPO_ROOT / "ios/Scripts/sync_python.sh", script)
+            for rel in ("app", "android", "apple", "requirements.txt", "ios/LinkDownloader"):
+                (root / rel).symlink_to(REPO_ROOT / rel)
+            stage = str(root / "ios/Build/python")
             env = dict(os.environ, SYNC_PYTHON_STAGE_ROOT=stage)
             subprocess.run(["bash", str(script), "--sources-only"], check=True, env=env,
                            stdout=subprocess.DEVNULL, timeout=120)

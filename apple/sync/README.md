@@ -1,28 +1,22 @@
-# Upstream Sync Automation (`apple/sync/`)
+# Upstream release watcher
 
-Implements the local upstream sync pipeline approved in `MODULAR_PLAN.md` (Q6):
+Run `bash apple/sync/sync_upstream.sh --watch` to compare the newest public
+numeric release tag with `upstream_tag` in the adjacent `last_synced.json`.
+The watcher runs only an anonymous HTTPS `git ls-remote` against
+`MoyerZhang-Claude/link-downloader`. It ignores Git configuration and disables
+credential helpers and prompts. All other command modes are refused.
 
-- **Zero GitHub Actions waste**: runs locally in an isolated temporary `git worktree` and queues heavy builds through `mac-ci-turn --build`.
-- **Safe auto-Draft-PR gate**: opens a **Draft PR** (`gh pr create --draft --base apple`) **only** when there are **0 merge conflicts**, **0 breaking interface drifts**, and **100% of test suites pass**. Never auto-merges and never creates release tags.
+Each check writes a new private log (0600) in `~/.link-upstream-watch` (0700).
+An existing symlink, wrong owner or different directory permissions stop the check.
+Only the timestamp, validated numeric versions and status or a generic failure
+are logged. Git diagnostics, credentials and tokens are never logged.
 
-## Commands
+The watcher is report-only. It writes nothing outside that directory, never
+fetches objects, modifies a checkout, pushes or creates pull requests, and
+never runs builds, tests, apps or browsers. Validate changes separately on a
+disposable runner without host credentials. Publishing is a separate manual step.
 
-```bash
-# Dry-run in an isolated temp worktree (no push, no PR, cleans up automatically):
-bash apple/sync/sync_upstream.sh --dry-run
-
-# Lightweight release check (a few KB via git ls-remote --tags upstream):
-bash apple/sync/sync_upstream.sh --watch
-
-# Sync a specific upstream tag manually (creates Draft PR only if all gates pass):
-bash apple/sync/sync_upstream.sh --tag v2.8.2 --open-draft-pr
-```
-
-## Optional Twice-Daily `launchd` Watcher (09:00 & 21:00)
-
-Install manually when ready (not auto-installed):
-
-```bash
-cp apple/sync/io.github.klaragraff.link-upstream-watch.plist ~/Library/LaunchAgents/
-launchctl load -w ~/Library/LaunchAgents/io.github.klaragraff.link-upstream-watch.plist
-```
+The optional LaunchAgent plist is an uninstalled template for 09:00 and 21:00.
+Its placeholder points to a private reviewed copy of the script kept with
+`last_synced.json`, independent of any changing checkout. It requires Python 3
+and Git on PATH. The template has no stdout or stderr log destinations.
