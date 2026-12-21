@@ -19,6 +19,7 @@ def event(kind, number=0, **fields):
 class Pipe:
     def __init__(self):
         self.incoming = queue.Queue()
+        self.read_started = threading.Event()
         self.lines = queue.Queue()
         self.buffer = b''
         self.limit = 20000
@@ -29,6 +30,7 @@ class Pipe:
         return -1
 
     def read(self, size):
+        self.read_started.set()
         try:
             data = self.incoming.get_nowait()
         except queue.Empty:
@@ -228,6 +230,7 @@ class ClientTests(unittest.TestCase):
 
     def test_startup_and_open_deadlines_include_stalled_writer(self):
         proc = self.start(ready=False)
+        self.assertTrue(proc.stdout.read_started.wait(2))
         self.now += 6
         self.deliver('unavailable')
         self.assertTrue(proc.reaped.wait(2))
@@ -291,3 +294,28 @@ class ClientTests(unittest.TestCase):
             ['/App Name/Contents/Helpers/LinkPlayer.app/Contents/MacOS/LinkPlayer'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             bufsize=0, shell=False)
+
+    def test_activation_requires_matching_running_bundle_and_executable(self):
+        kit = Mock()
+        lookup = kit.NSRunningApplication.runningApplicationWithProcessIdentifier_
+        child = lookup.return_value
+        parent = kit.NSApplication.sharedApplication.return_value
+        child.isTerminated.return_value = False
+        child.bundleIdentifier.return_value = 'io.github.linkdownloader.mac.player'
+        child.executableURL.return_value.path.return_value = '/other/LinkPlayer'
+        with patch.dict(sys.modules, AppKit=kit), patch.object(client, '_executable',
+                                                             return_value=Path('/test/LinkPlayer')):
+            client._activate(13)
+            child.executableURL.return_value.path.return_value = '/test/LinkPlayer'
+            child.bundleIdentifier.return_value = 'unrelated'
+            client._activate(13)
+            child.bundleIdentifier.return_value = 'io.github.linkdownloader.mac.player'
+            child.isTerminated.return_value = True
+            client._activate(13)
+            parent.yieldActivationToApplication_.assert_not_called()
+            child.activateWithOptions_.assert_not_called()
+            child.isTerminated.return_value = False
+            client._activate(13)
+        lookup.assert_called_with(13)
+        parent.yieldActivationToApplication_.assert_called_once_with(child)
+        child.activateWithOptions_.assert_called_once_with(0)
