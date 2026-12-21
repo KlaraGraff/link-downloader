@@ -112,7 +112,7 @@ class HistoryPage:
 
     def _delete_parse(self, rec):
         self.history.delete_parse(rec['id'])
-        self._remove_bounded_history_id(rec['id'])
+        self._remove_bounded_history_id(rec['id'], 'parses')
         self._after_history_change()
 
     def _record_parse(self, kind, pkey, title, platform, uploader, url, info='', count=0, size=0):
@@ -377,8 +377,8 @@ class HistoryPage:
             else:
                 row.pick.setChecked(False)
         if getattr(self, 'hist_bounded_view', None) is not None:
-            if self.hist_picking:
-                self.hist_bounded_view.hide_actions()
+            if self.hist_picking or self.hist_scope != self._history_scope():
+                self.hist_bounded_view.invalidate_actions()
             self.hist_bounded_view.setSelectionMode(QListView.SelectionMode.ExtendedSelection if self.hist_picking
                                                      else QListView.SelectionMode.SingleSelection)
             if not self.hist_picking:
@@ -567,6 +567,10 @@ class HistoryPage:
         self.hist_clear_btn.setText('清空下载记录' if downloads else '清空历史')
         self.hist_view.setVisible(False)
         selected = self.hist_bounded_view.currentIndex().data(Qt.ItemDataRole.UserRole)
+        if self.hist_scope and self.hist_scope[0] != self.hist_mode:
+            self.hist_bounded_view.clearSelection()
+            self.hist_bounded_view.setCurrentIndex(self.hist_bounded_model.index(-1, 0))
+            selected = None
         selected_id = selected.get('id') if selected else None
         selected_ids = set(self.hist_bounded_selected) if getattr(self, 'hist_picking', False) else set()
         anchor = self._bounded_anchor()
@@ -694,8 +698,8 @@ class HistoryPage:
             self.hist_bounded_model.end_query()
             raise
 
-    def _remove_bounded_history_id(self, row_id):
-        if getattr(self, 'hist_bounded_view', None) is None:
+    def _remove_bounded_history_id(self, row_id, mode=None):
+        if getattr(self, 'hist_bounded_view', None) is None or (mode and (not self.hist_scope or self.hist_scope[0] != mode)):
             return
         anchor = self._bounded_anchor()
         self.hist_bounded_model.remove_ids([row_id])
@@ -703,7 +707,7 @@ class HistoryPage:
 
     def _bounded_history_menu(self, pos):
         index = self.hist_bounded_view.indexAt(pos)
-        row = index.data(Qt.ItemDataRole.UserRole) if index.isValid() else None
+        row = self.hist_bounded_view.action_row(index)
         if row:
             self.hist_bounded_view.setCurrentIndex(index)
             target = self.hist_bounded_view.viewport().mapToGlobal(pos)
@@ -717,7 +721,7 @@ class HistoryPage:
             view = self.hist_bounded_view
             index = view.currentIndex()
             if view.selectionModel().isSelected(index):
-                row = index.data(Qt.ItemDataRole.UserRole) or {}
+                row = view.action_row(index) or {}
                 path = row.get('filepath')
         else:
             focused = QApplication.focusWidget()
@@ -735,12 +739,12 @@ class HistoryPage:
 
     def _bounded_history_clicked(self, index):
         if self.hist_mode == 'parses' and not self.hist_picking:
-            row = index.data(Qt.ItemDataRole.UserRole)
+            row = self.hist_bounded_view.pressed_row(index)
             if row:
                 self._reparse_record(row)
 
     def _bounded_history_activated(self, index):
-        row = index.data(Qt.ItemDataRole.UserRole)
+        row = self.hist_bounded_view.pressed_row(index)
         if not row or self.hist_mode != 'downloads':
             return
         if row.get('filepath') and os.path.exists(row['filepath']):
@@ -843,7 +847,7 @@ class HistoryPage:
 
     def _delete_history(self, row_id):
         self.history.delete(row_id)
-        self._remove_bounded_history_id(row_id)
+        self._remove_bounded_history_id(row_id, 'downloads')
         self._after_history_change()
 
     def _clear_history(self):

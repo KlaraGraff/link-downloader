@@ -15,7 +15,7 @@ from apple.shared.test_isolation import install_test_isolation, require_offscree
 _ISO_ROOT = install_test_isolation()
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QAccessible, QEnterEvent, QHelpEvent, QImage, QPainter, QShortcut
+from PySide6.QtGui import QAccessible, QEnterEvent, QHelpEvent, QImage, QMouseEvent, QPainter, QShortcut
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QListView, QMainWindow, QHBoxLayout, QLabel, QStyleOptionViewItem, QToolTip, QVBoxLayout
 
@@ -364,11 +364,22 @@ class BoundedHistoryTest(unittest.TestCase):
             legacy.hide()
             bounded.show()
             self.app.processEvents()
-            QTest.mouseMove(bounded.hist_bounded_view.viewport(),
-                            bounded.hist_bounded_view.visualRect(existing_index).center())
-            self.app.processEvents()
-            self.assertTrue(bounded.hist_bounded_view._action_strip.isVisible())
-            open_button = bounded.hist_bounded_view._action_widget.buttons['打开']
+            view = bounded.hist_bounded_view
+            view.hide_actions()
+            actions = None
+            for dx in range(4):
+                # Offscreen windows overlap. Deliver each move to this viewport explicitly.
+                pos = view.visualRect(existing_index).center() + QPoint(dx, 0)
+                event = QMouseEvent(QEvent.MouseMove, QPointF(pos), QPointF(view.viewport().mapToGlobal(pos)),
+                                    Qt.NoButton, Qt.NoButton, Qt.NoModifier)
+                QApplication.sendEvent(view.viewport(), event)
+                self.app.processEvents()
+                self.assertTrue(view._action_strip.isVisible())
+                if actions is None:
+                    actions = view._action_widget
+                self.assertIs(view._action_widget, actions)
+                self._assert_hit_areas(view, existing_index)
+            open_button = actions.buttons['打开']
             self.assertEqual(open_button.toolTip(), '打开')
             QTest.mouseMove(open_button, open_button.rect().center())
             QTest.qWait(150)
@@ -413,6 +424,8 @@ class BoundedHistoryTest(unittest.TestCase):
             bounded_existing, existing_index, _ = download_widgets(bounded, existing)
             with patch('app.history_rows.os.startfile', create=True) as open_file:
                 QTest.mouseDClick(legacy_existing, Qt.MouseButton.LeftButton, pos=legacy_existing.rect().center())
+                QTest.mouseClick(bounded.hist_bounded_view.viewport(), Qt.MouseButton.LeftButton,
+                                 pos=bounded.hist_bounded_view.visualRect(existing_index).center())
                 QTest.mouseDClick(bounded.hist_bounded_view.viewport(), Qt.MouseButton.LeftButton,
                                   pos=bounded.hist_bounded_view.visualRect(existing_index).center())
                 self.assertEqual(open_file.call_count, 2)
@@ -472,6 +485,114 @@ class BoundedHistoryTest(unittest.TestCase):
             bounded_row['_description'] = description._replace(secondary=description.secondary + ' altered')
             self.assertNotEqual(expected_render, bounded.snapshot())
             bounded_row['_description'] = description
+
+    def _assert_hit_areas(self, view, index):
+        for button in view._action_widget.buttons.values():
+            rect = button.rect().translated(button.mapTo(view.viewport(), QPoint()))
+            self.assertEqual((rect.width(), rect.height()), (30, 30))
+            self.assertTrue(view.visualRect(index).contains(rect), (rect, view.visualRect(index)))
+            for point in (rect.topLeft(), rect.center(), rect.bottomRight()):
+                self.assertIs(view.viewport().childAt(point), button)
+
+    def test_hover_refresh_and_pending_scope_switch(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        db = History(os.path.join(self.tmp.name, 'hover.db'))
+        self.addCleanup(db.conn.close)
+        page = HistoryHarness(db)
+        self.addCleanup(page.close)
+        page.resize(900, 700)
+        page.show()
+        view, model = page.hist_bounded_view, page.hist_bounded_model
+        calls = []
+        page._delete_history = lambda key: calls.append(('delete download', key))
+        page._delete_parse = lambda row: calls.append(('delete parse', row['id']))
+        page._item_menu = lambda row, pos: calls.append(('download menu', row['id']))
+        page._parse_menu = lambda row, pos: calls.append(('parse menu', row['id']))
+        page._reparse_record = lambda row: calls.append(('parse', row['id']))
+        page._reparse_url = lambda url: calls.append(('url', url))
+        self.enterContext(patch('app.history_rows.os.startfile', create=True,
+                                side_effect=lambda path: calls.append(('open', path))))
+        self.enterContext(patch('app.history_rows.reveal_in_explorer',
+                                side_effect=lambda path: calls.append(('reveal', path))))
+        self.enterContext(patch('app.history_rows.copy_parse_link',
+                                side_effect=lambda win, row: calls.append(('copy', row['id']))))
+
+        def seed(name):
+            path = os.path.join(self.tmp.name, name + '.mp4')
+            with open(path, 'wb') as f:
+                f.write(b'fixture')
+            url = 'https://example.test/' + name
+            key = db.add_record(name, name, 'Site', '', url, '720p', path, 7)
+            self.assertEqual(key, db.add_parse(VIDEO, name, name, 'Site', '', url + '/parse', ''))
+            return key, url, path
+
+        def hover():
+            index = model.index(0, 0)
+            view.show_actions_for(index)
+            self.app.processEvents()
+            self._assert_hit_areas(view, index)
+            return list(view._action_widget.buttons.values())
+
+        def exercise(expected):
+            calls.clear()
+            for button in hover():
+                QTest.mouseClick(button, Qt.LeftButton, pos=button.rect().center())
+            self.assertEqual(calls, expected)
+            calls.clear()
+
+        seed('C')
+        page.hist_mode = 'downloads'
+        self._load_first_page(page)
+        stale = hover()
+        QTest.mousePress(stale[-2], Qt.LeftButton)
+        key, url, path = seed('D')
+        page._refresh_history()
+        work, done = page.jobs[-1]
+        done(work())
+        self.assertTrue(view._action_strip.isHidden())
+        QTest.mouseRelease(stale[-2], Qt.LeftButton)
+        for button in stale:
+            button.clicked.emit()
+        self.assertEqual(calls, [])
+        view.scrollToTop()
+        self.app.processEvents()
+        downloads = [('open', path), ('reveal', path), ('url', url), ('delete download', key), ('download menu', key)]
+        parses = [('parse', key), ('copy', key), ('delete parse', key), ('parse menu', key)]
+        exercise(downloads)
+
+        for mode, expected in [('parses', parses), ('downloads', downloads)]:
+            stale = hover()
+            index = model.index(0, 0)
+            pos = view.visualRect(index).center()
+            page.hist_mode = mode
+            page._refresh_history()
+            work, done = page.jobs[-1]
+            self.assertTrue(view._action_strip.isHidden())
+            view.show_actions_for(index)
+            self.assertTrue(view._action_strip.isHidden())
+            page._bounded_history_menu(pos)
+            QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=pos)
+            QTest.mouseDClick(view.viewport(), Qt.LeftButton, pos=pos)
+            done(work())
+            for button in stale:
+                button.clicked.emit()
+            self.assertEqual(calls, [])
+            exercise(expected)
+            if mode == 'parses':
+                page._pick_history(True)
+                page._bounded_history_menu(pos)
+                self.assertEqual(calls, [])
+                page._pick_history(False)
+
+        # Negative control: silently replace the target without any model notification.
+        stale = hover()
+        model.rows[0], model.rows[1] = model.rows[1], model.rows[0]
+        for button in stale:
+            button.click()
+        self.assertEqual(calls, [])
+        model.beginResetModel()
+        model.endResetModel()
+        self.assertTrue(view._action_strip.isHidden())
 
     def test_download_metadata_survives_paging_head_refresh(self):
         os.environ['LD_BOUNDED_HISTORY'] = '1'
@@ -556,6 +677,7 @@ class BoundedHistoryTest(unittest.TestCase):
         view.setCurrentIndex(view.model().index(0, 0))
         page._reveal_bounded_download()  # Parse history.
         page.hist_mode = 'downloads'
+        page.hist_scope = page._history_scope()
         view.clearSelection()
         page._reveal_bounded_download()
         view.setCurrentIndex(view.model().index(1, 0))

@@ -237,6 +237,7 @@ class HistoryListView(QListView):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._history_window = None
+        self._pressed_key = None
         self._action_key = None
         self._action_widget = None
         self._action_row = -1
@@ -258,6 +259,44 @@ class HistoryListView(QListView):
 
     def set_history_window(self, window):
         self._history_window = window
+        model = self.model()
+        for signal in (model.modelAboutToBeReset, model.rowsAboutToBeInserted,
+                       model.rowsAboutToBeRemoved, model.rowsAboutToBeMoved, model.layoutAboutToBeChanged):
+            signal.connect(self.invalidate_actions)
+        model.dataChanged.connect(self._row_changed)
+
+    def invalidate_actions(self):
+        self.hide_actions()
+        self._pressed_key = None
+
+    def _row_changed(self, first, last):
+        if first.row() <= self._action_row <= last.row():
+            self.hide_actions()
+
+    def action_row(self, index):
+        window = self._history_window
+        if (window is None or window.hist_picking or window.hist_scope != window._history_scope()
+                or not index.isValid() or index.model() is not self.model()):
+            return None
+        if not 0 <= index.row() < len(self.model().rows):
+            return None
+        row = self.model().rows[index.row()]
+        if row and ('filepath' in row) == (window.hist_mode == 'downloads'):
+            return row
+        return None
+
+    def _key(self, index):
+        row = self.action_row(index)
+        return (self._history_window.hist_scope, row['id']) if row else None
+
+    def mousePressEvent(self, event):
+        self._pressed_key = self._key(self.indexAt(event.position().toPoint()))
+        super().mousePressEvent(event)
+
+    def pressed_row(self, index):
+        if self._pressed_key is not None and self._pressed_key == self._key(index):
+            return self.action_row(index)
+        return None
 
     def _set_delegate_action_row(self, row, width=0):
         delegate = self.itemDelegate()
@@ -270,27 +309,33 @@ class HistoryListView(QListView):
                     self.viewport().update(self.visualRect(index))
 
     def show_actions_for(self, index):
-        window = self._history_window
-        if (not index.isValid() or window is None or getattr(window, 'hist_picking', False) or
-                window.hist_mode not in ('downloads', 'parses')):
+        key = self._key(index)
+        if key is None:
             self.hide_actions()
             return
-        row = index.data(Qt.ItemDataRole.UserRole) or {}
-        downloads = window.hist_mode == 'downloads'
-        key = (id(row), downloads)
-        if self._action_key != key:
-            if self._action_widget is not None:
-                self._action_layout.removeWidget(self._action_widget)
-                self._action_widget.setParent(None)
-                self._action_widget.deleteLater()
-            self._action_widget = build_row_actions(window, row, downloads, self._action_strip)
-            self._action_layout.addWidget(self._action_widget)
-            self._action_key = key
+        if key == self._action_key:
+            self._hide_timer.stop()
+            return
+        self.hide_actions()
+        self._action_key = key
+        self._action_row = index.row()
+
+        def resolve():
+            # Identity also rejects a queued click after re-hovering the same ID.
+            if self._action_key is key and self._key(index) == key:
+                return self.action_row(index)
+            return None
+
+        downloads = self._history_window.hist_mode == 'downloads'
+        self._action_widget = build_row_actions(self._history_window, self.action_row(index),
+                                                downloads, self._action_strip, resolve)
+        self._action_layout.addWidget(self._action_widget)
+        self._action_widget.show()
+        self._action_layout.activate()
         rect = self.visualRect(index)
         self._action_strip.adjustSize()
         self._action_strip.move(max(0, self.viewport().width() - self._action_strip.width() - 4),
                                 rect.top() + (rect.height() - self._action_strip.height()) // 2)
-        self._action_row = index.row()
         self._action_width = self._action_strip.width() + 4
         self._set_delegate_action_row(self._action_row, self._action_width)
         self._hide_timer.stop()
@@ -300,15 +345,21 @@ class HistoryListView(QListView):
     def hide_actions(self):
         self._hide_timer.stop()
         if self._action_row >= 0:
-            old = self._action_row
             self._action_row = -1
             self._action_width = 0
             self._set_delegate_action_row(-1)
-            index = self.model().index(old, 0) if self.model() else QModelIndex()
-            if index.isValid():
-                self.viewport().update(self.visualRect(index))
         self._action_key = None
         self._action_strip.hide()
+        if self._action_widget is not None:
+            self._action_widget.setEnabled(False)
+            self._action_layout.removeWidget(self._action_widget)
+            self._action_widget.hide()
+            self._action_widget.deleteLater()
+            self._action_widget = None
+
+    def resizeEvent(self, event):
+        self.hide_actions()
+        super().resizeEvent(event)
 
     def eventFilter(self, watched, event):
         if watched is self.viewport():
