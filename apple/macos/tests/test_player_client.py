@@ -171,6 +171,58 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(self.activated, [proc.pid, proc.pid])
         self.assertEqual(self.children, [proc])
 
+    def test_missing_selection_preserves_active_window_events_until_close(self):
+        proc = self.start()
+        proc.send(event('opened', 1))
+        self.deliver('opened')
+        self.resolve.side_effect = lambda _: None
+        self.client.play('/deleted.mp4')
+        self.deliver('missing')
+        self.assertTrue(proc.stdin.lines.empty())
+        proc.send(event('state', 1, state='paused'))
+        self.deliver('paused')
+        for _ in range(2):  # Cancel the first quit and try again.
+            proc.send(event('requestQuit', 1))
+            self.deliver('requestQuit')
+        proc.send(event('error', 1, code='playbackFailed'))
+        self.deliver('playbackFailed')
+        proc.send(event('closed', 1))
+        self.assertTrue(proc.reaped.wait(2))
+        self.deliver('closed')
+        self.assertEqual(self.statuses, ['opened', 'missing', 'paused', 'requestQuit',
+                                         'requestQuit', 'playbackFailed', 'closed'])
+        self.assertEqual(self.children, [proc])
+
+    def test_superseded_lookup_does_not_redirect_active_callbacks(self):
+        proc = self.start()
+        proc.send(event('opened', 1))
+        self.deliver('opened')
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def resolve(path):
+            if path == '/slow.mp4':
+                entered.set()
+                self.assertTrue(release.wait(2))
+                return self.target(path)
+            return None
+
+        self.resolve.side_effect = resolve
+        self.client.play('/slow.mp4')
+        self.assertTrue(entered.wait(2))
+        proc.send(event('requestQuit', 1))
+        queued = self.ui.get(timeout=2)
+        self.client.play('/deleted.mp4')
+        release.set()
+        self.deliver('missing')
+        queued()
+        self.assertEqual(self.statuses, ['opened', 'missing', 'requestQuit'])
+        self.assertTrue(proc.stdin.lines.empty())
+        proc.send(b'')
+        self.assertTrue(proc.reaped.wait(2))
+        self.deliver('unavailable')
+
     def test_close_crossing_a_switch_replays_only_the_new_click(self):
         old = self.start()
         self.client.play('/next.mp4')

@@ -139,16 +139,17 @@ class PlayerClient:
         self._clock = clock
         self._activate = activate
         self._cv = threading.Condition()
-        self._number = self._epoch = 0
+        self._selection = self._epoch = 0
+        self._active_id = None
         self._lookup = self._pending = self._session = None
         self._resolving = self._running = False
 
     def play(self, snapshot):
         """Submit an immutable task/history snapshot. Newest click wins."""
         with self._cv:
-            self._number = self._number % _MAX_ID + 1
+            self._selection = self._selection % _MAX_ID + 1
             self._pending = None
-            self._lookup = self._number, snapshot
+            self._lookup = self._selection, snapshot
             if not self._resolving:
                 self._resolving = True
                 threading.Thread(target=self._resolve, daemon=True).start()
@@ -156,7 +157,8 @@ class PlayerClient:
     def stop(self):
         with self._cv:
             self._epoch += 1
-            self._number = self._number % _MAX_ID + 1
+            self._active_id = None
+            self._selection = self._selection % _MAX_ID + 1
             self._lookup = self._pending = None
             self._cv.notify()
 
@@ -178,7 +180,7 @@ class PlayerClient:
                 self._notify(number, 'missing')
                 continue
             with self._cv:
-                if self._number == number:
+                if self._selection == number:
                     self._pending = number, frame
                     if not self._running:
                         self._running = True
@@ -188,7 +190,12 @@ class PlayerClient:
     def _notify(self, number, status, session=None):
         def deliver():
             with self._cv:
-                if number != self._number or (session and self._session is not session):
+                if session is None:
+                    if number != self._selection:
+                        return
+                elif number != self._active_id:
+                    return
+                elif session is not self._session and status not in ('closed', 'unavailable'):
                     return
             if status == 'opened':
                 self._activate(session.proc.pid)
@@ -205,6 +212,7 @@ class PlayerClient:
                     self._cv.notify_all()
                     return
                 epoch = self._epoch
+                self._active_id = None
                 number, frame = self._pending
                 self._pending = None
             session = None
@@ -216,7 +224,10 @@ class PlayerClient:
                     os.set_blocking(pipe.fileno(), False)
                 self._serve(session, epoch, number, frame)
             except (OSError, EOFError, ValueError, RecursionError):
-                self._notify(session.number if session and session.number else number, 'unavailable')
+                if session and session.number:
+                    self._notify(session.number, 'unavailable', session)
+                else:
+                    self._notify(number, 'unavailable')
             finally:
                 with self._cv:
                     self._session = None
@@ -244,10 +255,10 @@ class PlayerClient:
                         # A user close crossed a newer open in the pipes. The
                         # old process will exit without handling that click.
                         with self._cv:
-                            if session.number == self._number:
+                            if session.number == self._selection:
                                 self._pending = session.number, opening
                     else:
-                        self._notify(reply, status)
+                        self._notify(reply, status, session)
                     return
                 elif reply == session.number:
                     if status in ('playing', 'paused', 'ended'):
@@ -269,10 +280,13 @@ class PlayerClient:
                     if self._pending:
                         number, frame = self._pending
                         self._pending = None
-                    if frame and number == self._number:
+                    if frame and number == self._selection:
                         # Swift rechecks inode/mtime and only focuses an unchanged
                         # movie. A path-only focus would miss atomic replacements.
                         opening = frame if session.number else None
+                        # Only a submitted open changes routing. A newer lookup
+                        # may still fail while this window continues playing.
+                        self._active_id = number
                         session.number, session.output = number, frame
                         session.last = frame = None
                         session.deadline = self._clock() + 15
