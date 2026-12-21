@@ -25,7 +25,11 @@ temporary = os.environ["SIGNING_KEYCHAIN"]
 snapshot = Path(filename)
 command = ["security", "list-keychains", "-d", "user"]
 if action == "save":
-    raw = subprocess.check_output(command).decode("utf-8")
+    # SecKeychainGetPath can skip an entry and report only on stderr, even on exit 0.
+    result = subprocess.run(command, capture_output=True, check=True)
+    if result.stderr:
+        sys.exit(1)
+    raw = result.stdout.decode("utf-8")
     paths = []
     for line in raw.splitlines(keepends=True):
         match = re.fullmatch(r'[ \t]*"([^"\r\n]+)"[ \t]*\n', line)

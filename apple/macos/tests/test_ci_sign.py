@@ -11,7 +11,8 @@ import unittest
 @unittest.skipUnless(sys.platform == "darwin", "macOS Bash signing wrapper")
 class SigningSearchListTests(unittest.TestCase):
     def test_search_list_lifetime(self):
-        invalid = ("empty", "blank", "temporary", "partial", "garbled", "missing", "relative")
+        invalid = ("empty", "blank", "temporary", "partial", "garbled", "missing", "relative",
+                   "partial_stderr")
         for mode in ("success", "failure", "ERR", "TERM", "INT", "KILL",
                      "restore_failure", "corrupt_saved", *invalid):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
@@ -52,6 +53,7 @@ case "$1" in
             esac
             printf '    "%s"\n' "$RUNNER_TEMP/Login Keychain"
             case $MODE in
+                partial_stderr) echo "SecKeychainGetPath: cannot read $RUNNER_TEMP/other" >&2; exit 0 ;;
                 partial) printf '"%s"' "$RUNNER_TEMP/other" ;;
                 garbled) echo '"unfinished' ;;
                 missing) printf '"%s"\n' "$RUNNER_TEMP/missing" ;;
@@ -120,6 +122,7 @@ fi
                 if mode in invalid:
                     self.assertEqual(events, ["snapshot"])
                     self.assertIn(b"Cannot read or validate", result.stderr)
+                    self.assertNotIn(b"SecKeychainGetPath", result.stdout + result.stderr)
                     self.assertNotIn(tmp.encode(), result.stderr)
                     continue
                 original = f" <{first}> <{second}>"
