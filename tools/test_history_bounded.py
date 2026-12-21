@@ -494,6 +494,39 @@ class BoundedHistoryTest(unittest.TestCase):
         page._remove_bounded_history_id(deleted['id'])
         self.assertNotIn(deleted['id'], [row['id'] for row in page.hist_bounded_model.rows])
 
+    def test_scroll_during_download_switch_and_retry_after_read_error(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        self.db.conn.execute('DELETE FROM parses WHERE id > 181')
+        self.db.conn.execute('DELETE FROM downloads WHERE id > 400')
+        self.db.conn.commit()
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        self._load_first_page(page)
+        page.hist_mode = 'downloads'
+        page._refresh_history(reset=True)
+        work, done = page.jobs[-1]
+        queued = len(page.jobs)
+        bar = page.hist_bounded_view.verticalScrollBar()
+        page._bounded_history_scrolled(bar.maximum())
+        self.assertEqual(len(page.jobs), queued)
+        self.assertFalse(page._hist_bounded_loading)
+        done(work())
+        self.assertEqual(page.hist_bounded_model.rowCount(), 150)
+        cursor = page._hist_bounded_cursor
+
+        with patch.object(self.db, 'recent', side_effect=OSError('read failed')), self.assertLogs('app', 'WARNING'):
+            self._load_next_page(page)
+        self.assertFalse(page._hist_bounded_loading)
+        self.assertEqual(page._hist_bounded_cursor, cursor)
+        page._bounded_history_scrolled(bar.maximum())
+        work, done = page.jobs[-1]
+        done(work())
+        self.assertEqual(page.hist_bounded_model.rowCount(), 300)
+        self._load_next_page(page)
+        self.assertEqual(page.hist_bounded_model.rows[-1]['id'], self.db.recent(limit=400)[-1]['id'])
+        self.assertEqual(page.hist_bounded_model.rowCount(), 400)
+        self.assertFalse(page._hist_bounded_has_more)
+
     def test_stale_next_page_is_dropped_after_search(self):
         # Paging and selection exercise the opt-in bounded list.
         os.environ["LD_BOUNDED_HISTORY"] = "1"
