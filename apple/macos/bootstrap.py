@@ -6,6 +6,7 @@ Must call `prepare_environment()` before importing any `app.*` module so that
 
 from __future__ import annotations
 
+from dataclasses import make_dataclass
 import importlib
 import os
 import platform
@@ -52,7 +53,7 @@ def install_core_adapters() -> None:
         return
     prepare_environment()
 
-    from app import core_update, danmaku, gdrive, runtime_update, secure_store
+    from app import config, core_update, danmaku, gdrive, runtime_update, secure_store
     from apple.macos import mac_native
     from apple.macos.adapters import (
         app_update as app_update_adapter,
@@ -66,6 +67,13 @@ def install_core_adapters() -> None:
     secure_store.set_backend(mac_native.encrypt, mac_native.decrypt)
     gdrive.to_recycle_bin = mac_native.trash
     danmaku.DANMAKU_FONT = "PingFang SC"
+    # Settings.load() constructs cls() before applying each saved field. Use real
+    # bool types here because the loader checks field types by identity.
+    config.Settings = make_dataclass(
+        "MacSettings",
+        [("save_danmaku", bool, True), ("burn_danmaku", bool, False)],
+        bases=(config.Settings,),
+    )
 
     runtime_update._asset_resolver = _darwin_deno_asset
     runtime_update._supported_check = lambda: (
@@ -92,7 +100,7 @@ def install_gui_adapters() -> None:
         return
     install_core_adapters()
 
-    from app import gui, pan, settings_dialog, theme, update_mixin
+    from app import gui, pan, result_card, results_page, settings_dialog, theme, update_mixin
     from apple.macos import mac_native, wording
     from apple.macos.adapters import (
         about_terms as about_terms_adapter,
@@ -133,6 +141,17 @@ def install_gui_adapters() -> None:
     for name in REVEAL_MODULES:
         setattr(importlib.import_module(name), "reveal_in_explorer", pan_ui_adapter.mac_reveal)
     settings_dialog.APP_VERSION = DISPLAY_VERSION
+
+    # These tooltips are also reset after Qt's one-time Polish event.
+    def mac_danmaku_tag(settings):
+        label, tip = result_card.danmaku_tag(settings)
+        return label, wording.wording(tip)
+
+    def mac_danmaku_chip_tip(settings):
+        return wording.wording(result_card.danmaku_chip_tip(settings))
+
+    gui.danmaku_tag = results_page.danmaku_tag = mac_danmaku_tag
+    gui.danmaku_chip_tip = results_page.danmaku_chip_tip = mac_danmaku_chip_tip
 
     orig_tray_message = gui.MainWindow._tray_message
 
