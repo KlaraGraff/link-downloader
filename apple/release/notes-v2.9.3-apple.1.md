@@ -10,6 +10,7 @@
 
 - [iOS 版] 播放视频时，可以在已下载的字幕之间切换，也可以关闭字幕。
 - [iOS 版] 播放带有弹幕文件的 B 站视频时，可以随时显示或隐藏弹幕。
+- [Mac 版] 新安装默认下载弹幕、默认不生成弹幕版。老用户保留原设置，可在设置里打开「下载弹幕」、关闭「生成「弹幕版」视频」。
 
 ### 修复
 
@@ -58,6 +59,7 @@
 
 - **[iOS]** Switch between downloaded subtitles or turn them off during playback.
 - **[iOS]** Show or hide scrolling comments (danmaku) while watching a Bilibili video with a downloaded comment file.
+- **[Mac]** New installs now download danmaku by default and no longer make the 弹幕版 by default. Existing users keep their saved settings. To get the new behaviour, turn on 「下载弹幕」 and turn off 「生成「弹幕版」视频」 in Settings.
 
 #### Fixes
 
