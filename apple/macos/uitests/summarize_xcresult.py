@@ -49,11 +49,24 @@ def render_markdown(
     return "\n".join(lines)
 
 
+def _only_cookie_skipped(tests: dict[str, Any]) -> bool:
+    # Use identifiers only for the gate. Never publish the test tree or skip messages.
+    pending = list(tests.get("testNodes") or [])
+    skipped = []
+    while pending:
+        node = pending.pop()
+        pending.extend(node.get("children") or [])
+        if node.get("nodeType") == "Test Case" and node.get("result") == "Skipped":
+            skipped.append(str(node.get("nodeIdentifier", "")).removesuffix("()"))
+    return skipped == ["MenuBarCloseTests/testCookieLoginWindow"]
+
+
 def evaluate_gate(
     summary: dict[str, Any],
     *,
     xcodebuild_outcome: str,
     fail_on_skip: bool,
+    tests: dict[str, Any] | None = None,
 ) -> list[str]:
     errors: list[str] = []
     total = int(summary.get("totalTestCount", 0))
@@ -65,6 +78,8 @@ def evaluate_gate(
         errors.append(f"xcodebuild step outcome was '{xcodebuild_outcome}'.")
     if total <= 0:
         errors.append("No tests were recorded in the .xcresult bundle.")
+    elif int(summary.get("passedTests", 0)) <= 0:
+        errors.append("No XCUITest passed.")
     if failed > 0 or result == "Failed":
         errors.append(f"XCUITest reported {failed} failure(s) (result={result}).")
     if fail_on_skip and skipped > 0:
@@ -72,6 +87,8 @@ def evaluate_gate(
             f"{skipped} test(s) were skipped (XCTSkip) despite a supported browser "
             "(Edge/Chrome/Brave) being installed on the runner."
         )
+    elif skipped and (skipped != 1 or not _only_cookie_skipped(tests or {})):
+        errors.append("Only the cookie login test may skip without a supported browser.")
     return errors
 
 
@@ -105,6 +122,9 @@ def main() -> int:
 
     try:
         summary = _xcresult_json("summary", xcresult_path)
+        tests = None
+        if not args.fail_on_skip and summary.get("skippedTests") == 1:
+            tests = _xcresult_json("tests", xcresult_path)
     except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
         msg = "### macOS XCUITest Summary\n\nFailed to read the result bundle.\n"
         print(msg, file=sys.stderr)
@@ -121,6 +141,7 @@ def main() -> int:
 
     errors = evaluate_gate(
         summary,
+        tests=tests,
         xcodebuild_outcome=args.xcodebuild_outcome,
         fail_on_skip=args.fail_on_skip,
     )

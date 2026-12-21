@@ -20,9 +20,9 @@ Two independent test methods so Cmd-Q termination does not depend on whether a C
 
 ## Disposable runners and results
 
-The manual GitHub Actions workflow requires a GitHub-hosted macOS runner before checkout or browser discovery. Use trusted refs and public HTTPS DMG links without credentials, query strings or fragments. The installer checks the bundle ID and signature integrity before installation and refuses an existing target. Ad hoc signatures do not authenticate the publisher.
+The manual GitHub Actions workflow requires a GitHub-hosted macOS runner before checkout or browser discovery. Each shell block also checks the VirtualMac model and hypervisor flag. The test harness and summary script come from the workflow SHA. The optional source ref selects only the app build and is ignored for a DMG. Use trusted refs and public HTTPS DMG links without credentials, query strings or fragments. The installer checks the bundle ID and signature integrity before installation and refuses an existing target. Ad hoc signatures do not authenticate the publisher.
 
-Use synthetic data and a fresh disposable desktop without personal accounts. Local result bundles can contain full-display screenshots even for passing tests, accessibility trees and login details. Keep them inside the guest and discard the guest after testing. CI publishes counts and status only. On xcodebuild failure it exports only failure attachments and uploads only images for one day. It never uploads the raw bundle, logs or passing-test screenshots.
+Use synthetic data and a fresh disposable desktop without personal accounts. Local result bundles can contain full-display screenshots even for passing tests, accessibility trees and login details. Keep them inside the guest and discard the guest after testing. CI publishes counts and status only. At least one test must pass. Only the cookie login test may skip when no supported browser is installed. On xcodebuild failure it exports only failure attachments and uploads only images for one day. It never uploads the raw bundle, logs or passing-test screenshots.
 
 ## What `QuitAndRevealTests` and `vm_system_quit_check.sh` verify
 
