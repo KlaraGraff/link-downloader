@@ -241,7 +241,7 @@ for target, expected in [(app, plistlib.loads(entitlements.read_bytes())), (app 
         raise SystemExit(f"Wrong team, certificate, runtime or timestamp: {target}")
     if target != app and "Identifier=io.github.linkdownloader.mac.player" not in lines:
         raise SystemExit(f"Wrong player identifier: {target}")
-    data = subprocess.check_output(["codesign", "-d", "--entitlements", "-", target])
+    data = subprocess.check_output(["codesign", "-d", "--entitlements", "-", "--xml", target])
     actual = plistlib.loads(data) if data else {}
     if actual != expected:
         raise SystemExit(f"Unexpected entitlements: {target}")

@@ -43,11 +43,18 @@ case "$tool" in
             if [[ $mode != runtime ]]; then echo 'CodeDirectory v=20500 flags=0x10000(runtime)'; fi
             if [[ $mode != timestamp ]]; then echo 'Timestamp=Dec 21, 2026'; fi
             echo 'Authority=Developer ID Application: Demo (TEAM)'
-        elif [[ $1 == -d ]]; then
+        elif [[ $1 == -d && $2 == --entitlements && $3 == - ]]; then
             if [[ ${!#} == */Helpers/LinkPlayer.app ]]; then
-                if [[ ${BAD_PLAYER:-} == permissions ]]; then cat apple/macos/entitlements.plist; fi
-            elif [[ ${BAD_MAIN:-} != permissions ]]; then
+                [[ ${BAD_PLAYER:-} == permissions ]] || exit 0
+            else
+                [[ ${BAD_MAIN:-} != permissions ]] || exit 0
+            fi
+            if [[ $4 == --xml ]]; then
                 cat apple/macos/entitlements.plist
+            else
+                echo '[Dict]'
+                echo '    [Key] com.apple.security.cs.allow-jit'
+                echo '    [Value] [Bool] true'
             fi
         elif [[ $1 == --force && ${!#} == */Helpers/LinkPlayer.app && ${BAD_PLAYER:-} == failure ]]; then
             exit 17

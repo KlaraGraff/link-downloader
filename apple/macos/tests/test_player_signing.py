@@ -45,6 +45,10 @@ class PlayerSigningTests(unittest.TestCase):
             f"{prefix} --entitlements {self.root}/apple/macos/entitlements.plist {identity} {self.app}",
         ])
         self.assertEqual(len(signed), 4)
+        reads = [line for line in calls if line.startswith("codesign -d --entitlements")]
+        self.assertEqual(len(reads), 4)  # Main app and helper, staged and installed.
+        for line in reads:
+            self.assertTrue(line.startswith("codesign -d --entitlements - --xml "), line)
         self.assertIn("hdiutil attach -readonly", self.log.read_text())
         self.assertEqual(sum(line.startswith("codesign --verify --deep --strict") for line in calls), 2)
 
