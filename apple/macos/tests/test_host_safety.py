@@ -58,8 +58,7 @@ else:
                 self.assertEqual(result.returncode, 97)
 
     def test_mac_adapter_before_gui_smoke(self):
-        # guikit writes quiet settings in another sandbox. The window reads the
-        # Mac defaults and actually requests a hotkey from the adapter.
+        # Verify quiet startup and exercise the fake Carbon adapter explicitly.
         code = """
 import unittest
 suite = unittest.defaultTestLoader.loadTestsFromNames([
@@ -71,8 +70,16 @@ if not result.wasSuccessful():
     raise SystemExit(1)
 from test_gui_smoke import WIN
 from apple.macos import mac_native
-if WIN.hotkey.current != 'Ctrl+Alt+D':
-    raise SystemExit('Expected default hotkey registration')
+from PySide6.QtWidgets import QApplication
+from unittest.mock import Mock
+if QApplication.platformName() != 'offscreen':
+    raise SystemExit('Expected offscreen Qt')
+for handler in (mac_native.activate, QApplication.beep, WIN._tray_message):
+    if not isinstance(handler, Mock):
+        raise SystemExit('Native effect was not stubbed')
+if WIN.hotkey.current or WIN.settings.notify_sound or WIN.settings.notify_done:
+    raise SystemExit('Quiet settings ignored')
+WIN.hotkey.register('Ctrl+Alt+D')
 mac_native.ctypes.CDLL.return_value.RegisterEventHotKey.assert_called()
 """
         with host_guard.guarded_children() as env:

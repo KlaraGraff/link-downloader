@@ -1,11 +1,17 @@
 """Headless bounded-history coverage using a disposable SQLite fixture."""
 import os
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from inspect import getclosurevars
 from types import SimpleNamespace
 from unittest.mock import patch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from apple.shared.test_isolation import install_test_isolation, require_offscreen
+
+_ISO_ROOT = install_test_isolation()
 
 from PySide6.QtCore import QObject, Qt
 from PySide6.QtGui import QAccessible
@@ -61,12 +67,13 @@ class BoundedHistoryTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+        require_offscreen(cls.app)
 
     def setUp(self):
         self.enterContext(patch('app.history_page.MAC', True))
         self.enterContext(patch.dict(os.environ))
         os.environ.pop('LD_BOUNDED_HISTORY', None)
-        self.tmp = tempfile.TemporaryDirectory(prefix='link-history-')
+        self.tmp = tempfile.TemporaryDirectory(dir=_ISO_ROOT, prefix='link-history-')
         self.db = History(os.path.join(self.tmp.name, 'history.db'))
         for i in range(1000):
             self.db.add_record(f'key:{i}', f'History row {i}', 'test', 'author', f'https://example.test/{i}', '1080p', 'fixture', 1)

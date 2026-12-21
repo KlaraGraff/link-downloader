@@ -53,8 +53,8 @@
         "tools/offline/media.py",
         "tools/offline/updates.py"
       ],
-      "max_changed_lines": 121,
-      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks.",
+      "max_changed_lines": 144,
+      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks. Shared isolation replaces the standalone testkit APPDATA setup.",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Pure stdlib '.exe' if os.name == 'nt' else '' and module-level DANMAKU_FONT constant; also fixes upstream ubuntu-latest CI skipping ffmpeg tests."
@@ -438,8 +438,8 @@
         "tools/guikit.py",
         "tools/offline/tasks.py"
       ],
-      "max_changed_lines": 195,
-      "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors.",
+      "max_changed_lines": 205,
+      "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors. GUI smoke also verifies offscreen mode and stubs native effects.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Avoid quadratic startup work in both desktop clients while preserving live events and failure alerts."
@@ -680,8 +680,8 @@
         "app/history_bounded.py",
         "tools/test_history_bounded.py"
       ],
-      "max_changed_lines": 800,
-      "reason": "Use a Qt list model and cursor-based paging to avoid rebuilding the history list on each load. Includes accessible native list items, Command-R reveal and offscreen tests for accessibility, selection, paging and concurrent changes. Window state counts under P07.",
+      "max_changed_lines": 805,
+      "reason": "Use a Qt list model and cursor-based paging to avoid rebuilding the history list on each load. Includes accessible native list items, Command-R reveal and offscreen tests for accessibility, selection, paging and concurrent changes. Window state counts under P07. Direct history tests now bootstrap and verify offscreen isolation.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Bounded history is opt-in on all platforms with LD_BOUNDED_HISTORY=1."
@@ -716,6 +716,22 @@
         "python tools/test_consistency.py"
       ],
       "removal_condition": "Reconcile the version, baseline and release notes on the next upstream sync."
+    },
+    {
+      "id": "P30",
+      "title": "Isolate standalone diagnostics and redact results",
+      "category": "c_local_only",
+      "platforms": ["macos", "windows"],
+      "files": ["main.py", "tools/check_links.py", "tools/tg_live.py", "tools/tg_rpc.py"],
+      "max_changed_lines": 650,
+      "reason": "The generic frozen entry point imports installed overrides before dispatch. Route selftest through the isolated link checker first. Developer diagnostics default to fixtures and accept private live inputs only via stdin.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Share the isolated selftest entry point upstream."
+      },
+      "conflict_risk": "medium",
+      "verified_by": ["python -m unittest apple.macos.tests.test_developer_helpers"],
+      "removal_condition": "Upstream provides isolated offline defaults and redaction."
     }
   ]
 }

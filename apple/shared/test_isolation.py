@@ -148,14 +148,14 @@ def assert_isolated_path(
 
     for home in homes:
         for parts in _FORBIDDEN_SUBTREES:
-            forbidden = os.path.realpath(os.path.join(home, *parts))
+            forbidden = os.path.join(home, *parts)
             if _is_same_or_child(resolved, forbidden):
                 raise TestIsolationError(
                     f"Test isolation violation: {label} resolved to real user data path "
                     f"{resolved!r} (inside forbidden {forbidden!r})."
                 )
         for parts in _FORBIDDEN_EXACT_ROOTS:
-            forbidden_exact = os.path.realpath(os.path.join(home, *parts)) if parts else home
+            forbidden_exact = os.path.join(home, *parts)
             if os.path.normcase(resolved) == os.path.normcase(forbidden_exact):
                 raise TestIsolationError(
                     f"Test isolation violation: {label} resolved to real user root "
@@ -176,12 +176,19 @@ def assert_keychain_service_isolated(
         )
 
 
+def require_offscreen(app) -> None:
+    if app is not None and getattr(app, "platformName", lambda: None)() != "offscreen":
+        raise TestIsolationError("Native Qt platform in isolated test")
+
+
 def enable_qt_test_mode() -> bool:
     """Enable Qt's QStandardPaths test mode when PySide6 is installed."""
     try:
         from PySide6.QtCore import QStandardPaths
     except Exception:  # noqa: BLE001
         return False
+    from PySide6.QtCore import QCoreApplication
+    require_offscreen(QCoreApplication.instance())
     QStandardPaths.setTestModeEnabled(True)
     return bool(QStandardPaths.isTestModeEnabled())
 
@@ -192,69 +199,37 @@ def assert_runtime_isolated(
     extra_real_homes: Iterable[str] = (),
 ) -> None:
     """Verify environment variables and all loaded app modules point away from real user data."""
-    appdata = os.environ.get("APPDATA")
-    assert_isolated_path(appdata, "env APPDATA", extra_real_homes=extra_real_homes)
+    def check(path, label):
+        resolved = assert_isolated_path(path, label, extra_real_homes=extra_real_homes)
+        if not _ACTIVE_ROOT or not _is_same_or_child(resolved, _ACTIVE_ROOT):
+            raise TestIsolationError(f"{label} outside active test root")
 
-    home = os.environ.get("HOME")
-    if home is not None:
-        assert_isolated_path(home, "env HOME", extra_real_homes=extra_real_homes)
-
-    userprofile = os.environ.get("USERPROFILE")
-    if os.name == "nt" or userprofile is not None:
-        assert_isolated_path(userprofile, "env USERPROFILE", extra_real_homes=extra_real_homes)
-
-    for var in ("LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
-        val = os.environ.get(var)
-        if val:
-            assert_isolated_path(val, f"env {var}", extra_real_homes=extra_real_homes)
+    for var in ("APPDATA", "HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+        check(os.environ.get(var), f"env {var}")
 
     if not check_loaded_modules:
         return
 
+    paths = {
+        "app.config": ("DATA", "CONFIG_PATH", "PENDING", "DEFAULT_DOWNLOAD_DIR"),
+        "app.bilibili": ("DATA_DIR", "COOKIE_PATH", "META_PATH", "_OLD_META"),
+        "app.pan": ("DATA_DIR", "OLD_PANDL_DIR"),
+        "app.core": ("COOKIE_DIR",),
+        "app.site_login": ("COOKIE_DIR", "META_PATH"),
+        "apple.macos.mac_native": ("DATA",),
+    }
+    for name, attrs in paths.items():
+        module = sys.modules.get(name)
+        if module is not None:
+            for attr in attrs:
+                check(getattr(module, attr, None), f"{name}.{attr}")
+
     cfg = sys.modules.get("app.config")
     if cfg is not None:
-        assert_isolated_path(getattr(cfg, "DATA", None), "app.config.DATA", extra_real_homes=extra_real_homes)
-        assert_isolated_path(
-            getattr(cfg, "CONFIG_PATH", None), "app.config.CONFIG_PATH", extra_real_homes=extra_real_homes
-        )
-        assert_isolated_path(getattr(cfg, "PENDING", None), "app.config.PENDING", extra_real_homes=extra_real_homes)
-        assert_isolated_path(
-            getattr(cfg, "DEFAULT_DOWNLOAD_DIR", None),
-            "app.config.DEFAULT_DOWNLOAD_DIR",
-            extra_real_homes=extra_real_homes,
-        )
-        if hasattr(cfg, "data_root"):
-            assert_isolated_path(cfg.data_root(), "app.config.data_root()", extra_real_homes=extra_real_homes)
-
-    bili = sys.modules.get("app.bilibili")
-    if bili is not None and hasattr(bili, "DATA_DIR"):
-        assert_isolated_path(bili.DATA_DIR, "app.bilibili.DATA_DIR", extra_real_homes=extra_real_homes)
-
-    pan = sys.modules.get("app.pan")
-    if pan is not None and hasattr(pan, "OLD_PANDL_DIR"):
-        assert_isolated_path(pan.OLD_PANDL_DIR, "app.pan.OLD_PANDL_DIR", extra_real_homes=extra_real_homes)
-
-    core = sys.modules.get("app.core")
-    if core is not None and hasattr(core, "COOKIE_DIR"):
-        assert_isolated_path(core.COOKIE_DIR, "app.core.COOKIE_DIR", extra_real_homes=extra_real_homes)
-
-    site_login = sys.modules.get("app.site_login")
-    if site_login is not None:
-        if hasattr(site_login, "COOKIE_DIR"):
-            assert_isolated_path(
-                site_login.COOKIE_DIR, "app.site_login.COOKIE_DIR", extra_real_homes=extra_real_homes
-            )
-        if hasattr(site_login, "META_PATH"):
-            assert_isolated_path(
-                site_login.META_PATH, "app.site_login.META_PATH", extra_real_homes=extra_real_homes
-            )
-
+        check(cfg.data_root(), "app.config.data_root()")
     wording = sys.modules.get("apple.macos.wording")
-    if wording is not None and hasattr(wording, "data_base"):
-        assert_isolated_path(
-            wording.data_base(), "apple.macos.wording.data_base()", extra_real_homes=extra_real_homes
-        )
-
+    if wording is not None:
+        check(wording.data_base(), "apple.macos.wording.data_base()")
     mac_native = sys.modules.get("apple.macos.mac_native")
     if mac_native is not None:
         assert_keychain_service_isolated(getattr(mac_native, "_SERVICE", None), "apple.macos.mac_native._SERVICE")
@@ -273,20 +248,41 @@ def install_test_isolation(
     """
     global _ACTIVE_ROOT
 
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+
     if base_dir is None and _ACTIVE_ROOT and os.path.isdir(_ACTIVE_ROOT):
         if enable_qt:
             enable_qt_test_mode()
         assert_runtime_isolated(check_loaded_modules=True)
         return _ACTIVE_ROOT
 
-    if base_dir is not None:
-        root = _norm(base_dir)
-        os.makedirs(root, exist_ok=True)
-    else:
-        root = _norm(tempfile.mkdtemp(prefix=prefix))
-        atexit.register(shutil.rmtree, root, True)
+    if "app.config" in sys.modules:
+        raise TestIsolationError("Cannot redirect an already imported app.config")
 
-    assert_isolated_path(root, "test isolation root")
+    # Ignore inherited TMPDIR on Unix. Even tempfile.gettempdir() probes
+    # candidate directories by creating files before returning a path.
+    if os.name == "nt":
+        import ctypes
+        local = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x1C, None, 0, local):
+            raise TestIsolationError("Cannot locate local app data")
+        parent = _norm(os.path.join(local.value, "Temp"))
+    else:
+        parent = _norm("/tmp")
+    assert_isolated_path(parent, "system temp")
+    if not prefix or os.path.basename(prefix) != prefix or os.path.splitdrive(prefix)[0]:
+        raise TestIsolationError("Invalid isolation prefix")
+    if base_dir is not None:
+        base = assert_isolated_path(base_dir, "sandbox parent")
+        if base == parent or not _is_same_or_child(base, parent) or not os.path.isdir(base):
+            raise TestIsolationError("Expected a private directory under system temp")
+        stat = os.stat(base)
+        if os.name != "nt" and (stat.st_uid != os.getuid() or stat.st_mode & 0o077):
+            raise TestIsolationError("Sandbox parent must be private and owned by this user")
+        parent = base
+    # Never adopt caller-supplied contents, even from an inherited test root.
+    root = tempfile.mkdtemp(dir=parent, prefix=prefix)
+    atexit.register(shutil.rmtree, root, True)
 
     home_dir = os.path.join(root, "home")
     subdirs = {
@@ -307,6 +303,16 @@ def install_test_isolation(
         os.environ["HOMEPATH"] = home_tail
     os.environ[_ISOLATION_ENV_KEY] = root
     _ACTIVE_ROOT = root
+    tempfile.tempdir = root
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        os.environ[var] = root
+
+    assert_runtime_isolated()
+    # A fresh store would otherwise discover and import checkout data.
+    data = os.path.join(subdirs["APPDATA"], "VideoDownloader")
+    os.mkdir(data)
+    with open(os.path.join(data, "config.json"), "x", encoding="utf-8") as stream:
+        stream.write("{}")
 
     if sys.platform == "darwin":
         # Direct scripts and unittest don't load conftest. Keep the denial in
@@ -325,6 +331,9 @@ def install_test_isolation(
         carbon.RegisterEventHotKey.return_value = 0
         mac_native.ctypes = SimpleNamespace(**vars(mac_native.ctypes))
         mac_native.ctypes.CDLL = Mock(return_value=carbon)
+
+    from app import bilibili
+    bilibili._OLD_PATHS = [p for p in bilibili._OLD_PATHS if _is_same_or_child(p, data)]
 
     if enable_qt:
         enable_qt_test_mode()
