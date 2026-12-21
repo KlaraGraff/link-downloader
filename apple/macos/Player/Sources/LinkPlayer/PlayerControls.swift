@@ -8,7 +8,8 @@ final class PlayerControls: NSObject, NSToolbarDelegate, NSPopoverDelegate, Obse
     private let settingsID = NSToolbarItem.Identifier("danmaku.settings")
     private let toggle = NSButton()
     private let settings = NSButton()
-    private let settingsItem = NSMenuItem(title: "弹幕设置…", action: #selector(showSettings), keyEquivalent: "")
+    private let fullScreenID = NSToolbarItem.Identifier("player.fullScreen")
+    private let fullScreen = NSButton()
     private let popover = NSPopover()
     private let overlay: OverlayView
     @Published private(set) var options: DanmakuOptions
@@ -25,10 +26,16 @@ final class PlayerControls: NSObject, NSToolbarDelegate, NSPopoverDelegate, Obse
         settings.action = #selector(showSettings)
         settings.toolTip = "弹幕设置"
         settings.setAccessibilityLabel("弹幕设置")
-        for button in [toggle, settings] {
+        fullScreen.image = NSImage(systemSymbolName: "arrow.up.left.and.arrow.down.right",
+                                   accessibilityDescription: "切换全屏幕")
+        fullScreen.setAccessibilityLabel("切换全屏幕")
+        fullScreen.toolTip = "切换全屏幕 (⌃⌘F)"
+        fullScreen.action = #selector(NSWindow.toggleFullScreen(_:))
+        for button in [toggle, settings, fullScreen] {
             button.target = self
             button.bezelStyle = .texturedRounded
         }
+        fullScreen.target = window
         popover.delegate = self
         popover.behavior = .transient
         let toolbar = NSToolbar(identifier: "Player")
@@ -36,36 +43,41 @@ final class PlayerControls: NSObject, NSToolbarDelegate, NSPopoverDelegate, Obse
         toolbar.delegate = self
         window.toolbar = toolbar
         window.toolbarStyle = .unified
-        toolbar.isVisible = false
         overlay.availabilityChanged = { [weak self, weak toolbar] available in
             guard let self else { return }
             if !available { self.dismiss() }
-            self.settingsItem.isHidden = !available
             self.refresh()
-            toolbar?.isVisible = available
+            guard let toolbar else { return }
+            let installed = toolbar.items.contains { $0.itemIdentifier == self.toggleID }
+            guard installed != available else { return }
+            if available {
+                toolbar.insertItem(withItemIdentifier: self.toggleID, at: 1)
+                toolbar.insertItem(withItemIdentifier: self.settingsID, at: 2)
+            } else {
+                toolbar.removeItem(at: 2)
+                toolbar.removeItem(at: 1)
+            }
         }
     }
 
-    func addSettings(to menu: NSMenu) {
-        settingsItem.target = self
-        settingsItem.isHidden = !overlay.available
-        menu.addItem(settingsItem)
-    }
-
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [.flexibleSpace, toggleID, settingsID]
+        [.flexibleSpace, toggleID, settingsID, fullScreenID]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarAllowedItemIdentifiers(toolbar)
+        [.flexibleSpace, fullScreenID]
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        guard id == toggleID || id == settingsID else { return nil }
         let item = NSToolbarItem(itemIdentifier: id)
-        item.label = id == toggleID ? "显示弹幕" : "弹幕设置"
-        item.view = id == toggleID ? toggle : settings
+        switch id {
+        case toggleID: item.view = toggle
+        case settingsID: item.view = settings
+        case fullScreenID: item.view = fullScreen
+        default: return nil
+        }
+        item.label = item.view?.accessibilityLabel() ?? ""
         item.autovalidates = false
         return item
     }

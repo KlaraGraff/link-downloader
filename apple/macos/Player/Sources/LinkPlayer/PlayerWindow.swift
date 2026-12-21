@@ -31,18 +31,6 @@ final class PlayerWindow: NSWindow {
         center()
     }
 
-    func installMenu() {
-        let menu = NSMenu()
-        menu.addItem(withTitle: "播放器", action: nil, keyEquivalent: "").submenu = NSMenu()
-        let view = NSMenu(title: "显示")
-        menu.addItem(withTitle: "显示", action: nil, keyEquivalent: "").submenu = view
-        let fullScreen = view.addItem(withTitle: "进入全屏幕", action: #selector(toggleFullScreen(_:)),
-                                      keyEquivalent: "f")
-        fullScreen.keyEquivalentModifierMask = [.control, .command]
-        controls.addSettings(to: view)
-        NSApp.mainMenu = menu
-    }
-
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         switch (flags, event.charactersIgnoringModifiers) {

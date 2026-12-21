@@ -52,6 +52,27 @@ final class PreferencesTests: XCTestCase {
         }
     }
 
+    func testReopeningDenseSourceUsesClosestAffordableDensity() async throws {
+        let source = OverlaySource()
+        let pixels = CGSize(width: 1920, height: 1080)
+        let text = String(repeating: "W", count: 220)
+        let row = #"<d p="0,5,64,1">\#(text)</d>"#
+        var saved = DanmakuOptions()
+        saved.stride = 1
+        preferences.save(saved)
+        let options = preferences.load()
+        for (count, expected) in [(1, 1), (12, 2), (24, 4), (100, nil)] as [(Int, Int?)] {
+            let data = Data("<i>\(String(repeating: row, count: count))</i>".utf8)
+            XCTAssertTrue(OverlaySource.valid(data))
+            let result = await source.fittingTimeline(data, pixels: pixels, options: options)
+            XCTAssertEqual(result?.1, expected, "count \(count)")
+            if let expected {
+                XCTAssertEqual(result?.0.layout.items.count, count / expected)
+            }
+        }
+        XCTAssertEqual(preferences.load(), saved)
+    }
+
     func testMostExpensiveRequiredChangeWins() {
         let old = DanmakuOptions()
         var next = old

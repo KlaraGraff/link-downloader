@@ -53,7 +53,6 @@ final class PlayerApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if window == nil {
                 window = PlayerWindow()
                 window?.delegate = self
-                window?.installMenu()
                 window?.send = { [weak self] in self?.send($0) }
             }
             window?.open(target, id: id)
