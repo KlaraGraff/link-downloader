@@ -9,7 +9,6 @@ real user data location on the host machine.
 from __future__ import annotations
 
 import atexit
-from functools import cache
 import os
 import shutil
 import stat
@@ -87,8 +86,7 @@ def _capture_real_homes() -> tuple[str, ...]:
     return tuple(dict.fromkeys(_lexical(h) for h in homes if h))
 
 
-@cache
-def _temp_parent():
+def _system_temp():
     if os.name != "nt":
         return _lexical("/tmp")
     import ctypes
@@ -96,6 +94,18 @@ def _temp_parent():
     if ctypes.windll.shell32.SHGetFolderPathW(None, 0x1C, None, 0, local):
         raise TestIsolationError("Cannot locate local app data")
     return _lexical(os.path.join(local.value, "Temp"))
+
+
+# SHGetFolderPathW fails after USERPROFILE is redirected. Only the parent
+# computes this location. Child scripts receive its literal, never an env hint.
+_TEMP_PARENT: str | None = None
+
+
+def _temp_parent():
+    global _TEMP_PARENT
+    if _TEMP_PARENT is None:
+        _TEMP_PARENT = _system_temp()
+    return _TEMP_PARENT
 
 
 def _is_same_or_child(candidate: str, root: str) -> bool:
@@ -358,5 +368,6 @@ def child_code(code, fixture=None):
             raise TestIsolationError("Child fixture outside test root")
         fixture = assert_isolated_path(fixture)
         args = f"base_dir={_ACTIVE_ROOT!r}, _prepared={fixture!r}"
-    return ("from apple.shared.test_isolation import install_test_isolation\n"
-            f"install_test_isolation({args})\n" + code)
+    return ("from apple.shared import test_isolation as _iso\n"
+            f"_iso._TEMP_PARENT = {_temp_parent()!r}\n"
+            f"_iso.install_test_isolation({args})\n" + code)
