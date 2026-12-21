@@ -124,24 +124,22 @@ def run(data: Path, count: int, flag: int) -> None:
                 if len(rows(window)) != 1:
                     fail("expected one search match")
                 window.hist_search.clear()
-                # Let Qt finish layout after the search result is replaced.
-                def restored():
-                    QTimer.singleShot(0, lambda: measure_scroll(window, open_ms, search_ms, startup_ms))
-
-                when_ready(window, "fixture:0", restored)
+                when_ready(window, "fixture:0", lambda: measure_scroll(window, open_ms, search_ms, startup_ms))
 
             when_ready(window, f"fixture:{count - 1}", clear)
 
         when_ready(window, "fixture:0", search)
 
     def measure_scroll(window, open_ms, search_ms, startup_ms):
-        check_page(window)
-        idle_rss = rss_kib()
         view = getattr(window, "hist_bounded_view", None)
         area = view or window.hist_scroll
         bar = area.verticalScrollBar()
+        # Qt may lay out the restored rows after the model has changed.
         if bar.maximum() <= 0:
-            fail("History viewport is not scrollable")
+            QTimer.singleShot(5, lambda: measure_scroll(window, open_ms, search_ms, startup_ms))
+            return
+        check_page(window)
+        idle_rss = rss_kib()
         frames = []
         timer = QTimer(window)
         timer.setTimerType(Qt.TimerType.PreciseTimer)
