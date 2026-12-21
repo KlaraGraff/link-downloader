@@ -3,6 +3,7 @@ import AVKit
 final class PlayerWindow: NSWindow {
     private let view = AVPlayerView()
     let overlay = OverlayView(frame: .zero)
+    private lazy var controls = PlayerControls(window: self, overlay: overlay)
     private let player = AVPlayer()
     private var loading: Task<Void, Never>?
     private var observations: [NSKeyValueObservation] = []
@@ -26,18 +27,38 @@ final class PlayerWindow: NSWindow {
         view.allowsPictureInPicturePlayback = false
         view.player = player
         contentView = view
+        _ = controls
         center()
+    }
+
+    func installMenu() {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "播放器", action: nil, keyEquivalent: "").submenu = NSMenu()
+        let view = NSMenu(title: "显示")
+        menu.addItem(withTitle: "显示", action: nil, keyEquivalent: "").submenu = view
+        let fullScreen = view.addItem(withTitle: "进入全屏幕", action: #selector(toggleFullScreen(_:)),
+                                      keyEquivalent: "f")
+        fullScreen.keyEquivalentModifierMask = [.control, .command]
+        controls.addSettings(to: view)
+        NSApp.mainMenu = menu
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         switch (flags, event.charactersIgnoringModifiers) {
+        case (.command, "d") where isKeyWindow && NSApp.isActive && overlay.available:
+            controls.toggleDanmaku()
         case (.command, "w"): performClose(nil)
         case (.command, "q"): send(Event(type: .requestQuit, id: requestID))
         case ([.control, .command], "f"): toggleFullScreen(nil)
         default: return super.performKeyEquivalent(with: event)
         }
         return true
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if controls.isShowingSettings { controls.dismiss() }
+        else if styleMask.contains(.fullScreen) { toggleFullScreen(sender) }
     }
 
     func focus() {

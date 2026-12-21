@@ -34,36 +34,36 @@ final class OverlayView: NSView {
     private var active: [Int: CALayer] = [:]
     private var pool: [CALayer] = []
     private(set) var available = false
-    private(set) var options = DanmakuOptions()
+    private let preferences = Preferences(store: UserDefaults.standard)
+    private(set) var options: DanmakuOptions
     var availabilityChanged: (Bool) -> Void = { _ in }
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override init(frame: NSRect) {
+        options = preferences.load()
         super.init(frame: frame)
         wantsLayer = true
         layer?.masksToBounds = true
-        options.enabled = UserDefaults.standard.object(forKey: "player.danmaku.enabled") as? Bool ?? true
         alphaValue = options.opacity
     }
 
     required init?(coder: NSCoder) { nil }
 
     func apply(_ next: DanmakuOptions) {
-        guard available, next != options else { return }
-        let old = options
+        guard available else { return }
+        let change = Preferences.change(from: options, to: next)
+        guard change != .none else { return }
         options = next
+        preferences.save(next)
         alphaValue = next.opacity
-        if old.enabled != next.enabled {
-            UserDefaults.standard.set(next.enabled, forKey: "player.danmaku.enabled")
-        }
-        if old.size != next.size || old.area != next.area || old.stride != next.stride ||
-            old.blockLevel != next.blockLevel {
+        switch change {
+        case .layout:
             pixels = .zero
             resize()
-        } else if old.enabled != next.enabled {
-            resync()
+        case .visibility: resync()
+        case .none, .opacity: break
         }
     }
 
