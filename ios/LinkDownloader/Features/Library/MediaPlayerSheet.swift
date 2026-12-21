@@ -28,10 +28,11 @@ struct MediaPlayerTarget: Identifiable, Equatable {
     }
 }
 
-/// Native full-screen media player: videos play edge to edge in `AVPlayerViewController` with system controls;
+/// Native full-screen media player: videos play edge to edge in `AVPlayerViewController` with configurable controls;
 /// photos and loading/error states keep a navigation bar with a close button.
 struct MediaPlayerSheet: View {
     let target: MediaPlayerTarget
+    private let glassControls = ProcessInfo.processInfo.arguments.contains("-LD_GLASS_PLAYER")
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
@@ -54,7 +55,7 @@ struct MediaPlayerSheet: View {
                 ZStack(alignment: .topLeading) {
                     SystemVideoPlayer(player: player, target: target, controls: danmaku,
                                       lookup: DanmakuFileLookup(paths: environment.core.paths, saver: environment.core.mediaSaver),
-                                      options: danmaku.options)
+                                      options: danmaku.options, glassControls: glassControls)
                         .ignoresSafeArea()
                         .accessibilityIdentifier("mediaPlayer.video")
                         .task {
@@ -76,12 +77,18 @@ struct MediaPlayerSheet: View {
                             .padding(.bottom, verticalSizeClass == .compact ? 72 : 220)
                             .allowsHitTesting(false)
                     }
-                    if (danmaku.available || !subtitles.tracks.isEmpty) && !danmaku.pip {
-                        DanmakuButtons(controls: danmaku, subtitles: subtitles)
-                            .frame(maxHeight: .infinity, alignment: .bottom)
+                    if glassControls {
+                        if !danmaku.pip {
+                            GlassPlayerControls(player: player)
+                        }
+                    } else {
+                        if (danmaku.available || !subtitles.tracks.isEmpty) && !danmaku.pip {
+                            DanmakuButtons(controls: danmaku, subtitles: subtitles)
+                                .frame(maxHeight: .infinity, alignment: .bottom)
+                        }
+                        closeButton
                     }
-                    closeButton
-                    if let time = resume.hint {
+                    if let time = resume.hint, !glassControls || !danmaku.pip {
                         ResumeHint(time: time) {
                             Task { await resume.restart(player) }
                         }
@@ -248,13 +255,14 @@ struct MediaPlayerSheet: View {
     }
 }
 
-/// System `AVPlayerViewController` (native controls, PiP, AirPlay) sized to the full screen.
+/// Choose the control mode once, before AVKit creates its view.
 private struct SystemVideoPlayer: UIViewControllerRepresentable {
     let player: AVPlayer
     let target: MediaPlayerTarget
     let controls: DanmakuControls
     let lookup: DanmakuFileLookup
     let options: DanmakuOptions
+    let glassControls: Bool
 
     func makeCoordinator() -> DanmakuOverlayView { DanmakuOverlayView(controls: controls) }
 
@@ -264,6 +272,7 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
+        controller.showsPlaybackControls = !glassControls
         controller.player = player
         controller.videoGravity = .resizeAspect
         controller.allowsPictureInPicturePlayback = true
