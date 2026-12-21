@@ -72,6 +72,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>LDDistribution</key>
 	<string>$(LD_DISTRIBUTION)</string>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
