@@ -9,40 +9,15 @@ import XCTest
 ///
 /// Reveal a seeded download from the native list with Command-R or the legacy hover button.
 /// XCTest cannot drive Qt context menus because QMenu never posts AXMenuOpened.
-final class QuitAndRevealTests: XCTestCase {
+final class QuitAndRevealTests: GuestAppTestCase {
 
-    private let targetBundleID = "io.github.linkdownloader.mac"
     private let appNames = ["链接解析下载器", "LinkDownloader"]
-    private var data: TempAppData!
-    private var app: XCUIApplication!
-
-    override func setUpWithError() throws {
-        continueAfterFailure = false
-        app = XCUIApplication(bundleIdentifier: targetBundleID)
-        if app.state != .notRunning {
-            app.terminate()
-            _ = app.wait(for: .notRunning, timeout: 10)
-        }
-        data = try TempAppData()
-        data.configure(app)
-    }
-
-    override func tearDownWithError() throws {
-        if let app, app.state != .notRunning {
-            app.terminate()
-            _ = app.wait(for: .notRunning, timeout: 10)
-        }
-        data?.remove()
-    }
 
     // MARK: - Quit paths
 
     func testCmdQSavesSettingsAndExits() throws {
         try runQuit(named: "cmd-q") {
-            if self.app.state != .runningForeground {
-                self.app.activate()
-            }
-            self.app.typeKey("q", modifierFlags: .command)
+            guard self.sendCommandQ() else { return }
         }
     }
 
@@ -67,7 +42,7 @@ final class QuitAndRevealTests: XCTestCase {
         let file = try data.seedDownload(title: title, folderName: "ld-uitest-history", fileName: "uitest-history.mp4",
                                          newerRecords: 2)
         try data.writeConfig(["library_view": "list"])
-        let window = launchAndWaitForMainWindow()
+        let window = try launchAndWaitForMainWindow()
         openDownloadedVideos(in: window)
 
         XCTContext.runActivity(named: "Reveal the History download in Finder") { activity in
@@ -114,7 +89,7 @@ final class QuitAndRevealTests: XCTestCase {
     // MARK: - Helpers
 
     private func runQuit(named name: String, quit: () -> Void) throws {
-        _ = launchAndWaitForMainWindow()
+        _ = try launchAndWaitForMainWindow()
         try FileManager.default.removeItem(at: data.configURL)
         let started = Date()
 
@@ -136,9 +111,9 @@ final class QuitAndRevealTests: XCTestCase {
         assertNoNewCrashReport(since: started)
     }
 
-    private func launchAndWaitForMainWindow() -> XCUIElement {
-        XCTContext.runActivity(named: "Launch app with a temp data dir") { activity in
-            app.launch()
+    private func launchAndWaitForMainWindow() throws -> XCUIElement {
+        try launchOwnedApp()
+        return XCTContext.runActivity(named: "Launch app with a temp data dir") { activity in
             let window = mainWindow()
             XCTAssertTrue(window.waitForExistence(timeout: 30), "Main window did not appear within 30 s")
             let skipTour = window.buttons["跳过"].firstMatch
@@ -202,8 +177,7 @@ final class QuitAndRevealTests: XCTestCase {
     }
 
     private func quitApp() {
-        app.activate()
-        app.typeKey("q", modifierFlags: .command)
+        guard self.sendCommandQ() else { return }
         XCTAssertTrue(app.wait(for: .notRunning, timeout: 15), "App did not exit after Cmd-Q")
     }
 
