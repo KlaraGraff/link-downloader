@@ -277,9 +277,7 @@ final class MenuBarCloseTests: GuestAppTestCase {
         screenshotName: String
     ) {
         XCTContext.runActivity(named: "Quit: Press Cmd-Q and assert termination") { activity in
-            guard self.activateOwnedApp() else { return }
-
-            app.typeKey("q", modifierFlags: .command)
+            guard self.sendCommandQ() else { return }
 
             let terminated = app.wait(for: .notRunning, timeout: 15)
             self.attachScreenshot(named: screenshotName, to: activity)

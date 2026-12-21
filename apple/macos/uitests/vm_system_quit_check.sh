@@ -6,8 +6,9 @@ case "${1:-logout}" in
     logout|dock) ;;
     *) echo "usage: $0 logout|dock"; exit 2 ;;
 esac
-if [[ $(/usr/sbin/sysctl -n hw.model) != VirtualMac* ||
-      $(/usr/sbin/sysctl -n kern.hv_vmm_present) != 1 ]]; then
+if ! model=$(/usr/sbin/sysctl -n hw.model) ||
+   ! vmm=$(/usr/sbin/sysctl -n kern.hv_vmm_present) ||
+   [[ $model != VirtualMac* || $vmm != 1 ]]; then
     echo "Refusing to run outside a virtual Mac" >&2
     exit 2
 fi
@@ -73,6 +74,9 @@ func checkQuit(_ mode: String) throws {
     if mode == "logout" {
         event.setParam(NSAppleEventDescriptor(enumCode: OSType(kAELogOut)), forKeyword: AEKeyword(kAEQuitReason))
     }
+    guard child.isRunning, !running.isTerminated, running.processIdentifier == child.processIdentifier,
+          running.bundleIdentifier == id, running.bundleURL?.path == app.path,
+          running.executableURL?.path == child.executableURL?.path else { throw Failure.startup }
     _ = try event.sendEvent(options: .noReply, timeout: 15)
     for _ in 0..<30 {
         if !child.isRunning { break }
@@ -85,8 +89,9 @@ func checkQuit(_ mode: String) throws {
     Thread.sleep(forTimeInterval: 3)
     let reports = files.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/DiagnosticReports")
     if files.fileExists(atPath: reports.path) {
-        for file in try files.contentsOfDirectory(at: reports, includingPropertiesForKeys: [.contentModificationDateKey])
-            where file.lastPathComponent.hasPrefix("LinkDownloader") {
+        guard let entries = files.enumerator(at: reports, includingPropertiesForKeys: [.contentModificationDateKey])
+        else { throw Failure.crashReport }
+        for case let file as URL in entries where file.lastPathComponent.hasPrefix("LinkDownloader") {
             if let date = try file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
                date >= start { throw Failure.crashReport }
         }

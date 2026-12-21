@@ -17,8 +17,7 @@ final class QuitAndRevealTests: GuestAppTestCase {
 
     func testCmdQSavesSettingsAndExits() throws {
         try runQuit(named: "cmd-q") {
-            guard self.activateOwnedApp() else { return }
-            self.app.typeKey("q", modifierFlags: .command)
+            guard self.sendCommandQ() else { return }
         }
     }
 
@@ -178,8 +177,7 @@ final class QuitAndRevealTests: GuestAppTestCase {
     }
 
     private func quitApp() {
-        guard activateOwnedApp() else { return }
-        app.typeKey("q", modifierFlags: .command)
+        guard self.sendCommandQ() else { return }
         XCTAssertTrue(app.wait(for: .notRunning, timeout: 15), "App did not exit after Cmd-Q")
     }
 
