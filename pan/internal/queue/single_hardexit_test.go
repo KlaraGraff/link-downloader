@@ -19,7 +19,7 @@ func hardExitScene(t *testing.T) (*Manager, *Task, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHardExitBetweenSingleCheckpoints$", "-test.timeout=20s")
-	cmd.Env = append(os.Environ(), "PANDL_TEST_SINGLE_HARD_EXIT="+dir)
+	launchChild(t, cmd, "TestHardExitBetweenSingleCheckpoints", dir, "")
 	if out, err := cmd.CombinedOutput(); cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 29 {
 		t.Fatalf("硬退出测试进程异常：%v %s", err, out)
 	}

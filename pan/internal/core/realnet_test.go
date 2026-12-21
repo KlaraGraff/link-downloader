@@ -5,7 +5,7 @@
 //	go test -tags "nowebtorrent realnet" -run TestRealTorrent -v -timeout 30m ./internal/core/
 //
 // 环境变量 VD_TORRENT = 磁力链接或种子网址（默认 Sintel：Blender 基金会的开放电影，CC-BY，webtorrent.io 的公开测试种子），
-// VD_TORRENT_MAX = 只勾选不超过这么多字节的文件（默认 200MB），VD_TORRENT_OUT = 下载目录（默认临时目录，测完删掉）。
+// VD_TORRENT_MAX = 只勾选不超过这么多字节的文件（默认 200MB），VD_TORRENT_OUT = 临时目录名前缀（测完删掉）。
 package core
 
 import (
@@ -18,6 +18,7 @@ import (
 	"pandl/internal/config"
 	"pandl/internal/queue"
 	"pandl/internal/share"
+	"pandl/internal/testiso"
 )
 
 const sintel = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel" +
@@ -26,6 +27,7 @@ const sintel = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=
 	"&xs=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2Fsintel.torrent"
 
 func TestRealTorrent(t *testing.T) {
+	defer testiso.DiagnosticLogs()()
 	link := os.Getenv("VD_TORRENT")
 	if link == "" {
 		link = sintel
@@ -34,29 +36,26 @@ func TestRealTorrent(t *testing.T) {
 	if v, err := strconv.ParseInt(os.Getenv("VD_TORRENT_MAX"), 10, 64); err == nil {
 		limit = v
 	}
-	out := os.Getenv("VD_TORRENT_OUT")
-	if out == "" {
-		out = t.TempDir()
-	}
+	out := testiso.OutputDir(t, "VD_TORRENT_OUT")
 	c, err := New(Options{DataDir: t.TempDir(), Defaults: config.Defaults(out)})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatal("torrent operation failed")
 	}
 	defer c.Close()
 	c.Start()
 
 	det := c.Detect(link)
 	if len(det.Shares) != 1 || det.Shares[0].Provider != share.Torrent {
-		t.Fatalf("没识别成种子：%+v", det)
+		t.Fatal("没识别成种子")
 	}
 	t0 := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 	res, err := c.OpenShare(ctx, det.Shares[0], "")
 	if err != nil {
-		t.Fatalf("打开失败：%v", err)
+		t.Fatal("打开失败")
 	}
-	t.Logf("拿到种子信息用了 %.1f 秒：%s，根目录 %d 项", time.Since(t0).Seconds(), res.Title, len(res.Entries))
+	t.Logf("拿到种子信息用了 %.1f 秒，根目录 %d 项", time.Since(t0).Seconds(), len(res.Entries))
 	var pick []share.Entry
 	var total int64
 	var walk func(entries []share.Entry)
@@ -65,12 +64,12 @@ func TestRealTorrent(t *testing.T) {
 			if e.IsDir {
 				sub, err := c.ListShareDir(ctx, res.SessionID, e.ID)
 				if err != nil {
-					t.Fatal(err)
+					t.Fatal("torrent operation failed")
 				}
 				walk(sub)
 				continue
 			}
-			t.Logf("  %s  %d", e.Path, e.Size)
+
 			if total+e.Size <= limit {
 				pick = append(pick, e)
 				total += e.Size
@@ -83,22 +82,22 @@ func TestRealTorrent(t *testing.T) {
 	}
 	added, err := c.AddShareTasks(ctx, res.SessionID, pick, "")
 	if err != nil || len(added.Added) != 1 {
-		t.Fatalf("添加任务：%+v %v", added, err)
+		t.Fatal("添加任务失败")
 	}
 	id := added.Added[0].ID
 	t1 := time.Now()
 	for {
 		v, err := c.Queue.Get(id)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("torrent operation failed")
 		}
 		if v.Status == queue.StatusCompleted {
-			t.Logf("下载完成：%d 字节，用时 %.1f 秒（平均 %.2f MB/s），保存在 %s，校验：%s", v.Downloaded,
-				time.Since(t1).Seconds(), float64(v.Downloaded)/time.Since(t1).Seconds()/(1<<20), v.FilePath, v.Verified)
+			t.Logf("下载完成：%d 字节，用时 %.1f 秒（平均 %.2f MB/s）", v.Downloaded,
+				time.Since(t1).Seconds(), float64(v.Downloaded)/time.Since(t1).Seconds()/(1<<20))
 			break
 		}
 		if v.Status == queue.StatusFailed {
-			t.Fatalf("下载失败：%s", v.Error)
+			t.Fatal("下载失败")
 		}
 		if time.Since(t1) > 20*time.Minute {
 			t.Fatalf("20 分钟没下完：%d/%d", v.Downloaded, v.Size)

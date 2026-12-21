@@ -5,11 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"os"
-	"path/filepath"
 
-	"pandl/internal/account"
 	"pandl/internal/engine"
 	"pandl/internal/provider/baidu"
 	"pandl/internal/share"
@@ -17,9 +13,6 @@ import (
 
 // debugBaiduResolve 用软件真实的解析代码拿下载地址，再用下载器的 HTTP 客户端请求，打印状态（不打印地址里的签名）。
 func debugBaiduResolve(text, pwd string) {
-	cfg, _ := os.UserConfigDir()
-	store, err := account.Open(filepath.Join(cfg, "PanDL", "accounts.dat"), nil)
-	exitIf(err)
 	d := share.Detect(text)
 	if len(d.Shares) == 0 || d.Shares[0].Provider != share.Baidu {
 		exitIf(fmt.Errorf("没有识别到百度分享链接"))
@@ -38,10 +31,7 @@ func debugBaiduResolve(text, pwd string) {
 	exitIf(err)
 	src, err := baidu.NewResolver(api, store).Resolve(ctx, raw, false)
 	exitIf(err)
-	u, _ := url.Parse(src.URL)
-	fmt.Printf("真实地址域名=%s  路径=%s  UA=%q  大小=%d\n", u.Host, u.Path, src.Header.Get("User-Agent"), src.Size)
-	fmt.Println("地址参数名：", keys(u.Query()))
-
+	fmt.Println("大小", src.Size)
 	dl, _ := engine.NewHTTPClient("")
 	// 单次请求允许的最大范围
 	for _, mb := range []int64{1, 2, 4, 8, 16, 32, 50, 64, 100, 128, 256} {
@@ -52,7 +42,7 @@ func debugBaiduResolve(text, pwd string) {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", src.Size/3, src.Size/3+mb<<20-1))
 		resp, err := dl.Do(req)
 		if err != nil {
-			fmt.Printf("  范围 %4d MB → 错误 %v\n", mb, err)
+			fmt.Printf("  范围 %4d MB → 错误\n", mb)
 			continue
 		}
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -72,20 +62,12 @@ func debugBaiduResolve(text, pwd string) {
 			req.Header.Set("Range", rng)
 			resp, err := c.Do(req)
 			if err != nil {
-				fmt.Printf("  %s Range=%s → 错误 %v\n", name, rng, err)
+				fmt.Printf("  %s Range=%s → 错误\n", name, rng)
 				continue
 			}
 			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			resp.Body.Close()
-			fmt.Printf("  %s Range=%-28s → %d  Content-Range=%s\n", name, rng, resp.StatusCode, resp.Header.Get("Content-Range"))
+			fmt.Printf("  %s Range=%-28s → %d\n", name, rng, resp.StatusCode)
 		}
 	}
-}
-
-func keys(v url.Values) []string {
-	var out []string
-	for k := range v {
-		out = append(out, k)
-	}
-	return out
 }

@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -12,7 +13,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"time"
 
 	"pandl/internal/account"
@@ -21,6 +21,7 @@ import (
 	"pandl/internal/provider/quark"
 	"pandl/internal/queue"
 	"pandl/internal/share"
+	"pandl/internal/testiso"
 )
 
 type result struct {
@@ -40,36 +41,42 @@ type result struct {
 	CleanupErr  string `json:"cleanupError,omitempty"`
 }
 
-var addressRE = regexp.MustCompile(`https?://[^\s"<>]+`)
-
 func safeError(err error) string {
 	if err == nil {
 		return ""
 	}
-	return addressRE.ReplaceAllString(err.Error(), "[地址已隐藏]")
+	return "操作失败，详情已隐藏"
 }
 
 func main() {
+	testiso.DiagnosticLogs()
 	os.Exit(run())
 }
 
 func run() int {
-	input := flag.String("input", "test-w.txt", "测试文案文件，不会打印分享链接或凭证")
-	platform := flag.String("provider", "", "baidu 或 quark；空表示两者")
-	number := flag.Int("number", 0, "仅测该平台的第几条分享，0 表示全部")
-	download := flag.Bool("download", false, "取下载地址并有界下载；默认只列目录")
-	appLogin := flag.Bool("app-login", false, "只读复制桌面版已保存的加密账号到隔离目录")
-	flag.Parse()
+	fs := flag.NewFlagSet("pandl-check", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	platform := fs.String("provider", "", "baidu 或 quark；空表示两者")
+	number := fs.Int("number", 0, "仅测该平台的第几条分享，0 表示全部")
+	download := fs.Bool("download", false, "取下载地址并有界下载；默认只列目录")
+	if fs.Parse(os.Args[1:]) != nil || fs.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "用法：pandl-check [-provider baidu|quark] [-number N] [-download] < fixture.json")
+		return 2
+	}
 	if (*platform != "" && *platform != share.Baidu && *platform != share.Quark) || *number < 0 {
 		fmt.Fprintln(os.Stderr, "provider 只支持 baidu / quark")
 		return 2
 	}
-	text, err := os.ReadFile(*input)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, safeError(err))
-		return 1
+	// Fixture JSON from stdin: {"text":"...","accounts":[{"provider":"baidu","cookies":{}}]}
+	var input struct {
+		Text     string
+		Accounts []account.Account
 	}
-	work, err := os.MkdirTemp("", "pandl-check-")
+	if json.NewDecoder(os.Stdin).Decode(&input) != nil {
+		fmt.Fprintln(os.Stderr, "需要 JSON 测试数据")
+		return 2
+	}
+	work, err := testiso.PrivateDir("check")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, safeError(err))
 		return 1
@@ -80,35 +87,35 @@ func run() int {
 		if clean {
 			os.RemoveAll(work)
 		} else {
-			fmt.Fprintf(os.Stderr, "本次临时文件清理未完成，恢复记录保存在：%s\n", work)
+			fmt.Fprintf(os.Stderr, "本次临时文件清理未完成，恢复记录保存在临时目录：%s\n", filepath.Base(work))
 		}
 	}()
 	accountPath := filepath.Join(work, "accounts.dat")
-	if *appLogin {
-		cfg, err := os.UserConfigDir()
-		if err == nil {
-			var encrypted []byte
-			encrypted, err = os.ReadFile(filepath.Join(cfg, "PanDL", "accounts.dat"))
-			if err == nil {
-				err = os.WriteFile(accountPath, encrypted, 0o600)
-			}
-		}
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "读取桌面账号失败：", safeError(err))
-			return 1
-		}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return 1
 	}
-	store, err := account.Open(accountPath, nil)
+	prot, err := account.NewKeyProtector(key)
+	if err != nil {
+		return 1
+	}
+	store, err := account.Open(accountPath, prot)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, safeError(err))
 		return 1
+	}
+	for _, a := range input.Accounts {
+		if err := store.Put(a); err != nil {
+			fmt.Fprintln(os.Stderr, safeError(err))
+			return 1
+		}
 	}
 	api, _ := engine.NewAPIClient("")
 	client, _ := engine.NewHTTPClient("")
 	counts := map[string]int{}
 	enc := json.NewEncoder(os.Stdout)
 	checked, failed := 0, false
-	for _, link := range share.Detect(string(text)).Shares {
+	for _, link := range share.Detect(input.Text).Shares {
 		if link.Provider != share.Baidu && link.Provider != share.Quark {
 			continue
 		}
