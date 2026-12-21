@@ -14,7 +14,8 @@ final class TempAppData {
 
     init() throws {
         root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ld-uitest-\(UUID().uuidString.prefix(8))", isDirectory: true)
+            .appendingPathComponent("ld-uitest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
         try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: downloads, withIntermediateDirectories: true)
         try writeConfig([:])

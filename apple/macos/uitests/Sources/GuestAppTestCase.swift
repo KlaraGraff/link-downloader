@@ -7,6 +7,7 @@ class GuestAppTestCase: XCTestCase {
     private let bundleID = "io.github.linkdownloader.mac"
     private let url = URL(fileURLWithPath: "/Applications/链接解析下载器.app")
     private var child: NSRunningApplication?
+    private var launchProof: FixtureLaunch?
     private(set) var data: TempAppData!
     private(set) var app: XCUIApplication!
 
@@ -30,6 +31,7 @@ class GuestAppTestCase: XCTestCase {
     }
 
     func launchOwnedApp() throws {
+        try FixtureLaunch.prepare(in: data.dataDir)
         try requireStopped()
         guard app.state == .notRunning else { throw XCTSkip("Cannot confirm LinkDownloader is stopped") }
         // A direct Process inherits the runner sandbox and breaks Chrome. A sandboxed
@@ -37,22 +39,23 @@ class GuestAppTestCase: XCTestCase {
         // without terminating another instance when asked to activate a stopped URL.
         let started = Date()
         app.activate()
-        let instances = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-        guard instances.count == 1, let instance = instances.first, matchesTarget(instance),
-              let launch = instance.launchDate, launch >= started else {
-            XCTFail("Cannot verify a newly started LinkDownloader")
-            throw CocoaError(.executableLoad)
-        }
-        // Only this launch was given the unique APPDATA. Never claim an instance
-        // that appeared during startup unless it wrote to that private fixture.
-        let log = data.dataDir.appendingPathComponent("logs/app.log")
+        // Read the launch evidence before looking up the application. The
+        // registered instance may already have been replaced by this point.
+        let directory = data.dataDir
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            FileManager.default.fileExists(atPath: log.path)
+            FixtureLaunch.read(in: directory) != nil
         }, object: nil)
-        guard XCTWaiter.wait(for: [ready], timeout: 15) == .completed, matchesTarget(instance) else {
-            XCTFail("LinkDownloader did not use the isolated APPDATA")
+        guard XCTWaiter.wait(for: [ready], timeout: 15) == .completed,
+              let proof = FixtureLaunch.read(in: directory) else {
             throw CocoaError(.fileReadNoSuchFile)
         }
+        let instances = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+        guard instances.count == 1, let instance = instances.first, matchesTarget(instance),
+              let launch = instance.launchDate, launch >= started,
+              proof.provesOwnership(of: instance.processIdentifier, current: FixtureLaunch.read(in: directory)) else {
+            throw CocoaError(.executableLoad)
+        }
+        launchProof = proof
         child = instance
         XCTAssertTrue(activateOwnedApp())
     }
@@ -63,9 +66,14 @@ class GuestAppTestCase: XCTestCase {
             instance.executableURL?.path == url.appendingPathComponent("Contents/MacOS/LinkDownloader").path
     }
 
+    private func stillOwned(_ instance: NSRunningApplication) -> Bool {
+        guard let launchProof, matchesTarget(instance) else { return false }
+        return launchProof.provesOwnership(of: instance.processIdentifier, current: FixtureLaunch.read(in: data.dataDir))
+    }
+
     private func ownedInstance() -> NSRunningApplication? {
         let instances = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-        guard let child, matchesTarget(child), instances.count == 1, let instance = instances.first,
+        guard let child, stillOwned(child), instances.count == 1, let instance = instances.first,
               instance == child, instance.processIdentifier == child.processIdentifier else { return nil }
         return child
     }
@@ -90,7 +98,7 @@ class GuestAppTestCase: XCTestCase {
     }
 
     override func tearDownWithError() throws {
-        if let child, matchesTarget(child) {
+        if let child, stillOwned(child) {
             _ = child.forceTerminate()
             let stopped = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
                 child.isTerminated
@@ -114,6 +122,31 @@ enum GuestActivation {
 }
 
 final class GuestActivationTests: XCTestCase {
+    func testReplacementBeforeFirstLookupCannotBeClaimed() {
+        // A left its fixture files, but B is the first registered app we see.
+        let writer = FixtureLaunch(pid: 123, token: Data([1]))
+        let replacement: pid_t = 456
+        var claims = 0
+        var keys = 0
+        var terminations = 0
+        func simulateFirstLookup(_ current: FixtureLaunch?) {
+            var child: pid_t?
+            defer { if child != nil { terminations += 1 } }
+            guard writer.provesOwnership(of: replacement, current: current) else { return }
+            child = replacement
+            claims += 1
+            keys += 1
+        }
+        simulateFirstLookup(nil) // A exited, only the stale files remain.
+        simulateFirstLookup(writer) // The lock still belongs to A, never B.
+        simulateFirstLookup(FixtureLaunch(pid: replacement, token: Data([2])))
+        XCTAssertEqual(claims, 0)
+        XCTAssertEqual(keys, 0)
+        XCTAssertEqual(terminations, 0)
+        XCTAssertFalse(writer.provesOwnership(of: writer.pid, current: FixtureLaunch(pid: writer.pid, token: Data([2]))))
+        XCTAssertTrue(writer.provesOwnership(of: writer.pid, current: writer))
+    }
+
     func testReplacementDuringWaitDoesNotReceiveCommandQ() {
         let ownedPID = 123
         var foreground = ownedPID
