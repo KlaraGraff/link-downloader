@@ -1,11 +1,36 @@
 """Bounded native history list enabled by explicit opt-in on all platforms."""
 import os
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QSize, Qt
-from PySide6.QtGui import QFontMetrics
-from PySide6.QtWidgets import QStyle, QStyledItemDelegate
+from PySide6.QtCore import QAbstractListModel, QModelIndex, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
+from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QToolTip
 
-from . import core
+from .cloud_ui import CloudMixin
+from .history_rows import describe_download, describe_parse
+from .theme import PLATFORM_COLORS, P, c
+from .ui import plain_tip, px_font
+
+
+DESCRIPTION = Qt.ItemDataRole.UserRole + 1
+
+
+class HistoryCloud(CloudMixin):
+    """Use the same cloud queries without passing the Qt window to the worker."""
+    def __init__(self, cloud):
+        self.cloud = cloud
+
+
+def prepare_rows(cloud, rows, downloads, sections):
+    """Run on the history I/O worker, including for the refreshed paging head."""
+    for row in rows:
+        if downloads:
+            path = row['filepath']
+            row['exists'] = bool(path) and os.path.exists(path)
+            row['_uploaded'] = cloud.cloud_uploaded(path)
+            row['_progress'] = cloud._cloud_rec_text(row['id'])
+            row['_description'] = describe_download(row, row['exists'], row['_uploaded'])
+        else:
+            row['_description'] = describe_parse(row, sections)
 
 
 def enabled(mac=None):
@@ -16,6 +41,98 @@ class HistoryModel(QAbstractListModel):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.rows = []
+
+    def watch_cloud(self, win):
+        self._win = win
+        self._pending = set()
+        self._during_query = None
+        self._visible_timer = QTimer(self)
+        self._visible_timer.setSingleShot(True)
+        self._visible_timer.timeout.connect(self._refresh_visible)
+        win.hist_bounded_view.verticalScrollBar().valueChanged.connect(self._schedule_visible)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._flush_cloud)
+        win._cloud_sig.changed.connect(self._cloud_changed)
+
+    def _schedule_visible(self):
+        self._visible_timer.start(120)
+
+    def _refresh_visible(self):
+        """Recheck older pages on return without rescanning the entire history."""
+        view = self._win.hist_bounded_view
+        if not view.isVisible() or self._win.hist_scope != self._win._history_scope():
+            return
+        first = view.indexAt(view.viewport().rect().topLeft()).row()
+        if first < 0:
+            return
+        count = view.viewport().height() // max(1, view.sizeHintForRow(first)) + 2
+        original = self.rows[first:first + count]
+        copies = [dict(row) for row in original]
+        cloud = HistoryCloud(self._win.cloud)
+        downloads = self._win.hist_mode == 'downloads'
+        sections = {key: dict(sec) for key, sec in self._win.sections.items()}
+
+        def work():
+            prepare_rows(cloud, copies, downloads, sections)
+            return copies
+
+        def done(rows):
+            for i, (old, new) in enumerate(zip(original, rows), first):
+                if i < len(self.rows) and self.rows[i] is old and old != new:
+                    self.rows[i] = new
+                    self.dataChanged.emit(self.index(i, 0), self.index(i, 0))
+
+        self._win._bg(work, done, '更新可见历史记录')
+
+    def begin_query(self, downloads):
+        # An upload may finish after its row was read but before the page arrives.
+        self._during_query = set() if downloads else None
+        return HistoryCloud(self._win.cloud)
+
+    def end_query(self):
+        if self._during_query:
+            self._pending.update(self._during_query)
+            self._timer.start(100)
+        self._during_query = None
+
+    def _cloud_changed(self, job):
+        kind, _, key = job.get('group', '').partition(':')
+        if kind == 'rec' and key.isdigit() and self._win.hist_mode == 'downloads':
+            if self._during_query is not None:
+                self._during_query.add(int(key))
+            self._pending.add(int(key))
+            if not self._timer.isActive():
+                self._timer.start(100)
+
+    def _flush_cloud(self):
+        pending, self._pending = self._pending, set()
+        targets = [(row['id'], row['filepath']) for row in self.rows
+                   if row.get('id') in pending and '_progress' in row]
+        if not targets:
+            return
+        cloud = HistoryCloud(self._win.cloud)
+
+        def work():
+            changes = {}
+            for key, path in targets:
+                text = cloud._cloud_rec_text(key)
+                changes[key] = (path, text, None if text else cloud.cloud_uploaded(path))
+            return changes
+
+        def done(changes):
+            for i, row in enumerate(self.rows):
+                change = changes.get(row['id'])
+                if not change or '_progress' not in row or row.get('filepath') != change[0]:
+                    continue
+                _, text, uploaded = change
+                if uploaded is None:
+                    uploaded = row['_uploaded']
+                if (text, uploaded) != (row['_progress'], row['_uploaded']):
+                    row['_progress'], row['_uploaded'] = text, uploaded
+                    self.dataChanged.emit(self.index(i, 0), self.index(i, 0))
+
+        self._win._bg(work, done, '更新云盘进度')
 
     def set_rows(self, rows):
         rows = list(rows)
@@ -68,11 +185,12 @@ class HistoryModel(QAbstractListModel):
         self.endInsertRows()
         return len(rows)
 
-    def merge_head(self, rows):
+    def merge_head(self, rows, retained=()):
         """Merge a freshly read head while retaining already loaded tail rows."""
         head = list(rows)
         ids = {row.get('id') for row in head}
-        merged = head + [row for row in self.rows if row.get('id') not in ids]
+        refreshed = {row['id']: row for row in retained}
+        merged = head + [refreshed.get(row['id'], row) for row in self.rows if row['id'] not in ids]
         self.set_rows(merged)
 
     def remove_ids(self, row_ids):
@@ -99,8 +217,18 @@ class HistoryModel(QAbstractListModel):
         row = self.rows[index.row()]
         if role == Qt.ItemDataRole.UserRole:
             return row
+        desc = row.get('_description')
+        if role == DESCRIPTION:
+            return desc
+        if desc and role == Qt.ItemDataRole.ToolTipRole:
+            return plain_tip(desc.tooltip)
+        if desc and role == Qt.ItemDataRole.AccessibleDescriptionRole:
+            return desc.metadata(row.get('_uploaded'), row.get('_progress'))
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.AccessibleTextRole):
-            return row.get('title') or row.get('url') or os.path.basename(row.get('filepath') or '') or '历史记录'
+            if desc:
+                return desc.title or ''
+            title = row.get('title') or row.get('url')
+            return title or os.path.basename(row.get('filepath') or '') or '历史记录'
         return None
 
 
@@ -112,28 +240,52 @@ class HistoryDelegate(QStyledItemDelegate):
     def sizeHint(self, option, index):
         return QSize(0, 62)
 
+    def helpEvent(self, event, view, option, index):
+        if event.type() == event.Type.ToolTip:
+            if event.pos().y() >= option.rect.center().y():
+                text = plain_tip(index.data(Qt.ItemDataRole.AccessibleDescriptionRole) or '')
+            else:
+                text = index.data(Qt.ItemDataRole.ToolTipRole)
+            if text:
+                QToolTip.showText(event.globalPos(), text, view.viewport())
+                return True
+        return super().helpEvent(event, view, option, index)
+
     def paint(self, painter, option, index):
-        row = index.data(Qt.ItemDataRole.UserRole) or {}
+        desc = index.data(DESCRIPTION)
+        if not desc:
+            return super().paint(painter, option, index)
         painter.save()
-        if option.state & QStyle.StateFlag.State_Selected:
+        painter.setClipRect(option.rect, Qt.ClipOperation.IntersectClip)
+        selected = option.state & QStyle.StateFlag.State_Selected
+        if selected:
             painter.fillRect(option.rect, option.palette.highlight())
         elif option.state & QStyle.StateFlag.State_MouseOver:
             painter.fillRect(option.rect, option.palette.alternateBase())
-        title = index.data(Qt.ItemDataRole.DisplayRole)
-        bits = [row.get('platform', '')]
-        if self.downloads:
-            quality = (row.get('quality') or '').replace('] [', ' · ')
-            bits += [quality, core.fmt_size(row['size']) if row.get('size') else '']
-            if not row.get('exists', True):
-                bits.append('文件已不在原位置')
-        elif row.get('info'):
-            bits.append(row['info'])
-        left = option.rect.left() + 12
-        width = max(1, option.rect.width() - 24)
-        metrics = QFontMetrics(painter.font())
-        painter.setPen(option.palette.text().color())
-        painter.drawText(left, option.rect.top() + 27, metrics.elidedText(title, Qt.TextElideMode.ElideRight, width))
-        painter.setPen(option.palette.placeholderText().color())
-        painter.drawText(left, option.rect.top() + 48,
-                         metrics.elidedText('  ·  '.join(x for x in bits if x), Qt.TextElideMode.ElideRight, width))
+        painter.translate(option.rect.topLeft())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        highlight = option.palette.highlightedText().color()
+        painter.setFont(px_font(12))
+        tag_width = min(104, QFontMetrics(painter.font()).horizontalAdvance(desc.platform) + 26)
+        painter.setPen(QPen(highlight if selected else c('border_strong'), 1))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(QRectF(12.5, 20.5, tag_width - 1, 21), 10.5, 10.5)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(PLATFORM_COLORS.get(desc.platform, P['text3'])))
+        painter.drawEllipse(QRectF(21, 28, 6, 6))
+
+        def label(text, rect, color):
+            if '\n' in text or '\r' in text:
+                text = ' '.join(text.split())
+            painter.setPen(highlight if selected else c(color))
+            metrics = QFontMetrics(painter.font())
+            painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter,
+                             metrics.elidedText(text, Qt.ElideRight, int(rect.width())))
+
+        label(desc.platform, QRectF(31, 20, tag_width - 22, 22), 'text2')
+        width = max(1, option.rect.width() - 126)
+        label(index.data(Qt.ItemDataRole.AccessibleDescriptionRole), QRectF(116, 32, width, 22), 'text3')
+        painter.setFont(px_font(14))
+        missing = self.downloads and not index.data(Qt.ItemDataRole.UserRole).get('exists', True)
+        label(index.data(), QRectF(116, 8, width, 22), 'text3' if missing else 'text')
         painter.restore()

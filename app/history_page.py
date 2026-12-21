@@ -15,7 +15,7 @@ from .ui import Chip, HLine
 from .fmt import fmt_ago
 from .ui_kit import COLUMN, reveal_in_explorer, button, label, clear_widget, centered, scroll_area
 from .history_rows import HistoryRow, ParseRow
-from .history_bounded import HistoryDelegate, HistoryModel, enabled as bounded_history_enabled
+from .history_bounded import HistoryDelegate, HistoryModel, prepare_rows, enabled as bounded_history_enabled
 
 log = logging.getLogger('app')
 
@@ -301,6 +301,7 @@ class HistoryPage:
             self.hist_bounded_view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.hist_bounded_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             self.hist_bounded_model = HistoryModel(self.hist_bounded_view)
+            self.hist_bounded_model.watch_cloud(self)
             self.hist_bounded_selected = set()
             self.hist_bounded_view.setModel(self.hist_bounded_model)
             self.hist_bounded_view.customContextMenuRequested.connect(self._bounded_history_menu)
@@ -432,7 +433,9 @@ class HistoryPage:
         gen = self._hist_gen
         search = self.hist_search.text().strip()
         section, mode, kind_sel, limit = self.hist_section, self.hist_mode, self.hist_kind, self._hist_limit
-        page_size = 150 if getattr(self, 'hist_bounded_view', None) is not None else limit
+        bounded = getattr(self, 'hist_bounded_view', None) is not None
+        cloud = self.hist_bounded_model.begin_query(mode == 'downloads') if bounded else None
+        page_size = 150 if bounded else limit
         h = self.history
         loaded_ids = ([row.get('id') for row in self.hist_bounded_model.rows]
                       if getattr(self, 'hist_bounded_model', None) is not None else [])
@@ -445,8 +448,9 @@ class HistoryPage:
             if mode == 'downloads':
                 recs = h.recent(search, limit=page_size + 1, section=sec_id, kind=VIDEO)
                 total = h.count(sec_id, VIDEO)
-                for r in recs[:page_size]:
-                    r['exists'] = bool(r['filepath']) and os.path.exists(r['filepath'])
+                if not bounded:
+                    for r in recs[:page_size]:
+                        r['exists'] = bool(r['filepath']) and os.path.exists(r['filepath'])
                 metas = h.details([r['id'] for r in recs[:page_size]]) if grid else {}
             else:
                 kind = None if sec else kind_sel
@@ -456,6 +460,8 @@ class HistoryPage:
                       'downloads': h.count(kind=VIDEO)}
             present_ids = h.existing_ids(loaded_ids, 'downloads' if mode == 'downloads' else 'parses')
             visible = recs[:page_size]
+            if bounded:
+                prepare_rows(cloud, visible, mode == 'downloads', secs)
             cursor = (visible[-1]['ts'], visible[-1]['id']) if visible else None
             return {'secs': secs, 'recs': recs, 'total': total, 'counts': counts, 'search': search, 'limit': limit,
                     'page_size': page_size, 'cursor': cursor, 'has_more': len(recs) > page_size,
@@ -564,6 +570,7 @@ class HistoryPage:
             row.get('id') for row in self.hist_bounded_model.rows
             if row.get('id') not in m.get('present_ids', loaded_ids))
         self.hist_bounded_model.set_rows(recs)
+        self.hist_bounded_model.end_query()
         self._hist_bounded_cursor = m.get('cursor')
         self._hist_bounded_has_more = bool(m.get('has_more'))
         if not getattr(self, '_hist_delegate_downloads', None) == downloads:
@@ -614,50 +621,72 @@ class HistoryPage:
 
     def _load_more_bounded_history(self):
         if (not self._hist_bounded_has_more or self._hist_bounded_loading or
-                self._hist_bounded_cursor is None or not self.history):
+                self._hist_bounded_cursor is None or not self.history or self.hist_scope != self._history_scope()):
             return
-        self._hist_bounded_loading = True
         gen, cursor = self._hist_gen, self._hist_bounded_cursor
         search = self.hist_search.text().strip()
         section, mode, kind_sel = self.hist_section, self.hist_mode, self.hist_kind
         loaded_ids = frozenset(row.get('id') for row in self.hist_bounded_model.rows)
+        # Refresh the previous page as it becomes retained. Older pages are
+        # rechecked on return to the viewport, keeping probes bounded per load.
+        previous = [dict(row) for row in self.hist_bounded_model.rows[-150:]]
+        cloud = self.hist_bounded_model.begin_query(mode == 'downloads')
+        sections = {key: dict(sec) for key, sec in self.sections.items()}
         table = 'downloads' if mode == 'downloads' else 'parses'
         h = self.history
 
         def work():
-            sec_id = section
-            if mode == 'downloads':
-                head = h.recent(search, limit=151, section=sec_id, kind=VIDEO)
-            else:
-                kind = None if sec_id else kind_sel
-                head = h.parses(search, limit=151, kind=kind, section=sec_id)
-            if mode == 'downloads':
-                recs = h.recent(search, limit=151, section=sec_id, kind=VIDEO, cursor=cursor)
-                for r in recs[:150]:
-                    r['exists'] = bool(r['filepath']) and os.path.exists(r['filepath'])
-            else:
-                kind = None if sec_id else kind_sel
-                recs = h.parses(search, limit=151, kind=kind, section=sec_id, cursor=cursor)
-            visible = recs[:150]
-            present = h.existing_ids(loaded_ids, table)
-            return (head[:150], visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor,
-                    len(recs) > 150, present)
+            # _bg skips done() on exceptions. Return a failed read to the UI
+            # so the next scroll can retry the same cursor.
+            try:
+                sec_id = section
+                if mode == 'downloads':
+                    head = h.recent(search, limit=151, section=sec_id, kind=VIDEO)
+                else:
+                    kind = None if sec_id else kind_sel
+                    head = h.parses(search, limit=151, kind=kind, section=sec_id)
+                if mode == 'downloads':
+                    recs = h.recent(search, limit=151, section=sec_id, kind=VIDEO, cursor=cursor)
+                else:
+                    kind = None if sec_id else kind_sel
+                    recs = h.parses(search, limit=151, kind=kind, section=sec_id, cursor=cursor)
+                visible = recs[:150]
+                head = head[:150]
+                head_ids = {row['id'] for row in head}
+                retained = [row for row in previous if row['id'] not in head_ids]
+                prepare_rows(cloud, head + retained + visible, mode == 'downloads', sections)
+                present = h.existing_ids(loaded_ids, table)
+                return (head, visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor,
+                        len(recs) > 150, present, retained)
+            except Exception as exc:  # noqa: BLE001
+                log.warning('读取下一页历史记录失败: %s', exc)
+                return None
 
         def done(result):
             self._hist_bounded_loading = False
             if gen != self._hist_gen or self._history_scope() != (mode, kind_sel, section, search):
                 return
-            head, recs, cursor_next, more, present = result
+            if result is None:
+                self.hist_bounded_model.end_query()
+                return
+            head, recs, cursor_next, more, present, retained = result
             anchor = self._bounded_anchor()
             self.hist_bounded_model.remove_ids(row.get('id') for row in self.hist_bounded_model.rows
                                                if row.get('id') not in present)
-            self.hist_bounded_model.merge_head(head)
+            self.hist_bounded_model.merge_head(head, retained)
             self.hist_bounded_model.append_rows(recs)
+            self.hist_bounded_model.end_query()
             self._hist_bounded_cursor, self._hist_bounded_has_more = cursor_next, more
             self._restore_bounded_anchor(anchor)
             self._pick_count()
 
-        self._bg(work, done, '读取下一页历史记录')
+        self._hist_bounded_loading = True
+        try:
+            self._bg(work, done, '读取下一页历史记录')
+        except Exception:
+            self._hist_bounded_loading = False
+            self.hist_bounded_model.end_query()
+            raise
 
     def _remove_bounded_history_id(self, row_id):
         if getattr(self, 'hist_bounded_view', None) is None:

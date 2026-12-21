@@ -1,5 +1,6 @@
 """历史页和侧边栏的下载记录与解析记录。"""
 import os
+from typing import NamedTuple
 from PySide6.QtCore import QPoint, QRectF, Qt
 from PySide6.QtGui import QGuiApplication, QPainter
 from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QVBoxLayout, QWidget
@@ -12,6 +13,37 @@ from .fmt import fmt_ago
 from .ui_kit import reveal_in_explorer, clear_widget
 
 
+class RowDescription(NamedTuple):
+    platform: str
+    title: str
+    tooltip: str
+    secondary: str
+
+    def metadata(self, uploaded=False, progress=''):
+        status = '已传到云盘' if uploaded else ''
+        if progress:
+            status = (f'云盘 {progress}' if progress[0].isdigit() else
+                      '云盘上传失败' if progress == '失败' else '云盘等待上传')
+        return '  ·  '.join(filter(None, (self.secondary, status)))
+
+
+def describe_download(h, exists, in_cloud):
+    tooltip = f'{h["title"]}\n{h["filepath"]}' + ('' if exists else '\n（文件已被移动或删除）')
+    bits = [(h['quality'] or '').replace('] [', ' · '), core.fmt_size(h['size']) if h['size'] else '',
+            fmt_ago(h['ts'])]
+    if not exists:
+        bits.append('本地已删除' if in_cloud else '文件已不在原位置')
+    return RowDescription(h['platform'] or '未知', h['title'] or h['url'], tooltip, '  ·  '.join(filter(None, bits)))
+
+
+def describe_parse(rec, sections):
+    sec = sections.get(rec['section_id']) if rec.get('section_id') else None
+    bits = ['网盘分享' if rec['kind'] == PAN else '视频', rec['info'] or '',
+            f'「{sec["name"]}」分区' if sec and not sec['builtin'] else '', fmt_ago(rec['ts'])]
+    return RowDescription(rec['platform'] or '未知', rec['title'] or rec['url'],
+                          f'{rec["title"]}\n{rec["url"]}\n点击重新解析', '  ·  '.join(filter(None, bits)))
+
+
 class HistoryRow(QWidget):
     """历史记录里的一行：平台、标题、清晰度 · 大小 · 时间；悬停时出现操作按钮。"""
 
@@ -22,6 +54,8 @@ class HistoryRow(QWidget):
         self.setFixedHeight(62)
         # 文件还在不在：历史页是后台线程查好放在 h['exists'] 里的（下载目录在机械盘 / 移动硬盘 / 网络位置时查起来慢）
         exists = h['exists'] if 'exists' in h else (bool(h['filepath']) and os.path.exists(h['filepath']))
+        in_cloud = win.cloud_uploaded(h['filepath'])
+        desc = describe_download(h, exists, in_cloud)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(12, 8, 10, 8)
         lay.setSpacing(12)
@@ -29,27 +63,20 @@ class HistoryRow(QWidget):
         tag_box.setFixedWidth(92)
         tl = QHBoxLayout(tag_box)
         tl.setContentsMargins(0, 0, 0, 0)
-        tl.addWidget(PlatformTag(h['platform']))
+        tl.addWidget(PlatformTag(desc.platform))
         tl.addStretch(1)
         lay.addWidget(tag_box, 0, Qt.AlignVCenter)
         col = QVBoxLayout()
         col.setSpacing(2)
-        title = ElidedLabel(h['title'] or h['url'], 'rowLabel')
-        title.set_full_text(h['title'] or h['url'], f'{h["title"]}\n{h["filepath"]}' +
-                            ('' if exists else '\n（文件已被移动或删除）'))
+        title = ElidedLabel(desc.title, 'rowLabel')
+        title.set_full_text(desc.title, desc.tooltip)
         if not exists:
             title.setStyleSheet(f'color: {c("text3").name()};')
-        in_cloud = win.cloud_uploaded(h['filepath'])
-        bits = [(h['quality'] or '').replace('] [', ' · '), core.fmt_size(h['size']) if h['size'] else '',
-                fmt_ago(h['ts'])] + ([] if exists else ['文件已不在原位置' if not in_cloud else '本地已删除'])
-        if in_cloud:
-            bits.append('已传到云盘')
         col.addWidget(title)
-        meta = ElidedLabel('  ·  '.join(b for b in bits if b), 'meta')
+        meta = ElidedLabel(desc.metadata(in_cloud), 'meta')
         col.addWidget(meta)
-        win.cloud_watch_record(h['id'], meta, lambda t, base=[b for b in bits if b and b != '已传到云盘']: meta.set_full_text(
-            '  ·  '.join(base + ([f'云盘 {t}' if t[0].isdigit() else f'云盘{"上传失败" if t == "失败" else "等待上传"}']
-                                 if t else ['已传到云盘'] if win.cloud_uploaded(h['filepath']) else []))))
+        win.cloud_watch_record(h['id'], meta, lambda t: meta.set_full_text(
+            desc.metadata(not t and win.cloud_uploaded(h['filepath']), t)))
         lay.addLayout(col, 1)
         self.ops = clear_widget()
         oh = QHBoxLayout(self.ops)
@@ -104,9 +131,9 @@ class ParseRow(QWidget):
         self.setAttribute(Qt.WA_Hover)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(62)
-        pan_rec = rec['kind'] == PAN
+        desc = describe_parse(rec, win.sections)
         self.pick = QCheckBox()
-        self.pick.setAccessibleName('选择解析记录 ' + (rec['title'] or rec['url']))
+        self.pick.setAccessibleName('选择解析记录 ' + desc.title)
         self.pick.hide()
         lay = QHBoxLayout(self)
         lay.addWidget(self.pick)
@@ -116,18 +143,15 @@ class ParseRow(QWidget):
         tag_box.setFixedWidth(92)
         tl = QHBoxLayout(tag_box)
         tl.setContentsMargins(0, 0, 0, 0)
-        tl.addWidget(PlatformTag(rec['platform']))
+        tl.addWidget(PlatformTag(desc.platform))
         tl.addStretch(1)
         lay.addWidget(tag_box, 0, Qt.AlignVCenter)
         col = QVBoxLayout()
         col.setSpacing(2)
-        title = ElidedLabel(rec['title'] or rec['url'], 'rowLabel')
-        title.set_full_text(rec['title'] or rec['url'], f'{rec["title"]}\n{rec["url"]}\n点击重新解析')
-        sec = win.sections.get(rec['section_id']) if rec.get('section_id') else None
-        bits = ['网盘分享' if pan_rec else '视频', rec['info'] or '', f'「{sec["name"]}」分区' if sec and not sec['builtin'] else '',
-                fmt_ago(rec['ts'])]
+        title = ElidedLabel(desc.title, 'rowLabel')
+        title.set_full_text(desc.title, desc.tooltip)
         col.addWidget(title)
-        col.addWidget(ElidedLabel('  ·  '.join(b for b in bits if b), 'meta'))
+        col.addWidget(ElidedLabel(desc.secondary, 'meta'))
         lay.addLayout(col, 1)
         self.ops = clear_widget()
         oh = QHBoxLayout(self.ops)
