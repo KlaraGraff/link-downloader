@@ -944,6 +944,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         m = ui.popup_menu(self)
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
         if task.status in (core.DONE, core.EXISTS):
+            if add_play := getattr(self, '_add_play_action', None):
+                add_play(m, 'task', task)
             m.addAction(ic('play_circle'), '打开文件', lambda: self._open_file(task))
             if task.burned_path and os.path.exists(task.burned_path) and task.filepath and task.filepath != task.burned_path:
                 m.addAction(ic('film'), '打开原视频（不带弹幕）', lambda: os.startfile(task.filepath))
@@ -1237,6 +1239,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         if getattr(self, '_shutting_down', False):
             return
         self._shutting_down = True
+        getattr(self, '_stop_player', lambda: None)()
         deadline = time.monotonic() + 8
         if getattr(self, '_guard_exit', False):
             _arm_exit_timeout()

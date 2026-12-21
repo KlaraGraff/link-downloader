@@ -14,7 +14,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P04** | `b_upstream_pr` | `app/core/errors.py`, `app/pan.py`, `app/runtime_update.py`, `app/theme.py` | 52 | medium | prepared locally (`upstream-prs/`) | Hooks merged upstream |
 | **P05** | `b_upstream_pr` | `app/browser.py` | 39 | medium | prepared locally, plus `launch_allowed` for plain and CDP launches | Hook merged upstream |
 | **P06** | `c_local_only` | `README.md` | 10 | low | none (fork notice) | Permanent |
-| **P07** | `c_local_only` | `app/gui.py`, `app/sidebar.py`, `app/update_mixin.py` | 147 | high | none (PySide6 macOS UI, including seven lines of P28 window state in `app/gui.py`) | Stage 2 native SwiftUI macOS |
+| **P07** | `c_local_only` | `app/gui.py`, `app/sidebar.py`, `app/update_mixin.py` | 147 | high | none (PySide6 macOS UI, including seven lines of P28 window state in `app/gui.py`) and optional task Play and shutdown hooks | Stage 2 native SwiftUI macOS |
 | **P08** | `c_local_only` | `app/titlebar.py` | 42 | low | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P09** | `c_local_only` | `app/settings_dialog.py` | 22 | medium | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P11** | `c_local_only` | `tools/test_app_update.py`, `tools/test_consistency.py`, `tools/offline/__init__.py` | 33 | low | none (test isolation guard) | Upstream adopts equivalent isolation |
@@ -34,7 +34,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P25** | `c_local_only` | new `app/task_viewport.py` | 205 | medium | macOS viewport behind P24 flag (integration in P07 and P24) | Native macOS list or upstream equivalent |
 | **P26** | `b_upstream_pr` | `app/task_files.py`, `pan/internal/fsutil/publish_other.go` | 160 | low | A18 exclusive publication on unsupported volumes | Merged upstream |
 | **P27** | `b_upstream_pr` | `pan/internal/engine/types.go`, `pan/internal/provider/torrent/workfiles.go`, `pan/internal/queue/torrent_files.go`, `pan/internal/queue/torrent_legacy_test.go` | 130 | low | A18 verified torrent identities | Merged upstream |
-| **P28** | `c_local_only` | `app/history.py`, `app/history_page.py`, new `app/history_bounded.py`, new `tools/test_history_bounded.py` | 805 | medium | bounded history and incremental paging opt-in with `LD_BOUNDED_HISTORY=1` (window state in P07) | Native macOS history list or equivalent upstream support |
+| **P28** | `c_local_only` | `app/history.py`, `app/history_page.py`, new `app/history_bounded.py`, new `tools/test_history_bounded.py` | 805 | medium | bounded history and incremental paging opt-in with `LD_BOUNDED_HISTORY=1` (window state in P07) and optional history Play hook | Native macOS history list or equivalent upstream support |
 | **P29** | `c_local_only` | `app/__init__.py`, `tools/android_baseline.json`, new `发布说明/2.9.3.md` | 16 | high | none (Apple release metadata) | Reconcile on upstream sync |
 | **P30** | `c_local_only` | `main.py`, `tools/check_links.py`, `tools/tg_live.py`, `tools/tg_rpc.py`, `tools/test_kernel.py` | 715 | medium | none (isolated diagnostics and child fixtures) | Equivalent offline defaults and isolation upstream |
 | **P31** | `c_local_only` | `pan/cmd/pandl-check/main.go`, `pan/cmd/pandl-cli/debug.go`, `pan/cmd/pandl-cli/debug_baidu_dl.go`, `pan/cmd/pandl-cli/debug_hash.go`, `pan/cmd/pandl-cli/debug_quark.go`, `pan/cmd/pandl-cli/debug_resolve.go`, `pan/cmd/pandl-cli/main.go`, `pan/cmd/pandl-cli/main_test.go`, `pan/cmd/speedtest/main.go`, `pan/internal/core/realnet_test.go`, `pan/internal/provider/torrent/realnet_test.go`, `pan/internal/queue/child_test.go`, `pan/internal/queue/crash_test.go`, `pan/internal/queue/persist_test.go`, `pan/internal/queue/single_file_test.go`, `pan/internal/queue/single_hardexit_test.go` | 709 | medium | none (Go fixture diagnostics, temporary outputs and one-use child markers) | Equivalent upstream isolation |
@@ -65,5 +65,6 @@ The desktop manager reserves a name before starting gallery workers, checks post
 ### Upstream v2.9 layout notes
 
 - Upstream split `app/core.py` into `app/core/`: P01 `_EXE` lives in `core/options.py` and `core/manager.py`, P04 `DESKTOP` in `core/errors.py`.
+- P07 and P28 expose Play first on eligible task and download menus only on macOS with `LD_MAC_PLAYER=1`. Verify both menus and shutdown with `python -B -m unittest apple.macos.tests.test_player_actions`.
 - Upstream split `app/gui.py`: the sidebar margins and collapsed width (P07) are in `app/sidebar.py`, the `.app` relaunch in `app/update_mixin.py`. The macOS quit handling (`_QuitFilter`, `os._exit(0)` after `_shutdown()` for a system quit) stays in `app/gui.py`.
 - `apple/macos/bootstrap.py` patches `APP_VERSION` in `app/update_mixin.py` and `reveal_in_explorer` in every module listed in `REVEAL_MODULES`; `apple/macos/tests/test_mac_port_contracts.py` fails if upstream binds either name somewhere new.

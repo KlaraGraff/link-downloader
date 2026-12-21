@@ -26,6 +26,8 @@ class HistoryPage:
         m = ui.popup_menu(self)
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
         exists = bool(h['filepath']) and os.path.exists(h['filepath'])
+        if add_play := getattr(self, '_add_play_action', None):
+            add_play(m, 'history', h, exists)
         a = m.addAction(ic('play_circle'), '打开', lambda: os.startfile(h['filepath']))
         a.setEnabled(exists)
         a = m.addAction(ic('folder'), '打开所在文件夹', lambda: reveal_in_explorer(h['filepath']))
