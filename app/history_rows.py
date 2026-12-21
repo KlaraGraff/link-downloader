@@ -106,7 +106,6 @@ class HistoryRow(QWidget):
         super().__init__()
         self.win, self.h = win, h
         self.setAttribute(Qt.WA_Hover)
-        self.setFocusPolicy(Qt.StrongFocus)
         self.setFixedHeight(62)
         # 文件还在不在：历史页是后台线程查好放在 h['exists'] 里的（下载目录在机械盘 / 移动硬盘 / 网络位置时查起来慢）
         exists = h['exists'] if 'exists' in h else (bool(h['filepath']) and os.path.exists(h['filepath']))
@@ -148,10 +147,6 @@ class HistoryRow(QWidget):
     def leaveEvent(self, e):
         self.ops.setVisible(False)
         super().leaveEvent(e)
-
-    def mousePressEvent(self, e):
-        self.setFocus(Qt.FocusReason.MouseFocusReason)
-        super().mousePressEvent(e)
 
     def mouseDoubleClickEvent(self, e):
         if self.exists:

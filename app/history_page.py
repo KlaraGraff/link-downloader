@@ -485,6 +485,10 @@ class HistoryPage:
         selected = {row.rec['id'] for row in self.hist_rows if row.pick.isChecked()}
         self.hist_rows = []
         lay = self.hist_list
+        if MAC:
+            focused = QApplication.focusWidget()
+            if isinstance(focused, HistoryRow) and self.hist_scroll.isAncestorOf(focused):
+                self.hist_scroll.setFocus()
         while lay.count() > 1:
             w = lay.takeAt(0).widget()
             if w is not None:
@@ -522,6 +526,8 @@ class HistoryPage:
                 lay.insertWidget(i, HLine(margin=12))
                 i += 1
             row = HistoryRow(self, h) if downloads else ParseRow(self, h)
+            if downloads and MAC:
+                row.setFocusPolicy(Qt.ClickFocus)
             if not downloads:
                 self.hist_rows.append(row)
                 row.pick.setChecked(h['id'] in selected)

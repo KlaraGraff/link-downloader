@@ -271,7 +271,11 @@ class HistoryListView(QListView):
 
     def _row_changed(self, first, last):
         if first.row() <= self._action_row <= last.row():
-            self.hide_actions()
+            index = self.model().index(self._action_row, 0)
+            row = self.action_row(index)
+            # Upload ticks change labels without changing the actions under a held press.
+            if not row or self._key(index) != self._action_key or row.get('exists') != self._action_exists:
+                self.hide_actions()
 
     def action_row(self, index):
         window = self._history_window
@@ -319,6 +323,7 @@ class HistoryListView(QListView):
         self.hide_actions()
         self._action_key = key
         self._action_row = index.row()
+        self._action_exists = self.action_row(index).get('exists')
 
         def resolve():
             # Identity also rejects a queued click after re-hovering the same ID.

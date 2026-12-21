@@ -494,6 +494,155 @@ class BoundedHistoryTest(unittest.TestCase):
             for point in (rect.topLeft(), rect.center(), rect.bottomRight()):
                 self.assertIs(view.viewport().childAt(point), button)
 
+    def test_upload_ticks_preserve_hover_and_held_click(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        states = {}
+        page.cloud = SimpleNamespace(uploaded_info=lambda path: False, group_state=states.get)
+        page.hist_mode = 'downloads'
+        page.resize(900, 700)
+        page.show()
+        self._load_first_page(page)
+        view, model = page.hist_bounded_view, page.hist_bounded_model
+        index = model.index(0, 0)
+        row = model.rows[0]
+        group = f"rec:{row['id']}"
+        view.show_actions_for(index)
+        actions = view._action_widget
+
+        def tick(percent):
+            states[group] = (gdrive.RUNNING, percent, 100, 0, 1, '')
+            page._cloud_sig.changed.emit({'group': group})
+            model._timer.stop()
+            model._flush_cloud()
+            work, done = page.jobs[-1]
+            done(work())
+            self.assertEqual(model.rows[0]['_progress'], f'{percent}%')
+            self.assertIs(view._action_widget, actions)
+            self.assertTrue(view._action_strip.isVisible())
+
+        tick(10)
+        button = actions.buttons['重新解析']
+        QTest.mousePress(button, Qt.LeftButton)
+        tick(20)
+        QTest.mouseRelease(button, Qt.LeftButton)
+        self.assertEqual(page.context_url, row['url'])
+        for change in ({'exists': not row['exists']}, {'id': row['id'] + 1}):
+            view.show_actions_for(index)
+            old = view._action_widget.buttons['重新解析']
+            page.context_url = None
+            QTest.mousePress(old, Qt.LeftButton)
+            model.rows[0].update(change)
+            model.dataChanged.emit(index, index)
+            self.assertTrue(view._action_strip.isHidden())
+            QTest.mouseRelease(old, Qt.LeftButton)
+            old.clicked.emit()
+            self.assertIsNone(page.context_url)
+
+    def test_same_parse_replacement_keeps_delete_target(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        page.resize(900, 700)
+        page.show()
+        self._load_first_page(page)
+        view, model = page.hist_bounded_view, page.hist_bounded_model
+        index = model.index(0, 0)
+        view.show_actions_for(index)
+        trash = view._action_widget.buttons['删除这条记录']
+        with patch.object(page, '_delete_parse') as delete, patch.object(page, '_reparse_record') as reparse:
+            QTest.mousePress(trash, Qt.LeftButton)
+            model.rows[0] = dict(model.rows[0])
+            model.dataChanged.emit(index, index)
+            QTest.mouseRelease(trash, Qt.LeftButton)
+            delete.assert_called_once_with(model.rows[0])
+            reparse.assert_not_called()
+
+    def test_legacy_download_focus_and_reveal(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '0'
+        for mac in (True, False):
+            with self.subTest(mac=mac), patch('app.history_page.MAC', mac), \
+                    patch('app.history_page.reveal_in_explorer') as reveal:
+                db = History(os.path.join(self.tmp.name, f'focus-{mac}.db'))
+                self.addCleanup(db.conn.close)
+                for name in ('A', 'B'):
+                    path = os.path.join(self.tmp.name, name)
+                    with open(path, 'wb') as f:
+                        f.write(b'fixture')
+                    db.add_record(name, name, 'Site', '', 'u/' + name, '', path, 7)
+                page = HistoryHarness(db)
+                self.addCleanup(page.close)
+                page.rows = {}
+                page.hist_mode = 'downloads'
+                page.resize(900, 700)
+                page.show()
+                page.activateWindow()
+                self._load_first_page(page)
+                page.hist_search.setFocus()
+                self._load_first_page(page)
+                self.assertIs(QApplication.focusWidget(), page.hist_search)
+                row = page.hist_list.itemAt(0).widget()
+                self.assertEqual(row.focusPolicy(), Qt.ClickFocus if mac else Qt.NoFocus)
+                QTest.mouseClick(page.windowHandle(), Qt.LeftButton, Qt.NoModifier, row.mapTo(page, QPoint(200, 30)))
+                self.assertIs(QApplication.focusWidget(), row if mac else page.hist_scroll)
+                QTest.keyClick(QApplication.focusWidget(), Qt.Key_R, Qt.ControlModifier)
+                if mac:
+                    reveal.assert_called_once_with(row.h['filepath'])
+                else:
+                    reveal.assert_not_called()
+                self._load_first_page(page)
+                self.assertIs(QApplication.focusWidget(), page.hist_scroll)
+                row = page.hist_list.itemAt(0).widget()
+                row.ops.show()
+                self.app.processEvents()
+                trash = row.ops.buttons['删除这条记录（不删文件）']
+                QTest.mouseClick(page.windowHandle(), Qt.LeftButton, Qt.NoModifier, trash.mapTo(page, trash.rect().center()))
+                work, done = page.jobs[-1]
+                done(work())
+                self.app.processEvents()
+                self.assertEqual(db.count(), 1)
+                self.assertIs(QApplication.focusWidget(), page.hist_scroll)
+                page.close()
+
+    def test_pending_filter_and_cross_table_reveal(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        page.hist_mode = 'downloads'
+        page.resize(900, 700)
+        page.show()
+        page.activateWindow()
+        self._load_first_page(page)
+        view, model = page.hist_bounded_view, page.hist_bounded_model
+        index = model.index(0, 0)
+        key = model.rows[0]['id']
+        model.rows[0]['filepath'] = os.path.join(self.tmp.name, 'history.db')
+        view.setFocus()
+        view.setCurrentIndex(index)
+        page._remove_bounded_history_id(key, 'parses')
+        self.assertEqual(model.rows[0]['id'], key)
+        with patch('app.history_page.reveal_in_explorer') as reveal:
+            QTest.keyClick(view, Qt.Key_R, Qt.ControlModifier)
+            reveal.assert_called_once_with(model.rows[0]['filepath'])
+            reveal.reset_mock()
+            page.hist_section = 42
+            view.show_actions_for(index)
+            self.assertTrue(view._action_strip.isHidden())
+            QTest.keyClick(view, Qt.Key_R, Qt.ControlModifier)
+            page.hist_section = None
+            for mode in ('parses', 'downloads'):
+                page.hist_mode = mode
+                page._refresh_history()
+                QTest.keyClick(view, Qt.Key_R, Qt.ControlModifier)
+                work, done = page.jobs[-1]
+                done(work())
+                self.assertFalse(view.selectionModel().selectedRows())
+                if mode == 'downloads':
+                    model.rows[0]['filepath'] = os.path.join(self.tmp.name, 'history.db')
+                QTest.keyClick(view, Qt.Key_R, Qt.ControlModifier)
+            reveal.assert_not_called()
+
     def test_hover_refresh_and_pending_scope_switch(self):
         os.environ['LD_BOUNDED_HISTORY'] = '1'
         db = History(os.path.join(self.tmp.name, 'hover.db'))
