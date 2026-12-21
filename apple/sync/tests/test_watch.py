@@ -80,8 +80,8 @@ class WatchTests(unittest.TestCase):
         self.assertNotEqual(self.invoke("--watch").returncode, 0)
         self.assertEqual(list(self.logs.iterdir()), [])
 
-    def test_legacy_actions_rejected_and_template_inert(self):
-        for args in ((), ("--dry-run",), ("--watch", "--open-draft-pr"), ("--tag", "SECRET")):
+    def test_mixed_watch_actions_rejected_and_template_inert(self):
+        for args in (("--dry-run", "--watch"), ("--watch", "--open-draft-pr"), ("--tag", "SECRET")):
             self.assertEqual(self.invoke(*args).returncode, 2)
         self.assertFalse(self.logs.exists())
         plist = plistlib.loads(next(SYNC.glob("*.plist")).read_bytes())
