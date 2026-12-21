@@ -6,6 +6,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from inspect import getclosurevars
 from types import SimpleNamespace
+from typing import NamedTuple
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -17,13 +18,27 @@ from PySide6.QtCore import QObject, Qt
 from PySide6.QtGui import QAccessible
 from PySide6.QtWidgets import QApplication, QListView, QMainWindow, QHBoxLayout, QLabel, QVBoxLayout
 
-from app.history import History
-from app.history_bounded import HistoryModel, enabled
+from app import gdrive
+from app.cloud_ui import CloudMixin, _CloudSignals
+from app.history import History, PAN, VIDEO
+from app.history_rows import HistoryRow, ParseRow
+from app.ui import PlatformTag
+from app.widgets import ElidedLabel
+from app.history_bounded import DESCRIPTION, HistoryModel, enabled
 from app.history_page import HistoryPage
 from app.ui_kit import clear_widget
 
 
-class HistoryHarness(QMainWindow, HistoryPage):
+class RowSnapshot(NamedTuple):
+    platform: str
+    title: str
+    secondary: str
+    tooltip: str
+    accessible_name: str
+    accessible_description: str
+
+
+class HistoryHarness(QMainWindow, HistoryPage, CloudMixin):
     def __init__(self, history):
         super().__init__()
         self.settings = SimpleNamespace(library_view='list')
@@ -36,8 +51,33 @@ class HistoryHarness(QMainWindow, HistoryPage):
         self._hist_bounded_loading = False
         self.page, self.applied, self.jobs = 'history', [], []
         self.library_covers = None
+        self._cloud_sig = _CloudSignals()
+        self._cloud_rec_views = {}
+        self.cloud = None
         self.page_widget = self._build_history_page()
         self.setCentralWidget(self.page_widget)
+
+    def snapshot(self):
+        rows = []
+        if self.hist_bounded_view is not None:
+            view = self.hist_bounded_view
+            interface = QAccessible.queryAccessibleInterface(view)
+            for i in range(view.model().rowCount()):
+                index = view.model().index(i, 0)
+                item = interface.child(i)
+                rows.append(RowSnapshot(index.data(DESCRIPTION).platform, index.data(),
+                                        index.data(Qt.AccessibleDescriptionRole), index.data(Qt.ToolTipRole),
+                                        item.text(QAccessible.Text.Name), item.text(QAccessible.Text.Description)))
+        else:
+            for i in range(self.hist_list.count()):
+                row = self.hist_list.itemAt(i).widget()
+                if isinstance(row, (HistoryRow, ParseRow)):
+                    title = row.findChild(ElidedLabel, 'rowLabel')
+                    meta = row.findChild(ElidedLabel, 'meta')
+                    rows.append(RowSnapshot(row.findChild(PlatformTag).name, title._full, meta._full,
+                                            title.toolTip(), title.accessibleName(), meta.accessibleName()))
+        return rows
+
     def _page_header(self, title, right_widgets=(), sub=None):
         w = clear_widget(); layout = QVBoxLayout(w); row = QHBoxLayout()
         row.addWidget(QLabel(title)); row.addStretch(1)
@@ -90,6 +130,116 @@ class BoundedHistoryTest(unittest.TestCase):
         self.addCleanup(self.view.close)
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(self.db.conn.close)
+
+    def test_same_fixture_labels_tooltips_and_accessibility(self):
+        # Qt only invalidates cached accessible children during row moves when active.
+        self.addCleanup(QAccessible.setActive, QAccessible.isActive())
+        QAccessible.setActive(True)
+        db = History(os.path.join(self.tmp.name, 'parity.db'))
+        self.addCleanup(db.conn.close)
+        existing = os.path.join(self.tmp.name, 'example.mp4')
+        with open(existing, 'wb') as f:
+            f.write(b'fixture')
+        missing = existing + '.missing'
+        uploaded = existing + '.uploaded'
+        states = {}
+        files = {uploaded}
+        cloud = SimpleNamespace(uploaded_info=files.__contains__, group_state=states.get)
+        url = 'https://example.test/clip'
+        db.add_parse(VIDEO, 'clip', '', '', '', url, '01:13')
+        share = db.add_parse(PAN, 'share', 'Original', 'PAN', '', url + '/share', '3 项')
+        db.move_parses([share], db.create_section('收藏', kind=PAN))
+        db.rename_parse(share, 'New <name>')
+        for i, path in enumerate((missing, uploaded, existing, existing + '.failed')):
+            rid = db.add_record(str(i), 'Original', 'Site', '', url, 'HD] [60', path, 2048)
+            db.rename(rid, f'Renamed {i}')
+            if i == 2:
+                active = rid
+                states[f'rec:{rid}'] = (gdrive.RUNNING, 42, 100, 0, 1, '')
+            if i == 3:
+                states[f'rec:{rid}'] = (gdrive.FAILED, 0, 100, 0, 1, 'error')
+        # Keep relative times and ordering identical across the two renders.
+        self.enterContext(patch('app.fmt.time.time', return_value=1700000000))
+        for table in ('downloads', 'parses'):
+            db.conn.execute(f'UPDATE {table} SET ts=1699999875 + id')
+        db.conn.commit()
+        pages = []
+        for flag in ('0', '1'):
+            os.environ['LD_BOUNDED_HISTORY'] = flag
+            page = HistoryHarness(db)
+            self.addCleanup(page.close)
+            page.cloud = cloud
+            page.resize(800, 700)
+            page.show()
+            pages.append(page)
+        legacy, bounded = pages
+
+        def compare(mode):
+            for page in pages:
+                page.hist_mode = mode
+                self._load_first_page(page)
+            self.assertEqual(legacy.snapshot(), bounded.snapshot())
+            return bounded.snapshot()
+
+        parses = compare('parses')
+        self.assertEqual(parses[0], RowSnapshot('PAN', 'New <name>', '网盘分享  ·  3 项  ·  「收藏」分区  ·  2 分钟前',
+                         f'<qt>New &lt;name&gt;<br>{url}/share<br>点击重新解析</qt>', 'New <name>',
+                         '网盘分享  ·  3 项  ·  「收藏」分区  ·  2 分钟前'))
+        self.assertEqual(parses[1], RowSnapshot('未知', url, '视频  ·  01:13  ·  2 分钟前',
+                         f'\n{url}\n点击重新解析', url, '视频  ·  01:13  ·  2 分钟前'))
+        downloads = compare('downloads')
+        base = 'HD · 60  ·  2 KB  ·  2 分钟前  ·  '
+        self.assertEqual([r.secondary for r in downloads], [base + tail for tail in (
+            '文件已不在原位置  ·  云盘上传失败', '云盘 42%', '本地已删除  ·  已传到云盘', '文件已不在原位置')])
+        self.assertEqual(downloads[1].tooltip, f'Renamed 2\n{existing}')
+        self.assertEqual(downloads[3].tooltip, f'Renamed 0\n{missing}\n（文件已被移动或删除）')
+        model = bounded.hist_bounded_model
+        changed = []
+        model.dataChanged.connect(lambda first, last: changed.append((first.row(), last.row())))
+        group = f'rec:{active}'
+        for state, expected in ((gdrive.QUEUED, '云盘等待上传'), (gdrive.FAILED, '云盘上传失败'),
+                                (gdrive.DONE, '已传到云盘')):
+            states[group] = (state, 0, 100, 0, 1, '')
+            if state == gdrive.DONE:
+                files.add(existing)
+            legacy._cloud_refresh_rec(active)
+            for _ in range(3):
+                bounded._cloud_sig.changed.emit({'group': group})
+            self.assertTrue(model._timer.isActive())
+            model._timer.stop()
+            model._flush_cloud()
+            work, done = bounded.jobs[-1]
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                done(pool.submit(work).result(timeout=10))
+            self.assertEqual(legacy.snapshot(), bounded.snapshot())
+            self.assertEqual(bounded.snapshot()[1].secondary, base + expected)
+        self.assertEqual(changed, [(1, 1)] * 3)
+
+        # A completion or retry can race a slow file probe on a different row.
+        bounded._refresh_history()
+        work, done = bounded.jobs[-1]
+        snapshot = work()
+        states[group] = (gdrive.RUNNING, 75, 100, 0, 1, '')
+        bounded._cloud_sig.changed.emit({'group': group})
+        done(snapshot)
+        self.assertTrue(model._timer.isActive())
+        model._timer.stop()
+        model._flush_cloud()
+        work, done = bounded.jobs[-1]
+        done(work())
+        self.assertEqual(bounded.snapshot()[1].secondary, base + '云盘 75%')
+
+    def test_download_metadata_survives_paging_head_refresh(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        page.hist_mode = 'downloads'
+        self._load_first_page(page)
+        self._load_next_page(page)
+        for i in (0, 149, 150, 299):
+            index = page.hist_bounded_model.index(i, 0)
+            self.assertIn('文件已不在原位置', index.data(Qt.AccessibleDescriptionRole))
+            self.assertIn('（文件已被移动或删除）', index.data(Qt.ToolTipRole))
 
     def test_native_list_item_name_follows_record_changes(self):
         interface = QAccessible.queryAccessibleInterface(self.view)
