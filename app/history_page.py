@@ -628,6 +628,9 @@ class HistoryPage:
         search = self.hist_search.text().strip()
         section, mode, kind_sel = self.hist_section, self.hist_mode, self.hist_kind
         loaded_ids = frozenset(row.get('id') for row in self.hist_bounded_model.rows)
+        # Refresh the previous page as it becomes retained. Older pages are
+        # rechecked on return to the viewport, keeping probes bounded per load.
+        previous = [dict(row) for row in self.hist_bounded_model.rows[-150:]]
         cloud = self.hist_bounded_model.begin_query(mode == 'downloads')
         sections = {key: dict(sec) for key, sec in self.sections.items()}
         table = 'downloads' if mode == 'downloads' else 'parses'
@@ -646,20 +649,23 @@ class HistoryPage:
                 kind = None if sec_id else kind_sel
                 recs = h.parses(search, limit=151, kind=kind, section=sec_id, cursor=cursor)
             visible = recs[:150]
-            prepare_rows(cloud, head[:150] + visible, mode == 'downloads', sections)
+            head = head[:150]
+            head_ids = {row['id'] for row in head}
+            retained = [row for row in previous if row['id'] not in head_ids]
+            prepare_rows(cloud, head + retained + visible, mode == 'downloads', sections)
             present = h.existing_ids(loaded_ids, table)
-            return (head[:150], visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor,
-                    len(recs) > 150, present)
+            return (head, visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor,
+                    len(recs) > 150, present, retained)
 
         def done(result):
             self._hist_bounded_loading = False
             if gen != self._hist_gen or self._history_scope() != (mode, kind_sel, section, search):
                 return
-            head, recs, cursor_next, more, present = result
+            head, recs, cursor_next, more, present, retained = result
             anchor = self._bounded_anchor()
             self.hist_bounded_model.remove_ids(row.get('id') for row in self.hist_bounded_model.rows
                                                if row.get('id') not in present)
-            self.hist_bounded_model.merge_head(head)
+            self.hist_bounded_model.merge_head(head, retained)
             self.hist_bounded_model.append_rows(recs)
             self.hist_bounded_model.end_query()
             self._hist_bounded_cursor, self._hist_bounded_has_more = cursor_next, more

@@ -682,7 +682,7 @@
         "app/history_bounded.py",
         "tools/test_history_bounded.py"
       ],
-      "max_changed_lines": 1144,
+      "max_changed_lines": 1273,
       "reason": "Use a Qt list model and cursor-based paging to avoid rebuilding the history list on each load. Shared row descriptions preserve legacy labels, tooltips and accessible metadata, with throttled cloud updates and same-fixture comparisons. Includes accessible native list items, Command-R reveal and offscreen tests for accessibility, selection, paging and concurrent changes. Window state counts under P07. Direct history tests now bootstrap and verify offscreen isolation. Includes the optional macOS download history Play hook (LD_MAC_PLAYER=1).",
       "upstream_pr": {
         "status": "none",

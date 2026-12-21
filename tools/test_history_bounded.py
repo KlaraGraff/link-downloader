@@ -14,9 +14,9 @@ from apple.shared.test_isolation import install_test_isolation, require_offscree
 
 _ISO_ROOT = install_test_isolation()
 
-from PySide6.QtCore import QObject, Qt
-from PySide6.QtGui import QAccessible
-from PySide6.QtWidgets import QApplication, QListView, QMainWindow, QHBoxLayout, QLabel, QVBoxLayout
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, Qt
+from PySide6.QtGui import QAccessible, QHelpEvent, QImage, QPainter
+from PySide6.QtWidgets import QApplication, QListView, QMainWindow, QHBoxLayout, QLabel, QStyleOptionViewItem, QToolTip, QVBoxLayout
 
 from app import gdrive
 from app.cloud_ui import CloudMixin, _CloudSignals
@@ -24,7 +24,7 @@ from app.history import History, PAN, VIDEO
 from app.history_rows import HistoryRow, ParseRow
 from app.ui import PlatformTag
 from app.widgets import ElidedLabel
-from app.history_bounded import DESCRIPTION, HistoryModel, enabled
+from app.history_bounded import HistoryModel, enabled
 from app.history_page import HistoryPage
 from app.ui_kit import clear_widget
 
@@ -36,6 +36,41 @@ class RowSnapshot(NamedTuple):
     tooltip: str
     accessible_name: str
     accessible_description: str
+    secondary_tooltip: str
+
+
+class RecordingPainter(QPainter):
+    """Render into an offscreen image and record the text sent to each region."""
+    def drawText(self, rect, flags, text):
+        region = 'tag' if rect.left() < 100 else 'title' if rect.center().y() < 31 else 'secondary'
+        self.labels[region] = text
+        return super().drawText(rect, flags, text)
+
+
+def delegate_snapshot(view, index, item):
+    delegate = view.itemDelegateForIndex(index)
+    option = QStyleOptionViewItem()
+    option.rect = QRect(0, 62, 1600, 62)
+    image = QImage(1600, 124, QImage.Format_ARGB32)
+    painter = RecordingPainter(image)
+    painter.labels = {}
+    try:
+        delegate.paint(painter, option, index)
+    finally:
+        painter.end()
+
+    def tooltip(y):
+        pos = option.rect.topLeft() + QPoint(130, y)
+        event = QHelpEvent(QEvent.ToolTip, pos, view.viewport().mapToGlobal(pos))
+        with patch.object(QToolTip, 'showText') as show:
+            if not delegate.helpEvent(event, view, option, index):
+                raise AssertionError(f'Unhandled tooltip at {pos}')
+            show.assert_called_once()
+            return show.call_args.args[1]
+
+    labels = painter.labels
+    return RowSnapshot(labels['tag'], labels['title'], labels['secondary'], tooltip(18),
+                       item.text(QAccessible.Text.Name), item.text(QAccessible.Text.Description), tooltip(43))
 
 
 class HistoryHarness(QMainWindow, HistoryPage, CloudMixin):
@@ -65,9 +100,7 @@ class HistoryHarness(QMainWindow, HistoryPage, CloudMixin):
             for i in range(view.model().rowCount()):
                 index = view.model().index(i, 0)
                 item = interface.child(i)
-                rows.append(RowSnapshot(index.data(DESCRIPTION).platform, index.data(),
-                                        index.data(Qt.AccessibleDescriptionRole), index.data(Qt.ToolTipRole),
-                                        item.text(QAccessible.Text.Name), item.text(QAccessible.Text.Description)))
+                rows.append(delegate_snapshot(view, index, item))
         else:
             for i in range(self.hist_list.count()):
                 row = self.hist_list.itemAt(i).widget()
@@ -75,7 +108,7 @@ class HistoryHarness(QMainWindow, HistoryPage, CloudMixin):
                     title = row.findChild(ElidedLabel, 'rowLabel')
                     meta = row.findChild(ElidedLabel, 'meta')
                     rows.append(RowSnapshot(row.findChild(PlatformTag).name, title._full, meta._full,
-                                            title.toolTip(), title.accessibleName(), meta.accessibleName()))
+                                            title.toolTip(), title.accessibleName(), meta.accessibleName(), meta.toolTip()))
         return rows
 
     def _page_header(self, title, right_widgets=(), sub=None):
@@ -146,6 +179,8 @@ class BoundedHistoryTest(unittest.TestCase):
         files = {uploaded}
         cloud = SimpleNamespace(uploaded_info=files.__contains__, group_state=states.get)
         url = 'https://example.test/clip'
+        db.add_parse(VIDEO, 'empty', '', '', '', '')
+        db.add_record('empty', '', '', '', '', '', existing + '.untitled', 0)
         db.add_parse(VIDEO, 'clip', '', '', '', url, '01:13')
         share = db.add_parse(PAN, 'share', 'Original', 'PAN', '', url + '/share', '3 项')
         db.move_parses([share], db.create_section('收藏', kind=PAN))
@@ -184,12 +219,14 @@ class BoundedHistoryTest(unittest.TestCase):
         parses = compare('parses')
         self.assertEqual(parses[0], RowSnapshot('PAN', 'New <name>', '网盘分享  ·  3 项  ·  「收藏」分区  ·  2 分钟前',
                          f'<qt>New &lt;name&gt;<br>{url}/share<br>点击重新解析</qt>', 'New <name>',
-                         '网盘分享  ·  3 项  ·  「收藏」分区  ·  2 分钟前'))
+                         '网盘分享  ·  3 项  ·  「收藏」分区  ·  2 分钟前', '网盘分享  ·  3 项  ·  「收藏」分区  ·  2 分钟前'))
         self.assertEqual(parses[1], RowSnapshot('未知', url, '视频  ·  01:13  ·  2 分钟前',
-                         f'\n{url}\n点击重新解析', url, '视频  ·  01:13  ·  2 分钟前'))
+                         f'\n{url}\n点击重新解析', url, '视频  ·  01:13  ·  2 分钟前', '视频  ·  01:13  ·  2 分钟前'))
         downloads = compare('downloads')
         base = 'HD · 60  ·  2 KB  ·  2 分钟前  ·  '
-        self.assertEqual([r.secondary for r in downloads], [base + tail for tail in (
+        for blank in (parses[-1], downloads[-1]):
+            self.assertEqual((blank.title, blank.accessible_name), ('', ''))
+        self.assertEqual([r.secondary for r in downloads[:-1]], [base + tail for tail in (
             '文件已不在原位置  ·  云盘上传失败', '云盘 42%', '本地已删除  ·  已传到云盘', '文件已不在原位置')])
         self.assertEqual(downloads[1].tooltip, f'Renamed 2\n{existing}')
         self.assertEqual(downloads[3].tooltip, f'Renamed 0\n{missing}\n（文件已被移动或删除）')
@@ -240,6 +277,52 @@ class BoundedHistoryTest(unittest.TestCase):
             index = page.hist_bounded_model.index(i, 0)
             self.assertIn('文件已不在原位置', index.data(Qt.AccessibleDescriptionRole))
             self.assertIn('（文件已被移动或删除）', index.data(Qt.ToolTipRole))
+
+    def test_retained_download_rechecked_on_page_three_and_return(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        page.hist_mode = 'downloads'
+        page.resize(800, 500)
+        page.show()
+        path = os.path.join(self.tmp.name, 'retained.mp4')
+        with open(path, 'wb') as f:
+            f.write(b'test')
+        self.db.conn.execute('UPDATE downloads SET ts=?, filepath=? WHERE id=?',
+                             (1700000000, path, self.rows[200]['id']))
+        self.db.conn.execute('UPDATE downloads SET ts=?', (1700000000,))
+        self.db.conn.commit()
+        clock = self.enterContext(patch('app.fmt.time.time', return_value=1700000000))
+        self._load_first_page(page)
+        self._load_next_page(page)
+        model = page.hist_bounded_model
+        index = model.index(200, 0)
+        self.assertTrue(index.data(Qt.UserRole)['exists'])
+        self.assertIn('刚刚', index.data(Qt.AccessibleDescriptionRole))
+        os.remove(path)
+        clock.return_value += 130
+
+        def run_background():
+            work, done = page.jobs[-1]
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                result = pool.submit(work).result(timeout=10)
+            with patch('app.history_bounded.os.path.exists', side_effect=AssertionError('UI probe')):
+                done(result)
+
+        page._load_more_bounded_history()
+        run_background()
+        self.assertEqual(model.rowCount(), 450)
+        self.assertIn('2 分钟前  ·  文件已不在原位置', index.data(Qt.AccessibleDescriptionRole))
+        self.assertIn('（文件已被移动或删除）', index.data(Qt.ToolTipRole))
+
+        clock.return_value += 120
+        page.cloud = SimpleNamespace(uploaded_info=lambda p: p == path, group_state=lambda group: None)
+        page.hist_bounded_view.scrollTo(index, QListView.PositionAtTop)
+        self.assertTrue(model._visible_timer.isActive())
+        model._visible_timer.stop()
+        model._refresh_visible()
+        run_background()
+        self.assertIn('4 分钟前  ·  本地已删除  ·  已传到云盘', index.data(Qt.AccessibleDescriptionRole))
 
     def test_native_list_item_name_follows_record_changes(self):
         interface = QAccessible.queryAccessibleInterface(self.view)

@@ -46,10 +46,44 @@ class HistoryModel(QAbstractListModel):
         self._win = win
         self._pending = set()
         self._during_query = None
+        self._visible_timer = QTimer(self)
+        self._visible_timer.setSingleShot(True)
+        self._visible_timer.timeout.connect(self._refresh_visible)
+        win.hist_bounded_view.verticalScrollBar().valueChanged.connect(self._schedule_visible)
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._flush_cloud)
         win._cloud_sig.changed.connect(self._cloud_changed)
+
+    def _schedule_visible(self):
+        self._visible_timer.start(120)
+
+    def _refresh_visible(self):
+        """Recheck older pages on return without rescanning the entire history."""
+        view = self._win.hist_bounded_view
+        if not view.isVisible() or self._win.hist_scope != self._win._history_scope():
+            return
+        first = view.indexAt(view.viewport().rect().topLeft()).row()
+        if first < 0:
+            return
+        count = view.viewport().height() // max(1, view.sizeHintForRow(first)) + 2
+        original = self.rows[first:first + count]
+        copies = [dict(row) for row in original]
+        cloud = HistoryCloud(self._win.cloud)
+        downloads = self._win.hist_mode == 'downloads'
+        sections = {key: dict(sec) for key, sec in self._win.sections.items()}
+
+        def work():
+            prepare_rows(cloud, copies, downloads, sections)
+            return copies
+
+        def done(rows):
+            for i, (old, new) in enumerate(zip(original, rows), first):
+                if i < len(self.rows) and self.rows[i] is old and old != new:
+                    self.rows[i] = new
+                    self.dataChanged.emit(self.index(i, 0), self.index(i, 0))
+
+        self._win._bg(work, done, '更新可见历史记录')
 
     def begin_query(self, downloads):
         # An upload may finish after its row was read but before the page arrives.
@@ -151,11 +185,12 @@ class HistoryModel(QAbstractListModel):
         self.endInsertRows()
         return len(rows)
 
-    def merge_head(self, rows):
+    def merge_head(self, rows, retained=()):
         """Merge a freshly read head while retaining already loaded tail rows."""
         head = list(rows)
         ids = {row.get('id') for row in head}
-        merged = head + [row for row in self.rows if row.get('id') not in ids]
+        refreshed = {row['id']: row for row in retained}
+        merged = head + [refreshed.get(row['id'], row) for row in self.rows if row['id'] not in ids]
         self.set_rows(merged)
 
     def remove_ids(self, row_ids):
@@ -190,7 +225,9 @@ class HistoryModel(QAbstractListModel):
         if desc and role == Qt.ItemDataRole.AccessibleDescriptionRole:
             return desc.metadata(row.get('_uploaded'), row.get('_progress'))
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.AccessibleTextRole):
-            title = desc.title if desc else row.get('title') or row.get('url')
+            if desc:
+                return desc.title or ''
+            title = row.get('title') or row.get('url')
             return title or os.path.basename(row.get('filepath') or '') or '历史记录'
         return None
 
@@ -204,10 +241,13 @@ class HistoryDelegate(QStyledItemDelegate):
         return QSize(0, 62)
 
     def helpEvent(self, event, view, option, index):
-        if event.type() == event.Type.ToolTip and event.pos().y() >= option.rect.center().y():
-            meta = index.data(Qt.ItemDataRole.AccessibleDescriptionRole)
-            if meta:
-                QToolTip.showText(event.globalPos(), plain_tip(meta), view.viewport())
+        if event.type() == event.Type.ToolTip:
+            if event.pos().y() >= option.rect.center().y():
+                text = plain_tip(index.data(Qt.ItemDataRole.AccessibleDescriptionRole) or '')
+            else:
+                text = index.data(Qt.ItemDataRole.ToolTipRole)
+            if text:
+                QToolTip.showText(event.globalPos(), text, view.viewport())
                 return True
         return super().helpEvent(event, view, option, index)
 
