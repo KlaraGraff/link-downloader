@@ -68,8 +68,42 @@ with ExitStack() as stack:
             PageSniffHeadlessFixtureTest.setUpClass()
         home.assert_not_called()
 
+    def test_direct_fixture_ignores_inherited_temp_paths(self):
+        code = r"""
+import os, runpy, sys
+from pathlib import Path
+
+redirected = Path(os.environ['TMPDIR'])
+attempts = []
+fixtures = []
+
+def audit(event, args):
+    if event in ('open', 'os.mkdir', 'os.remove', 'tempfile.mkdtemp') and isinstance(args[0], (str, bytes)):
+        path = Path(os.fsdecode(args[0]))
+        if path.is_relative_to(redirected):
+            attempts.append(str(path))
+        if event == 'tempfile.mkdtemp':
+            fixtures.append(path.parent)
+
+sys.addaudithook(audit)
+sys.argv = sys.argv[1:]
+try:
+    runpy.run_path(sys.argv[0], run_name='__main__')
+finally:
+    assert not attempts, attempts
+    assert fixtures == [Path('/private/tmp')], fixtures
+"""
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as root:
+            profile = Path(root) / 'VideoDownloader'
+            profile.mkdir()
+            env = dict(os.environ, TMPDIR=str(profile), TEMP=str(profile), TMP=str(profile))
+            subprocess.run([sys.executable, '-c', code, __file__,
+                            'HeadlessDiscoveryTests.test_shell_ignores_override_and_symlinks'],
+                           env=env, cwd=_ROOT, check=True, timeout=15)
+            self.assertEqual(list(profile.iterdir()), [])
+
     def test_shell_ignores_override_and_symlinks(self):
-        with tempfile.TemporaryDirectory() as root:
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as root:
             home = Path(root).resolve()
             other = home / 'other'
             other.touch(mode=0o700)

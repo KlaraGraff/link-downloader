@@ -175,32 +175,59 @@ assert len(roots) == 1 and not roots.pop().exists()
     def test_offline_cli_isolates_before_import_and_skips_lock(self):
         self.assertEqual(self.run_cli(), 'offline self-test passed')
 
-    def test_report_cli_with_and_without_urls(self):
+    def report_path(self):
         from pathlib import Path
-        with tempfile.TemporaryDirectory(dir=_ISO_ROOT) as directory:
-            for name, guest, urls in [('bare', False, []), ('offline', False, ['https://example.invalid/private']),
-                                      ('guest', True, ['https://example.invalid/private'])]:
-                path = Path(directory) / name
-                self.run_cli(str(path), *urls, guest=guest)
-                report = path.read_text()
-                self.assertIn('secure store: ok', report)
-                self.assertNotIn('private', report)
-                if urls:
-                    self.assertIn('OK (1 options)' if guest else 'URL 1: recognized', report)
+        from uuid import uuid4
+
+        return Path('/private/tmp') / f'ld-report-{uuid4().hex}.txt'
+
+    def test_report_cli_with_and_without_urls(self):
+        for guest, urls in [(False, []), (False, ['https://example.invalid/private']),
+                            (True, ['https://example.invalid/private'])]:
+            path = self.report_path()
+            self.run_cli(str(path), *urls, guest=guest)
+            self.addCleanup(path.unlink)
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            report = path.read_text()
+            self.assertIn('secure store: ok', report)
+            self.assertNotIn('private', report)
+            if urls:
+                self.assertIn('OK (1 options)' if guest else 'URL 1: recognized', report)
 
     def test_report_does_not_overwrite_or_follow_links(self):
-        from pathlib import Path
         from apple.macos.main_mac import _write_report
 
-        with tempfile.TemporaryDirectory(dir=_ISO_ROOT) as directory:
-            target = Path(directory) / 'existing'
-            target.write_text('keep')
-            link = Path(directory) / 'link'
-            link.symlink_to(target)
+        target = self.report_path()
+        target.touch(mode=0o600, exist_ok=False)
+        self.addCleanup(target.unlink)
+        link = self.report_path()
+        link.symlink_to(target)
+        self.addCleanup(link.unlink)
+        for content in ('', 'keep'):
+            target.write_text(content)
             for path in (target, link):
-                with self.assertRaises((OSError, ValueError)):
+                with self.assertRaises(FileExistsError):
                     _write_report(str(path), ['changed'])
-            self.assertEqual(target.read_text(), 'keep')
+            self.assertEqual(target.read_text(), content)
+
+    def test_report_refuses_relocated_profile_before_creation(self):
+        from pathlib import Path
+        from apple.macos import main_mac
+
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as directory:
+            profile = Path(directory) / 'VideoDownloader'
+            profile.mkdir()
+            target = profile / 'config.json'
+            with mock.patch.dict(os.environ, APPDATA=directory), \
+                    mock.patch.object(sys, 'argv', ['fixture', '--selftest', str(target)]), \
+                    mock.patch.object(tempfile, 'TemporaryDirectory') as create, \
+                    mock.patch.object(os, 'open') as open_file:
+                with self.assertRaises(SystemExit) as error:
+                    main_mac.main()
+                self.assertIsInstance(error.exception.__context__, ValueError)
+                create.assert_not_called()
+                open_file.assert_not_called()
+            self.assertFalse(target.exists())
 
 
 class BrowserGuardTests(unittest.TestCase):

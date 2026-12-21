@@ -69,32 +69,26 @@ def _diagnostics(urls: list[str]) -> list[str]:
     return lines + [f"{result} URL {index}" for index, result in enumerate(results, 1)]
 
 
-def _write_report(path: str, lines: list[str]) -> None:
-    """Allow a new report or a private empty file, never truncate an unrelated file."""
-    import stat
-    from pathlib import Path
+def _report_name(path: str) -> str:
+    """Only direct children of the system temp directory, never a profile subtree."""
+    if os.path.dirname(path) not in ("/private/tmp", "/tmp"):
+        raise ValueError("Use a new report file directly under /private/tmp")
+    name = os.path.basename(path)
+    if name in ("", ".", "..") or name.casefold() == "videodownloader":
+        raise ValueError("Invalid report name")
+    return name
 
-    target = Path(os.path.abspath(path))
-    if any(part.casefold() == "library" for part in target.parts):
-        raise ValueError("Private report destination")
-    # macOS exposes /tmp and /var as symlinks. Walk the rest without following links.
-    if target.parts[1:2] in (("tmp",), ("var",)):
-        target = Path("/private", *target.parts[1:])
-    parent = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+
+def _write_report(path: str, lines: list[str]) -> None:
+    """Create a private report exclusively, without opening any existing target."""
+    name = _report_name(path)
+    parent = os.open("/private/tmp", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        for part in target.parts[1:-1]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-            os.close(parent)
-            parent = child
-        flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-        fd = os.open(target.name, flags, 0o600, dir_fd=parent)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(name, flags, 0o600, dir_fd=parent)
     finally:
         os.close(parent)
     with os.fdopen(fd, "w", encoding="utf-8") as report:
-        info = os.fstat(fd)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                or info.st_nlink != 1 or info.st_size or info.st_mode & 0o077):
-            raise ValueError("Unsafe report destination")
         report.write("\n".join(lines) + "\n")
 
 
@@ -103,6 +97,8 @@ def selftest(out_path: str | None, urls: list[str]) -> None:
     import tempfile
     from pathlib import Path
 
+    if out_path is not None:
+        _report_name(out_path)  # Reject unsafe destinations before imports or URL processing.
     # Never reuse cached paths or a caller-selected TMPDIR. This is a one-shot CLI.
     if any(name.startswith("app.") or name == "apple.macos.mac_native" for name in sys.modules):
         raise RuntimeError("Self-test requires a fresh interpreter")
@@ -113,6 +109,10 @@ def selftest(out_path: str | None, urls: list[str]) -> None:
         info = root.stat()
         if not root.is_dir() or info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise RuntimeError("Invalid self-test directory")
+        # Pin later library temp requests too, including any cached gettempdir() result.
+        tempfile.tempdir = directory
+        for key in ("TMPDIR", "TEMP", "TMP"):
+            os.environ[key] = directory
         os.environ["APPDATA"] = directory
         os.environ["LD_TEST_ISOLATION_ROOT"] = directory
         from apple.shared.test_isolation import _DeniedSecurity
