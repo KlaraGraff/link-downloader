@@ -1,18 +1,5 @@
+import MediaKit
 import SwiftUI
-
-struct DanmakuOptions: Codable, Equatable {
-    var enabled = true
-    var stride = 2
-    var opacity = 0.82
-    var size = 1.0
-    var area = 75
-    // Older saved options have no weight field.
-    private var minimumWeight: Int?
-    var blockLevel: Int {
-        get { minimumWeight ?? 0 }
-        set { minimumWeight = newValue }
-    }
-}
 
 @MainActor @Observable
 final class DanmakuControls {

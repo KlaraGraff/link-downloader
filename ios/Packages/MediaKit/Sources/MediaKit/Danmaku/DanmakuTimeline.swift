@@ -1,8 +1,7 @@
-import MediaKit
 import CoreGraphics
 import Foundation
 
-extension DanmakuLayout {
+public extension DanmakuLayout {
     func visibleIndices(at time: Double, ahead: Double = 0) -> [Int] {
         func upperBound(_ limit: Double) -> Int {
             var low = 0, high = items.count
@@ -17,22 +16,23 @@ extension DanmakuLayout {
     }
 }
 
-struct LiveSprite {
-    let image: CGImage
+public struct LiveSprite: Sendable {
+    public let image: CGImage
     let start, end: CGPoint
 
-    func origin(at time: Double, item: DanmakuItem, layout: DanmakuLayout) -> CGPoint {
+    public func origin(at time: Double, item: DanmakuItem, layout: DanmakuLayout) -> CGPoint {
         let progress = (time - item.startTime) / item.duration(in: layout)
         return CGPoint(x: start.x + (end.x - start.x) * progress, y: start.y)
     }
 }
 
-actor DanmakuTimeline {
-    nonisolated let layout: DanmakuLayout
+public actor DanmakuTimeline {
+    public nonisolated let layout: DanmakuLayout
     private let renderer: DanmakuSpriteRenderer
     private var cache: [Int: LiveSprite] = [:]
 
-    init(data: Data, pixels: CGSize, options: DanmakuOptions) throws {
+    /// Parses and lays out XML synchronously. Construct the timeline off the main thread.
+    public init(data: Data, pixels: CGSize, options: DanmakuOptions) throws {
         layout = try DanmakuLayoutParser.parseXML(
             data: data, videoWidth: Int(pixels.width), videoHeight: Int(pixels.height),
             displayAreaPercent: options.area, fontScale: options.size, samplingStride: options.stride,
@@ -40,7 +40,7 @@ actor DanmakuTimeline {
         renderer = DanmakuSpriteRenderer(layout: layout, renderSize: pixels)
     }
 
-    func sprites(at time: Double) -> [Int: LiveSprite] {
+    public func sprites(at time: Double) -> [Int: LiveSprite] {
         dispatchPrecondition(condition: .notOnQueue(.main))
         var next: [Int: LiveSprite] = [:]
         for index in layout.visibleIndices(at: time, ahead: 1) {
