@@ -4,6 +4,13 @@ struct Movie: Equatable {
     let url: URL
     let xml: URL?
     let burned: Bool
+
+    // A later open can discover or disable XML without changing the player item.
+    mutating func updateIfSameVideo(_ target: Movie) -> Bool {
+        guard url == target.url else { return false }
+        self = target
+        return true
+    }
 }
 
 enum Command: Equatable {

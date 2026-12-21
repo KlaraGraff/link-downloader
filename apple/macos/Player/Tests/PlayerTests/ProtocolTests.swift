@@ -38,6 +38,38 @@ final class ProtocolTests: XCTestCase {
         return try JSONSerialization.data(withJSONObject: fields)
     }
 
+    private func movie(_ frame: Data) throws -> Movie {
+        guard case .open(_, let movie) = Command.decode(frame) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return movie
+    }
+
+    func testSameVideoWithNewXMLKeepsPlayback() throws {
+        var current = try movie(request("/D/clip.mp4"))
+        let updated = try movie(request("/D/clip.mp4", xml: "/D/弹幕数据/clip.xml"))
+        XCTAssertTrue(current.updateIfSameVideo(updated))
+        XCTAssertEqual(current.xml?.path, "/D/弹幕数据/clip.xml")
+    }
+
+    func testSameVideoWithBurnedFlipKeepsPlayback() throws {
+        var current = try movie(request("/D/clip.mp4"))
+        let burned = try movie(request("/D/clip.mp4", burned: true))
+        XCTAssertTrue(current.updateIfSameVideo(burned))
+        XCTAssertTrue(current.burned)
+        XCTAssertNil(current.xml)
+        XCTAssertTrue(current.updateIfSameVideo(try movie(request("/D/clip.mp4"))))
+        XCTAssertFalse(current.burned)
+    }
+
+    func testDifferentVideoRequiresReplacement() throws {
+        let original = try movie(request("/D/clip.mp4"))
+        var current = original
+        let other = try movie(request("/E/clip.mp4"))
+        XCTAssertFalse(current.updateIfSameVideo(other))
+        XCTAssertEqual(current, original)
+    }
+
     func testSplitUTF8AndCoalescedLines() throws {
         let path = "/D/测 试.\"片\"\n(2).mp4"
         let xml = "/D/弹幕数据/测 试.\"片\"\n(2).xml"

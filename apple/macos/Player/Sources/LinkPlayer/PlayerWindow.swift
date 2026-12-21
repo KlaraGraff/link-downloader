@@ -49,7 +49,7 @@ final class PlayerWindow: NSWindow {
     func open(_ target: Movie, id: Int) {
         requestID = id
         focus()
-        if movie == target {
+        if movie?.updateIfSameVideo(target) == true {
             if opened { send(Event(type: .opened, id: id)) }
             return
         }
