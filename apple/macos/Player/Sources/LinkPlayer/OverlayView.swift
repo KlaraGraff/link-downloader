@@ -1,6 +1,21 @@
 import AVKit
 import MediaKit
 
+extension OverlaySource {
+    // A density that fits one movie or window size may exceed the next one's budget.
+    func fittingTimeline(_ data: Data, pixels: CGSize, options: DanmakuOptions) -> (DanmakuTimeline, Int)? {
+        var candidate = options
+        for stride in [1, 2, 4] where stride >= options.stride {
+            guard !Task.isCancelled else { return nil }
+            candidate.stride = stride
+            if let timeline = timeline(data, pixels: pixels, options: candidate) {
+                return (timeline, stride)
+            }
+        }
+        return nil
+    }
+}
+
 struct OverlayScale {
     private(set) var pointsPerPixel: CGFloat = 0
 
@@ -34,42 +49,44 @@ final class OverlayView: NSView {
     private var active: [Int: CALayer] = [:]
     private var pool: [CALayer] = []
     private(set) var available = false
-    private(set) var options = DanmakuOptions()
+    private let preferences = Preferences(store: UserDefaults.standard)
+    private(set) var options: DanmakuOptions
     var availabilityChanged: (Bool) -> Void = { _ in }
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override init(frame: NSRect) {
+        options = preferences.load()
         super.init(frame: frame)
         wantsLayer = true
         layer?.masksToBounds = true
-        options.enabled = UserDefaults.standard.object(forKey: "player.danmaku.enabled") as? Bool ?? true
         alphaValue = options.opacity
     }
 
     required init?(coder: NSCoder) { nil }
 
     func apply(_ next: DanmakuOptions) {
-        guard available, next != options else { return }
-        let old = options
+        guard available else { return }
+        let change = Preferences.change(from: options, to: next)
+        guard change != .none else { return }
         options = next
+        preferences.save(next)
         alphaValue = next.opacity
-        if old.enabled != next.enabled {
-            UserDefaults.standard.set(next.enabled, forKey: "player.danmaku.enabled")
-        }
-        if old.size != next.size || old.area != next.area || old.stride != next.stride ||
-            old.blockLevel != next.blockLevel {
+        switch change {
+        case .layout:
             pixels = .zero
             resize()
-        } else if old.enabled != next.enabled {
-            resync()
+        case .visibility: resync()
+        case .none, .opacity: break
         }
     }
 
     func install(_ movie: Movie, on video: AVPlayerView) {
         stop()
         guard movie.xml != nil, !movie.burned, let player = video.player else { return }
+        // Retry the saved density when moving from a crowded movie to a sparse one.
+        options.stride = preferences.load().stride
         self.video = video
         loading = Task { [weak self, source] in
             guard let data = await source.load(movie), !Task.isCancelled, let self else { return }
@@ -144,12 +161,12 @@ final class OverlayView: NSView {
         building = Task { [weak self, source, options] in
             try? await Task.sleep(for: .milliseconds(100))
             guard !Task.isCancelled else { return }
-            let result = await source.timeline(data, pixels: size, options: options)
+            let result = await source.fittingTimeline(data, pixels: size, options: options)
             guard !Task.isCancelled, let self else { return }
-            self.timeline = result
-            // A denser layout may exceed the budget. Keep settings accessible
-            // for a previously validated source until stop() changes the movie.
-            if result != nil, !self.available {
+            self.timeline = result?.0
+            if let (_, stride) = result, !self.available || stride != self.options.stride {
+                // Preserve any opacity or visibility edits made while building.
+                self.options.stride = stride
                 self.available = true
                 self.availabilityChanged(true)
             }

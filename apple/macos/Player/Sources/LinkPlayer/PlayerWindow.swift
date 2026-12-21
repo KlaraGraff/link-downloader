@@ -3,6 +3,7 @@ import AVKit
 final class PlayerWindow: NSWindow {
     private let view = AVPlayerView()
     let overlay = OverlayView(frame: .zero)
+    private lazy var controls = PlayerControls(window: self, overlay: overlay)
     private let player = AVPlayer()
     private var loading: Task<Void, Never>?
     private var observations: [NSKeyValueObservation] = []
@@ -26,18 +27,26 @@ final class PlayerWindow: NSWindow {
         view.allowsPictureInPicturePlayback = false
         view.player = player
         contentView = view
+        _ = controls
         center()
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         switch (flags, event.charactersIgnoringModifiers) {
+        case (.command, "d") where isKeyWindow && NSApp.isActive && overlay.available:
+            controls.toggleDanmaku()
         case (.command, "w"): performClose(nil)
         case (.command, "q"): send(Event(type: .requestQuit, id: requestID))
         case ([.control, .command], "f"): toggleFullScreen(nil)
         default: return super.performKeyEquivalent(with: event)
         }
         return true
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if controls.isShowingSettings { controls.dismiss() }
+        else if styleMask.contains(.fullScreen) { toggleFullScreen(sender) }
     }
 
     func focus() {
