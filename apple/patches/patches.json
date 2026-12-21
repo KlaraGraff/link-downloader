@@ -732,6 +732,45 @@
       "conflict_risk": "medium",
       "verified_by": ["python -m unittest apple.macos.tests.test_developer_helpers"],
       "removal_condition": "Upstream provides isolated offline defaults and redaction."
+    },
+    {
+      "id": "P31",
+      "title": "Constrain Go diagnostics and queue test children to private temporary storage",
+      "category": "c_local_only",
+      "platforms": [
+        "macos",
+        "windows",
+        "ios"
+      ],
+      "files": [
+        "pan/cmd/pandl-check/main.go",
+        "pan/cmd/pandl-cli/debug.go",
+        "pan/cmd/pandl-cli/debug_baidu_dl.go",
+        "pan/cmd/pandl-cli/debug_hash.go",
+        "pan/cmd/pandl-cli/debug_quark.go",
+        "pan/cmd/pandl-cli/debug_resolve.go",
+        "pan/cmd/pandl-cli/main.go",
+        "pan/cmd/pandl-cli/main_test.go",
+        "pan/cmd/speedtest/main.go",
+        "pan/internal/core/realnet_test.go",
+        "pan/internal/provider/torrent/realnet_test.go",
+        "pan/internal/queue/child_test.go",
+        "pan/internal/queue/crash_test.go",
+        "pan/internal/queue/persist_test.go",
+        "pan/internal/queue/single_file_test.go",
+        "pan/internal/queue/single_hardexit_test.go"
+      ],
+      "max_changed_lines": 704,
+      "reason": "Use stdin fixtures, redact diagnostics, isolate opt-in output and require one-use queue child markers.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Share fixture-based diagnostics and test isolation upstream."
+      },
+      "conflict_risk": "medium",
+      "verified_by": [
+        "cd pan && go test -tags nowebtorrent,purego_utp ./..."
+      ],
+      "removal_condition": "Upstream provides equivalent diagnostic and child isolation."
     }
   ]
 }

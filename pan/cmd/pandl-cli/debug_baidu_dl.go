@@ -7,23 +7,16 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
-
-	"pandl/internal/account"
 )
 
 // debugBaiduDownload 用几种不同的请求写法调用百度分享下载接口，只打印返回码（不打印 cookie 和下载地址）。
 // 用来排查 9019 (need verify) 这类问题。参数：短链 ID（1 开头）和提取码。
 func debugBaiduDownload(surlFull, pwd string) {
-	cfg, _ := os.UserConfigDir()
-	store, err := account.Open(filepath.Join(cfg, "PanDL", "accounts.dat"), nil)
-	exitIf(err)
 	acc, ok := store.Get("baidu")
 	if !ok {
-		exitIf(fmt.Errorf("桌面版里还没有登录百度网盘"))
+		exitIf(fmt.Errorf("测试账号缺少百度网盘"))
 	}
 	const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 	pan, _ := url.Parse("https://pan.baidu.com/")
@@ -53,7 +46,7 @@ func debugBaiduDownload(surlFull, pwd string) {
 		}
 		resp, err := c.Do(req)
 		if err != nil {
-			fmt.Println("请求失败：", err)
+			fmt.Println("请求失败")
 			return
 		}
 		defer resp.Body.Close()
@@ -129,7 +122,7 @@ func debugBaiduDownload(surlFull, pwd string) {
 			} `json:"list"`
 		}
 		getJSON("POST", "https://pan.baidu.com/api/sharedownload?"+q.Encode(), va.ua, form, &sd)
-		fmt.Printf("%s：errno=%d %s 拿到 dlink=%v\n", va.name, sd.Errno, sd.ShowMsg, len(sd.List) > 0 && sd.List[0].Dlink != "")
+		fmt.Printf("%s：errno=%d 拿到 dlink=%v\n", va.name, sd.Errno, len(sd.List) > 0 && sd.List[0].Dlink != "")
 		if va.clienttype == "0" && len(sd.List) > 0 && sd.List[0].Dlink != "" {
 			probeDlink(sd.List[0].Dlink, acc.Cookies)
 		}
@@ -137,7 +130,7 @@ func debugBaiduDownload(surlFull, pwd string) {
 	}
 }
 
-// probeDlink 用不同 UA、带不带 cookie 请求 dlink 和真实地址，只打印状态码和域名。
+// probeDlink 用不同 UA、带不带 cookie 请求 dlink 和真实地址，只打印状态码。
 func probeDlink(dlink string, cookies map[string]string) {
 	var parts []string
 	for k, v := range cookies {
@@ -147,7 +140,7 @@ func probeDlink(dlink string, cookies map[string]string) {
 	noRedirect := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	uas := []string{"netdisk;P2SP;3.0.20.88", "LogStatistic", "pan.baidu.com", "netdisk;7.42.0.5;PC;PC-Windows;10.0.22631;WindowsBaiduYunGuanJia",
 		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"}
-	do := func(u, ua, rng string, withCookie bool) (int, string, string) {
+	do := func(u, ua, rng string, withCookie bool) (int, string) {
 		req, _ := http.NewRequest("GET", u, nil)
 		req.Header.Set("User-Agent", ua)
 		if rng != "" {
@@ -158,33 +151,27 @@ func probeDlink(dlink string, cookies map[string]string) {
 		}
 		resp, err := noRedirect.Do(req)
 		if err != nil {
-			return -1, "", err.Error()
+			return -1, ""
 		}
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
 		resp.Body.Close()
 		loc := resp.Header.Get("Location")
-		host := ""
-		if lu, err := url.Parse(loc); err == nil {
-			host = lu.Host
-		}
-		return resp.StatusCode, loc, host + " " + resp.Header.Get("Content-Range")
+		return resp.StatusCode, loc
 	}
-	du, _ := url.Parse(dlink)
-	fmt.Println("  dlink 域名：", du.Host)
 	for _, ua := range uas {
-		code, loc, info := do(dlink, ua, "bytes=0-0", true)
-		fmt.Printf("  [dlink] UA=%-40.40s 带cookie → %d %s\n", ua, code, info)
+		code, loc := do(dlink, ua, "bytes=0-0", true)
+		fmt.Printf("  [dlink] UA=%-40.40s 带cookie → %d\n", ua, code)
 		if loc == "" {
 			continue
 		}
 		for _, rng := range []string{"bytes=0-1023", "bytes=500000000-500001023"} {
 			for _, wc := range []bool{false, true} {
-				c2, _, info2 := do(loc, ua, rng, wc)
-				fmt.Printf("      真实地址 Range=%-26s 带cookie=%-5v → %d %s\n", rng, wc, c2, info2)
+				c2, _ := do(loc, ua, rng, wc)
+				fmt.Printf("      真实地址 Range=%-26s 带cookie=%-5v → %d\n", rng, wc, c2)
 			}
 		}
 		// 同一个真实地址换 UA 再请求
-		c3, _, _ := do(loc, "Mozilla/5.0", "bytes=0-1023", true)
+		c3, _ := do(loc, "Mozilla/5.0", "bytes=0-1023", true)
 		fmt.Printf("      真实地址 换成浏览器UA → %d\n", c3)
 	}
 }

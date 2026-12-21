@@ -57,7 +57,7 @@ func (crashAtStart) Resolve(context.Context, json.RawMessage, bool) (*engine.Sou
 	return nil, nil
 }
 func TestCrashAtStart(t *testing.T) {
-	if dir := os.Getenv("PANDL_TEST_START_CRASH"); dir != "" {
+	if dir := childMode(t).Dir; dir != "" {
 		m, err := New(Options{DataDir: dir, Defaults: defaultsFor(dir)})
 		if err != nil {
 			t.Fatal(err)
@@ -73,7 +73,7 @@ func TestCrashAtStart(t *testing.T) {
 	}
 	for i := 0; i < 2; i++ {
 		cmd := exec.Command(os.Args[0], "-test.run=^TestCrashAtStart$")
-		cmd.Env = append(os.Environ(), "PANDL_TEST_START_CRASH="+dir)
+		launchChild(t, cmd, t.Name(), dir, "")
 		if err := cmd.Run(); err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 27 {
 			t.Fatal(err)
 		}

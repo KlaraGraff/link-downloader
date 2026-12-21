@@ -42,7 +42,8 @@ func (exitTransport) RoundTrip(*http.Request) (*http.Response, error) {
 }
 
 func TestPersistenceCrashChild(t *testing.T) {
-	dir := os.Getenv("PANDL_TEST_PERSIST_DIR")
+	req := childMode(t)
+	dir := req.Dir
 	if dir == "" {
 		t.Skip("仅由硬退出恢复测试启动")
 	}
@@ -51,7 +52,7 @@ func TestPersistenceCrashChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.client = &http.Client{Transport: exitTransport{}}
-	m.Register("crash", exitResolver{early: os.Getenv("PANDL_TEST_PERSIST_MODE") == "early"})
+	m.Register("crash", exitResolver{early: req.Mode == "early"})
 	m.Start()
 	if _, err := m.Add(AddRequest{Provider: "crash", Source: json.RawMessage(`{"name":"child"}`), Name: "child.bin", Size: -1}); err != nil {
 		t.Fatal(err)
@@ -67,7 +68,7 @@ func TestTransferSourceSurvivesHardExit(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestPersistenceCrashChild$", "-test.timeout=20s")
-			cmd.Env = append(os.Environ(), "PANDL_TEST_PERSIST_DIR="+dir, "PANDL_TEST_PERSIST_MODE="+mode)
+			launchChild(t, cmd, "TestPersistenceCrashChild", dir, mode)
 			if output, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("测试子进程失败：%v\n%s", err, output)
 			}

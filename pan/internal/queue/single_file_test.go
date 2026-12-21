@@ -328,8 +328,7 @@ func (r *exitAfterReconnect) Resolve(context.Context, json.RawMessage, bool) (*e
 }
 
 func TestHardExitBetweenSingleCheckpoints(t *testing.T) {
-	const key = "PANDL_TEST_SINGLE_HARD_EXIT"
-	if dir := os.Getenv(key); dir != "" {
+	if dir := childMode(t).Dir; dir != "" {
 		m := newManager(t, dir, dir, nil, nil)
 		m.Register("exit", &exitAfterReconnect{m: m})
 		if _, err := m.Add(AddRequest{Provider: "exit", Name: "one.bin", Source: json.RawMessage("{}"), Size: 10}); err != nil {
@@ -342,7 +341,7 @@ func TestHardExitBetweenSingleCheckpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestHardExitBetweenSingleCheckpoints$", "-test.timeout=20s")
-	cmd.Env = append(os.Environ(), key+"="+dir)
+	launchChild(t, cmd, t.Name(), dir, "")
 	if out, err := cmd.CombinedOutput(); cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 29 {
 		t.Fatalf("硬退出测试进程异常：%v %s", err, out)
 	}

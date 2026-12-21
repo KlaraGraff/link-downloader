@@ -37,6 +37,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P28** | `c_local_only` | `app/history.py`, `app/history_page.py`, new `app/history_bounded.py`, new `tools/test_history_bounded.py` | 805 | medium | bounded history and incremental paging opt-in with `LD_BOUNDED_HISTORY=1` (window state in P07) | Native macOS history list or equivalent upstream support |
 | **P29** | `c_local_only` | `app/__init__.py`, `tools/android_baseline.json`, new `发布说明/2.9.3.md` | 16 | high | none (Apple release metadata) | Reconcile on upstream sync |
 | **P30** | `c_local_only` | `main.py`, `tools/check_links.py`, `tools/tg_live.py`, `tools/tg_rpc.py`, `tools/test_kernel.py` | 715 | medium | none (isolated diagnostics and child fixtures) | Equivalent offline defaults and isolation upstream |
+| **P31** | `c_local_only` | `pan/cmd/pandl-check/main.go`, `pan/cmd/pandl-cli/debug.go`, `pan/cmd/pandl-cli/debug_baidu_dl.go`, `pan/cmd/pandl-cli/debug_hash.go`, `pan/cmd/pandl-cli/debug_quark.go`, `pan/cmd/pandl-cli/debug_resolve.go`, `pan/cmd/pandl-cli/main.go`, `pan/cmd/pandl-cli/main_test.go`, `pan/cmd/speedtest/main.go`, `pan/internal/core/realnet_test.go`, `pan/internal/provider/torrent/realnet_test.go`, `pan/internal/queue/child_test.go`, `pan/internal/queue/crash_test.go`, `pan/internal/queue/persist_test.go`, `pan/internal/queue/single_file_test.go`, `pan/internal/queue/single_hardexit_test.go` | 704 | medium | none (Go fixture diagnostics, temporary outputs and one-use child markers) | Equivalent upstream isolation |
 
 ### P30 notes
 

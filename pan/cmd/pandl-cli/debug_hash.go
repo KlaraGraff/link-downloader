@@ -6,9 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
-	"sort"
 	"strings"
 
 	"pandl/internal/account"
@@ -20,12 +17,9 @@ import (
 )
 
 // debugHash 查看百度/夸克下载时服务器给出了哪些校验信息（MD5 等）。
-// 只打印字段名和看起来像校验值的字段，不打印下载地址和登录凭证。
+// 只打印已知校验字段是否存在，不打印下载地址和登录凭证。
 // 对别人的夸克分享会临时转存，测完立即删除。
 func debugHash(text, pwd, match string) {
-	cfg, _ := os.UserConfigDir()
-	store, err := account.Open(filepath.Join(cfg, "PanDL", "accounts.dat"), nil)
-	exitIf(err)
 	api, _ := engine.NewAPIClient("")
 	ctx := context.Background()
 
@@ -40,14 +34,14 @@ func debugHash(text, pwd, match string) {
 		default:
 			continue
 		}
-		fmt.Printf("==== %s %s\n", share.ProviderName(l.Provider), l.ID)
+		fmt.Printf("==== %s\n", share.ProviderName(l.Provider))
 		pw := pwd
 		if pw == "" {
 			pw = l.Pwd
 		}
 		sess, err := p.Open(ctx, l, pw)
 		if err != nil {
-			fmt.Println("打开失败：", err)
+			fmt.Println("打开失败")
 			continue
 		}
 		f, ok := firstFile(ctx, sess, "", match, 0)
@@ -55,12 +49,12 @@ func debugHash(text, pwd, match string) {
 			fmt.Println("没找到文件")
 			continue
 		}
-		fmt.Printf("文件：%s（%d 字节）\n", f.Name, f.Size)
+		fmt.Printf("文件：（%d 字节）\n", f.Size)
 		raw, err := sess.TaskSource(f)
 		exitIf(err)
 		src, err := r.Resolve(ctx, raw, false)
 		if err != nil {
-			fmt.Println("获取下载地址失败：", err)
+			fmt.Println("获取下载地址失败")
 			continue
 		}
 		if len(src.Persist) > 0 {
@@ -78,27 +72,19 @@ func debugHash(text, pwd, match string) {
 		req.Header.Set("Range", "bytes=0-0")
 		resp, err := httpClient().Do(req)
 		if err != nil {
-			fmt.Println("请求下载地址失败：", err)
+			fmt.Println("请求下载地址失败")
 			continue
 		}
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
-		var names []string
-		for k := range resp.Header {
-			names = append(names, k)
-		}
-		sort.Strings(names)
-		fmt.Printf("下载响应 %d，响应头：%v\n", resp.StatusCode, names)
-		for _, k := range names {
-			lk := strings.ToLower(k)
-			if strings.Contains(lk, "md5") || strings.Contains(lk, "hash") || strings.Contains(lk, "crc") || lk == "etag" || strings.Contains(lk, "sha") {
-				fmt.Printf("  %s: %s\n", k, resp.Header.Get(k))
-			}
+		fmt.Println("下载响应", resp.StatusCode)
+		for _, key := range []string{"Content-MD5", "ETag", "X-Hash", "X-CRC64"} {
+			fmt.Println(key, resp.Header.Get(key) != "")
 		}
 	}
 }
 
-// quarkDownloadFields 打印夸克“获取下载地址”接口返回的字段名，以及其中的校验值。
+// quarkDownloadFields 打印夸克“获取下载地址”接口返回的已知校验字段是否存在。
 func quarkDownloadFields(ctx context.Context, store *account.Store, raw json.RawMessage, src *engine.Source) {
 	var ts struct {
 		FID     string `json:"fid"`
@@ -119,7 +105,7 @@ func quarkDownloadFields(ctx context.Context, store *account.Store, raw json.Raw
 	req.Header.Set("Cookie", src.Header.Get("Cookie"))
 	resp, err := httpClient().Do(req)
 	if err != nil {
-		fmt.Println("调用下载接口失败：", err)
+		fmt.Println("调用下载接口失败")
 		return
 	}
 	defer resp.Body.Close()
@@ -131,17 +117,9 @@ func quarkDownloadFields(ctx context.Context, store *account.Store, raw json.Raw
 		fmt.Println("下载接口没有返回数据")
 		return
 	}
-	var names []string
-	for k := range r.Data[0] {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	fmt.Println("夸克下载接口字段：", names)
-	for _, k := range names {
-		lk := strings.ToLower(k)
-		if strings.Contains(lk, "md5") || strings.Contains(lk, "hash") || strings.Contains(lk, "crc") || strings.Contains(lk, "sha") {
-			fmt.Printf("  %s: %v\n", k, r.Data[0][k])
-		}
+	for _, key := range []string{"md5", "sha1", "crc64", "hash"} {
+		_, ok := r.Data[0][key]
+		fmt.Println(key, ok)
 	}
 }
 

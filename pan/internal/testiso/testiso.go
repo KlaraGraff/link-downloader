@@ -15,15 +15,9 @@ import (
 const isolationRootEnv = "LD_GO_TEST_ISOLATION_ROOT"
 
 var forbiddenSubtrees = [][]string{
-	{"Library", "Application Support", "VideoDownloader"},
-	{"Library", "Application Support", "LinkDownloader"},
-	{"Library", "Application Support", "PanDL"},
-	{"Library", "Preferences"},
-	{"Library", "Containers"},
-	{"Library", "Group Containers"},
-	{"AppData", "Roaming", "VideoDownloader"},
-	{"AppData", "Roaming", "LinkDownloader"},
-	{"AppData", "Roaming", "PanDL"},
+	{"Library"},
+	{"AppData", "Roaming"},
+	{"LinkDownloader"},
 	{"VideoDownloader"},
 	{"PanDL"},
 	{".config", "VideoDownloader"},
@@ -44,6 +38,7 @@ var forbiddenExactRoots = [][]string{
 }
 
 var realHomes = captureRealHomes()
+var runtimeRoot string // Set once by RunMain, never trusted from the environment.
 
 func captureRealHomes() []string {
 	var homes []string
@@ -52,8 +47,8 @@ func captureRealHomes() []string {
 		if raw == "" {
 			return
 		}
-		resolved := resolvePath(raw)
-		if resolved == "" {
+		resolved := filepath.Clean(raw)
+		if !filepath.IsAbs(resolved) {
 			return
 		}
 		for _, h := range homes {
@@ -69,12 +64,6 @@ func captureRealHomes() []string {
 		add(u.HomeDir)
 	}
 
-	isoRoot := strings.TrimSpace(os.Getenv(isolationRootEnv))
-	var isoResolved string
-	if isoRoot != "" {
-		isoResolved = resolvePath(isoRoot)
-	}
-
 	candidates := []string{
 		os.Getenv("HOME"),
 		os.Getenv("USERPROFILE"),
@@ -86,16 +75,12 @@ func captureRealHomes() []string {
 		if strings.TrimSpace(c) == "" {
 			continue
 		}
-		rc := resolvePath(c)
-		if isoResolved != "" && isSameOrChild(rc, isoResolved) {
-			continue
-		}
-		add(rc)
+		add(c)
 	}
 	return homes
 }
 
-// RealHomeDirs returns the canonical real host user home directory path(s)
+// RealHomeDirs returns the absolute real host user home directory path(s)
 // captured before RunMain redirects environment variables.
 func RealHomeDirs() []string {
 	out := make([]string, len(realHomes))
@@ -103,77 +88,81 @@ func RealHomeDirs() []string {
 	return out
 }
 
-func resolvePath(p string) string {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		abs = filepath.Clean(p)
+// Check each component before descending. Never follow a link, even one
+// pointing back into the sandbox. Missing descendants are safe to create.
+func checkComponents(path string) error {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return fmt.Errorf("expected a clean absolute path")
 	}
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		return filepath.Clean(resolved)
+	var parts []string
+	for p := path; filepath.Dir(p) != p; p = filepath.Dir(p) {
+		parts = append(parts, p)
 	}
-	// filepath.EvalSymlinks fails on dangling symlinks (when the target does not
-	// exist yet on disk). Resolve component-by-component via os.Lstat/os.Readlink
-	// so dangling symlinks targeting forbidden real user paths are still caught.
-	return resolveWithDanglingSymlinks(abs, 0)
+	for i := len(parts) - 1; i >= 0; i-- {
+		info, err := os.Lstat(parts[i])
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unsafe directory component")
+		}
+	}
+	return nil
 }
 
-func resolveWithDanglingSymlinks(abs string, depth int) string {
-	const maxLinks = 40
-	abs = filepath.Clean(abs)
-	if depth >= maxLinks {
-		return abs
-	}
-
-	vol := filepath.VolumeName(abs)
-	rest := strings.TrimPrefix(abs, vol)
-	sep := string(filepath.Separator)
-	leadingSep := strings.HasPrefix(rest, sep)
-	parts := strings.Split(strings.TrimPrefix(rest, sep), sep)
-
-	cur := vol
-	if leadingSep {
-		cur += sep
-	}
-
-	for i, part := range parts {
-		if part == "" || part == "." {
-			continue
-		}
-		if cur == "" {
-			cur = part
-		} else {
-			cur = filepath.Join(cur, part)
-		}
-		info, err := os.Lstat(cur)
+// SystemTemp ignores inherited TMPDIR/TEMP/TMP, including in child tests.
+func SystemTemp() (string, error) {
+	base := "/tmp"
+	switch runtime.GOOS {
+	case "darwin":
+		base = "/private/tmp"
+	case "windows":
+		u, err := user.Current()
 		if err != nil {
-			if i+1 < len(parts) {
-				cur = filepath.Join(append([]string{cur}, parts[i+1:]...)...)
-			}
-			return filepath.Clean(cur)
+			return "", err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(cur)
-			if err != nil {
-				if i+1 < len(parts) {
-					cur = filepath.Join(append([]string{cur}, parts[i+1:]...)...)
-				}
-				return filepath.Clean(cur)
-			}
-			if !filepath.IsAbs(target) {
-				target = filepath.Join(filepath.Dir(cur), target)
-			}
-			if i+1 < len(parts) {
-				target = filepath.Join(append([]string{target}, parts[i+1:]...)...)
-			}
-			return resolveWithDanglingSymlinks(target, depth+1)
-		}
+		base = filepath.Join(u.HomeDir, "AppData", "Local", "Temp")
 	}
-	return filepath.Clean(cur)
+	if err := AssertIsolatedPath(base, "system temp"); err != nil {
+		return "", err
+	}
+	return base, nil
+}
+
+// PrivateDir always creates a new directory. An override supplies a
+// name prefix only, never an existing directory to reuse.
+func PrivateDir(leaf string) (string, error) {
+	if leaf != "" && (!filepath.IsLocal(leaf) || filepath.Base(leaf) != leaf || leaf == "." || strings.ContainsAny(leaf, "/\\:*") || strings.IndexFunc(leaf, func(r rune) bool { return r < 32 }) >= 0) {
+		return "", fmt.Errorf("expected a temporary directory name")
+	}
+	base, err := SystemTemp()
+	if err != nil {
+		return "", err
+	}
+	return os.MkdirTemp(base, "pandl-"+leaf+"-")
+}
+
+func OutputDir(t testing.TB, key string) string {
+	t.Helper()
+	leaf := os.Getenv(key)
+	if leaf == "" {
+		return t.TempDir()
+	}
+	dir, err := PrivateDir(leaf)
+	if err != nil {
+		t.Fatalf("%s: expected a temporary directory name", key)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error("temporary output cleanup failed")
+		}
+	})
+	return dir
 }
 
 func normCase(p string) string {
 	p = filepath.Clean(p)
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		return strings.ToLower(p)
 	}
 	return p
@@ -202,18 +191,18 @@ func AssertIsolatedPath(path, label string, extraRealHomes ...string) error {
 	if strings.TrimSpace(path) == "" {
 		return fmt.Errorf("test isolation violation: %s is empty or unset", label)
 	}
-	resolved := resolvePath(path)
+	resolved := filepath.Clean(path)
 
 	homes := append([]string(nil), realHomes...)
 	for _, h := range extraRealHomes {
 		if strings.TrimSpace(h) != "" {
-			homes = append(homes, resolvePath(h))
+			homes = append(homes, filepath.Clean(h))
 		}
 	}
 
 	for _, home := range homes {
 		for _, parts := range forbiddenSubtrees {
-			forbidden := resolvePath(filepath.Join(append([]string{home}, parts...)...))
+			forbidden := filepath.Join(append([]string{home}, parts...)...)
 			if isSameOrChild(resolved, forbidden) {
 				return fmt.Errorf(
 					"test isolation violation: %s resolved to real user data path %q (inside forbidden %q)",
@@ -224,7 +213,7 @@ func AssertIsolatedPath(path, label string, extraRealHomes ...string) error {
 		for _, parts := range forbiddenExactRoots {
 			forbidden := home
 			if len(parts) > 0 {
-				forbidden = resolvePath(filepath.Join(append([]string{home}, parts...)...))
+				forbidden = filepath.Join(append([]string{home}, parts...)...)
 			}
 			if samePath(resolved, forbidden) {
 				return fmt.Errorf(
@@ -234,21 +223,27 @@ func AssertIsolatedPath(path, label string, extraRealHomes ...string) error {
 			}
 		}
 	}
-	return nil
+	return checkComponents(path)
 }
 
 // AssertRuntimeIsolated checks process env vars and Go stdlib user dir lookups
 // (UserHomeDir, UserConfigDir, UserCacheDir) to verify no real user data path
 // is active during tests.
 func AssertRuntimeIsolated(extraRealHomes ...string) error {
-	requiredVars := []string{"APPDATA"}
+	check := func(dir, label string) error {
+		if runtimeRoot != "" && !isSameOrChild(dir, runtimeRoot) {
+			return fmt.Errorf("test isolation violation: %s outside test root", label)
+		}
+		return AssertIsolatedPath(dir, label, extraRealHomes...)
+	}
+	requiredVars := []string{"APPDATA", "TMPDIR", "GOTMPDIR", "TEMP", "TMP"}
 	if runtime.GOOS == "windows" {
 		requiredVars = append(requiredVars, "USERPROFILE")
 	} else {
 		requiredVars = append(requiredVars, "HOME")
 	}
 	for _, k := range requiredVars {
-		if err := AssertIsolatedPath(os.Getenv(k), "env "+k, extraRealHomes...); err != nil {
+		if err := check(os.Getenv(k), "env "+k); err != nil {
 			return err
 		}
 	}
@@ -265,24 +260,24 @@ func AssertRuntimeIsolated(extraRealHomes ...string) error {
 	}
 	for _, k := range optionalVars {
 		if v := os.Getenv(k); v != "" {
-			if err := AssertIsolatedPath(v, "env "+k, extraRealHomes...); err != nil {
+			if err := check(v, "env "+k); err != nil {
 				return err
 			}
 		}
 	}
 
 	if d, err := os.UserHomeDir(); err == nil {
-		if err := AssertIsolatedPath(d, "os.UserHomeDir()", extraRealHomes...); err != nil {
+		if err := check(d, "os.UserHomeDir()"); err != nil {
 			return err
 		}
 	}
 	if d, err := os.UserConfigDir(); err == nil {
-		if err := AssertIsolatedPath(d, "os.UserConfigDir()", extraRealHomes...); err != nil {
+		if err := check(d, "os.UserConfigDir()"); err != nil {
 			return err
 		}
 	}
 	if d, err := os.UserCacheDir(); err == nil {
-		if err := AssertIsolatedPath(d, "os.UserCacheDir()", extraRealHomes...); err != nil {
+		if err := check(d, "os.UserCacheDir()"); err != nil {
 			return err
 		}
 	}
@@ -293,14 +288,17 @@ func AssertRuntimeIsolated(extraRealHomes ...string) error {
 // directory, verifies isolation before and after running tests, cleans up the
 // temp directory, and returns the exit code for os.Exit.
 func RunMain(m *testing.M) int {
-	root, err := os.MkdirTemp("", "pandl-test-iso-*")
+	root, err := PrivateDir("test-iso")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "testiso: failed to create temp root: %v\n", err)
 		return 2
 	}
 	defer os.RemoveAll(root)
+	runtimeRoot = root
 
-	root = resolvePath(root)
+	for _, key := range []string{"PANDL_TEST_START_CRASH", "PANDL_TEST_PERSIST_DIR", "PANDL_TEST_PERSIST_MODE", "PANDL_TEST_SINGLE_HARD_EXIT"} {
+		os.Unsetenv(key)
+	}
 	if err := AssertIsolatedPath(root, "test isolation root"); err != nil {
 		fmt.Fprintf(os.Stderr, "testiso: %v\n", err)
 		return 2
@@ -308,6 +306,10 @@ func RunMain(m *testing.M) int {
 
 	homeDir := filepath.Join(root, "home")
 	subdirs := map[string]string{
+		"TMPDIR":             root,
+		"GOTMPDIR":           root,
+		"TEMP":               root,
+		"TMP":                root,
 		"HOME":               homeDir,
 		"USERPROFILE":        homeDir,
 		"APPDATA":            filepath.Join(root, "appdata"),
@@ -323,7 +325,9 @@ func RunMain(m *testing.M) int {
 			fmt.Fprintf(os.Stderr, "testiso: failed to create %s dir %q: %v\n", k, dir, err)
 			return 2
 		}
-		_ = os.Setenv(k, dir)
+		if err := os.Setenv(k, dir); err != nil {
+			return 2
+		}
 	}
 	if vol := filepath.VolumeName(homeDir); vol != "" {
 		_ = os.Setenv("HOMEDRIVE", vol)

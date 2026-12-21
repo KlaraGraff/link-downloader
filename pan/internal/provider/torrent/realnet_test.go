@@ -4,11 +4,12 @@
 //
 //	VD_HASHES="<40 位特征码> …" go test -tags "nowebtorrent purego_utp realnet" -run TestRealSpeed -v -timeout 60m ./internal/provider/torrent/
 //
-// 每个种子：只给特征码，量多久拿到种子信息、多久收到第一份数据、前 30 秒收了多少。VD_BTDIR = 数据目录（想测「第二次打开」时用同一个）。
+// 每个种子：只给特征码，量多久拿到种子信息、多久收到第一份数据、前 30 秒收了多少。VD_BTDIR = 临时目录名前缀。
 package torrent
 
 import (
 	"context"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,12 +20,16 @@ import (
 
 	"pandl/internal/engine"
 	"pandl/internal/share"
+	"pandl/internal/testiso"
 )
 
 func TestRealSpeed(t *testing.T) {
-	dir := os.Getenv("VD_BTDIR")
-	if dir == "" {
-		dir = t.TempDir()
+	dir := testiso.OutputDir(t, "VD_BTDIR")
+	hashes := strings.Fields(os.Getenv("VD_HASHES"))
+	for _, h := range hashes {
+		if _, err := hex.DecodeString(h); len(h) != 40 || err != nil {
+			t.Fatal("VD_HASHES requires 40 hex digits per hash")
+		}
 	}
 	m := New(dir, nil)
 	defer m.Close()
@@ -46,18 +51,18 @@ func TestRealSpeed(t *testing.T) {
 			for _, d := range cl.DhtServers() {
 				if w, ok := d.(torrent.AnacrolixDhtServerWrapper); ok {
 					st := w.Server.Stats()
-					t.Logf("    DHT %v：能回应的 %d，认识的 %d，问过 %d 次", w.Addr(), st.GoodNodes, st.Nodes, st.OutboundQueriesAttempted)
+					t.Logf("    DHT：能回应的 %d，认识的 %d，问过 %d 次", st.GoodNodes, st.Nodes, st.OutboundQueriesAttempted)
 				}
 			}
 		}
 	}()
-	for _, h := range strings.Fields(os.Getenv("VD_HASHES")) {
+	for _, h := range hashes {
 		_ = os.Remove(filepath.Join(dir, "torrent", strings.ToLower(h)+".torrent")) // 每次都重新找
 		t0 := time.Now()
 		s, err := NewProvider(m).Open(context.Background(), share.Link{Provider: ProviderID, URL: "magnet:?xt=urn:btih:" + h,
 			Extra: map[string]string{"kind": "magnet"}}, "")
 		if err != nil {
-			t.Logf("%s：%.1f 秒后 %v", h[:8], time.Since(t0).Seconds(), err)
+			t.Logf("%.1f 秒后失败", time.Since(t0).Seconds())
 			continue
 		}
 		info := time.Since(t0)
@@ -68,16 +73,16 @@ func TestRealSpeed(t *testing.T) {
 		}
 		_, size, raw, err := ss.Bundle(all)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("torrent operation failed")
 		}
 		src, err := NewResolver(m).Resolve(context.Background(), raw, false)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("torrent operation failed")
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		ctx = engine.WithPhaseReporter(ctx, func(p string) {
 			if p != "" {
-				t.Logf("  %5.1f 秒 %s", time.Since(t0).Seconds(), p)
+				t.Logf("  %5.1f 秒", time.Since(t0).Seconds())
 			}
 		})
 		t1 := time.Now()
@@ -94,7 +99,7 @@ func TestRealSpeed(t *testing.T) {
 			}
 		})
 		cancel()
-		t.Logf("%s：%s（%d MB）种子信息 %.1f 秒，再过 %.1f 秒收到数据，之后 30 秒收了 %.1f MB，最多 %d 个用户 %v", h[:8], s.Title(),
-			size>>20, info.Seconds(), first.Seconds(), float64(got)/(1<<20), peers, err)
+		t.Logf("（%d MB）种子信息 %.1f 秒，再过 %.1f 秒收到数据，之后 30 秒收了 %.1f MB，最多 %d 个用户，出错=%v",
+			size>>20, info.Seconds(), first.Seconds(), float64(got)/(1<<20), peers, err != nil)
 	}
 }

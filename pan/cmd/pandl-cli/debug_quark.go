@@ -6,25 +6,18 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
-	"os"
-	"path/filepath"
 	"strings"
 
-	"pandl/internal/account"
 	"pandl/internal/engine"
 	"pandl/internal/provider/quark"
 	"pandl/internal/share"
 )
 
-// debugQuarkTemp 列出夸克网盘里临时转存文件夹的内容（只打印文件名和时间）。
+// debugQuarkTemp 列出夸克网盘里临时转存文件夹的内容（只打印数量）。
 func debugQuarkTemp() {
-	cfg, _ := os.UserConfigDir()
-	store, err := account.Open(filepath.Join(cfg, "PanDL", "accounts.dat"), nil)
-	exitIf(err)
 	acc, ok := store.Get(share.Quark)
 	if !ok {
-		exitIf(fmt.Errorf("桌面版里还没有登录夸克网盘"))
+		exitIf(fmt.Errorf("测试账号缺少夸克网盘"))
 	}
 	var cookie string
 	for k, v := range acc.Cookies {
@@ -59,10 +52,7 @@ func debugQuarkTemp() {
 	for _, it := range list("0") {
 		if it.Dir && strings.HasPrefix(it.Name, "PanDL临时转存") {
 			items := list(it.FID)
-			fmt.Printf("找到临时文件夹「%s」，里面有 %d 个文件\n", it.Name, len(items))
-			for _, f := range items {
-				fmt.Printf("  - %s\n", f.Name)
-			}
+			fmt.Println("临时文件数", len(items))
 			return
 		}
 	}
@@ -71,12 +61,9 @@ func debugQuarkTemp() {
 
 // debugQuarkResolve 用软件真实的解析代码拿夸克下载地址，再用不同请求头组合请求，只打印状态码（不打印 cookie 和签名）。
 func debugQuarkResolve(text, pwd string) {
-	cfg, _ := os.UserConfigDir()
-	store, err := account.Open(filepath.Join(cfg, "PanDL", "accounts.dat"), nil)
-	exitIf(err)
 	acc, ok := store.Get(share.Quark)
 	if !ok {
-		exitIf(fmt.Errorf("桌面版里还没有登录夸克网盘"))
+		exitIf(fmt.Errorf("测试账号缺少夸克网盘"))
 	}
 	d := share.Detect(text)
 	if len(d.Shares) == 0 || d.Shares[0].Provider != share.Quark {
@@ -96,16 +83,11 @@ func debugQuarkResolve(text, pwd string) {
 	if len(src.Persist) > 0 { // 万一做了临时转存，测完删掉
 		defer r.Finish(ctx, src.Persist)
 	}
-	u, _ := url.Parse(src.URL)
-	fmt.Printf("下载地址域名=%s  参数名=%v  大小=%d\n", u.Host, keys(u.Query()), src.Size)
-
+	fmt.Println("大小", src.Size)
 	var cookie string
-	var names []string
 	for k, v := range acc.Cookies {
 		cookie += k + "=" + v + "; "
-		names = append(names, k)
 	}
-	fmt.Println("保存的 cookie 名字：", names)
 	// 调一次网盘接口，看服务器会不会下发 __puus
 	{
 		req, _ := http.NewRequest("GET", "https://drive-pc.quark.cn/1/clouddrive/member?pr=ucpro&fr=pc&uc_param_str=&fetch_subscribe=true&_ch=home&fetch_identity=true", nil)
@@ -116,7 +98,6 @@ func debugQuarkResolve(text, pwd string) {
 			io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			for _, ck := range resp.Cookies() {
-				fmt.Printf("接口下发了 cookie：%s（domain=%s）\n", ck.Name, ck.Domain)
 				if ck.Name == "__puus" {
 					cookie += "__puus=" + ck.Value + "; "
 				}
@@ -164,7 +145,7 @@ func debugQuarkResolve(text, pwd string) {
 		}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
-			fmt.Println("  接口错误：", err)
+			fmt.Println("  接口错误")
 			return
 		}
 		defer resp.Body.Close()
@@ -190,12 +171,12 @@ func debugQuarkResolve(text, pwd string) {
 					}
 					resp, err := c.Do(req)
 					if err != nil {
-						fmt.Printf("  %s → 错误 %v\n", label, err)
+						fmt.Printf("  %s → 错误\n", label)
 						continue
 					}
 					io.Copy(io.Discard, io.LimitReader(resp.Body, 2048))
 					resp.Body.Close()
-					fmt.Printf("  %s Origin=%-5v 分段=%-5v %s → %d %s\n", label, origin, ranged, cname, resp.StatusCode, resp.Header.Get("Content-Range"))
+					fmt.Printf("  %s Origin=%-5v 分段=%-5v %s → %d\n", label, origin, ranged, cname, resp.StatusCode)
 				}
 			}
 		}
@@ -235,7 +216,7 @@ func debugQuarkResolve(text, pwd string) {
 			var dr dlResp
 			callAPI("POST", "https://drive-pc.quark.cn/1/clouddrive/file/download?pr=ucpro&fr=pc&uc_param_str="+id.extra, id.ua, `{"fids":["`+c.fid+`"]}`, &dr)
 			if dr.Code != 0 || len(dr.Data) == 0 {
-				fmt.Printf("  %s/%s 申请地址失败：%s（%d）\n", c.label, id.name, dr.Message, dr.Code)
+				fmt.Printf("  %s/%s 申请地址失败（%d）\n", c.label, id.name, dr.Code)
 				continue
 			}
 			try1K(c.label+"/"+id.name+" 用同一UA下载", dr.Data[0].URL, id.ua)
@@ -277,15 +258,10 @@ func debugQuarkResolve(text, pwd string) {
 		}
 		resp, err := dl.Do(req)
 		if err != nil {
-			fmt.Printf("  %s → 错误 %v\n", v.name, err)
+			fmt.Printf("  %s → 错误\n", v.name)
 			continue
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
 		resp.Body.Close()
-		extra := ""
-		if resp.StatusCode >= 400 {
-			extra = string(body)
-		}
-		fmt.Printf("  %-36s → %d %s %s\n", v.name, resp.StatusCode, resp.Header.Get("Content-Range"), extra)
+		fmt.Println(v.name, resp.StatusCode)
 	}
 }

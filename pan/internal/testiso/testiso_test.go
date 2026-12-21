@@ -38,14 +38,14 @@ func TestRuntimeIsIsolatedUnderTempRoot(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s() failed: %v", fn.name, err)
 		}
-		if !isSameOrChild(resolvePath(dir), resolvePath(isoRoot)) {
+		if !isSameOrChild(dir, isoRoot) {
 			t.Fatalf("%s() = %q is not inside isolation root %q", fn.name, dir, isoRoot)
 		}
 	}
 }
 
 func TestGuardFiresOnForbiddenRealUserPaths(t *testing.T) {
-	realHome := RealHomeDirs()[0]
+	realHome := t.TempDir()
 	forbidden := []string{
 		"",
 		"   ",
@@ -73,7 +73,7 @@ func TestGuardFiresOnForbiddenRealUserPaths(t *testing.T) {
 	}
 
 	for _, bad := range forbidden {
-		if err := AssertIsolatedPath(bad, "candidate"); err == nil {
+		if err := AssertIsolatedPath(bad, "candidate", realHome); err == nil {
 			t.Errorf("expected guard to fail on real user path %q, but it passed", bad)
 		}
 	}
@@ -83,7 +83,7 @@ func TestGuardFiresOnSymlinkEscapingToRealData(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlink creation requires elevated privileges on Windows")
 	}
-	realHome := RealHomeDirs()[0]
+	realHome := t.TempDir()
 	targets := []string{
 		filepath.Join(realHome, "Library", "Application Support", "VideoDownloader"),
 		filepath.Join(realHome, ".config", "VideoDownloader"),
@@ -105,7 +105,7 @@ func TestGuardFiresOnSymlinkEscapingToRealData(t *testing.T) {
 }
 
 func TestGuardAllowsTempPathsWithAppNames(t *testing.T) {
-	realHome := RealHomeDirs()[0]
+	realHome := t.TempDir()
 	td := t.TempDir()
 	allowed := []string{
 		filepath.Join(td, "VideoDownloader"),
@@ -115,40 +115,80 @@ func TestGuardAllowsTempPathsWithAppNames(t *testing.T) {
 		filepath.Join(realHome, "AppData", "Local", "Temp", "pandl-test-123", "PanDL"),
 	}
 	for _, okPath := range allowed {
-		if err := AssertIsolatedPath(okPath, "temp candidate"); err != nil {
+		if err := AssertIsolatedPath(okPath, "temp candidate", realHome); err != nil {
 			t.Errorf("expected temp path %q to be allowed, got error: %v", okPath, err)
 		}
 	}
 }
 
 func TestRuntimeGuardFiresOnRealEnvVars(t *testing.T) {
-	realHome := RealHomeDirs()[0]
+	realHome := t.TempDir()
 
 	t.Run("real APPDATA", func(t *testing.T) {
 		t.Setenv("APPDATA", filepath.Join(realHome, "Library", "Application Support"))
-		if err := AssertRuntimeIsolated(); err == nil {
+		if err := AssertRuntimeIsolated(realHome); err == nil {
 			t.Fatal("expected AssertRuntimeIsolated to fail on real APPDATA")
 		}
 	})
 
 	t.Run("empty APPDATA", func(t *testing.T) {
 		t.Setenv("APPDATA", "")
-		if err := AssertRuntimeIsolated(); err == nil {
+		if err := AssertRuntimeIsolated(realHome); err == nil {
 			t.Fatal("expected AssertRuntimeIsolated to fail on empty APPDATA")
 		}
 	})
 
 	t.Run("real HOME", func(t *testing.T) {
 		t.Setenv("HOME", realHome)
-		if err := AssertRuntimeIsolated(); err == nil {
+		if err := AssertRuntimeIsolated(realHome); err == nil {
 			t.Fatal("expected AssertRuntimeIsolated to fail on real HOME")
 		}
 	})
 
 	t.Run("real PANDL_DATA_DIR", func(t *testing.T) {
 		t.Setenv("PANDL_DATA_DIR", filepath.Join(realHome, "Library", "Application Support", "PanDL"))
-		if err := AssertRuntimeIsolated(); err == nil {
+		if err := AssertRuntimeIsolated(realHome); err == nil {
 			t.Fatal("expected AssertRuntimeIsolated to fail on real PANDL_DATA_DIR")
 		}
 	})
+}
+
+func TestOwnedOutputs(t *testing.T) {
+	root := t.TempDir()
+	for _, bad := range []string{root, filepath.Join(root, "Library"), "../file", ".", "..", "nested/path", "a\\b", "a:b", "*"} {
+		if _, err := PrivateDir(bad); err == nil {
+			t.Errorf("accepted unsafe prefix %q", bad)
+		}
+	}
+	for _, key := range []string{"VD_TORRENT_OUT", "VD_BTDIR", "MERGE_MP4_BENCH_DIR"} {
+		var a, b string
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "example")
+			t.Setenv("TMPDIR", root)
+			t.Setenv("GOTMPDIR", root)
+			a, b = OutputDir(t, key), OutputDir(t, key)
+			base, err := SystemTemp()
+			if err != nil || a == b || filepath.Dir(a) != base || filepath.Dir(b) != base {
+				t.Fatal("outputs must be fresh siblings under system temp")
+			}
+		})
+		for _, d := range []string{a, b} {
+			if _, err := os.Lstat(d); !os.IsNotExist(err) {
+				t.Error("output survived cleanup")
+			}
+		}
+	}
+}
+
+func TestRuntimeRejectsUnownedSibling(t *testing.T) {
+	sibling, err := PrivateDir("sibling")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sibling)
+	t.Setenv(isolationRootEnv, sibling)
+	t.Setenv("PANDL_DATA_DIR", sibling)
+	if AssertRuntimeIsolated() == nil {
+		t.Fatal("trusted inherited root marker")
+	}
 }

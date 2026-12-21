@@ -16,6 +16,8 @@ import (
 
 	"github.com/Eyevinn/mp4ff/hevc"
 	"github.com/Eyevinn/mp4ff/mp4"
+
+	"pandl/internal/testiso"
 )
 
 type progressRecorder struct {
@@ -680,15 +682,7 @@ func TestMergeMP4_BenchmarkLargeFMP4(t *testing.T) {
 		t.Skip("set MERGE_MP4_BENCH=1 to run 2.5 GB / 3,600-moof stress benchmark")
 	}
 
-	benchDir := os.Getenv("MERGE_MP4_BENCH_DIR")
-	if benchDir == "" {
-		var err error
-		benchDir, err = os.MkdirTemp("", "merge-mp4-bench-*.noindex")
-		if err != nil {
-			t.Fatalf("mkdtemp: %v", err)
-		}
-		defer os.RemoveAll(benchDir)
-	}
+	benchDir := testiso.OutputDir(t, "MERGE_MP4_BENCH_DIR")
 
 	videoPath := filepath.Join(benchDir, "bench_video_2h.m4s")
 	audioPath := filepath.Join(benchDir, "bench_audio_2h.m4s")
