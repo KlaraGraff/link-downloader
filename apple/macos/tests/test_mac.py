@@ -111,7 +111,137 @@ class _FakeTrashFileManager:
         return True, NSURL.fileURLWithPath_(dst), None
 
 
+class SelfTestCliTests(unittest.TestCase):
+    def run_cli(self, *args, guest=False):
+        code = r"""
+import os, runpy, sys
+from contextlib import ExitStack
+from pathlib import Path
+from unittest import mock
+from apple.macos.tests.host_browser import synthetic_account
+
+inherited = os.environ['APPDATA']
+roots = set()
+
+class CheckImports:
+    def find_spec(self, fullname, *args):
+        if fullname in ('apple.macos.adapters.single_instance', 'app.gui', 'Security'):
+            raise AssertionError(fullname)
+        if fullname.startswith('app.') or fullname in ('apple.macos.bootstrap', 'apple.macos.mac_native'):
+            root = Path(os.environ['APPDATA'])
+            assert str(root) != inherited and root.parent == Path('/private/tmp')
+            assert root.is_dir() and root.stat().st_mode & 0o077 == 0
+            roots.add(root)
+
+sys.meta_path.insert(0, CheckImports())
+sys.frozen = True
+guest = sys.argv.pop(1) == 'True'
+sys.argv[0] = 'apple/macos/main_mac.py'
+with ExitStack() as stack:
+    attempts = synthetic_account(stack)
+    stack.enter_context(mock.patch('subprocess.Popen', side_effect=AssertionError('unexpected launch')))
+    stack.enter_context(mock.patch('subprocess.check_output', return_value='Mac16,1\n0'))
+    stack.enter_context(mock.patch('socket.socket.connect', side_effect=AssertionError('unexpected network')))
+    if guest:
+        main = runpy.run_path(sys.argv[0])['main']
+        diagnostics = main.__globals__['_diagnostics']
+        def stubbed(urls):
+            from app import core
+            from apple.macos import bootstrap
+            with mock.patch.object(bootstrap, 'is_virtual_mac', return_value=True), mock.patch.object(core, 'Parser') as parser:
+                def submit(url, ok, err, expand):
+                    ok(url, mock.Mock(options=[1], title='private'))
+                parser.return_value.submit.side_effect = submit
+                report = diagnostics(urls)
+                parser.return_value.submit.assert_called_once()
+                return report
+        main.__globals__['_diagnostics'] = stubbed
+        main()
+    else:
+        try:
+            runpy.run_path(sys.argv[0], run_name='__main__')
+        except SystemExit as exc:
+            if exc.__context__:
+                raise exc.__context__
+            raise
+    assert not attempts, attempts
+assert len(roots) == 1 and not roots.pop().exists()
+"""
+        result = subprocess.run([sys.executable, '-c', code, str(guest), '--selftest', *args],
+                                cwd=ROOT, capture_output=True, text=True, timeout=45)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def test_offline_cli_isolates_before_import_and_skips_lock(self):
+        self.assertEqual(self.run_cli(), 'offline self-test passed')
+
+    def report_path(self):
+        from pathlib import Path
+        from uuid import uuid4
+
+        return Path('/private/tmp') / f'ld-report-{uuid4().hex}.txt'
+
+    def test_report_cli_with_and_without_urls(self):
+        for guest, urls in [(False, []), (False, ['https://example.invalid/private']),
+                            (True, ['https://example.invalid/private'])]:
+            path = self.report_path()
+            self.run_cli(str(path), *urls, guest=guest)
+            self.addCleanup(path.unlink)
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+            report = path.read_text()
+            self.assertIn('secure store: ok', report)
+            self.assertNotIn('private', report)
+            if urls:
+                self.assertIn('OK (1 options)' if guest else 'URL 1: recognized', report)
+
+    def test_report_does_not_overwrite_or_follow_links(self):
+        from apple.macos.main_mac import _write_report
+
+        target = self.report_path()
+        target.touch(mode=0o600, exist_ok=False)
+        self.addCleanup(target.unlink)
+        link = self.report_path()
+        link.symlink_to(target)
+        self.addCleanup(link.unlink)
+        for content in ('', 'keep'):
+            target.write_text(content)
+            for path in (target, link):
+                with self.assertRaises(FileExistsError):
+                    _write_report(str(path), ['changed'])
+            self.assertEqual(target.read_text(), content)
+
+    def test_report_refuses_relocated_profile_before_creation(self):
+        from pathlib import Path
+        from apple.macos import main_mac
+
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as directory:
+            profile = Path(directory) / 'VideoDownloader'
+            profile.mkdir()
+            target = profile / 'config.json'
+            with mock.patch.dict(os.environ, APPDATA=directory), \
+                    mock.patch.object(sys, 'argv', ['fixture', '--selftest', str(target)]), \
+                    mock.patch.object(tempfile, 'TemporaryDirectory') as create, \
+                    mock.patch.object(os, 'open') as open_file:
+                with self.assertRaises(SystemExit) as error:
+                    main_mac.main()
+                self.assertIsInstance(error.exception.__context__, ValueError)
+                create.assert_not_called()
+                open_file.assert_not_called()
+            self.assertFalse(target.exists())
+
+
 class BrowserGuardTests(unittest.TestCase):
+    def test_launch_guard_precedes_discovery_and_cdp(self):
+        with mock.patch.object(browser, 'find_browser', return_value=('fixture', 'Chrome')) as find, \
+                mock.patch.object(browser, 'Cdp') as cdp, mock.patch.object(subprocess, 'Popen') as launch:
+            with self.assertRaises(browser.BrowserError):
+                browser.open_plain('about:blank')
+            with self.assertRaises(browser.BrowserError):
+                browser.Browser(headless=True)
+            find.assert_not_called()
+            cdp.assert_not_called()
+            launch.assert_not_called()
+
     def test_browser_opt_in_and_home_checks(self):
         import pwd
         real = pwd.getpwuid(os.getuid()).pw_dir

@@ -12,7 +12,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P02** | `b_upstream_pr` | `pan/internal/provider/telegram/telegram.go`, `pan/internal/provider/torrent/torrent.go` | 6 | low | prepared locally (`upstream-prs/`) | Merged upstream (`pan/` → 0 diff) |
 | **P03** | `b_upstream_pr` | `.github/workflows/r2-release.yml` | 5 | low | prepared locally (`upstream-prs/`) | Merged upstream |
 | **P04** | `b_upstream_pr` | `app/core/errors.py`, `app/pan.py`, `app/runtime_update.py`, `app/theme.py` | 52 | medium | prepared locally (`upstream-prs/`) | Hooks merged upstream |
-| **P05** | `b_upstream_pr` | `app/browser.py` | 38 | medium | prepared locally (`upstream-prs/`) | Hook merged upstream |
+| **P05** | `b_upstream_pr` | `app/browser.py` | 39 | medium | prepared locally, plus `launch_allowed` for plain and CDP launches | Hook merged upstream |
 | **P06** | `c_local_only` | `README.md` | 10 | low | none (fork notice) | Permanent |
 | **P07** | `c_local_only` | `app/gui.py`, `app/sidebar.py`, `app/update_mixin.py` | 147 | high | none (PySide6 macOS UI, including seven lines of P28 window state in `app/gui.py`) | Stage 2 native SwiftUI macOS |
 | **P08** | `c_local_only` | `app/titlebar.py` | 42 | low | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |

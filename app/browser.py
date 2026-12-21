@@ -223,6 +223,8 @@ class Browser:
     profile：用别的配置目录（不写用登录的那个）；extra：另外加的启动参数。"""
 
     def __init__(self, headless=False, url='about:blank', name='', profile='', extra=()):
+        if _platform is not None and not _platform.launch_allowed():
+            raise BrowserError(NOT_FOUND)
         exe, self.name = find_browser(name)
         if not exe:
             raise BrowserError(NOT_FOUND)
@@ -359,6 +361,8 @@ def profile_processes():
 
 def open_plain(url, name=''):
     """用普通方式（没有调试端口、没有自动化标记）在软件自己的配置里打开一个浏览器窗口。"""
+    if _platform is not None and not _platform.launch_allowed():
+        raise BrowserError(NOT_FOUND)
     exe, name = find_browser(name)
     if not exe:
         raise BrowserError(NOT_FOUND)
