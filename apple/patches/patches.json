@@ -771,6 +771,30 @@
         "cd pan && go test -tags nowebtorrent,purego_utp ./..."
       ],
       "removal_condition": "Upstream provides equivalent diagnostic and child isolation."
+    },
+    {
+      "id": "P32",
+      "title": "Make TestRateLimit deterministic with virtual time",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos",
+        "windows",
+        "ios"
+      ],
+      "files": [
+        "pan/internal/engine/download_test.go"
+      ],
+      "max_changed_lines": 37,
+      "reason": "The upstream wall-clock timing assertion can fail on slow CI runners. PR #95 uses an in-memory source and testing/synctest virtual time to isolate rate limiting from HTTP and scheduling delays.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Offer the deterministic rate-limit test upstream to prevent timing flakes on slow runners."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "cd pan && go test -tags nowebtorrent,purego_utp ./internal/engine -run '^TestRateLimit$' -count=1"
+      ],
+      "removal_condition": "Upstream makes TestRateLimit independent of wall-clock timing."
     }
   ]
 }
