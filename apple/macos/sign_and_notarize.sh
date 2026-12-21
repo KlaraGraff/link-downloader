@@ -55,7 +55,7 @@ OUTPUT="dist/LinkDownloader-$VER-mac.$APPLE_REL-macos-$ARCH.dmg"
 # PyInstaller frameworks use internal symlinks. Reject links out of the bundle,
 # hard-linked binaries and substituted staging directories before codesign.
 python3 - "$APP_PATH" "$OUTPUT" <<'PYTHON'
-import os, stat, sys
+import os, plistlib, stat, sys
 from pathlib import Path
 
 app, dmg = map(Path, sys.argv[1:])
@@ -74,6 +74,19 @@ def abort(error):
 
 for directory in (app.parent, app, app / "Contents"):
     check(directory, stat.S_ISDIR)
+helpers = app / "Contents/Helpers"
+player = helpers / "LinkPlayer.app"
+contents = player / "Contents"
+for directory in (helpers, player, contents, contents / "MacOS"):
+    check(directory, stat.S_ISDIR)
+binary = contents / "MacOS/LinkPlayer"
+info = contents / "Info.plist"
+check(binary, stat.S_ISREG)
+check(info, stat.S_ISREG)
+if (not os.access(binary, os.X_OK)
+        or plistlib.loads(info.read_bytes()) != plistlib.loads(Path("apple/macos/Player/Info.plist").read_bytes())):
+    raise SystemExit("Invalid LinkPlayer bundle")
+
 if dmg.exists() or dmg.is_symlink():
     check(dmg, stat.S_ISREG)
 
@@ -81,14 +94,19 @@ for root, dirs, files in os.walk(app, onerror=abort):
     for name in dirs + files:
         path = Path(root, name)
         if path.is_symlink():
-            if not path.resolve(strict=True).is_relative_to(app):
+            if path.is_relative_to(player) or not path.resolve(strict=True).is_relative_to(app):
                 raise SystemExit(f"External bundle link: {path}")
         else:
             check(path, stat.S_ISDIR if path.is_dir() else stat.S_ISREG)
 PYTHON
 
 TMP_DIR=$(mktemp -d "$ROOT_DIR/dist/.release.XXXXXXXX")
+mount="$TMP_DIR/mounted"
+mounted=0
 cleanup() {
+    if [[ $mounted == 1 ]]; then
+        hdiutil detach "$mount" || exit 1
+    fi
     rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT
@@ -143,9 +161,14 @@ timestamp_sign() {
     done
 }
 
+player_path=Contents/Helpers/LinkPlayer.app
 sign_item() {
-    timestamp_sign --options runtime \
-        --entitlements "$ENTITLEMENTS" \
+    local permissions=()
+    case "$1" in
+        "$APP_PATH/$player_path"|"$APP_PATH/$player_path/"*) ;;
+        *) permissions=(--entitlements "$ENTITLEMENTS") ;;
+    esac
+    timestamp_sign --options runtime ${permissions[@]+"${permissions[@]}"} \
         --sign "$SIGN_ID" ${keychain_args[@]+"${keychain_args[@]}"} \
         "$1"
 }
@@ -190,8 +213,41 @@ done < <(find "$APP_PATH/Contents" -depth -type d \( -name '*.framework' -o -nam
 echo "签名应用包：${APP_PATH} …"
 sign_item "$APP_PATH"
 
-echo "校验应用签名 …"
-checked "codesign deep verification" "$APP_PATH" codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+verify_app() {
+    checked "codesign deep verification" "$1" codesign --verify --deep --strict --verbose=2 "$1"
+    python3 - "$1" "$player_path" "$ENTITLEMENTS" <<'PYTHON'
+import os
+import plistlib
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+app, player, entitlements = map(Path, sys.argv[1:])
+team = os.environ.get("APPLE_TEAM_ID")
+for target, expected in [(app, plistlib.loads(entitlements.read_bytes())), (app / player, {})]:
+    result = subprocess.run(["codesign", "-dv", "--verbose=4", target],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=True)
+    lines = result.stdout.splitlines()
+    teams = [line.split("=", 1)[1] for line in lines if line.startswith("TeamIdentifier=")]
+    if len(teams) != 1 or teams[0] in ("", "not set"):
+        raise SystemExit(f"Missing signing team: {target}")
+    if team is None:
+        team = teams[0]
+    if (teams != [team]
+            or not any(line.startswith("Authority=Developer ID Application: ") for line in lines)
+            or not any(re.search(r"^CodeDirectory .*flags=.*\(.*\bruntime\b", line) for line in lines)
+            or not any(re.fullmatch(r"Timestamp=.+", line) for line in lines)):
+        raise SystemExit(f"Wrong team, certificate, runtime or timestamp: {target}")
+    if target != app and "Identifier=io.github.linkdownloader.mac.player" not in lines:
+        raise SystemExit(f"Wrong player identifier: {target}")
+    data = subprocess.check_output(["codesign", "-d", "--entitlements", "-", "--xml", target])
+    actual = plistlib.loads(data) if data else {}
+    if actual != expected:
+        raise SystemExit(f"Unexpected entitlements: {target}")
+PYTHON
+}
+verify_app "$APP_PATH"
 
 echo "重新生成 DMG …"
 mkdir "$TMP_DIR/dmg"
@@ -229,6 +285,15 @@ checked "stapler validate" "$DMG" xcrun stapler validate "$DMG"
 
 echo "校验 Gatekeeper 签名评估 …"
 checked "spctl assessment" "$DMG" spctl -a -t open --context context:primary-signature -vv "$DMG"
+
+# Check an installed copy, independently of the source used to build the image.
+mkdir "$mount"
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$DMG"
+mounted=1
+ditto "$mount/$APP_NAME" "$TMP_DIR/$APP_NAME"
+hdiutil detach "$mount"
+mounted=0
+verify_app "$TMP_DIR/$APP_NAME"
 
 mv -f "$DMG" "$OUTPUT"
 echo "完成：$OUTPUT"

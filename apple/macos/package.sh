@@ -52,14 +52,27 @@ iconutil -c icns build/icon.iconset -o build/icon.icns
 echo "打包 …"
 "$PY" -m PyInstaller apple/macos/build_mac.spec --workpath build --distpath dist --noconfirm --log-level WARN
 rm -rf dist/LinkDownloader
+echo "编译播放器 …"
+player="dist/$NAME.app/Contents/Helpers/LinkPlayer.app"
+swift_args=(--package-path "$SCRIPT_DIR/Player" --scratch-path "$ROOT_DIR/build/player"
+            --configuration release --arch "$ARCH")
+swift build "${swift_args[@]}" --product LinkPlayer
+bin=$(swift build "${swift_args[@]}" --show-bin-path)
+mkdir -p "$player/Contents/MacOS"
+install -m 755 "$bin/LinkPlayer" "$player/Contents/MacOS/LinkPlayer"
+install -m 644 "$SCRIPT_DIR/Player/Info.plist" "$player/Contents/Info.plist"
+
 # 关于页的「随包许可原文」从 Contents/Frameworks/notices 读，核对包里有且和 notices/ 一致
-LD_MAC_APP="dist/$NAME.app" "$PY" apple/macos/tests/test_mac_bundle.py -q || { echo "包里的 notices 不对"; exit 1; }
+LD_MAC_APP="dist/$NAME.app" "$PY" apple/macos/tests/test_mac_bundle.py -q || { echo "应用包校验失败"; exit 1; }
 # 本地化的 App 名（InfoPlist.strings），要在签名前放进去
 ditto apple/macos/resources "dist/$NAME.app/Contents/Resources"
 
 # 没有苹果开发者证书：用临时签名（Apple 芯片的 Mac 上没有签名的程序不能运行）
+codesign --force --sign - "$player"
 codesign --force --deep --sign - "dist/$NAME.app"
 codesign --verify --deep --strict "dist/$NAME.app"
+
+codesign --verify --strict -R='identifier "io.github.linkdownloader.mac.player"' "$player"
 
 echo "生成 DMG …"
 mkdir -p build/dmg

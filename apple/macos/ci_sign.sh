@@ -196,7 +196,7 @@ bash apple/macos/sign_and_notarize.sh 2>&1 | redact || {
     if [[ $? == 42 ]]; then fail "Apple notarization failed or was not Accepted. No draft created."; fi
     fail "Developer ID signing, stapling or Gatekeeper verification failed. No draft created."
 }
-for item in dist/链接解析下载器.app "$2"; do
+for item in dist/链接解析下载器.app/Contents/Helpers/LinkPlayer.app dist/链接解析下载器.app "$2"; do
     codesign --verify --strict "$item" 2>&1 | redact || fail "codesign verify failed ($?) for $item"
     info=$(codesign -dv --verbose=4 "$item" 2>&1) || {
         rc=$?

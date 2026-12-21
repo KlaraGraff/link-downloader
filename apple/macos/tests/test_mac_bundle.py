@@ -11,6 +11,9 @@ from __future__ import annotations
 import ast
 import os
 import pathlib
+import plistlib
+import re
+import subprocess
 import sys
 import unittest
 
@@ -52,6 +55,32 @@ def _built_app() -> pathlib.Path | None:
         return pathlib.Path(path)
     default = ROOT / "dist" / "链接解析下载器.app"
     return default if default.is_dir() else None
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS only")
+class PlayerBundleTests(unittest.TestCase):
+    def test_embedded_release_player(self):
+        app = _built_app()
+        if app is None:
+            self.skipTest("no built .app")
+        contents = app / "Contents/Helpers/LinkPlayer.app/Contents"
+        binary = contents / "MacOS/LinkPlayer"
+        self.assertEqual(binary.resolve(strict=True), app.resolve() / binary.relative_to(app))
+        self.assertTrue(binary.is_file() and os.access(binary, os.X_OK))
+        info = plistlib.loads((contents / "Info.plist").read_bytes())
+        self.assertEqual(info, plistlib.loads((SPEC.parent / "Player/Info.plist").read_bytes()))
+        self.assertEqual(info["CFBundleIdentifier"], "io.github.linkdownloader.mac.player")
+        self.assertEqual(info["CFBundleExecutable"], binary.name)
+        self.assertIs(info["LSUIElement"], True)
+        self.assertEqual(info["LSMinimumSystemVersion"], "15.0")
+        for key in ("CFBundleShortVersionString", "CFBundleVersion"):
+            self.assertTrue(info[key])
+        arch = os.uname().machine
+        for executable in (binary, app / "Contents/MacOS/LinkDownloader"):
+            self.assertEqual(subprocess.check_output(["lipo", "-archs", executable], text=True).strip(), arch)
+        build = subprocess.check_output(["xcrun", "vtool", "-show-build", binary], text=True)
+        self.assertRegex(build, re.compile(r"^\s*platform MACOS\s*$", re.M))
+        self.assertRegex(build, re.compile(r"^\s*minos 15\.0(?:\.0)?\s*$", re.M))
 
 
 class MacBundleNoticeTests(unittest.TestCase):

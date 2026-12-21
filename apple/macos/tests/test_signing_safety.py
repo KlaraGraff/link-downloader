@@ -34,8 +34,30 @@ case "$tool" in
         esac ;;
     codesign)
         if [[ $1 == -dv ]]; then
-            echo 'TeamIdentifier=TEAM'
+            team=TEAM
+            mode=${BAD_PLAYER:-}
+            [[ ${!#} == */Helpers/LinkPlayer.app ]] || mode=${BAD_MAIN:-}
+            if [[ $mode == team ]]; then team=OTHER; fi
+            echo "TeamIdentifier=$team"
+            echo 'Identifier=io.github.linkdownloader.mac.player'
+            if [[ $mode != runtime ]]; then echo 'CodeDirectory v=20500 flags=0x10000(runtime)'; fi
+            if [[ $mode != timestamp ]]; then echo 'Timestamp=Dec 21, 2026'; fi
             echo 'Authority=Developer ID Application: Demo (TEAM)'
+        elif [[ $1 == -d && $2 == --entitlements && $3 == - ]]; then
+            if [[ ${!#} == */Helpers/LinkPlayer.app ]]; then
+                [[ ${BAD_PLAYER:-} == permissions ]] || exit 0
+            else
+                [[ ${BAD_MAIN:-} != permissions ]] || exit 0
+            fi
+            if [[ $4 == --xml ]]; then
+                cat apple/macos/entitlements.plist
+            else
+                echo '[Dict]'
+                echo '    [Key] com.apple.security.cs.allow-jit'
+                echo '    [Value] [Bool] true'
+            fi
+        elif [[ $1 == --force && ${!#} == */Helpers/LinkPlayer.app && ${BAD_PLAYER:-} == failure ]]; then
+            exit 17
         elif [[ $2 == --timestamp && ! -e retried ]]; then
             touch retried
             echo 'A timestamp was expected but was not found.' >&2
@@ -52,7 +74,17 @@ case "$tool" in
     uuidgen) echo generated-secret ;;
     base64) cat ;;
     uname) echo arm64 ;;
-    hdiutil) touch "${!#}" ;;
+    hdiutil)
+        case $1 in
+            create) touch "${!#}" ;;
+            attach) image=${!#}; cp -R "${image%/*}/dmg/链接解析下载器.app" "$6/" ;;
+        esac ;;
+    ditto) if [[ $1 == *.app ]]; then cp -R "$1" "$2"; fi ;;
+    swift)
+        mkdir -p build/player
+        if [[ -z ${NO_PLAYER:-} ]]; then touch build/player/LinkPlayer; fi
+        echo build/player ;;
+    file) if [[ ${!#} == */MacOS/LinkPlayer ]]; then echo Mach-O; fi ;;
     ffmpeg) echo ' ass ' ;;
     builder)
         case "$1" in
@@ -77,11 +109,11 @@ class SigningSafetyTests(unittest.TestCase):
         (self.root / "app/__init__.py").write_text("APP_VERSION = '1.2'\n")
         (self.root / "apple/version.json").write_text('{"apple_release": 1}')
         (self.root / "login").touch()
-        for name in "bash mkdir mv rm awk grep find sed cat ln tee dirname basename mktemp touch".split():
+        for name in "bash cp install mkdir mv rm awk grep find sed cat ln tee dirname basename mktemp touch".split():
             (tools / name).symlink_to(shutil.which(name, path="/bin:/usr/bin"))
         (tools / "python3").symlink_to(sys.executable)
         for name in ("security codesign xcrun notarytool uuidgen base64 uname ditto hdiutil "
-                     "spctl iconutil builder go sleep file").split():
+                     "swift spctl iconutil builder go sleep file").split():
             tool = tools / name
             tool.write_text(FAKE)
             tool.chmod(0o700)
@@ -91,6 +123,13 @@ class SigningSafetyTests(unittest.TestCase):
         self.output = self.root / "output"
         self.app = self.root / "dist" / APP
         (self.app / "Contents").mkdir(parents=True)
+        (self.root / "apple/macos/Player").mkdir()
+        shutil.copy(MAC / "Player/Info.plist", self.root / "apple/macos/Player")
+        self.player = self.app / "Contents/Helpers/LinkPlayer.app"
+        self.binary = self.player / "Contents/MacOS/LinkPlayer"
+        self.binary.parent.mkdir(parents=True)
+        self.binary.touch(mode=0o755)
+        shutil.copy(MAC / "Player/Info.plist", self.player / "Contents")
         self.env = dict(PATH=str(tools), LOG=str(self.log), SIGN_ID="inherited", PY=str(tools / "builder"))
         self.hosted = dict(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
                            RUNNER_TEMP=str(self.root), GITHUB_OUTPUT=str(self.output),
@@ -134,7 +173,7 @@ class SigningSafetyTests(unittest.TestCase):
         self.assertNotIn("store-credentials", calls)
         self.assertNotIn("security ", calls)
         self.assertEqual(calls.count(str(binary)), 2)
-        self.assertEqual(calls.count("codesign --force --timestamp"), 4)
+        self.assertEqual(calls.count("codesign --force --timestamp"), 6)
         self.assertTrue((self.root / DMG).is_file())
 
     def test_reject_unstaged_and_linked_artifacts(self):

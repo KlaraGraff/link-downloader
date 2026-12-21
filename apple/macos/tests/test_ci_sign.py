@@ -134,7 +134,7 @@ fi
                                               f"set <{keychain}>" + original])
                 if cleanup_error:
                     self.assertIn(b"Cannot restore", cleanup.stderr)
-                signatures = dict(success=5, failure=1, restore_failure=5, corrupt_saved=4)
+                signatures = dict(success=7, failure=1, restore_failure=7, corrupt_saved=6)
                 restores = dict(restore_failure=2, corrupt_saved=0)
                 self.assertEqual(events[6:], ["codesign"] * signatures.get(mode, 0)
                                  + ["set" + original] * restores.get(mode, 1) + ["delete"])
