@@ -451,10 +451,11 @@ class HistoryPage:
         cloud = self.hist_bounded_model.begin_query(mode == 'downloads') if bounded else None
         page_size = 150 if bounded else limit
         h = self.history
-        # A background refresh of the same list reads all of it again, down to the paging cursor. Reading only the
-        # first page would lose the place and the picks, or miss records that moved into the older pages.
+        # A refresh of the same list, also by a click on its own filter, reads all of it again, down to the paging
+        # cursor. Reading only the first page would lose the place and the picks, or miss records that moved into
+        # the older pages.
         until = (self._hist_bounded_cursor if bounded and self.hist_bounded_model.rows and
-                 self.hist_scope == self._history_scope() and (not reset or self.hist_bounded_selected) else None)
+                 self.hist_scope == self._history_scope() else None)
 
         def work():
             secs = {s['id']: s for s in h.sections()}
@@ -609,12 +610,10 @@ class HistoryPage:
         if not recs:
             self._history_empty(search, downloads)
         self._show_bounded_history(bool(recs))
-        selected = self.hist_bounded_view.currentIndex().data(Qt.ItemDataRole.UserRole)
         if self.hist_scope and self.hist_scope[0] != self.hist_mode:
             self.hist_bounded_view.clearSelection()
             self.hist_bounded_view.setCurrentIndex(self.hist_bounded_model.index(-1, 0))
-            selected = None
-        selected_id = selected.get('id') if selected else None
+        current = self._bounded_current()
         selected_ids = set(self.hist_bounded_selected) if getattr(self, 'hist_picking', False) else set()
         # A place belongs to one list: another section, search or kind of record starts at its top.
         anchor = self._bounded_anchor() if self.hist_scope == self._history_scope() else []
@@ -633,14 +632,31 @@ class HistoryPage:
             if isinstance(old, HistoryDelegate):
                 old.deleteLater()           # setItemDelegate does not free the one it replaces
             self._hist_delegate_downloads = downloads
-        row = next((i for i, item in enumerate(self.hist_bounded_model.rows) if item.get('id') == selected_id), -1)
-        if row >= 0:
-            self.hist_bounded_view.setCurrentIndex(self.hist_bounded_model.index(row, 0))
+        self._restore_bounded_current(current)
         self._restore_bounded_anchor(anchor)
         if self.hist_picking:
             self._reselect_history(selected_ids)
         self.hist_scope = self._history_scope()
         self._pick_history(self.hist_picking)
+
+    def _bounded_current(self):
+        """The current record's ID, and whether its row is selected."""
+        view = self.hist_bounded_view
+        index = view.currentIndex()
+        return (index.data(Qt.ItemDataRole.UserRole) or {}).get('id'), view.selectionModel().isSelected(index)
+
+    def _restore_bounded_current(self, current):
+        """Undo Qt's choice of a neighbour when the current row was taken out, for good or to be put back elsewhere.
+
+        A record that is gone leaves no current row, so that ⌘R cannot act on another one.
+        """
+        view, (row_id, selected) = self.hist_bounded_view, current
+        if self._bounded_current() != current:
+            row = next((i for i, item in enumerate(self.hist_bounded_model.rows)
+                        if row_id is not None and item.get('id') == row_id), -1)
+            view.setCurrentIndex(self.hist_bounded_model.index(row, 0))
+            if not self.hist_picking and (row < 0 or not selected):
+                view.clearSelection()
 
     def _reselect_history(self, ids):
         """Select exactly the loaded rows in ids, after rows were moved, added or removed."""
@@ -736,7 +752,7 @@ class HistoryPage:
                 self.hist_bounded_model.end_query()
                 return
             loaded, recs, cursor_next, more, fresh = result
-            anchor = self._bounded_anchor()
+            anchor, current = self._bounded_anchor(), self._bounded_current()
             picked = set(self.hist_bounded_selected)
             present = {row['id'] for row in loaded}
             self.hist_bounded_model.remove_ids(row.get('id') for row in self.hist_bounded_model.rows
@@ -747,6 +763,7 @@ class HistoryPage:
             self.hist_bounded_model.append_rows(recs)
             self.hist_bounded_model.end_query()
             self._hist_bounded_cursor, self._hist_bounded_has_more = cursor_next, more
+            self._restore_bounded_current(current)
             self._restore_bounded_anchor(anchor)
             if self.hist_picking:
                 self._reselect_history(picked)
@@ -763,8 +780,9 @@ class HistoryPage:
     def _remove_bounded_history_id(self, row_id, mode=None):
         if getattr(self, 'hist_bounded_view', None) is None or (mode and (not self.hist_scope or self.hist_scope[0] != mode)):
             return
-        anchor = self._bounded_anchor()
+        anchor, current = self._bounded_anchor(), self._bounded_current()
         self.hist_bounded_model.remove_ids([row_id])
+        self._restore_bounded_current(current)
         self._restore_bounded_anchor(anchor)
 
     def _bounded_history_menu(self, pos):
