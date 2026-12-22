@@ -69,11 +69,15 @@ def row_action_specs(win, row, downloads):
     )
 
 
+_last_delete = None        # (window, spot around the clicked trash button, time)
+
+
 def repeats_delete(win, pos):
     """Whether a click at global pos is the second half of a double-click on a trash button."""
-    spot, at = getattr(win, '_row_delete_click', (None, 0))
-    return spot is not None and spot.contains(pos) and (
-        time.monotonic() - at < QApplication.doubleClickInterval() / 1000)
+    if _last_delete is None:
+        return False
+    owner, spot, at = _last_delete
+    return owner is win and spot.contains(pos) and time.monotonic() - at < QApplication.doubleClickInterval() / 1000
 
 
 def build_row_actions(win, row, downloads, parent=None, resolve=None):
@@ -86,6 +90,7 @@ def build_row_actions(win, row, downloads, parent=None, resolve=None):
     buttons = {}
 
     def invoke(button, slot):
+        global _last_delete
         target = resolve() if resolve else row
         # A deleted row's neighbour slides under the pointer with its own buttons.
         if target is None or repeats_delete(win, button.mapToGlobal(button.rect().center())):
@@ -97,7 +102,7 @@ def build_row_actions(win, row, downloads, parent=None, resolve=None):
             slot(target)
             if button.accessibleName().startswith('删除'):
                 # Stamp after the slot, so a second click queued behind a slow delete still counts.
-                win._row_delete_click = (spot, time.monotonic())
+                _last_delete = (win, spot, time.monotonic())
         else:
             menu = win._item_menu if downloads else win._parse_menu
             menu(target, button.mapToGlobal(QPoint(0, button.height() + 4)))

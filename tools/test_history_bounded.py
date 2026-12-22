@@ -19,7 +19,7 @@ from PySide6.QtGui import QAccessible, QEnterEvent, QHelpEvent, QImage, QMouseEv
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QListView, QMainWindow, QHBoxLayout, QLabel, QStyleOptionViewItem, QToolTip, QVBoxLayout
 
-from app import gdrive
+from app import gdrive, history_rows
 from app.cloud_ui import CloudMixin, _CloudSignals
 from app.history import History, PAN, VIDEO
 from app.history_rows import HistoryRow, ParseRow
@@ -822,7 +822,7 @@ class BoundedHistoryTest(unittest.TestCase):
 
         def exercise(expected):
             calls.clear()
-            page._row_delete_click = (None, 0)      # each pass is a new click, not a double-click
+            history_rows._last_delete = None        # each pass is a new click, not a double-click
             for button in hover():
                 QTest.mouseClick(button, Qt.LeftButton, pos=button.rect().center())
             self.assertEqual(calls, expected)
