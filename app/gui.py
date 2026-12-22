@@ -1265,6 +1265,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
                      self.gallery_images.pool, self.library_covers.pool if self.library_covers else None):
             if pool is not None:
                 pool.shutdown(wait=False, cancel_futures=True)
+                pool.submit = lambda *a, **k: None      # 还排着的定时器、信号可能再来交活：丢掉，不报错
 
         def finish(fn):
             try:
