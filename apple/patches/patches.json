@@ -865,7 +865,7 @@
         "app/task_keys.py",
         "app/ui.py"
       ],
-      "max_changed_lines": 215,
+      "max_changed_lines": 290,
       "reason": "Tab and Shift+Tab move through the card buttons in the order shown, with a focus ring, in the plain and the windowed list. A removed card hands its focus to the next one. Icon buttons in app/ui.py use their tooltip as accessible name, on every platform. Wiring counts under P07, P24 and P25.",
       "upstream_pr": {
         "status": "none",

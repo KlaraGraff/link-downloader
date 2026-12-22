@@ -1,4 +1,5 @@
 """Tab focus for the macOS Downloads cards: visual order, loading on demand, a focus ring."""
+import shiboken6
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QPainter, QPen
 from PySide6.QtWidgets import QAbstractButton, QApplication, QWidget
@@ -14,19 +15,25 @@ class FocusRing(QWidget):
         super().__init__(card)
         self.card, self.target = card, target
         self.setAttribute(Qt.WA_TransparentForMouseEvents)
-        target.installEventFilter(self)
+        moving = target
+        while moving is not card:       # a row or note inside the card can move and take the button along
+            moving.installEventFilter(self)
+            moving = moving.parentWidget()
         self.follow()
         self.show()
         self.raise_()
 
     def follow(self):
+        if not shiboken6.isValid(self.target):
+            self.hide()
+            return
         pos = self.target.mapTo(self.card, self.target.rect().topLeft())
         self.setGeometry(self.target.rect().translated(pos).adjusted(-1, -1, 1, 1))
 
     def eventFilter(self, obj, event):
         if event.type() in (QEvent.Move, QEvent.Resize):
             self.follow()
-        elif event.type() in (QEvent.FocusIn, QEvent.FocusOut):
+        elif obj is self.target and event.type() in (QEvent.FocusIn, QEvent.FocusOut):
             self.setVisible(event.type() == QEvent.FocusIn)
         return False
 
@@ -45,6 +52,7 @@ class TaskKeys(QObject):
         self.cards, self.host, self.area = cards, cards.host, area
         self.ring = None
         self.lost = None
+        QApplication.instance().focusChanged.connect(self.focus_changed)
 
     # Rows in the order shown, top first. A key may have no loaded card.
     def order(self):
@@ -82,16 +90,29 @@ class TaskKeys(QObject):
         return [b for b in buttons if b.isEnabled() and b.isVisibleTo(view)]
 
     def focus(self, view, button):
-        if self.ring is not None and self.cards.valid(self.ring):
-            self.ring.target.removeEventFilter(self.ring)
+        if self.ring is not None and shiboken6.isValid(self.ring):
             self.ring.hide()
             self.ring.deleteLater()
         self.ring = FocusRing(view, button)
+        button.destroyed.connect(self.button_gone)
         # "Pause" alone does not say which task. A new tooltip resets the name.
         what = button.toolTip() or button.text()
         button.setAccessibleName(f'{what}，{view.name.accessibleName()}')
         button.setFocus(Qt.TabFocusReason)
         self.area.ensureWidgetVisible(button)
+
+    def button_gone(self):
+        QTimer.singleShot(0, self, self.stay_on_card)
+
+    def stay_on_card(self):
+        """The focused button was deleted, but not its card: a note was closed, for example."""
+        ring = self.ring
+        if (ring is None or not shiboken6.isValid(ring) or shiboken6.isValid(ring.target)
+                or not self.area.isVisible() or self.area.window().focusWidget() is not None):
+            return
+        buttons = self.usable(ring.card, self.adopt(ring.card))
+        if buttons:
+            self.focus(ring.card, buttons[-1])
 
     def enter(self, keys, forward, slot=None):
         """Focus the first usable button in the first of these rows that can be loaded."""
@@ -123,6 +144,10 @@ class TaskKeys(QObject):
             if now in buttons:
                 i = buttons.index(now)
                 rest = self.usable(view, buttons[i + 1:] if forward else buttons[:i])
+                if not rest and not self.usable(view, [now]):
+                    # Not a key press: Qt moves on because this button goes away. Stay on the card.
+                    rest = self.usable(view, buttons)
+                    forward = False
                 if rest:
                     self.focus(view, rest[0 if forward else -1])
                     return True
@@ -154,15 +179,20 @@ class TaskKeys(QObject):
             self.enter(keys if forward else keys[::-1], forward)
         return moved
 
+    def remember(self, key, button, skip):
+        """Keep the place in the list: this row (or the one after it, with skip), then those above."""
+        view, keys = self.view(key), self.order()
+        buttons = self.usable(view, self.adopt(view))
+        i = keys.index(key) if key in keys else 0
+        self.lost = keys[i + skip:], keys[:i][::-1], buttons.index(button) if button in buttons else 0
+
     def leaving(self, key):
         """A row is about to go. If it has the focus, hand that to the row that takes its place."""
         view = self.view(key)
         now = self.area.window().focusWidget()
         if view is None or now is None or not view.isAncestorOf(now) or not self.area.isVisible():
             return
-        keys, buttons = self.order(), self.usable(view, self.adopt(view))
-        i = keys.index(key) if key in keys else 0
-        self.lost = keys[i + 1:], keys[:i][::-1], buttons.index(now) if now in buttons else 0
+        self.remember(key, now, 1)
         now.clearFocus()
         QTimer.singleShot(0, self, self.recover)
 
@@ -176,3 +206,28 @@ class TaskKeys(QObject):
         for keys in (below, above):
             if self.enter([k for k in keys if k in left], True, slot):
                 return
+
+    def focus_changed(self, old, new):
+        """A question opened from a card takes the focus. Give it back when the question closes."""
+        key = self.key_of(old) if old is not None and new is not None else None
+        panel = new
+        while panel is not None and not isinstance(panel, Overlay):
+            panel = panel.parentWidget()
+        if key is not None and panel is not None:
+            self.remember(key, old, 0)
+            panel.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Hide and isinstance(obj, Overlay):
+            obj.removeEventFilter(self)
+            QTimer.singleShot(0, self, self.panel_closed)
+        return False
+
+    def panel_closed(self):
+        window = self.area.window()
+        if any(o.isVisible() for o in window.findChildren(Overlay)):
+            return
+        now = window.focusWidget()
+        if self.lost and now is not None and self.area.isVisible():
+            now.clearFocus()        # Qt put it wherever its own order led
+        self.recover()

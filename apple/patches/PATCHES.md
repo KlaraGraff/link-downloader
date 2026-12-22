@@ -41,7 +41,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P32** | `b_upstream_pr` | `pan/internal/engine/download_test.go` | 37 | low | candidate (#95 uses `testing/synctest` virtual time to prevent timing flakes on slow CI runners) | Upstream removes the wall-clock dependency from `TestRateLimit` |
 | **P33** | `c_local_only` | `perf-report/history-results.md`, `perf-report/history_probe.py` | 260 | low | merged #67 first-page History regression measurement and reproducible disposable-fixture probe | Replaced by a current matched History performance report |
 | **P34** | `b_upstream_pr` | new `pan/internal/provider/torrent/listen.go` + `listen_test.go`, `collision_test.go`, `swarm_test.go`, `torrent_test.go` in the same folder | 120 | low | not prepared yet (start the BT client on a UDP-usable port; call site in P02) | Merged upstream or fixed in the torrent library |
-| **P35** | `c_local_only` | new `app/task_keys.py`, `app/ui.py` | 215 | low | Tab focus, focus ring and icon button names for macOS Downloads cards (wiring in P07, P24 and P25) | Native macOS Downloads list or equivalent upstream keyboard support |
+| **P35** | `c_local_only` | new `app/task_keys.py`, `app/ui.py` | 290 | low | Tab focus, focus ring and icon button names for macOS Downloads cards (wiring in P07, P24 and P25) | Native macOS Downloads list or equivalent upstream keyboard support |
 
 ### P30 notes
 

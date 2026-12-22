@@ -131,6 +131,64 @@ class TaskKeysTest(unittest.TestCase):
                 self.f.settle()
                 self.assertFalse(self.h.task_views)
 
+    def test_note_that_goes_away_leaves_the_focus_on_its_card(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+        from app import core
+        for windowed in (True, False):
+            with self.subTest(windowed=windowed):
+                self.build(windowed)
+                self.h._on_task_updated = lambda task: self.h.manager.on_update(task)
+                task = self.f.tasks[-1]
+                task.status, task.hint = core.DONE, 'subs'
+                self.h.manager.on_update(task)
+                self.f.settle()
+                view = self.h.task_views[task.id]
+                self.before.setFocus()
+                for _ in range(5):
+                    w = self.tab()
+                self.assertIs(w, view.hint.buttons[1])
+                QTest.keyClick(w, Qt.Key_Space)
+                self.f.settle()
+                self.assertIsNone(view.hint)
+                self.assertIs(self.page.focusWidget(), view.b3)
+                self.assertTrue(self.keys.ring.isVisible())
+                self.assertIs(self.tab(), self.h.task_views[self.order[1]].b1)
+
+    def test_ring_follows_a_button_whose_parent_moves(self):
+        from PySide6.QtWidgets import QPushButton, QWidget
+        self.build()
+        view = self.h.task_views[self.order[0]]
+        row = QWidget(view)
+        button = QPushButton('retry', row)
+        row.show()
+        self.keys.focus(view, button)
+        row.move(40, 30)
+        self.f.settle()
+        self.assertTrue(self.keys.ring.geometry().contains(button.geometry().translated(40, 30)))
+
+    def test_question_gives_the_focus_back(self):
+        from app import task_events
+        from app.ui import Overlay
+        self.build()
+        self.before.setFocus()
+        self.tab(), self.tab()
+        view = self.h.task_views[self.order[0]]
+        for removed in (False, True):       # cancelled; confirmed, and the row goes later or before it closes
+            panel = Overlay(self.page)
+            panel.open()
+            self.f.settle()
+            self.assertIs(self.page.focusWidget(), panel)
+            if removed:
+                task_events.remove(self.h, view.task)
+            panel.close_panel()
+            panel.deleteLater()
+            self.f.settle()
+            self.assertIs(self.page.focusWidget(), self.h.task_views[self.order[removed]].b2)
+        task_events.remove(self.h, self.f.tasks[-2])
+        self.f.settle()
+        self.assertIs(self.page.focusWidget(), self.h.task_views[self.order[2]].b2)
+
     def test_removal_leaves_other_focus_alone(self):
         from app import task_events
         self.build()
@@ -168,7 +226,8 @@ class TaskKeysTest(unittest.TestCase):
         with patch.object(Overlay, 'isVisible', return_value=True):
             panel = Overlay(self.page)
             self.assertIsNone(self.keys.key_of(self.tab()))
-            panel.setParent(None)
+            panel.deleteLater()
+            self.f.settle()
 
     def test_screen_reader_gets_every_card(self):
         self.build()
