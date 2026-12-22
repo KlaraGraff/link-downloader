@@ -164,7 +164,7 @@ func TestPeersWithoutData(t *testing.T) {
 	cfg.NoDefaultPortForwarding = true
 	cfg.NoDHT, cfg.DisableTrackers, cfg.DisableIPv6, cfg.ListenPort = true, true, true, 0
 	cfg.ListenHost = func(string) string { return "127.0.0.1" }
-	empty, err := torrent.NewClient(cfg)
+	empty, err := newClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

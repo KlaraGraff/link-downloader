@@ -9,7 +9,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | ID | Category | Upstream Files | Budget (lines) | Conflict Risk | Upstream PR Status | Removal Condition |
 | :-: | :-: | --- | ---: | :-: | :-: | --- |
 | **P01** | `b_upstream_pr` | `app/core/manager.py`, `app/core/options.py`, `app/danmaku.py`, `app/gif.py`, `app/library_ui.py`, `tools/testkit.py`, `tools/offline/media.py`, `tools/offline/updates.py` | 144 | low | prepared locally (`upstream-prs/`) | Merged upstream |
-| **P02** | `b_upstream_pr` | `pan/internal/provider/telegram/telegram.go`, `pan/internal/provider/torrent/torrent.go` | 6 | low | prepared locally (`upstream-prs/`) | Merged upstream (`pan/` → 0 diff) |
+| **P02** | `b_upstream_pr` | `pan/internal/provider/telegram/telegram.go`, `pan/internal/provider/torrent/torrent.go` | 14 | low | prepared locally (`upstream-prs/`) | Merged upstream (`pan/` → 0 diff) |
 | **P03** | `b_upstream_pr` | `.github/workflows/r2-release.yml` | 5 | low | prepared locally (`upstream-prs/`) | Merged upstream |
 | **P04** | `b_upstream_pr` | `app/core/errors.py`, `app/pan.py`, `app/runtime_update.py`, `app/theme.py` | 52 | medium | prepared locally (`upstream-prs/`) | Hooks merged upstream |
 | **P05** | `b_upstream_pr` | `app/browser.py` | 39 | medium | prepared locally, plus `launch_allowed` for plain and CDP launches | Hook merged upstream |
@@ -40,6 +40,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P31** | `c_local_only` | `pan/cmd/pandl-check/main.go`, `pan/cmd/pandl-cli/debug.go`, `pan/cmd/pandl-cli/debug_baidu_dl.go`, `pan/cmd/pandl-cli/debug_hash.go`, `pan/cmd/pandl-cli/debug_quark.go`, `pan/cmd/pandl-cli/debug_resolve.go`, `pan/cmd/pandl-cli/main.go`, `pan/cmd/pandl-cli/main_test.go`, `pan/cmd/speedtest/main.go`, `pan/internal/core/realnet_test.go`, `pan/internal/provider/torrent/realnet_test.go`, `pan/internal/queue/child_test.go`, `pan/internal/queue/crash_test.go`, `pan/internal/queue/persist_test.go`, `pan/internal/queue/single_file_test.go`, `pan/internal/queue/single_hardexit_test.go` | 709 | medium | none (Go fixture diagnostics, temporary outputs and one-use child markers) | Equivalent upstream isolation |
 | **P32** | `b_upstream_pr` | `pan/internal/engine/download_test.go` | 37 | low | candidate (#95 uses `testing/synctest` virtual time to prevent timing flakes on slow CI runners) | Upstream removes the wall-clock dependency from `TestRateLimit` |
 | **P33** | `c_local_only` | `perf-report/history-results.md`, `perf-report/history_probe.py` | 260 | low | merged #67 first-page History regression measurement and reproducible disposable-fixture probe | Replaced by a current matched History performance report |
+| **P34** | `b_upstream_pr` | new `pan/internal/provider/torrent/listen.go` + `listen_test.go`, `collision_test.go`, `swarm_test.go`, `torrent_test.go` in the same folder | 90 | low | not prepared yet (start the BT client on a UDP-usable port; call site in P02) | Merged upstream or fixed in the torrent library |
 
 ### P30 notes
 

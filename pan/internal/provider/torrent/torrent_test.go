@@ -71,7 +71,7 @@ func seedInfo(t *testing.T, parent string, mi *metainfo.MetaInfo, uploadBps int)
 		cfg.UploadRateLimiter = rate.NewLimiter(rate.Limit(uploadBps), 64<<10)
 	}
 	cfg.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{ClientBaseDir: parent, DisableMmap: true})
-	cl, err := torrent.NewClient(cfg)
+	cl, err := newClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
