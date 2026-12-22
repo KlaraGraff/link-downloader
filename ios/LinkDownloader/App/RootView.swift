@@ -685,6 +685,7 @@ private struct SidebarMenuView: View {
         Binding(
             get: { router.sidebarDestination },
             set: { newValue in
+                NSLog("%@", "LDNAV sidebar set \(String(describing: newValue)) current \(router.sidebarDestination)")
                 guard let target = newValue, target != router.sidebarDestination else { return }
                 router.navigate(to: target)
             }

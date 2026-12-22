@@ -116,6 +116,11 @@ final class AppRouter {
     /// Single source of truth for the main `NavigationStack(path:)`. Home is always the implicit root when empty.
     var path: [AppRoute] = [] {
         didSet {
+            NSLog("%@", "LDNAV path \(oldValue) -> \(path)\n" + Thread.callStackSymbols.prefix(14).joined(separator: "\n"))
+            for (i, frame) in Thread.callStackSymbols.prefix(30).enumerated() where i >= 6 {
+                let p = frame.split(separator: " ", omittingEmptySubsequences: true)
+                NSLog("%@", "LDNAV frame \(path.count) #\(i) \(p.count > 3 ? p[1] + " " + p[3] : "")")
+            }
             guard oldValue != path else { return }
             syncAfterNavigationChange()
         }
@@ -233,6 +238,7 @@ final class AppRouter {
     }
 
     func push(_ route: AppRoute) {
+        NSLog("%@", "LDNAV push \(route)")
         isSidebarOpen = false
         if isSettingsSheetPresented {
             settingsPath.removeAll()
