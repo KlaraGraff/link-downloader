@@ -62,6 +62,8 @@ BILI_QR = ['waiting']   # 问 B站「扫了没有」时回什么
 SEEN = set()            # 真的开过的弹窗：模块.类名
 LIST = os.path.join(ROOT, 'tools', 'gui_items.txt')         # 每个测试里应当看得见哪些字
 SAVE_LIST = os.environ.get('VD_ITEMS') == 'save'
+if SAVE_LIST and sys.platform != 'win32':
+    sys.exit('gui_items.txt 只能在 Windows 上重写：别的系统上少几个窗口按钮，有的文字也不一样')
 WORDS = {}              # 这一条测试里看得见的：(在哪一类东西上, 按钮 / 菜单 / 文字……, 字)。用字典，记得先后
 
 if HAVE_QT:
@@ -83,7 +85,7 @@ if HAVE_QT:
         SIGNAL, QBuffer, QEvent, QEventLoop, QIODevice, QMetaMethod, QObject, QPoint, QPointF, QProcess, Qt, QTimer, QtMsgType, Signal,
         qInstallMessageHandler,
     )
-    from PySide6.QtGui import QColor, QDesktopServices, QEnterEvent, QGuiApplication, QImage, QMouseEvent, QWheelEvent
+    from PySide6.QtGui import QColor, QDesktopServices, QEnterEvent, QFontDatabase, QGuiApplication, QImage, QMouseEvent, QWheelEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (
         QAbstractButton, QAbstractSlider, QAbstractSpinBox, QComboBox, QDialog, QFileDialog, QLabel, QLineEdit, QMenu, QPlainTextEdit, QTextEdit,
@@ -92,7 +94,7 @@ if HAVE_QT:
 
     from app import (
         app_update, bili_lists, bilibili, browser, collection, comments, core, core_update, explain, gui, library_ui,
-        page_sniff, pan, pan_ui, runtime_update, sniffer, titlebar, ui,
+        page_sniff, pan, pan_ui, runtime_update, secure_store, sniffer, titlebar, ui,
     )
 
 
@@ -150,11 +152,15 @@ class LogTrap(logging.Handler):
 
 
 # 没有屏幕时 Qt 自己会说的几句，和软件无关：没有系统字体、不能把窗口提到最前面之类
-QT_FINE = re.compile(r'Cannot find font directory|Qt no longer ships fonts|FT_New_Face failed|This plugin does not support')
+QT_FINE = r'Cannot find font directory|Qt no longer ships fonts|FT_New_Face failed|This plugin does not support'
+if sys.platform == 'darwin':        # Mac 上没有微软雅黑（正式的 Mac 版启动时换成苹方）
+    QT_FINE += r'|^Populating font family aliases took \d+ ms\. Replace uses of missing font family "Microsoft YaHei UI"'
+elif sys.platform != 'win32':       # Linux 上 offscreen 没有托盘接口
+    QT_FINE += r'|No such signal QPlatformNativeInterface::systemTrayWindowChanged'
 
 
 def _qt_message(kind, _ctx, text):
-    if kind not in (QtMsgType.QtDebugMsg, QtMsgType.QtInfoMsg) and not QT_FINE.search(text):
+    if kind not in (QtMsgType.QtDebugMsg, QtMsgType.QtInfoMsg) and not re.search(QT_FINE, text):
         trouble('Qt', text)
 
 
@@ -329,6 +335,9 @@ def guard():
         (gui, 'ffmpeg_dir', lambda: os.path.join(BOX, 'ffmpeg')), (library_ui, 'probe', lambda *_a, **_k: MEDIA),
         (library_ui.LibraryCovers, '_from_video', staticmethod(lambda *_: QImage.fromData(png()))),
     ]
+    if sys.platform != 'win32':     # 名单是在 Windows 上写的：Mac、Linux 上字体只留软件自带的，JS 运行时只当有 node
+        out += [(QFontDatabase, 'families', lambda *_a, find=QFontDatabase.families, **_k: [f for f in find() if f.startswith('VD')]),
+                (core, '_find_js_runtimes', lambda verify=True: {'node': {}})]
     with contextlib.suppress(ImportError):
         import winsound
         out.append((winsound, 'MessageBeep', opened('beep')))
@@ -686,7 +695,8 @@ def _plain(text):
     """每次不一样的去掉：数字写成 N，路径写成 <路径>，几分钟前都算「刚刚」；太长的只留前面"""
     text = re.sub(r'<[^>]+>', '', text)
     # TEMP 可能有空格。只有本次测试的目录前缀可以跨空格，路径后面的操作文字仍须核对。
-    if ' ' in BOX and ':' in text:
+    posix = BOX.startswith('/')             # Mac、Linux 的路径没有盘符，只认本次测试的目录
+    if posix or ' ' in BOX and ':' in text:
         # 详情页在斜杠、下划线、长单词等位置加断行机会，评论窗口会从中间缩短路径。
         if '…' in text:
             def restore(match):
@@ -699,7 +709,8 @@ def _plain(text):
                         if tail.startswith(root[start:]):
                             return BOX[:start]
                 return match.group()
-            text = re.sub(r'\b([A-Za-z]:[\\/][^…\r\n]*?)…', restore, text)
+            start_of = r'(?<![\w/:])(/' if posix else r'\b([A-Za-z]:[\\/]'
+            text = re.sub(start_of + r'[^…\r\n]*?)…', restore, text)
         box = r'\u200b?'.join(r'[\\/]' if ch in '\\/' else re.escape(ch) for ch in BOX) + r'\u200b?'
         stop = r'\s，。；：！？、（）'
         text = re.sub(box + rf'(?:[\\/][^{stop}]*)?(?=$|[{stop}])', '<路径>', text, flags=re.I)
@@ -738,13 +749,24 @@ def listed():
     return out
 
 
+# 名单是在 Windows 上写的。设置里「软件更新」那一条，Mac 版写的是另外两句（settings_dialog 里按系统分）
+MAC = sys.platform == 'darwin'
+ABOUT = ('SettingsPanel', '文字', '新版本发布在 GitHub。用安装包装的可以在软件里直接下载并安装；免安装版下载新的压缩包，解压成一个新的文件夹来用。设…')
+MAC_ABOUT = {('SettingsPanel', '文字', '当前版本 N.N.N（Mac 移植版）'),
+             ('SettingsPanel', '文字', '这是按 GPL-N.N 维护的非官方 Mac 版，新版本发布在 GitHub。有新版本时可在浏览器打开下载页获取 DMG…')}
+
+
 def same_as_list(test):
     """这一条测试里看得见的，和名单上的一样不一样"""
     if SAVE_LIST:
         _new[test] = [x for x in WORDS if not any(x in had for had in _new.values())]
         return
     want = listed()
-    gone = [x for x in sorted(want.get(test, ())) if x not in WORDS]
+    if MAC:
+        want = {name: MAC_ABOUT | items - {ABOUT} if ABOUT in items else items for name, items in want.items()}
+    # Mac 用系统自己的红绿灯，窗口里没有画出来的这几个按钮
+    native = {('MainWindow', '按钮', x) for x in ('最小化', '最大化', '还原', '关闭')} if sys.platform != 'win32' else ()
+    gone = [x for x in sorted(want.get(test, ())) if x not in WORDS and x not in native]
     more = [x for x in WORDS if not any(x in had for had in want.values())]
     if gone or more:
         raise AssertionError('看得见的东西和 tools/gui_items.txt 不一样（界面真的改了的话，怎么重新写见 guikit.py 开头）：'
@@ -1402,6 +1424,8 @@ def start():
     platform._syscmd_ver = lambda system='', release='', version='', *_a, **_k: (system, release, version)
     if not hasattr(os, 'startfile'):
         mock.patch.object(os, 'startfile', create=True).start()
+    if not secure_store.available():        # Mac、Linux：正式的 Mac 版启动时接上钥匙串，测试不碰钥匙串，接一个假的
+        secure_store.set_backend(lambda data: data[::-1], lambda data: data[::-1])
     for obj, name, new in guard():
         mock.patch.object(obj, name, same_args(obj, name, new)).start()
     for mod in app_modules().values():

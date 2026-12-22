@@ -41,7 +41,7 @@ if kit.HAVE_QT:
     from app import (
         app_update, avatar, bili_dialog, bili_lists, bilibili, browser, cloud_help, collection, comment_ui, config, core, episode_dialog,
         explain, folder_dialog, gallery_ui, gdrive, gui, help_guide, help_ui, history, library_ui, login_check, login_ui, pan, pan_ui,
-        search_panel, section_dialog, settings_dialog, site_login, tg_ui, ui, update_ui, widgets,
+        search_panel, section_dialog, settings_dialog, site_login, tg_ui, titlebar, ui, update_ui, widgets,
     )
 
 WIN = ENGINE = None
@@ -385,7 +385,7 @@ def open_section():
 def open_settings():
     kit.step(WIN._open_settings, settings_dialog.SettingsPanel)
     WIN._open_settings()
-    QTest.mouseClick(WIN.settings_panel, Qt.LeftButton, pos=QPoint(2, 2))           # 点面板外面：关掉
+    QTest.mouseClick(WIN.settings_panel, Qt.LeftButton, pos=QPoint(2, titlebar.TITLE_H + 2))       # 点面板外面：关掉。最上面一行是标题栏，按住是拖窗口
     assert not kit.shown(WIN.settings_panel)
 
 
@@ -504,6 +504,16 @@ class SnapshotTextTest(unittest.TestCase):
             self.assertEqual(kit._plain('c:/测试 Temp [QA]/vd-test-a_b/下载，继续'), '<路径>，继续')
             self.assertEqual(kit._plain(rf'{box}-other\下载'), r'<路径> Temp [QA]\vd-test-a_b-other\下载')
             self.assertEqual(kit._plain(r'D:\下载 打开 取消'), '<路径> 打开 取消')
+
+    def test_temp_path_without_drive(self):
+        """Mac、Linux：只认本次测试的目录，别的路径、网址原样留着"""
+        box = '/tmp/vd-test-a_b'
+        with mock.patch.object(kit, 'BOX', box):
+            self.assertEqual(kit._plain(f'已存到 {box}/下载 打开文件夹'), '已存到 <路径> 打开文件夹')
+            self.assertEqual(kit._plain('/\u200btmp/\u200bvd-test-a_\u200bb/\u200b下载/\u200b旧视频.mp4'), '<路径>')
+            self.assertEqual(kit._plain('/tmp/vd-t…t-a_b/下载/评论'), '<路径>')
+            for text in (f'{box}-other/下载', '/usr/local/bin', 'https://example.com/tmp/page'):
+                self.assertEqual(kit._plain(text), text)
 
 
 @needs('PySide6')
@@ -1534,6 +1544,9 @@ class WindowTest(kit.Smoke):
     def test_title_bar(self):
         """右上角画出来的最小化、最大化按钮（关闭在 QuitTest 里点）"""
         bar = WIN.frameless.buttons
+        if sys.platform != 'win32':         # 用系统自己的窗口按钮，不能再画一套
+            self.assertIsNone(bar)
+            return
         for b in (bar.bmin, bar.bmax, bar.bclose):
             kit.hover(b)
             kit.look(b)

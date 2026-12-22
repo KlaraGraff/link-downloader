@@ -21,10 +21,10 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P12** | `b_upstream_pr` | `pan/internal/fsutil/rename_other.go`, new `rename_darwin.go` + `rename_darwin_test.go` | 600 | low | not prepared yet | Merged upstream |
 | **P13** | `b_upstream_pr` | `app/page_sniff.py`, `app/sniffer.py`, `tools/offline/login.py` | 200 | medium | not prepared yet (upstream PR candidate: platform-neutral sniff fixes) | Merged upstream |
 | **P14** | `b_upstream_pr` | new `app/danmaku_seg.py`, `android/app/src/main/python/bridge_extras.py`, `android/app/build.gradle.kts`, `tools/offline/render.py`, new `tools/offline/fixtures/bili_dm_seg.b64` | 530 | low | not prepared yet (upstream PR candidate: full Bilibili danmaku via seg.so) | Merged upstream |
-| **P15** | `b_upstream_pr` | `app/config.py`, `tools/test_gui_smoke.py` | 140 | low | upstream PR candidate (A03, publish only complete desktop imports) | Merged upstream |
+| **P15** | `b_upstream_pr` | `app/config.py`, `tools/test_gui_smoke.py` | 160 | low | upstream PR candidate (A03, publish only complete desktop imports) | Merged upstream |
 | **P16** | `b_upstream_pr` | `app/core/gallery.py`, `tools/test_audit_281.py` | 190 | low | upstream PR candidate (A02 desktop gallery collisions) | Merged upstream |
 | **P17** | `b_upstream_pr` | `android/app/src/main/python/bridge_download.py` | 12 | low | upstream PR candidate for media identity checks on URL refresh | Merged upstream |
-| **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 220 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
+| **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 260 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
 | **P19** | `b_upstream_pr` | `app/task_store.py`, `tools/offline/boundaries.py` | 115 | low | desktop task snapshot batching | Merged upstream |
 | **P20** | `c_local_only` | `.github/workflows/ci.yml` | 4 | low | none (P25 offscreen test) | Equivalent Apple-owned workflow |
 | **P21** | `b_upstream_pr` | `pan/internal/queue/transfer_test.go` | 18 | low | upstream PR candidate (Windows transfer lifecycle test, #52) | Merged upstream |

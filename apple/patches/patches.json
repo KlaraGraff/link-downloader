@@ -369,7 +369,7 @@
         "app/config.py",
         "tools/test_gui_smoke.py"
       ],
-      "max_changed_lines": 140,
+      "max_changed_lines": 160,
       "reason": "A failed copy left a partial import that startup silently applied. Stage in a sibling directory, verify a ready manifest and quarantine unmarked or incomplete generations. Includes the P01 executable suffix in config.py and P30 cold-start isolation in the GUI smoke tests, which also pin LD_BOUNDED_HISTORY=0 because their History cases drive the old list widgets (P28), and the P36 widget ownership test.",
       "upstream_pr": {
         "status": "none",
@@ -442,8 +442,8 @@
         "tools/guikit.py",
         "tools/offline/tasks.py"
       ],
-      "max_changed_lines": 220,
-      "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors. GUI smoke also verifies offscreen mode and stubs native effects.",
+      "max_changed_lines": 260,
+      "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors. GUI smoke also verifies offscreen mode, stubs native effects and runs on macOS and Linux: paths without a drive letter, no drawn caption buttons, the Mac settings text and a stand-in for the Keychain.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Avoid quadratic startup work in both desktop clients while preserving live events and failure alerts."
