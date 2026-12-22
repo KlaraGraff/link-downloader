@@ -303,6 +303,10 @@ class IconButton(_HoverButton):
         if tip:
             self.setToolTip(tip)
 
+    def setToolTip(self, tip):
+        super().setToolTip(tip)
+        self.setAccessibleName(tip)     # 只有图标没有文字：读屏软件靠它念出按钮是做什么的
+
     def set_icon(self, name, tip=None):
         self._icon = name
         if tip is not None:
