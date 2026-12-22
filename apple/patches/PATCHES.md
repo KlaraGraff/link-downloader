@@ -21,7 +21,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P12** | `b_upstream_pr` | `pan/internal/fsutil/rename_other.go`, new `rename_darwin.go` + `rename_darwin_test.go` | 600 | low | not prepared yet | Merged upstream |
 | **P13** | `b_upstream_pr` | `app/page_sniff.py`, `app/sniffer.py`, `tools/offline/login.py` | 200 | medium | not prepared yet (upstream PR candidate: platform-neutral sniff fixes) | Merged upstream |
 | **P14** | `b_upstream_pr` | new `app/danmaku_seg.py`, `android/app/src/main/python/bridge_extras.py`, `android/app/build.gradle.kts`, `tools/offline/render.py`, new `tools/offline/fixtures/bili_dm_seg.b64` | 530 | low | not prepared yet (upstream PR candidate: full Bilibili danmaku via seg.so) | Merged upstream |
-| **P15** | `b_upstream_pr` | `app/config.py`, `tools/test_gui_smoke.py` | 125 | low | upstream PR candidate (A03, publish only complete desktop imports) | Merged upstream |
+| **P15** | `b_upstream_pr` | `app/config.py`, `tools/test_gui_smoke.py` | 140 | low | upstream PR candidate (A03, publish only complete desktop imports) | Merged upstream |
 | **P16** | `b_upstream_pr` | `app/core/gallery.py`, `tools/test_audit_281.py` | 190 | low | upstream PR candidate (A02 desktop gallery collisions) | Merged upstream |
 | **P17** | `b_upstream_pr` | `android/app/src/main/python/bridge_download.py` | 12 | low | upstream PR candidate for media identity checks on URL refresh | Merged upstream |
 | **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 220 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
@@ -41,6 +41,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P32** | `b_upstream_pr` | `pan/internal/engine/download_test.go` | 37 | low | candidate (#95 uses `testing/synctest` virtual time to prevent timing flakes on slow CI runners) | Upstream removes the wall-clock dependency from `TestRateLimit` |
 | **P33** | `c_local_only` | `perf-report/history-results.md`, `perf-report/history_probe.py` | 260 | low | merged #67 first-page History regression measurement and reproducible disposable-fixture probe | Replaced by a current matched History performance report |
 | **P34** | `b_upstream_pr` | new `pan/internal/provider/torrent/listen.go` + `listen_test.go`, `collision_test.go`, `swarm_test.go`, `torrent_test.go` in the same folder | 120 | low | not prepared yet (start the BT client on a UDP-usable port; call site in P02) | Merged upstream or fixed in the torrent library |
+| **P35** | `b_upstream_pr` | `requirements.txt`, `constraints.txt`, `notices/windows.txt`, `notices/manifest.json` | 140 | medium | not prepared yet (PySide6 6.12.1 fixes widget ownership, PYSIDE-3479; regression test counted in P15) | Upstream pins PySide6 6.12.1 or later |
 
 ### P30 notes
 
