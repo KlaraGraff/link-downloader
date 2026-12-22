@@ -311,7 +311,7 @@ class HistoryListView(QListView):
         if self._keeps_picks(event):
             return
         # Without pointer movement, the second half of a double-click on trash lands on the next row itself.
-        repeat = repeats_delete(self._history_window, event.globalPosition().toPoint())
+        repeat = repeats_delete(self._history_window, event.globalPosition().toPoint(), event.timestamp())
         self._pressed_key = None if repeat else self._key(self.indexAt(event.position().toPoint()))
         super().mousePressEvent(event)
 

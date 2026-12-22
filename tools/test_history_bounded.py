@@ -19,7 +19,7 @@ from PySide6.QtGui import QAccessible, QEnterEvent, QHelpEvent, QImage, QMouseEv
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QListView, QMainWindow, QHBoxLayout, QLabel, QStyleOptionViewItem, QToolTip, QVBoxLayout
 
-from app import gdrive, history_rows
+from app import gdrive
 from app.cloud_ui import CloudMixin, _CloudSignals
 from app.history import History, PAN, VIDEO
 from app.history_rows import HistoryRow, ParseRow
@@ -565,7 +565,15 @@ class BoundedHistoryTest(unittest.TestCase):
         self.app.processEvents()
         return row
 
-    def _click_under(self, page, area, pos):
+    def _click_at(self, widget, pos, at, press=QEvent.MouseButtonPress):
+        """Click with an explicit input time; QTest spaces its own clicks out past the double-click interval."""
+        for kind, held in ((press, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
+            event = QMouseEvent(kind, QPointF(pos), QPointF(widget.mapToGlobal(pos)),
+                                Qt.LeftButton, held, Qt.NoModifier)
+            event.setTimestamp(at)
+            QApplication.sendEvent(widget, event)
+
+    def _click_under(self, page, area, pos, at):
         """Move 1 px and click whatever widget is now under the pointer."""
         # sendEvent, not QTest.mouseMove: Qt drops a move to where the pointer already is.
         point = QPointF(pos + QPoint(1, 0))
@@ -575,7 +583,7 @@ class BoundedHistoryTest(unittest.TestCase):
         if page.hist_bounded_view is None:
             self._hover_legacy_row(page)
         target = area.childAt(pos + QPoint(1, 0)) or area
-        QTest.mouseClick(target, Qt.LeftButton, pos=target.mapFrom(area, pos + QPoint(1, 0)))
+        self._click_at(target, target.mapFrom(area, pos + QPoint(1, 0)), at)
 
     def _finish_jobs(self, page):
         while page.jobs:
@@ -583,7 +591,7 @@ class BoundedHistoryTest(unittest.TestCase):
             done(work())
         self.app.processEvents()
 
-    def _double_click_trash(self, mode, bounded, move=True):
+    def _double_click_trash(self, mode, bounded, move=True, show_more=False):
         if bounded:
             os.environ['LD_BOUNDED_HISTORY'] = '1'
         else:
@@ -603,6 +611,11 @@ class BoundedHistoryTest(unittest.TestCase):
         page.show()
         page._refresh_history(reset=True)
         self._finish_jobs(page)
+        if show_more:
+            page._more_history()
+            self._finish_jobs(page)
+            self.assertEqual(sum(isinstance(page.hist_list.itemAt(i).widget(), (HistoryRow, ParseRow))
+                                 for i in range(page.hist_list.count())), 450)
 
         def trash_under_first_row():
             self.app.processEvents()          # settle first-show layout before hovering
@@ -622,23 +635,26 @@ class BoundedHistoryTest(unittest.TestCase):
 
         before = count()
         area, button, pos = trash_under_first_row()
-        QTest.mouseClick(button, Qt.LeftButton)
+        interval = QApplication.doubleClickInterval()
+        self._click_at(button, button.rect().center(), 10000)
         self._finish_jobs(page)
+        # Rebuilding a long legacy list can hold the second click back past the interval.
+        QTest.qWait(interval + 50)
+        second = 10000 + interval // 2
         if move:
-            self._click_under(page, area, pos)
+            self._click_under(page, area, pos, second)
         else:
             target = area.childAt(pos) or area          # no hover, so this is the row itself
             at = target.mapFrom(area, pos)
-            QTest.mouseClick(target, Qt.LeftButton, pos=at)
-            QTest.mouseDClick(target, Qt.LeftButton, pos=at)
+            self._click_at(target, at, second)
+            self._click_at(target, at, second, QEvent.MouseButtonDblClick)
         self._finish_jobs(page)
         self.assertEqual(count(), before - 1)
         self.assertEqual(followed, [], 'the second click must not act on the next row')
 
         # A later, separate click on the same spot still deletes.
-        QTest.qWait(QApplication.doubleClickInterval() + 50)
         _, button, _ = trash_under_first_row()
-        QTest.mouseClick(button, Qt.LeftButton)
+        self._click_at(button, button.rect().center(), 10000 + interval + 50)
         self._finish_jobs(page)
         self.assertEqual(count(), before - 2)
         page.close()
@@ -649,6 +665,11 @@ class BoundedHistoryTest(unittest.TestCase):
                 for move in (True, False):
                     with self.subTest(bounded=bounded, mode=mode, move=move):
                         self._double_click_trash(mode, bounded, move)
+
+    def test_double_click_on_trash_in_a_long_legacy_list(self):
+        for mode in ('parses', 'downloads'):
+            with self.subTest(mode=mode):
+                self._double_click_trash(mode, False, show_more=True)
 
     def test_right_click_keeps_multi_selection(self):
         os.environ['LD_BOUNDED_HISTORY'] = '1'
@@ -822,7 +843,6 @@ class BoundedHistoryTest(unittest.TestCase):
 
         def exercise(expected):
             calls.clear()
-            history_rows._last_delete = None        # each pass is a new click, not a double-click
             for button in hover():
                 QTest.mouseClick(button, Qt.LeftButton, pos=button.rect().center())
             self.assertEqual(calls, expected)

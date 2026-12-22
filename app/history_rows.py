@@ -1,7 +1,7 @@
 """历史页和侧边栏的下载记录与解析记录。"""
 import os
-import time
 from typing import NamedTuple
+import shiboken6
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import QGuiApplication, QPainter
 from PySide6.QtWidgets import QApplication, QCheckBox, QHBoxLayout, QVBoxLayout, QWidget
@@ -69,15 +69,27 @@ def row_action_specs(win, row, downloads):
     )
 
 
-_last_delete = None        # (window, spot around the clicked trash button, time)
+_last_delete = None        # (window, spot around the clicked trash button, input time in ms)
 
 
-def repeats_delete(win, pos):
+def repeats_delete(win, pos, at):
     """Whether a click at global pos is the second half of a double-click on a trash button."""
     if _last_delete is None:
         return False
-    owner, spot, at = _last_delete
-    return owner is win and spot.contains(pos) and time.monotonic() - at < QApplication.doubleClickInterval() / 1000
+    # Input time, not handling time: rebuilding a long list can hold the second click back past the interval.
+    owner, spot, deleted_at = _last_delete
+    return owner is win and spot.contains(pos) and 0 <= at - deleted_at < QApplication.doubleClickInterval()
+
+
+class RowActionButton(IconButton):
+    """Remembers when the click behind clicked() was made; None for the keyboard and accessibility."""
+    clicked_at = None
+
+    def mouseReleaseEvent(self, e):
+        self.clicked_at = e.timestamp()
+        super().mouseReleaseEvent(e)
+        if shiboken6.isValid(self):
+            self.clicked_at = None
 
 
 def build_row_actions(win, row, downloads, parent=None, resolve=None):
@@ -93,22 +105,22 @@ def build_row_actions(win, row, downloads, parent=None, resolve=None):
         global _last_delete
         target = resolve() if resolve else row
         # A deleted row's neighbour slides under the pointer with its own buttons.
-        if target is None or repeats_delete(win, button.mapToGlobal(button.rect().center())):
+        at = button.clicked_at
+        if target is None or (at is not None and repeats_delete(win, button.mapToGlobal(button.rect().center()), at)):
             return
         if slot:
             # Read the position first: the slot may tear the button down.
             margin = QApplication.startDragDistance()
             spot = QRect(button.mapToGlobal(QPoint()), button.size()).adjusted(-margin, -margin, margin, margin)
             slot(target)
-            if button.accessibleName().startswith('删除'):
-                # Stamp after the slot, so a second click queued behind a slow delete still counts.
-                _last_delete = (win, spot, time.monotonic())
+            if at is not None and button.accessibleName().startswith('删除'):
+                _last_delete = (win, spot, at)
         else:
             menu = win._item_menu if downloads else win._parse_menu
             menu(target, button.mapToGlobal(QPoint(0, button.height() + 4)))
 
     for icon, tip, slot, enabled in row_action_specs(win, row, downloads):
-        button = IconButton(icon, tip, size=30, icon_size=17)
+        button = RowActionButton(icon, tip, size=30, icon_size=17)
         button.setAccessibleName(tip)
         button.setObjectName('historyRowAction')
         button.clicked.connect(lambda _=False, b=button, action=slot: invoke(b, action))
@@ -169,7 +181,7 @@ class HistoryRow(QWidget):
         super().leaveEvent(e)
 
     def mouseDoubleClickEvent(self, e):
-        if self.exists and not repeats_delete(self.win, e.globalPosition().toPoint()):
+        if self.exists and not repeats_delete(self.win, e.globalPosition().toPoint(), e.timestamp()):
             os.startfile(self.h['filepath'])
 
     def paintEvent(self, e):
@@ -228,7 +240,7 @@ class ParseRow(QWidget):
 
     def mouseReleaseEvent(self, e):
         if (e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint())
-                and not repeats_delete(self.win, e.globalPosition().toPoint())):
+                and not repeats_delete(self.win, e.globalPosition().toPoint(), e.timestamp())):
             if not self.pick.isHidden():
                 self.pick.click()
             else:
