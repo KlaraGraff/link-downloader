@@ -83,7 +83,7 @@ if HAVE_QT:
         SIGNAL, QBuffer, QEvent, QEventLoop, QIODevice, QMetaMethod, QObject, QPoint, QPointF, QProcess, Qt, QTimer, QtMsgType, Signal,
         qInstallMessageHandler,
     )
-    from PySide6.QtGui import QColor, QDesktopServices, QEnterEvent, QGuiApplication, QImage, QMouseEvent, QWheelEvent
+    from PySide6.QtGui import QColor, QDesktopServices, QEnterEvent, QFontDatabase, QGuiApplication, QImage, QMouseEvent, QWheelEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import (
         QAbstractButton, QAbstractSlider, QAbstractSpinBox, QComboBox, QDialog, QFileDialog, QLabel, QLineEdit, QMenu, QPlainTextEdit, QTextEdit,
@@ -92,7 +92,7 @@ if HAVE_QT:
 
     from app import (
         app_update, bili_lists, bilibili, browser, collection, comments, core, core_update, explain, gui, library_ui,
-        page_sniff, pan, pan_ui, runtime_update, sniffer, titlebar, ui,
+        page_sniff, pan, pan_ui, runtime_update, secure_store, sniffer, titlebar, ui,
     )
 
 
@@ -150,7 +150,8 @@ class LogTrap(logging.Handler):
 
 
 # 没有屏幕时 Qt 自己会说的几句，和软件无关：没有系统字体、不能把窗口提到最前面之类
-QT_FINE = re.compile(r'Cannot find font directory|Qt no longer ships fonts|FT_New_Face failed|This plugin does not support')
+QT_FINE = re.compile(r'Cannot find font directory|Qt no longer ships fonts|FT_New_Face failed|This plugin does not support'
+                     r'|No such signal QPlatformNativeInterface::systemTrayWindowChanged')         # Linux 上 offscreen 没有托盘接口
 
 
 def _qt_message(kind, _ctx, text):
@@ -325,6 +326,9 @@ def guard():
         (core_update, 'update_frozen', lambda *_a, **_k: ('1', '1', False)),
         (runtime_update, 'check_update', lambda *_a, **_k: None), (runtime_update, 'install', fake_download),
         (app_update, 'check', lambda *_a, **_k: None), (app_update, 'download_installer', fake_download),
+        # 每台电脑不一样的：装了哪些字体（只留软件自带的）、有没有 node / bun
+        (QFontDatabase, 'families', lambda *_a, find=QFontDatabase.families, **_k: [f for f in find() if f.startswith('VD')]),
+        (core, '_find_js_runtimes', lambda verify=True: {'node': {}}),
         # 读视频文件
         (gui, 'ffmpeg_dir', lambda: os.path.join(BOX, 'ffmpeg')), (library_ui, 'probe', lambda *_a, **_k: MEDIA),
         (library_ui.LibraryCovers, '_from_video', staticmethod(lambda *_: QImage.fromData(png()))),
@@ -686,7 +690,8 @@ def _plain(text):
     """每次不一样的去掉：数字写成 N，路径写成 <路径>，几分钟前都算「刚刚」；太长的只留前面"""
     text = re.sub(r'<[^>]+>', '', text)
     # TEMP 可能有空格。只有本次测试的目录前缀可以跨空格，路径后面的操作文字仍须核对。
-    if ' ' in BOX and ':' in text:
+    posix = BOX.startswith('/')             # Mac、Linux 的路径没有盘符，只认本次测试的目录
+    if posix or ' ' in BOX and ':' in text:
         # 详情页在斜杠、下划线、长单词等位置加断行机会，评论窗口会从中间缩短路径。
         if '…' in text:
             def restore(match):
@@ -699,7 +704,8 @@ def _plain(text):
                         if tail.startswith(root[start:]):
                             return BOX[:start]
                 return match.group()
-            text = re.sub(r'\b([A-Za-z]:[\\/][^…\r\n]*?)…', restore, text)
+            start_of = r'(?<![\w/:])(/' if posix else r'\b([A-Za-z]:[\\/]'
+            text = re.sub(start_of + r'[^…\r\n]*?)…', restore, text)
         box = r'\u200b?'.join(r'[\\/]' if ch in '\\/' else re.escape(ch) for ch in BOX) + r'\u200b?'
         stop = r'\s，。；：！？、（）'
         text = re.sub(box + rf'(?:[\\/][^{stop}]*)?(?=$|[{stop}])', '<路径>', text, flags=re.I)
@@ -744,7 +750,9 @@ def same_as_list(test):
         _new[test] = [x for x in WORDS if not any(x in had for had in _new.values())]
         return
     want = listed()
-    gone = [x for x in sorted(want.get(test, ())) if x not in WORDS]
+    # 名单是在 Windows 上写的。Mac 用系统自己的红绿灯，窗口里没有画出来的这几个按钮
+    native = {('MainWindow', '按钮', x) for x in ('最小化', '最大化', '还原', '关闭')} if WIN.frameless.buttons is None else ()
+    gone = [x for x in sorted(want.get(test, ())) if x not in WORDS and x not in native]
     more = [x for x in WORDS if not any(x in had for had in want.values())]
     if gone or more:
         raise AssertionError('看得见的东西和 tools/gui_items.txt 不一样（界面真的改了的话，怎么重新写见 guikit.py 开头）：'
@@ -1402,6 +1410,8 @@ def start():
     platform._syscmd_ver = lambda system='', release='', version='', *_a, **_k: (system, release, version)
     if not hasattr(os, 'startfile'):
         mock.patch.object(os, 'startfile', create=True).start()
+    if not secure_store.available():        # Mac、Linux：正式的 Mac 版启动时接上钥匙串，测试不碰钥匙串，接一个假的
+        secure_store.set_backend(lambda data: data[::-1], lambda data: data[::-1])
     for obj, name, new in guard():
         mock.patch.object(obj, name, same_args(obj, name, new)).start()
     for mod in app_modules().values():

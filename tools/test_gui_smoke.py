@@ -505,6 +505,16 @@ class SnapshotTextTest(unittest.TestCase):
             self.assertEqual(kit._plain(rf'{box}-other\下载'), r'<路径> Temp [QA]\vd-test-a_b-other\下载')
             self.assertEqual(kit._plain(r'D:\下载 打开 取消'), '<路径> 打开 取消')
 
+    def test_temp_path_without_drive(self):
+        """Mac、Linux：只认本次测试的目录，别的路径、网址原样留着"""
+        box = '/tmp/vd-test-a_b'
+        with mock.patch.object(kit, 'BOX', box):
+            self.assertEqual(kit._plain(f'已存到 {box}/下载 打开文件夹'), '已存到 <路径> 打开文件夹')
+            self.assertEqual(kit._plain('/\u200btmp/\u200bvd-test-a_\u200bb/\u200b下载/\u200b旧视频.mp4'), '<路径>')
+            self.assertEqual(kit._plain('/tmp/vd-t…t-a_b/下载/评论'), '<路径>')
+            for text in (f'{box}-other/下载', '/usr/local/bin', 'https://example.com/tmp/page'):
+                self.assertEqual(kit._plain(text), text)
+
 
 @needs('PySide6')
 class DialogTest(kit.Smoke):
@@ -1534,6 +1544,9 @@ class WindowTest(kit.Smoke):
     def test_title_bar(self):
         """右上角画出来的最小化、最大化按钮（关闭在 QuitTest 里点）"""
         bar = WIN.frameless.buttons
+        if sys.platform != 'win32':         # 用系统自己的窗口按钮，不能再画一套
+            self.assertIsNone(bar)
+            return
         for b in (bar.bmin, bar.bmax, bar.bclose):
             kit.hover(b)
             kit.look(b)
