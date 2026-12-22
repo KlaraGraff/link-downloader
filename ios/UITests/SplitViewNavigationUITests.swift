@@ -4,7 +4,7 @@ import XCTest
 final class SplitViewNavigationUITests: XCTestCase {
     private static let uiTimeout: TimeInterval = 6
     private static let pages = [
-        ("sidebar-tasks", "下载"), ("sidebar-library", "历史记录"), ("sidebar-section-1", "分区记录"),
+        ("sidebar-tasks", "下载"), ("sidebar-library", "历史记录"), ("sidebar-section-1", "收藏视频"),
         ("sidebar-pan", "网盘"), ("sidebar-telegram", "Telegram"),
         ("sidebar-help", "新手帮助")
     ]
