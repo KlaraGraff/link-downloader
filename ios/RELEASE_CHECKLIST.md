@@ -1,7 +1,7 @@
 # iOS 发布与 TestFlight 操作清单（给 maple）
 
 > 适用仓库：`KlaraGraff/link-downloader`（非官方 iOS 移植分支，GPL-3.0）。
-> 本清单所有脚本均只在本机执行构建与导出，**不会自动上传 App Store Connect，也不会自动发布 GitHub Release 或更新线上软件源**；最终发布渠道与上传操作由你本人确认并执行。
+> 本清单所有脚本均只在本机执行构建与导出，**不会自动上传 App Store Connect，也不会自动发布 GitHub Release 或更新线上软件源**；最终发布渠道由你本人决定；TestFlight 上传须经你同意后，由代理执行（见下文第 3 步）。
 
 ---
 
@@ -45,9 +45,20 @@ TESTFLIGHT_SHARE_PROFILE = linkdownloader.ShareExtension AppStore 1220
 
 干净工作区先运行 `ios/Scripts/build_pan.sh`，再运行 `ios/Scripts/archive_testflight.sh`。脚本预检描述文件和证书，用同一身份归档并导出 `ReleaseTestFlight`，不申请证书或更新描述文件。
 
-### 3. 单独上传
+### 3. 单独上传（维护者同意后由代理执行）
 
-在 **Transporter** 登录 Apple ID，拖入 `ios/Build/TestFlight-Export/` 中刚导出的 IPA，核对后点击 **交付（Deliver）**。
+每次上传前先取得维护者同意。Apple ID 密码、登录和二次验证只由维护者本人处理：Xcode 里需已登录有上传权限的账户，遇到要求登录时停下交给维护者。
+
+复制上一步生成的导出选项，把 `destination` 改为 `upload`，再用同一个归档上传：
+
+```bash
+cp ios/Build/TestFlight-ExportOptions.plist ios/Build/TestFlight-UploadOptions.plist
+/usr/libexec/PlistBuddy -c "Set :destination upload" ios/Build/TestFlight-UploadOptions.plist
+xcodebuild -exportArchive \
+  -archivePath ios/Build/LinkDownloader-TestFlight.xcarchive \
+  -exportPath ios/Build/TestFlight-Upload \
+  -exportOptionsPlist ios/Build/TestFlight-UploadOptions.plist
+```
 
 ### 4. 配置 TestFlight 内部测试组（Internal Testing，免审核）
 
