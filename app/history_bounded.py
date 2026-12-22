@@ -3,10 +3,10 @@ import os
 
 from PySide6.QtCore import QAbstractListModel, QModelIndex, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QToolTip
+from PySide6.QtWidgets import QListView, QHBoxLayout, QStyle, QStyledItemDelegate, QToolTip, QWidget
 
 from .cloud_ui import CloudMixin
-from .history_rows import describe_download, describe_parse
+from .history_rows import build_row_actions, describe_download, describe_parse
 from .theme import PLATFORM_COLORS, P, c
 from .ui import plain_tip, px_font
 
@@ -232,10 +232,162 @@ class HistoryModel(QAbstractListModel):
         return None
 
 
+class HistoryListView(QListView):
+    """Show one accessible row action strip over the currently hovered row."""
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._history_window = None
+        self._pressed_key = None
+        self._action_key = None
+        self._action_widget = None
+        self._action_row = -1
+        self._action_width = 0
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
+        self._action_strip = QWidget(self.viewport())
+        self._action_strip.setObjectName('HistoryRowActions')
+        self._action_layout = QHBoxLayout(self._action_strip)
+        self._action_layout.setContentsMargins(4, 2, 4, 2)
+        self._action_layout.setSpacing(0)
+        self._action_strip.installEventFilter(self)
+        self.viewport().installEventFilter(self)
+        self._action_strip.hide()
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide_actions)
+        self.verticalScrollBar().valueChanged.connect(self.hide_actions)
+
+    def set_history_window(self, window):
+        self._history_window = window
+        model = self.model()
+        for signal in (model.modelAboutToBeReset, model.rowsAboutToBeInserted,
+                       model.rowsAboutToBeRemoved, model.rowsAboutToBeMoved, model.layoutAboutToBeChanged):
+            signal.connect(self.invalidate_actions)
+        model.dataChanged.connect(self._row_changed)
+
+    def invalidate_actions(self):
+        self.hide_actions()
+        self._pressed_key = None
+
+    def _row_changed(self, first, last):
+        if first.row() <= self._action_row <= last.row():
+            index = self.model().index(self._action_row, 0)
+            row = self.action_row(index)
+            # Upload ticks change labels without changing the actions under a held press.
+            if not row or self._key(index) != self._action_key or row.get('exists') != self._action_exists:
+                self.hide_actions()
+
+    def action_row(self, index):
+        window = self._history_window
+        if (window is None or window.hist_picking or window.hist_scope != window._history_scope()
+                or not index.isValid() or index.model() is not self.model()):
+            return None
+        if not 0 <= index.row() < len(self.model().rows):
+            return None
+        row = self.model().rows[index.row()]
+        if row and ('filepath' in row) == (window.hist_mode == 'downloads'):
+            return row
+        return None
+
+    def _key(self, index):
+        row = self.action_row(index)
+        return (self._history_window.hist_scope, row['id']) if row else None
+
+    def mousePressEvent(self, event):
+        self._pressed_key = self._key(self.indexAt(event.position().toPoint()))
+        super().mousePressEvent(event)
+
+    def pressed_row(self, index):
+        if self._pressed_key is not None and self._pressed_key == self._key(index):
+            return self.action_row(index)
+        return None
+
+    def _set_delegate_action_row(self, row, width=0):
+        delegate = self.itemDelegate()
+        if hasattr(delegate, 'action_row'):
+            old = delegate.action_row
+            delegate.action_row, delegate.action_width = row, width
+            for index_row in {old, row}:
+                if index_row >= 0:
+                    index = self.model().index(index_row, 0)
+                    self.viewport().update(self.visualRect(index))
+
+    def show_actions_for(self, index):
+        key = self._key(index)
+        if key is None:
+            self.hide_actions()
+            return
+        if key == self._action_key:
+            self._hide_timer.stop()
+            return
+        self.hide_actions()
+        self._action_key = key
+        self._action_row = index.row()
+        self._action_exists = self.action_row(index).get('exists')
+
+        def resolve():
+            # Identity also rejects a queued click after re-hovering the same ID.
+            if self._action_key is key and self._key(index) == key:
+                return self.action_row(index)
+            return None
+
+        downloads = self._history_window.hist_mode == 'downloads'
+        self._action_widget = build_row_actions(self._history_window, self.action_row(index),
+                                                downloads, self._action_strip, resolve)
+        self._action_layout.addWidget(self._action_widget)
+        self._action_widget.show()
+        self._action_layout.activate()
+        rect = self.visualRect(index)
+        self._action_strip.adjustSize()
+        self._action_strip.move(max(0, self.viewport().width() - self._action_strip.width() - 4),
+                                rect.top() + (rect.height() - self._action_strip.height()) // 2)
+        self._action_width = self._action_strip.width() + 4
+        self._set_delegate_action_row(self._action_row, self._action_width)
+        self._hide_timer.stop()
+        self._action_strip.show()
+        self._action_strip.raise_()
+
+    def hide_actions(self):
+        self._hide_timer.stop()
+        if self._action_row >= 0:
+            self._action_row = -1
+            self._action_width = 0
+            self._set_delegate_action_row(-1)
+        self._action_key = None
+        self._action_strip.hide()
+        if self._action_widget is not None:
+            self._action_widget.setEnabled(False)
+            self._action_layout.removeWidget(self._action_widget)
+            self._action_widget.hide()
+            self._action_widget.deleteLater()
+            self._action_widget = None
+
+    def resizeEvent(self, event):
+        self.hide_actions()
+        super().resizeEvent(event)
+
+    def eventFilter(self, watched, event):
+        if watched is self.viewport():
+            if event.type() == event.Type.MouseMove:
+                self.show_actions_for(self.indexAt(event.position().toPoint()))
+            elif event.type() == event.Type.Leave:
+                self._hide_timer.start(120)
+            elif event.type() == event.Type.Wheel:
+                self.hide_actions()
+        elif watched is self._action_strip:
+            if event.type() == event.Type.Enter:
+                self._hide_timer.stop()
+            elif event.type() == event.Type.Leave:
+                self._hide_timer.start(120)
+        return super().eventFilter(watched, event)
+
+
 class HistoryDelegate(QStyledItemDelegate):
     def __init__(self, downloads, parent=None):
         super().__init__(parent)
         self.downloads = downloads
+        self.action_row = -1
+        self.action_width = 0
 
     def sizeHint(self, option, index):
         return QSize(0, 62)
@@ -283,7 +435,8 @@ class HistoryDelegate(QStyledItemDelegate):
                              metrics.elidedText(text, Qt.ElideRight, int(rect.width())))
 
         label(desc.platform, QRectF(31, 20, tag_width - 22, 22), 'text2')
-        width = max(1, option.rect.width() - 126)
+        reserved = self.action_width if index.row() == self.action_row else 0
+        width = max(1, option.rect.width() - 126 - reserved)
         label(index.data(Qt.ItemDataRole.AccessibleDescriptionRole), QRectF(116, 32, width, 22), 'text3')
         painter.setFont(px_font(14))
         missing = self.downloads and not index.data(Qt.ItemDataRole.UserRole).get('exists', True)

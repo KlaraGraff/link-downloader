@@ -76,8 +76,8 @@
         "pan/internal/provider/telegram/telegram.go",
         "pan/internal/provider/torrent/torrent.go"
       ],
-      "max_changed_lines": 6,
-      "reason": "Telegram device info switch lacks case \"ios\"; torrent client needs mobile connection cap on iOS to avoid fd/memory exhaustion.",
+      "max_changed_lines": 14,
+      "reason": "Telegram device info switch lacks case \"ios\"; torrent client needs mobile connection cap on iOS to avoid fd/memory exhaustion. torrent.go also starts its client through newClient (P34).",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "3-line stdlib runtime.GOOS == \"ios\" addition alongside existing android/darwin cases."
@@ -682,8 +682,8 @@
         "app/history_bounded.py",
         "tools/test_history_bounded.py"
       ],
-      "max_changed_lines": 1320,
-      "reason": "Use a Qt list model and cursor-based paging to avoid rebuilding the history list on each load. Shared row descriptions preserve legacy labels, tooltips and accessible metadata, with throttled cloud updates and same-fixture comparisons. Includes accessible native list items, Command-R reveal and offscreen tests for accessibility, selection, paging and concurrent changes. Window state counts under P07. Direct history tests now bootstrap and verify offscreen isolation. Includes the optional macOS download history Play hook (LD_MAC_PLAYER=1).",
+      "max_changed_lines": 2088,
+      "reason": "Use a Qt list model and cursor-based paging to avoid rebuilding the history list on each load. Preserve held clicks across upload ticks, retire controls when availability changes and keep legacy click focus Mac-only. The additional eight lines of budget cover the Mac background refresh focus regression test after using four spare lines. Validate hover actions against the displayed scope and ID, discard stale clicks after model changes and test button hit areas across refreshes. Scope-safe paging plus shared row descriptions and action definitions preserve legacy labels, tooltips, accessible metadata, hover controls, activation and copy confirmation, with throttled cloud updates and same-fixture comparisons through real delegate paint, help events and menu builders. Includes accessible native list items, focused-list Command-R reveal and offscreen tests for action states, menu order, selection, paging and concurrent changes. Merged #102 adds a scope-switch paging guard and failed-load retry handling. Window state counts under P07. Direct history tests bootstrap and verify offscreen isolation. Includes the optional macOS download history Play hook (LD_MAC_PLAYER=1).",
       "upstream_pr": {
         "status": "none",
         "pitch": "Bounded history is opt-in on all platforms with LD_BOUNDED_HISTORY=1."
@@ -691,7 +691,7 @@
       "conflict_risk": "medium",
       "verified_by": [
         "/Users/OA/Creation/link/.venv/bin/python -B -m unittest apple.macos.tests.test_player_actions",
-        "QT_QPA_PLATFORM=offscreen python -m unittest tools.test_history_bounded"
+        "env -u LD_HOST_BROWSER_TESTS QT_QPA_PLATFORM=offscreen /Users/OA/Creation/link/.venv/bin/python -B -m unittest tools.test_history_bounded"
       ],
       "removal_condition": "Native macOS history list or equivalent upstream support"
     },
@@ -798,6 +798,58 @@
         "cd pan && go test -tags nowebtorrent,purego_utp ./internal/engine -run '^TestRateLimit$' -count=1"
       ],
       "removal_condition": "Upstream makes TestRateLimit independent of wall-clock timing."
+    },
+    {
+      "id": "P33",
+      "title": "Keep the macOS History regression measurement reproducible",
+      "category": "c_local_only",
+      "platforms": [
+        "macos"
+      ],
+      "files": [
+        "perf-report/history-results.md",
+        "perf-report/history_probe.py"
+      ],
+      "max_changed_lines": 260,
+      "reason": "Preserve merged PR #67's first-page History regression report and its reproducible probe, which uses disposable temporary fixtures. The recordings are covered by the Apple-owned perf-report/recordings prefix.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Retain the measurement until a current matched History performance report replaces it."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "PYTHONPATH=. QT_QPA_PLATFORM=offscreen python -Bu perf-report/history_probe.py --compare"
+      ],
+      "removal_condition": "Replaced by a current matched History performance report."
+    },
+    {
+      "id": "P34",
+      "title": "Start the BT client on a port whose UDP side is usable",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "windows",
+        "macos",
+        "ios",
+        "android"
+      ],
+      "files": [
+        "pan/internal/provider/torrent/listen.go",
+        "pan/internal/provider/torrent/listen_test.go",
+        "pan/internal/provider/torrent/collision_test.go",
+        "pan/internal/provider/torrent/swarm_test.go",
+        "pan/internal/provider/torrent/torrent_test.go"
+      ],
+      "max_changed_lines": 120,
+      "reason": "The torrent library picks a random TCP port and reuses it for UDP. Windows reserves blocks of UDP ports, so its retries can all fail and BT does not start.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Pick the port from the UDP side first."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "cd pan && go test ./internal/provider/torrent"
+      ],
+      "removal_condition": "Merged upstream, or the torrent library picks a UDP-usable port itself"
     }
   ]
 }

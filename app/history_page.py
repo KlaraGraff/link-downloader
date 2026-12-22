@@ -5,7 +5,7 @@ import os
 import shiboken6
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QListView, QVBoxLayout
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLineEdit, QListView, QVBoxLayout
 from . import comments, core, icons, ui
 from .folder_dialog import FolderDialog, TextDialog
 from .history import PAN, VIDEO
@@ -15,7 +15,7 @@ from .ui import Chip, HLine
 from .fmt import fmt_ago
 from .ui_kit import COLUMN, reveal_in_explorer, button, label, clear_widget, centered, scroll_area
 from .history_rows import HistoryRow, ParseRow
-from .history_bounded import HistoryDelegate, HistoryModel, prepare_rows, enabled as bounded_history_enabled
+from .history_bounded import HistoryDelegate, HistoryListView, HistoryModel, prepare_rows, enabled as bounded_history_enabled
 
 log = logging.getLogger('app')
 
@@ -112,7 +112,7 @@ class HistoryPage:
 
     def _delete_parse(self, rec):
         self.history.delete_parse(rec['id'])
-        self._remove_bounded_history_id(rec['id'])
+        self._remove_bounded_history_id(rec['id'], 'parses')
         self._after_history_change()
 
     def _record_parse(self, kind, pkey, title, platform, uploader, url, info='', count=0, size=0):
@@ -287,14 +287,9 @@ class HistoryPage:
         self.hist_scroll = scroll_area(centered(col, COLUMN, (32 - lane, 0, 32 - lane, 0)), bar='fluent_center')
         self.hist_bounded_view = None
         if bounded_history_enabled(MAC):
-            self.hist_bounded_view = QListView()
+            self.hist_bounded_view = HistoryListView()
             self.hist_bounded_view.setObjectName('HistoryList')
             self.hist_bounded_view.setAccessibleName('历史记录')
-            if MAC:
-                # Qt maps Ctrl to Command on macOS. Limit reveal to the focused list.
-                reveal = QShortcut(QKeySequence('Ctrl+R'), self.hist_bounded_view)
-                reveal.setContext(Qt.ShortcutContext.WidgetShortcut)
-                reveal.activated.connect(self._reveal_bounded_download)
             self.hist_bounded_view.setUniformItemSizes(True)
             self.hist_bounded_view.setSelectionMode(QListView.SelectionMode.ExtendedSelection)
             self.hist_bounded_view.setEditTriggers(QListView.EditTrigger.NoEditTriggers)
@@ -304,7 +299,9 @@ class HistoryPage:
             self.hist_bounded_model.watch_cloud(self)
             self.hist_bounded_selected = set()
             self.hist_bounded_view.setModel(self.hist_bounded_model)
+            self.hist_bounded_view.set_history_window(self)
             self.hist_bounded_view.customContextMenuRequested.connect(self._bounded_history_menu)
+            self.hist_bounded_view.clicked.connect(self._bounded_history_clicked)
             self.hist_bounded_view.doubleClicked.connect(self._bounded_history_activated)
             self.hist_bounded_view.selectionModel().selectionChanged.connect(self._pick_count)
             self.hist_bounded_view.verticalScrollBar().valueChanged.connect(self._bounded_history_scrolled)
@@ -312,6 +309,12 @@ class HistoryPage:
             v.addWidget(self.hist_bounded_view, 1)
         else:
             v.addWidget(self.hist_scroll, 1)
+        if MAC:
+            # Qt maps Ctrl to Command on macOS. Limit reveal to the focused History list and its rows.
+            target = self.hist_bounded_view if self.hist_bounded_view is not None else self.hist_scroll
+            reveal = QShortcut(QKeySequence('Ctrl+R'), target)
+            reveal.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            reveal.activated.connect(self._reveal_history_download)
         return page
 
     # ------------------------------------------------------------ 下载历史
@@ -374,6 +377,8 @@ class HistoryPage:
             else:
                 row.pick.setChecked(False)
         if getattr(self, 'hist_bounded_view', None) is not None:
+            if self.hist_picking or self.hist_scope != self._history_scope():
+                self.hist_bounded_view.invalidate_actions()
             self.hist_bounded_view.setSelectionMode(QListView.SelectionMode.ExtendedSelection if self.hist_picking
                                                      else QListView.SelectionMode.SingleSelection)
             if not self.hist_picking:
@@ -480,6 +485,10 @@ class HistoryPage:
         selected = {row.rec['id'] for row in self.hist_rows if row.pick.isChecked()}
         self.hist_rows = []
         lay = self.hist_list
+        if MAC:
+            focused = self.window().focusWidget()
+            if isinstance(focused, HistoryRow) and self.hist_scroll.isAncestorOf(focused):
+                self.hist_scroll.setFocus()
         while lay.count() > 1:
             w = lay.takeAt(0).widget()
             if w is not None:
@@ -517,6 +526,8 @@ class HistoryPage:
                 lay.insertWidget(i, HLine(margin=12))
                 i += 1
             row = HistoryRow(self, h) if downloads else ParseRow(self, h)
+            if downloads and MAC:
+                row.setFocusPolicy(Qt.ClickFocus)
             if not downloads:
                 self.hist_rows.append(row)
                 row.pick.setChecked(h['id'] in selected)
@@ -562,6 +573,10 @@ class HistoryPage:
         self.hist_clear_btn.setText('清空下载记录' if downloads else '清空历史')
         self.hist_view.setVisible(False)
         selected = self.hist_bounded_view.currentIndex().data(Qt.ItemDataRole.UserRole)
+        if self.hist_scope and self.hist_scope[0] != self.hist_mode:
+            self.hist_bounded_view.clearSelection()
+            self.hist_bounded_view.setCurrentIndex(self.hist_bounded_model.index(-1, 0))
+            selected = None
         selected_id = selected.get('id') if selected else None
         selected_ids = set(self.hist_bounded_selected) if getattr(self, 'hist_picking', False) else set()
         anchor = self._bounded_anchor()
@@ -574,6 +589,7 @@ class HistoryPage:
         self._hist_bounded_cursor = m.get('cursor')
         self._hist_bounded_has_more = bool(m.get('has_more'))
         if not getattr(self, '_hist_delegate_downloads', None) == downloads:
+            self.hist_bounded_view.hide_actions()
             self.hist_bounded_view.setItemDelegate(HistoryDelegate(downloads, self.hist_bounded_view))
             self._hist_delegate_downloads = downloads
         row = next((i for i, item in enumerate(recs) if item.get('id') == selected_id), -1)
@@ -688,8 +704,8 @@ class HistoryPage:
             self.hist_bounded_model.end_query()
             raise
 
-    def _remove_bounded_history_id(self, row_id):
-        if getattr(self, 'hist_bounded_view', None) is None:
+    def _remove_bounded_history_id(self, row_id, mode=None):
+        if getattr(self, 'hist_bounded_view', None) is None or (mode and (not self.hist_scope or self.hist_scope[0] != mode)):
             return
         anchor = self._bounded_anchor()
         self.hist_bounded_model.remove_ids([row_id])
@@ -697,28 +713,48 @@ class HistoryPage:
 
     def _bounded_history_menu(self, pos):
         index = self.hist_bounded_view.indexAt(pos)
-        row = index.data(Qt.ItemDataRole.UserRole) if index.isValid() else None
+        row = self.hist_bounded_view.action_row(index)
         if row:
             self.hist_bounded_view.setCurrentIndex(index)
             target = self.hist_bounded_view.viewport().mapToGlobal(pos)
             (self._item_menu if self.hist_mode == 'downloads' else self._parse_menu)(row, target)
 
-    def _reveal_bounded_download(self):
-        index = self.hist_bounded_view.currentIndex()
-        if self.hist_mode != 'downloads' or not self.hist_bounded_view.selectionModel().isSelected(index):
+    def _reveal_history_download(self):
+        if self.hist_mode != 'downloads':
             return
-        path = index.data(Qt.ItemDataRole.UserRole).get('filepath')
+        path = None
+        if self.hist_bounded_view is not None:
+            view = self.hist_bounded_view
+            index = view.currentIndex()
+            if view.selectionModel().isSelected(index):
+                row = view.action_row(index) or {}
+                path = row.get('filepath')
+        else:
+            focused = QApplication.focusWidget()
+            while focused is not None and focused is not self.hist_scroll:
+                if isinstance(focused, HistoryRow):
+                    path = focused.h.get('filepath')
+                    break
+                focused = focused.parentWidget()
         if path and os.path.exists(path):
             reveal_in_explorer(path)
 
+    def _reveal_bounded_download(self):
+        """Compatibility alias for callers that used the bounded-only shortcut."""
+        self._reveal_history_download()
+
+    def _bounded_history_clicked(self, index):
+        if self.hist_mode == 'parses' and not self.hist_picking:
+            row = self.hist_bounded_view.pressed_row(index)
+            if row:
+                self._reparse_record(row)
+
     def _bounded_history_activated(self, index):
-        row = index.data(Qt.ItemDataRole.UserRole)
-        if not row:
+        row = self.hist_bounded_view.pressed_row(index)
+        if not row or self.hist_mode != 'downloads':
             return
-        if self.hist_mode == 'downloads' and row.get('filepath') and os.path.exists(row['filepath']):
+        if row.get('filepath') and os.path.exists(row['filepath']):
             os.startfile(row['filepath'])
-        elif self.hist_mode != 'downloads':
-            self._reparse_record(row)
 
     def _set_library_view(self, view):
         if view != self.settings.library_view:
@@ -817,7 +853,7 @@ class HistoryPage:
 
     def _delete_history(self, row_id):
         self.history.delete(row_id)
-        self._remove_bounded_history_id(row_id)
+        self._remove_bounded_history_id(row_id, 'downloads')
         self._after_history_change()
 
     def _clear_history(self):
