@@ -8,7 +8,7 @@
 
 需要 Apple 芯片、macOS 15 或更新。到 [发布页](https://github.com/KlaraGraff/link-downloader/releases) 下载对应版本的 `LinkDownloader-<版本>-mac.<N>-macos-arm64.dmg`（同一次 Apple 合并发布 `v<版本>-apple.<N>` 中同时提供 macOS DMG 与 iOS 侧载 IPA），打开后把「链接解析下载器」拖进「应用程序」。
 
-软件没有苹果的开发者签名，从网上下载或别人发来的会被拦住：系统设置 → 隐私与安全性 → 点「仍要打开」。
+发布页的 DMG 已用 Apple Developer ID 签名并通过公证。自己打包、没有正式签名的版本，从网上下载或别人发来的会被拦住：系统设置 → 隐私与安全性 → 点「仍要打开」。
 
 ## 和 Windows 版不一样的地方
 
