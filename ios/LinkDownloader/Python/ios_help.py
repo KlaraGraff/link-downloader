@@ -263,7 +263,7 @@ FAQ: list[tuple[str, str]] = [
     ),
     (
         "iOS 版如何安装与更新？账号和 Cookie 安全吗？",
-        "· 本 App 为非官方 iOS 移植版本（GPL-3.0 开源），可通过 TestFlight 或 AltStore / SideStore 侧载安装与更新。\n"
+        "· 本 App 为非官方 iOS 移植版本（GPL-3.0 开源）。已提交 TestFlight 外部审核，正在审核；通过之前请用未签名 IPA 通过 AltStore / SideStore 等自行签名安装与更新。\n"
         "· 你的所有账号凭据、Cookie 与 Telegram API 密钥均使用 iOS 系统钥匙串（Keychain）AES-256-GCM 加密保存在本机，不会参与明文同步，也不会上传到任何第三方服务器。\n"
         "· 遇到 iOS 版问题请在 " + FORK_GITHUB + " 提交 Issue，附上 App 版本（设置 → 关于）、iOS 系统版本、出问题的链接与报错提示。",
     ),
