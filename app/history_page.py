@@ -474,8 +474,8 @@ class HistoryPage:
             matching = h.recent if mode == 'downloads' else h.parses
             present = matching(search, len(loaded_ids), section=sec_id, ids=loaded_ids,
                                kind=VIDEO if mode == 'downloads' else kind)
-            if bounded and mode == 'parses':        # only parses can be picked, so only they keep older pages
-                prepare_rows(cloud, present, False, secs)
+            if bounded:                             # loaded older pages stay across a refresh
+                prepare_rows(cloud, present, mode == 'downloads', secs)
             visible = recs[:page_size]
             if bounded:
                 prepare_rows(cloud, visible, mode == 'downloads', secs)
@@ -618,8 +618,12 @@ class HistoryPage:
         self.hist_bounded_model.remove_ids(
             row.get('id') for row in self.hist_bounded_model.rows
             if row.get('id') not in m.get('present_ids', loaded_ids))
-        if selected_ids and recs:
-            # A background refresh only reads the first page. Keep the older pages, or their picks are lost.
+        rows = self.hist_bounded_model.rows
+        # Older pages of the same list: only while the new first page still reaches them, or there would be a gap.
+        older = (self.hist_scope == self._history_scope() and recs and len(rows) > len(recs) and
+                 any(row.get('id') == recs[-1]['id'] for row in rows))
+        if older or (selected_ids and recs):
+            # A background refresh only reads the first page. Keep the older pages, or the place and picks are lost.
             self.hist_bounded_model.merge_head(recs, m.get('retained', ()))
         else:
             self.hist_bounded_model.set_rows(recs)

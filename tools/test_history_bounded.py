@@ -977,6 +977,8 @@ class BoundedHistoryTest(unittest.TestCase):
         self._load_next_page(page)
         self.app.processEvents()
         page.jobs.clear()
+        for i in range(150):        # a whole page of new records: the refresh cannot keep the older ones
+            self.db.add_parse('video', f'newer:{i}', f'Newer {i}', 'test', '', '', 'fixture')
         page._refresh_history()
         bar = page.hist_bounded_view.verticalScrollBar()
         bar.setValue(bar.maximum())                 # asks for the next page
@@ -1492,6 +1494,31 @@ class BoundedHistoryTest(unittest.TestCase):
         self.db.delete_parse(deleted)
         self._load_next_page(page)
         self.assertNotIn(deleted, [row['id'] for row in page.hist_bounded_model.rows])
+
+    def test_a_refresh_keeps_older_pages_and_the_scroll_place(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        for i in range(1000, 1300):
+            self.db.add_record(f'key:{i}', f'History row {i}', 'test', '', '', '', 'fixture', 1)
+        for mode in ('parses', 'downloads'):
+            with self.subTest(mode=mode):
+                page = HistoryHarness(self.db)
+                self.addCleanup(page.close)
+                page.cloud = SimpleNamespace(uploaded_info=lambda path: False, group_state=lambda group: None)
+                page.hist_mode = mode
+                page.resize(900, 700)
+                page.show()
+                self._load_first_page(page)
+                self._load_next_page(page)
+                view, model = page.hist_bounded_view, page.hist_bounded_model
+                view.scrollTo(model.index(220, 0), QListView.ScrollHint.PositionAtTop)
+                self.app.processEvents()
+                page.jobs.clear()
+                count, top = model.rowCount(), page._bounded_anchor()
+                delete = self.db.delete if mode == 'downloads' else self.db.delete_parse
+                delete(model.rows[250]['id'])
+                self._load_first_page(page, reset=False)
+                self.assertEqual((model.rowCount(), page._bounded_anchor()), (count - 1, top))
+                self.assertTrue(all('_description' in row for row in model.rows))
 
     def test_delete_loaded_row_after_next_page_is_removed_directly(self):
         # Paging and selection exercise the opt-in bounded list.
