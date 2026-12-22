@@ -130,13 +130,9 @@ jobs:
 
   sideload:
     needs: validate
-    # Pull requests do not run this workflow; use apple/ci/mac_checks.sh sideload on a local Mac.
-    # Tag builds still require validation.
-    if: >-
-      !cancelled() &&
-      (github.event_name == 'pull_request' ||
-       (github.event_name == 'push' && needs.validate.result == 'success'))
-    # Nuke 14 requires Swift tools 6.4. Match the CoreKit CI toolchain.
+    # Tag builds, and manual runs that check a change to this file. This job uploads nothing in a manual run.
+    # Pull requests run apple/ci/mac_checks.sh sideload on a local Mac instead.
+    # Nuke 14 requires Swift tools 6.4. Match the local Mac checks.
     runs-on: xcode-27
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
@@ -175,7 +171,7 @@ jobs:
         run: |
           ios/Scripts/package_sideload.sh --no-update-source
           ipa="ios/Build/${{ needs.validate.outputs.ipa }}"
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             packages=(ios/Build/LinkDownloader-*-ios.*-unsigned.ipa)
             test "${#packages[@]}" -eq 1
             ipa="${packages[0]}"

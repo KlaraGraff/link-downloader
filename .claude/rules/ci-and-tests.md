@@ -17,12 +17,16 @@ paths:
 
 ## Local Mac checks that replace GitHub macOS runners
 
-Commit first, then run on a Mac with Xcode 27.3. The script refuses a working tree with local changes.
+Commit first, then run on a Mac with Xcode 27.3. The script refuses a working tree with local changes. It tests the commit merged with the current `apple`, as the GitHub jobs did.
 
 | The PR changes | Run |
 | --- | --- |
 | `ios/`, `android/app/src/main/python/` or `apple/ci/mac_checks.sh` | `mac-ci-turn --build apple/ci/mac_checks.sh corekit` (CoreKit unit tests) |
-| `ios/Scripts/build_pan.sh`, `ios/Scripts/package_sideload.sh`, `.github/workflows/mac-build.yml` or `apple/ci/mac_checks.sh` | `mac-ci-turn --build apple/ci/mac_checks.sh sideload` (unsigned IPA build and check) |
+| `ios/Scripts/build_pan.sh`, `ios/Scripts/package_sideload.sh` or `apple/ci/mac_checks.sh` | `mac-ci-turn --build apple/ci/mac_checks.sh sideload` (unsigned IPA build and check) |
+| `.github/workflows/mac-build.yml` | A manual GitHub run of that workflow on the PR branch (see below) |
 
-- Paste the script's last line, which names the mode and commit hash, into the PR. A new commit needs a new run.
+- Paste the script's last line, which names the mode, the PR commit and the `apple` commit, into the PR. A new commit needs a new run.
+- A result also expires when `apple` gains changes to the paths in its row. Just before merging, run `git fetch origin apple` and `git diff --name-only <apple commit in the result> origin/apple -- <paths in the row>`; if it lists anything, run the check again. For this reason, do not set auto-merge on a PR that needs a Mac check.
+- Exception to not using GitHub macOS runners: the local script never reads `mac-build.yml`, so a PR that changes that file, and only such a PR, needs one manual run on its final commit: `gh api -X POST repos/KlaraGraff/link-downloader/actions/workflows/mac-build.yml/dispatches -f ref=<branch>`. The `sideload` job must pass; put the run link and the current `apple` commit in the PR. A manual run signs and publishes nothing. Signing, upload and draft release steps stay untested until a release tag.
+- Code from outside this repository, such as a PR from another fork, does not run on the Mac without the maintainer's approval (see the hard rules in `AGENTS.md`).
 - Do not register a personal Mac as a GitHub Actions runner: the repository is public.

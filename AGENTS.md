@@ -8,6 +8,7 @@ This fork adds macOS and iOS builds to the upstream project. The default branch 
 - Releases, tags, TestFlight uploads, spending money, anything posted outside this fork and deleting the maintainer's files need the maintainer's approval first.
 - Tests use temporary data directories. Never touch real app data, the Photos library, keychains or signed-in accounts.
 - Do not open Edge, Chrome or Brave on a physical Mac. Run browser tests, and tests that take over the mouse, keyboard or foreground, in a disposable VM.
+- Never run code from outside this repository, such as a pull request from another fork, on the maintainer's Mac without their approval. Its tests and build scripts would run with the Mac user's own permissions.
 - Videos that iOS tests play must have **no audio track**, so nothing comes out of the Mac's speakers.
 
 ## Toolchain
@@ -42,7 +43,7 @@ For ordinary features and ordinary bugs only; hard and small tasks do not take p
 - Pure moves, deletions and documentation have no line limit.
 - Keep apart: high-risk and ordinary changes; changes that need the maintainer's decision and ones that do not; unrelated topics; pure moves and behavior changes.
 - Topics that edit the same file run one after another. Avoid stacked PRs; never more than two levels.
-- PR CI runs nothing on macOS. A PR that needs a local Mac check (see `.claude/rules/ci-and-tests.md`) is not merged or set to auto-merge until the passing result for its head commit is recorded in the PR.
+- PR CI runs nothing on macOS. A PR that needs a Mac check (see `.claude/rules/ci-and-tests.md`) is merged by hand, never by auto-merge, and only when a passing result for its head commit is recorded in the PR and has not expired.
 - A third fix for the same problem within 72 hours: stop patching, find the root cause in a new Opus low session, then fix it once.
 - When a PR merges, leave one line in it: `model/effort | lines when opened | total lines | review rounds | required fixes in first review? | required fixes | sessions | moved up?`.
 

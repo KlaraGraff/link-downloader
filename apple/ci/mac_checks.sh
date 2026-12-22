@@ -3,15 +3,40 @@
 # macOS runner. Commit first, then queue through mac-ci-turn:
 #   mac-ci-turn --build apple/ci/mac_checks.sh corekit    # CoreKit unit tests
 #   mac-ci-turn --build apple/ci/mac_checks.sh sideload   # unsigned IPA build and check
-# Paste the last line of output into the pull request.
+# Tests HEAD merged with the current apple branch, in a separate worktree that keeps
+# only its build cache between runs. Paste the last line of output into the pull request.
 set -euo pipefail
 
 mode="${1:-}"
 [[ $mode == corekit || $mode == sideload ]] || { echo "Usage: $0 corekit|sideload" >&2; exit 2; }
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
-[[ -z $(git status --porcelain) ]] || { echo "Error: commit or remove local changes first." >&2; exit 1; }
-commit=$(git rev-parse HEAD)
+require_clean() {
+  local changes
+  changes=$(git -C "$1" status --porcelain --untracked-files=all) || { echo "Error: git status failed in $1." >&2; exit 1; }
+  [[ -z $changes ]] || { printf 'Error: %s\n%s\n' "$2" "$changes" >&2; exit 1; }
+}
+
+require_clean . "commit or remove local changes first."
+head=$(git rev-parse HEAD)
+git fetch --quiet origin refs/heads/apple
+base=$(git rev-parse FETCH_HEAD)
+
+tree="$PWD/ios/Build/mac-checks.noindex"
+if [[ ! -e $tree/.git ]]; then
+  rm -rf "$tree"
+  git worktree add --quiet --force --detach "$tree" "$head"
+fi
+git -C "$tree" reset --quiet --hard "$head"
+git -C "$tree" clean -ffdxq -e /ios/Build/
+git -C "$tree" -c user.name=mac-checks -c user.email=mac-checks@localhost \
+  -c commit.gpgsign=false -c core.hooksPath=/dev/null merge --quiet --no-edit "$base" ||
+  { echo "Error: $head does not merge cleanly with apple $base." >&2; exit 1; }
+cmp -s apple/ci/mac_checks.sh "$tree/apple/ci/mac_checks.sh" ||
+  { echo "Error: apple has a different version of this script; merge apple first." >&2; exit 1; }
+merged=$(git -C "$tree" rev-parse HEAD)
+require_clean "$tree" "the merged worktree is not clean."
+cd "$tree"
 
 xcode=$(xcodebuild -version)
 echo "$xcode"
@@ -43,4 +68,6 @@ else
   done
 fi
 
-echo "Local Mac check passed: $mode at $commit (${xcode%%$'\n'*})"
+require_clean "$tree" "the tested files changed during the run."
+[[ $(git -C "$tree" rev-parse HEAD) == "$merged" ]] || { echo "Error: the tested commit changed during the run." >&2; exit 1; }
+echo "Local Mac check passed: $mode at $head merged with apple $base (${xcode%%$'\n'*})"
