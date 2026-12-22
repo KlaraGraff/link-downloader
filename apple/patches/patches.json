@@ -197,7 +197,7 @@
         "app/update_mixin.py"
       ],
       "max_changed_lines": 163,
-      "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS. Includes the P18 startup save guard and P24/P25 card delegation. P28 adds seven lines of bounded history state in gui.py. Includes optional macOS task Play and confirmed shutdown hooks (LD_MAC_PLAYER=1). Routes Tab on the Downloads page to P35.",
+      "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS. Includes the P18 startup save guard and P24/P25 card delegation. P28 adds seven lines of bounded history state in gui.py. Includes optional macOS task Play and confirmed shutdown hooks (LD_MAC_PLAYER=1). Routes Tab on the Downloads page to P35. Also drops work handed to an already closed pool during quit (one line in _shutdown, all platforms).",
       "upstream_pr": {
         "status": "none",
         "pitch": "PySide6 macOS desktop UI only."
