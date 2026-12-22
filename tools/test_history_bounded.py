@@ -572,15 +572,15 @@ class BoundedHistoryTest(unittest.TestCase):
         self.app.processEvents()
         return row
 
-    def _click_at(self, widget, pos, at, press=QEvent.MouseButtonPress):
+    def _click_at(self, widget, pos, at, press=QEvent.MouseButtonPress, hold=0):
         """Click with an explicit input time; QTest spaces its own clicks out past the double-click interval."""
-        for kind, held in ((press, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
+        for kind, held, when in ((press, Qt.LeftButton, at), (QEvent.MouseButtonRelease, Qt.NoButton, at + hold)):
             event = QMouseEvent(kind, QPointF(pos), QPointF(widget.mapToGlobal(pos)),
                                 Qt.LeftButton, held, Qt.NoModifier)
-            event.setTimestamp(at)
+            event.setTimestamp(when)
             QApplication.sendEvent(widget, event)
 
-    def _click_under(self, page, area, pos, at):
+    def _click_under(self, page, area, pos, at, hold=0):
         """Move 1 px and click whatever widget is now under the pointer."""
         # sendEvent, not QTest.mouseMove: Qt drops a move to where the pointer already is.
         point = QPointF(pos + QPoint(1, 0))
@@ -590,7 +590,7 @@ class BoundedHistoryTest(unittest.TestCase):
         if page.hist_bounded_view is None:
             self._hover_legacy_row(page)
         target = area.childAt(pos + QPoint(1, 0)) or area
-        self._click_at(target, target.mapFrom(area, pos + QPoint(1, 0)), at)
+        self._click_at(target, target.mapFrom(area, pos + QPoint(1, 0)), at, hold=hold)
 
     def _finish_jobs(self, page):
         while page.jobs:
@@ -647,14 +647,14 @@ class BoundedHistoryTest(unittest.TestCase):
         self._finish_jobs(page)
         # Rebuilding a long legacy list can hold the second click back past the interval.
         QTest.qWait(interval + 50)
-        second = 10000 + interval // 2
+        second, hold = 10000 + interval - 10, 110      # just a double-click to Qt, though released past the interval
         if move:
-            self._click_under(page, area, pos, second)
+            self._click_under(page, area, pos, second, hold)
         else:
             target = area.childAt(pos) or area          # no hover, so this is the row itself
             at = target.mapFrom(area, pos)
-            self._click_at(target, at, second)
-            self._click_at(target, at, second, QEvent.MouseButtonDblClick)
+            self._click_at(target, at, second, hold=hold)
+            self._click_at(target, at, second, QEvent.MouseButtonDblClick, hold)
         self._finish_jobs(page)
         self.assertEqual(count(), before - 1)
         self.assertEqual(followed, [], 'the second click must not act on the next row')
@@ -1646,6 +1646,26 @@ class BoundedHistoryTest(unittest.TestCase):
         self._load_first_page(page, reset=False)
         view = page.hist_bounded_view
         self.assertEqual(view.indexAt(QPoint(100, 10)).data(), 'Added meanwhile')
+
+    def test_a_record_parsed_again_does_not_move_the_list(self):
+        for at_top in (False, True):
+            with self.subTest(at_top=at_top):
+                page = self._picking_page()
+                self._load_next_page(page)
+                view, model = page.hist_bounded_view, page.hist_bounded_model
+                view.setCurrentIndex(model.index(30, 0))
+                view.verticalScrollBar().setValue(0 if at_top else 200 * 63 + 20)
+                self.app.processEvents()
+                again = model.rows[60 if at_top else 200]       # the first visible row, or one below the current row
+                places = page._bounded_anchor()
+                self.db.add_parse('video', again['pkey'], again['title'], 'test', '', again['url'], '')
+                self._load_first_page(page, reset=False)
+                self.assertEqual(model.rows[0]['id'], again['id'])
+                if at_top:
+                    self.assertEqual(view.verticalScrollBar().value(), 0)
+                else:
+                    self.assertEqual(places[0][0], again['id'])
+                    self.assertIn(places[1], page._bounded_anchor())
 
     def test_delete_loaded_row_after_next_page_is_removed_directly(self):
         # Paging and selection exercise the opt-in bounded list.

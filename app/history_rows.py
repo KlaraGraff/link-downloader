@@ -82,11 +82,15 @@ def repeats_delete(win, pos, at):
 
 
 class RowActionButton(IconButton):
-    """Remembers when the click behind clicked() was made; None for the keyboard and accessibility."""
-    clicked_at = None
+    """Remembers when the click behind clicked() was pressed; None for the keyboard and accessibility."""
+    clicked_at = pressed_at = None
+
+    def mousePressEvent(self, e):
+        self.pressed_at = e.timestamp()         # Qt measures a double-click from press to press
+        super().mousePressEvent(e)
 
     def mouseReleaseEvent(self, e):
-        self.clicked_at = e.timestamp()
+        self.clicked_at = e.timestamp() if self.pressed_at is None else self.pressed_at
         super().mouseReleaseEvent(e)
         if shiboken6.isValid(self):
             self.clicked_at = None
@@ -198,7 +202,7 @@ class ParseRow(QWidget):
 
     def __init__(self, win, rec):
         super().__init__()
-        self.win, self.rec = win, rec
+        self.win, self.rec, self.pressed_at = win, rec, 0
         self.setAttribute(Qt.WA_Hover)
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedHeight(62)
@@ -238,9 +242,13 @@ class ParseRow(QWidget):
         self.ops.setVisible(False)
         super().leaveEvent(e)
 
+    def mousePressEvent(self, e):
+        self.pressed_at = e.timestamp()
+        super().mousePressEvent(e)
+
     def mouseReleaseEvent(self, e):
         if (e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint())
-                and not repeats_delete(self.win, e.globalPosition().toPoint(), e.timestamp())):
+                and not repeats_delete(self.win, e.globalPosition().toPoint(), self.pressed_at)):
             if not self.pick.isHidden():
                 self.pick.click()
             else:

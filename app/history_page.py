@@ -3,7 +3,7 @@ import datetime
 import logging
 import os
 import shiboken6
-from PySide6.QtCore import QItemSelection, QItemSelectionModel, Qt, QTimer
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QPoint, Qt, QTimer
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLineEdit, QListView, QVBoxLayout
 from . import comments, core, icons, ui
@@ -656,30 +656,33 @@ class HistoryPage:
             self._load_more_bounded_history()
 
     def _bounded_anchor(self):
-        """Capture the first visible row and its pixel offset before a diff."""
-        view = self.hist_bounded_view
+        """The visible rows and their pixel offsets before a diff; none while the list is at its top."""
+        view, places = self.hist_bounded_view, []
         if view.verticalScrollBar().value() == 0:
-            return None                 # at the top, stay there: a new record must not hide above the first row
-        index = view.indexAt(view.viewport().rect().topLeft() + view.rect().topLeft())
-        if not index.isValid():
-            index = view.indexAt(view.viewport().rect().center())
-        if not index.isValid():
-            return None
-        row = index.data(Qt.ItemDataRole.UserRole) or {}
-        return row.get('id'), view.visualRect(index).top() - view.viewport().rect().top()
+            return places
+        height = view.viewport().height()
+        index = view.indexAt(QPoint(view.viewport().width() // 2, 0))
+        while index.isValid() and (top := view.visualRect(index).top()) < height:
+            row = index.data(Qt.ItemDataRole.UserRole) or {}
+            places.append((row.get('id'), row.get('ts'), top))
+            index = index.siblingAtRow(index.row() + 1)
+        return places
 
-    def _restore_bounded_anchor(self, anchor):
-        if not anchor:
+    def _restore_bounded_anchor(self, places):
+        view = self.hist_bounded_view
+        bar = view.verticalScrollBar()
+        if not places:
+            # Stay at the top: a new record must not hide above it, nor the current row pull the list down.
+            view.scrollToTop()
             return
-        row_id, offset = anchor
-        index = next((self.hist_bounded_model.index(i, 0) for i, row in enumerate(self.hist_bounded_model.rows)
-                      if row.get('id') == row_id), None)
-        if index is None:
-            return
-        self.hist_bounded_view.scrollTo(index, QListView.ScrollHint.PositionAtTop)
-        rect = self.hist_bounded_view.visualRect(index)
-        self.hist_bounded_view.verticalScrollBar().setValue(
-            self.hist_bounded_view.verticalScrollBar().value() + rect.top() - self.hist_bounded_view.viewport().rect().top() - offset)
+        # A record parsed again has a new time and moved to the top, so it no longer marks the place.
+        rows = {(row.get('id'), row.get('ts')): i for i, row in enumerate(self.hist_bounded_model.rows)}
+        for row_id, ts, offset in places:
+            if (row_id, ts) in rows:
+                index = self.hist_bounded_model.index(rows[row_id, ts], 0)
+                view.scrollTo(index, QListView.ScrollHint.PositionAtTop)
+                bar.setValue(bar.value() + view.visualRect(index).top() - offset)
+                return
 
     def _load_more_bounded_history(self):
         if (not self._hist_bounded_has_more or self._hist_bounded_loading or
