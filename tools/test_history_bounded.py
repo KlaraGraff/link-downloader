@@ -1,4 +1,5 @@
 """Headless bounded-history coverage using a disposable SQLite fixture."""
+import itertools
 import os
 import sys
 import tempfile
@@ -571,15 +572,15 @@ class BoundedHistoryTest(unittest.TestCase):
         self.app.processEvents()
         return row
 
-    def _click_at(self, widget, pos, at, press=QEvent.MouseButtonPress):
+    def _click_at(self, widget, pos, at, press=QEvent.MouseButtonPress, hold=0):
         """Click with an explicit input time; QTest spaces its own clicks out past the double-click interval."""
-        for kind, held in ((press, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
+        for kind, held, when in ((press, Qt.LeftButton, at), (QEvent.MouseButtonRelease, Qt.NoButton, at + hold)):
             event = QMouseEvent(kind, QPointF(pos), QPointF(widget.mapToGlobal(pos)),
                                 Qt.LeftButton, held, Qt.NoModifier)
-            event.setTimestamp(at)
+            event.setTimestamp(when)
             QApplication.sendEvent(widget, event)
 
-    def _click_under(self, page, area, pos, at):
+    def _click_under(self, page, area, pos, at, hold=0):
         """Move 1 px and click whatever widget is now under the pointer."""
         # sendEvent, not QTest.mouseMove: Qt drops a move to where the pointer already is.
         point = QPointF(pos + QPoint(1, 0))
@@ -589,7 +590,7 @@ class BoundedHistoryTest(unittest.TestCase):
         if page.hist_bounded_view is None:
             self._hover_legacy_row(page)
         target = area.childAt(pos + QPoint(1, 0)) or area
-        self._click_at(target, target.mapFrom(area, pos + QPoint(1, 0)), at)
+        self._click_at(target, target.mapFrom(area, pos + QPoint(1, 0)), at, hold=hold)
 
     def _finish_jobs(self, page):
         while page.jobs:
@@ -601,7 +602,7 @@ class BoundedHistoryTest(unittest.TestCase):
         if bounded:
             os.environ['LD_BOUNDED_HISTORY'] = '1'
         else:
-            os.environ.pop('LD_BOUNDED_HISTORY', None)
+            os.environ['LD_BOUNDED_HISTORY'] = '0'
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
         page.rows = {}
@@ -646,14 +647,14 @@ class BoundedHistoryTest(unittest.TestCase):
         self._finish_jobs(page)
         # Rebuilding a long legacy list can hold the second click back past the interval.
         QTest.qWait(interval + 50)
-        second = 10000 + interval // 2
+        second, hold = 10000 + interval - 10, 110      # just a double-click to Qt, though released past the interval
         if move:
-            self._click_under(page, area, pos, second)
+            self._click_under(page, area, pos, second, hold)
         else:
             target = area.childAt(pos) or area          # no hover, so this is the row itself
             at = target.mapFrom(area, pos)
-            self._click_at(target, at, second)
-            self._click_at(target, at, second, QEvent.MouseButtonDblClick)
+            self._click_at(target, at, second, hold=hold)
+            self._click_at(target, at, second, QEvent.MouseButtonDblClick, hold)
         self._finish_jobs(page)
         self.assertEqual(count(), before - 1)
         self.assertEqual(followed, [], 'the second click must not act on the next row')
@@ -671,6 +672,48 @@ class BoundedHistoryTest(unittest.TestCase):
                 for move in (True, False):
                     with self.subTest(bounded=bounded, mode=mode, move=move):
                         self._double_click_trash(mode, bounded, move)
+
+    def test_a_real_double_click_on_trash_does_not_open_the_next_row(self):
+        # Through the window, so Qt itself turns the second click into a double-click: the list view forwards
+        # it to mousePressEvent as a new press with no timestamp.
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        followed, activated = [], []
+        page._reparse_record = followed.append
+        page.rows = {}
+        page.resize(900, 700)
+        page.show()
+        self._load_first_page(page)
+        view = page.hist_bounded_view
+        view.doubleClicked.connect(activated.append)
+
+        def click(pos, double=False):
+            send = QTest.mouseDClick if double else QTest.mouseClick
+            send(page.windowHandle(), Qt.LeftButton, Qt.NoModifier, pos)
+            self._finish_jobs(page)
+
+        view.show_actions_for(view.model().index(0, 0))
+        self.app.processEvents()
+        button = next(b for tip, b in view._action_widget.buttons.items() if tip.startswith('删除'))
+        spot = button.mapTo(page, button.rect().center())
+        before = self.db.parse_count()
+        click(spot, double=True)
+        self.assertEqual((self.db.parse_count(), followed), (before - 1, []))
+
+        # A pause later the same spot deletes again, and a double-click elsewhere on a row works as before.
+        QTest.qWait(1000)
+        view.show_actions_for(view.model().index(0, 0))
+        self.app.processEvents()
+        click(spot)
+        self.assertEqual((self.db.parse_count(), followed), (before - 2, []))
+        second = view.model().rows[1]['id']
+        row = view.visualRect(view.model().index(1, 0))
+        QTest.qWait(1000)
+        activated.clear()
+        click(view.viewport().mapTo(page, QPoint(row.left() + 60, row.center().y())), double=True)
+        self.assertEqual([r['id'] for r in followed][:1], [second])
+        self.assertEqual(len(activated), 1)
 
     def test_double_click_on_trash_in_a_long_legacy_list(self):
         for mode in ('parses', 'downloads'):
@@ -981,16 +1024,37 @@ class BoundedHistoryTest(unittest.TestCase):
         bar = page.hist_bounded_view.verticalScrollBar()
         bar.setValue(bar.maximum())                 # asks for the next page
         self.assertEqual(len(page.jobs), 2)
-        results = [(done, work()) for work, done in page.jobs]      # one worker, so results land in order
-        page.jobs.clear()
-        for done, result in results:
+        for done, result in [(done, work()) for work, done in page.jobs]:   # one worker, so results land in order
             done(result)
             self.app.processEvents()
-        self.assertEqual((bar.value(), len(page.jobs)), (bar.maximum(), 1))     # still at the bottom, and asked again
-        work, done = page.jobs[-1]
-        done(work())
         self.assertEqual([row['id'] for row in page.hist_bounded_model.rows],
-                         [row['id'] for row in self.db.parses(limit=300)])
+                         [row['id'] for row in self.db.parses(limit=450)])
+
+    def test_next_page_is_asked_for_again_when_a_refresh_overtakes_it(self):
+        for refresh_first in (True, False):
+            with self.subTest(refresh_first=refresh_first):
+                page = self._picking_page()
+                self.app.processEvents()
+                page.jobs.clear()
+                bar = page.hist_bounded_view.verticalScrollBar()
+                self.db.delete_parse(page.hist_bounded_model.rows[-1]['id'])    # the refresh ends at another row
+                if refresh_first:
+                    page._refresh_history()
+                bar.setValue(bar.maximum())
+                if not refresh_first:
+                    page._refresh_history()
+                results = [(done, work()) for work, done in page.jobs]
+                self.assertEqual(len(results), 2)
+                page.jobs.clear()
+                for done, result in results:
+                    done(result)
+                    self.app.processEvents()
+                while page.jobs:                    # at the bottom no scroll would ask again
+                    work, done = page.jobs.pop(0)
+                    done(work())
+                ids = [row['id'] for row in page.hist_bounded_model.rows]
+                self.assertGreaterEqual(len(ids), 299)
+                self.assertEqual(ids, [row['id'] for row in self.db.parses(limit=len(ids))])
 
     def test_the_column_stays_put_when_the_scroll_bar_appears(self):
         page = self._picking_page()
@@ -1493,6 +1557,167 @@ class BoundedHistoryTest(unittest.TestCase):
         self._load_next_page(page)
         self.assertNotIn(deleted, [row['id'] for row in page.hist_bounded_model.rows])
 
+    def test_a_refresh_keeps_older_pages_and_the_scroll_place(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        for i in range(1000, 1300):
+            self.db.add_record(f'key:{i}', f'History row {i}', 'test', '', '', '', 'fixture', 1)
+        for mode in ('parses', 'downloads'):
+            with self.subTest(mode=mode):
+                page = HistoryHarness(self.db)
+                self.addCleanup(page.close)
+                page.cloud = SimpleNamespace(uploaded_info=lambda path: False, group_state=lambda group: None)
+                page.hist_mode = mode
+                page.resize(900, 700)
+                page.show()
+                self._load_first_page(page)
+                self._load_next_page(page)
+                view, model = page.hist_bounded_view, page.hist_bounded_model
+                view.scrollTo(model.index(220, 0), QListView.ScrollHint.PositionAtTop)
+                self.app.processEvents()
+                page.jobs.clear()
+                count, top = model.rowCount(), page._bounded_anchor()
+                delete = self.db.delete if mode == 'downloads' else self.db.delete_parse
+                delete(model.rows[250]['id'])
+                self._load_first_page(page, reset=False)
+                self.assertEqual((model.rowCount(), page._bounded_anchor()), (count - 1, top))
+                self.assertTrue(all('_description' in row for row in model.rows))
+
+    def test_records_that_join_the_loaded_part_appear_in_their_place(self):
+        # Moved into the section, renamed to match the search, or a whole page of new ones: by refresh and by paging.
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        cloud = SimpleNamespace(uploaded_info=lambda path: False, group_state=lambda group: None)
+        for mode, by_paging in itertools.product(('parses', 'downloads'), (False, True)):
+            downloads = mode == 'downloads'
+            read = self.db.recent if downloads else self.db.parses
+            move = self.db.move if downloads else self.db.move_parses
+            rename = self.db.rename if downloads else self.db.rename_parse
+            section = self.db.create_section(f'S {mode} {by_paging}', kind='video' if downloads else PAN)
+            every = [row['id'] for row in read(limit=1000)]
+            move(every[::2], section)
+            for change in ('move', 'search', 'new'):
+                with self.subTest(mode=mode, by_paging=by_paging, change=change):
+                    page = HistoryHarness(self.db)
+                    self.addCleanup(page.close)
+                    page.cloud, page.hist_mode = cloud, mode
+                    page.hist_section = section if change == 'move' else None
+                    if change == 'search':
+                        page.hist_search.setText('History')
+                        with self.db._lock:
+                            self.db.conn.execute(f"UPDATE {mode} SET title='x', custom_title='' WHERE id=?", (every[201],))
+                            self.db.conn.commit()
+                    page.resize(900, 700)
+                    page.show()
+                    self._load_first_page(page)
+                    self._load_next_page(page)
+                    view, model = page.hist_bounded_view, page.hist_bounded_model
+                    self.assertEqual(model.rowCount(), 300)
+                    view.scrollTo(model.index(250, 0), QListView.ScrollHint.PositionAtTop)
+                    self.app.processEvents()
+                    page.jobs.clear()
+                    top = page._bounded_anchor()
+                    if change == 'move':
+                        joined = every[401:421:2]
+                        move(joined, section)
+                    elif change == 'search':
+                        joined = [every[201]]
+                        rename(every[201], 'History again')
+                    else:
+                        for i in range(200):
+                            if downloads:
+                                self.db.add_record(f'n{by_paging}:{i}', 'New', 'test', '', '', '', 'fixture', 1)
+                            else:
+                                self.db.add_parse('video', f'n{by_paging}:{i}', 'New', 'test', '', '', 'fixture')
+                        joined = [row['id'] for row in read(limit=200)]
+                    if by_paging:
+                        self._load_next_page(page)
+                    else:
+                        self._load_first_page(page, reset=False)
+                    ids = [row['id'] for row in model.rows]
+                    self.assertEqual(len(ids), 300 + len(joined) + 150 * by_paging)
+                    self.assertLessEqual(set(joined), set(ids))
+                    self.assertEqual(ids, [row['id'] for row in read(
+                        page.hist_search.text(), len(ids), section=page.hist_section)])
+                    self.assertEqual(page._bounded_anchor(), top)
+                    self.assertTrue(all('_description' in row for row in model.rows))
+
+    def test_a_new_record_shows_when_the_list_is_at_the_top(self):
+        page = self._picking_page()
+        self.db.add_parse('video', 'brand-new', 'Added meanwhile', 'test', '', 'https://example.test/new', '')
+        self._load_first_page(page, reset=False)
+        view = page.hist_bounded_view
+        self.assertEqual(view.indexAt(QPoint(100, 10)).data(), 'Added meanwhile')
+
+    def test_a_record_parsed_again_does_not_move_the_list(self):
+        for at_top in (False, True):
+            with self.subTest(at_top=at_top):
+                page = self._picking_page()
+                self._load_next_page(page)
+                view, model = page.hist_bounded_view, page.hist_bounded_model
+                view.setCurrentIndex(model.index(30, 0))
+                view.verticalScrollBar().setValue(0 if at_top else 200 * 63 + 20)
+                self.app.processEvents()
+                again = model.rows[60 if at_top else 200]       # the first visible row, or one below the current row
+                places = page._bounded_anchor()
+                self.db.add_parse('video', again['pkey'], again['title'], 'test', '', again['url'], '')
+                self._load_first_page(page, reset=False)
+                self.assertEqual(model.rows[0]['id'], again['id'])
+                if at_top:
+                    self.assertEqual(view.verticalScrollBar().value(), 0)
+                else:
+                    self.assertEqual(places[0][0], page._sort_key(again))
+                    self.assertIn(places[1], page._bounded_anchor())
+
+    def test_the_place_survives_when_every_visible_row_leaves_it(self):
+        for change, start in itertools.product(('parse again', 'delete', 'next page'), (170, 200)):
+            with self.subTest(change=change, start=start):
+                page = self._picking_page()
+                self._load_next_page(page)
+                view, model = page.hist_bounded_view, page.hist_bounded_model
+                view.verticalScrollBar().setValue(start * 63 + 20)
+                self.app.processEvents()
+                places = page._bounded_anchor()
+                gone = model.rows[start:start + len(places)]
+                older = model.rows[start + len(places)]
+                self.assertEqual([key for key, _top in places], [page._sort_key(row) for row in gone])
+                view.setCurrentIndex(model.index(start + 2, 0))
+                page.jobs.clear()
+                for row in gone:
+                    if change == 'parse again':
+                        self.db.add_parse('video', row['pkey'], row['title'], 'test', '', row['url'], '')
+                    else:
+                        self.db.delete_parse(row['id'])
+                if change == 'next page':
+                    self._load_next_page(page)
+                else:
+                    self._load_first_page(page, reset=False)
+                self.assertEqual(page._bounded_anchor()[0], (page._sort_key(older), places[0][1]))
+
+    def test_the_list_stays_at_its_end_when_nothing_older_is_left(self):
+        page = self._picking_page()
+        while page._hist_bounded_has_more:
+            self._load_next_page(page)
+        view, model = page.hist_bounded_view, page.hist_bounded_model
+        bar = view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        self.app.processEvents()
+        for row in model.rows[-len(page._bounded_anchor()):]:
+            self.db.add_parse('video', row['pkey'], row['title'], 'test', '', row['url'], '')
+        self._load_first_page(page, reset=False)
+        self.assertGreater(bar.value(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+
+    def test_another_list_starts_at_its_top(self):
+        for change in ({'hist_mode': 'downloads'}, {'hist_kind': VIDEO}):
+            with self.subTest(change=change):
+                page = self._picking_page()
+                self._load_next_page(page)
+                page.hist_bounded_view.verticalScrollBar().setValue(200 * 63)
+                self.app.processEvents()
+                for name, value in change.items():
+                    setattr(page, name, value)
+                self._load_first_page(page)
+                self.assertEqual(page.hist_bounded_view.verticalScrollBar().value(), 0)
+
     def test_delete_loaded_row_after_next_page_is_removed_directly(self):
         # Paging and selection exercise the opt-in bounded list.
         os.environ["LD_BOUNDED_HISTORY"] = "1"
@@ -1645,29 +1870,26 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertNotIn(deleted, [self.model.index(i, 0).data(Qt.ItemDataRole.UserRole)['id'] for i in range(self.model.rowCount())])
         self.assertLessEqual(self.view.verticalScrollBar().value(), self.view.verticalScrollBar().maximum())
 
-    def test_default_uses_legacy_list_and_flag_enables_bounded_on_all_platforms(self):
-        # Default coverage stays on the feature-complete legacy list; explicit opt-in is platform-independent.
-        self.assertFalse(enabled(True))
+    def test_on_by_default_on_macos_and_opt_in_elsewhere(self):
+        self.assertTrue(enabled(True))
         self.assertFalse(enabled(False))
         os.environ['LD_BOUNDED_HISTORY'] = '1'
         self.assertTrue(enabled(True))
         self.assertTrue(enabled(False))
-        for value in ('0', 'false', 'off', ''):
-            os.environ['LD_BOUNDED_HISTORY'] = value
-            self.assertFalse(enabled(True))
+        os.environ['LD_BOUNDED_HISTORY'] = '0'
+        self.assertFalse(enabled(True))
+        self.assertFalse(enabled(False))
 
-    def test_default_and_flag_off_use_legacy_list(self):
-        # Exercise both unset and explicit zero through the page UI to protect the legacy list default.
-        for flag in (None, '0'):
-            if flag is None:
+    def test_page_default_and_switch_back_to_the_old_list(self):
+        for mac, flag, bounded in ((True, None, True), (True, '0', False), (False, None, False), (False, '0', False)):
+            with self.subTest(mac=mac, flag=flag), patch('app.history_page.MAC', mac), patch.dict(os.environ):
                 os.environ.pop('LD_BOUNDED_HISTORY', None)
-            else:
-                os.environ['LD_BOUNDED_HISTORY'] = flag
-            self.assertFalse(enabled(True))
-            page = HistoryHarness(self.db)
-            self.addCleanup(page.close)
-            self.assertIsNone(page.hist_bounded_view)
-            self.assertFalse(page.hist_scroll.isHidden())
+                if flag is not None:
+                    os.environ['LD_BOUNDED_HISTORY'] = flag
+                page = HistoryHarness(self.db)
+                self.addCleanup(page.close)
+                self.assertEqual(page.hist_bounded_view is not None, bounded)
+                self.assertEqual(page.hist_scroll.isHidden(), bounded)
 
 
 if __name__ == '__main__':

@@ -124,7 +124,7 @@ def probe(root):
         menu(lambda: win._item_menu(dict(record, filepath=str(root / "absent.mp4")), point))
         for kind in ("video", "pan"):
             menu(lambda: win._parse_menu(dict(record, kind=kind), point))
-        if os.getenv("LD_BOUNDED_HISTORY") == "1":
+        if win.hist_bounded_view is not None:  # on by default on macOS
             win._show_downloads()
             pump(600)
             view = win.hist_bounded_view
