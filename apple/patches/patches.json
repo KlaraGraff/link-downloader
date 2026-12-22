@@ -839,7 +839,7 @@
         "pan/internal/provider/torrent/swarm_test.go",
         "pan/internal/provider/torrent/torrent_test.go"
       ],
-      "max_changed_lines": 90,
+      "max_changed_lines": 120,
       "reason": "The torrent library picks a random TCP port and reuses it for UDP. Windows reserves blocks of UDP ports, so its retries can all fail and BT does not start.",
       "upstream_pr": {
         "status": "none",

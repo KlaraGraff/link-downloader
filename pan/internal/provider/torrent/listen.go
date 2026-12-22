@@ -23,7 +23,9 @@ func newClient(cfg *torrent.ClientConfig) (cl *torrent.Client, err error) {
 			return cl, nil
 		}
 	}
-	return nil, err
+	// Windows 也会成段保留 TCP 端口：挑到的号都落在里面时，还是按原来的办法让库自己选
+	cfg.ListenPort = 0
+	return torrent.NewClient(cfg)
 }
 
 // freeUDPPort 让系统给一个现在空着的 UDP 端口；拿不到时返回 0，交给库自己选。
