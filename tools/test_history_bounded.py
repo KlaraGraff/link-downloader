@@ -601,7 +601,7 @@ class BoundedHistoryTest(unittest.TestCase):
         if bounded:
             os.environ['LD_BOUNDED_HISTORY'] = '1'
         else:
-            os.environ.pop('LD_BOUNDED_HISTORY', None)
+            os.environ['LD_BOUNDED_HISTORY'] = '0'
         page = HistoryHarness(self.db)
         self.addCleanup(page.close)
         page.rows = {}
@@ -1645,29 +1645,26 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertNotIn(deleted, [self.model.index(i, 0).data(Qt.ItemDataRole.UserRole)['id'] for i in range(self.model.rowCount())])
         self.assertLessEqual(self.view.verticalScrollBar().value(), self.view.verticalScrollBar().maximum())
 
-    def test_default_uses_legacy_list_and_flag_enables_bounded_on_all_platforms(self):
-        # Default coverage stays on the feature-complete legacy list; explicit opt-in is platform-independent.
-        self.assertFalse(enabled(True))
+    def test_on_by_default_on_macos_and_opt_in_elsewhere(self):
+        self.assertTrue(enabled(True))
         self.assertFalse(enabled(False))
         os.environ['LD_BOUNDED_HISTORY'] = '1'
         self.assertTrue(enabled(True))
         self.assertTrue(enabled(False))
-        for value in ('0', 'false', 'off', ''):
-            os.environ['LD_BOUNDED_HISTORY'] = value
-            self.assertFalse(enabled(True))
+        os.environ['LD_BOUNDED_HISTORY'] = '0'
+        self.assertFalse(enabled(True))
+        self.assertFalse(enabled(False))
 
-    def test_default_and_flag_off_use_legacy_list(self):
-        # Exercise both unset and explicit zero through the page UI to protect the legacy list default.
-        for flag in (None, '0'):
-            if flag is None:
+    def test_page_default_and_switch_back_to_the_old_list(self):
+        for mac, flag, bounded in ((True, None, True), (True, '0', False), (False, None, False), (False, '0', False)):
+            with self.subTest(mac=mac, flag=flag), patch('app.history_page.MAC', mac), patch.dict(os.environ):
                 os.environ.pop('LD_BOUNDED_HISTORY', None)
-            else:
-                os.environ['LD_BOUNDED_HISTORY'] = flag
-            self.assertFalse(enabled(True))
-            page = HistoryHarness(self.db)
-            self.addCleanup(page.close)
-            self.assertIsNone(page.hist_bounded_view)
-            self.assertFalse(page.hist_scroll.isHidden())
+                if flag is not None:
+                    os.environ['LD_BOUNDED_HISTORY'] = flag
+                page = HistoryHarness(self.db)
+                self.addCleanup(page.close)
+                self.assertEqual(page.hist_bounded_view is not None, bounded)
+                self.assertEqual(page.hist_scroll.isHidden(), bounded)
 
 
 if __name__ == '__main__':

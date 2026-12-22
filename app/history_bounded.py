@@ -1,4 +1,4 @@
-"""Bounded native history list enabled by explicit opt-in on all platforms."""
+"""Bounded native history list: on by default on macOS, explicit opt-in elsewhere."""
 import os
 
 from PySide6.QtCore import (QAbstractListModel, QEvent, QItemSelectionModel, QMargins, QModelIndex, QRectF, QSize, Qt,
@@ -37,8 +37,10 @@ def prepare_rows(cloud, rows, downloads, sections):
             row['_description'] = describe_parse(row, sections)
 
 
-def enabled(mac=None):
-    return os.environ.get('LD_BOUNDED_HISTORY') == '1'
+def enabled(mac=False):
+    """LD_BOUNDED_HISTORY=0 brings back the old list on macOS; other systems need =1."""
+    value = os.environ.get('LD_BOUNDED_HISTORY')
+    return value != '0' if mac else value == '1'
 
 
 class HistoryModel(QAbstractListModel):

@@ -22,7 +22,7 @@ final class PlayerChecks: GuestAppTestCase {
                                          to: file.deletingLastPathComponent().appendingPathComponent("弹幕数据"))
         try data.writeConfig(["library_view": "list"])
         app.launchEnvironment["LD_MAC_PLAYER"] = nil
-        app.launchEnvironment["LD_BOUNDED_HISTORY"] = nil
+        app.launchEnvironment["LD_BOUNDED_HISTORY"] = "0"  // the row identifiers below are the old list's
         try launchOwnedApp()
         try element("title == %@ AND identifier ENDSWITH 'NavItem'", "历史记录").click()
         try element("title BEGINSWITH %@", "已下载的视频").click()

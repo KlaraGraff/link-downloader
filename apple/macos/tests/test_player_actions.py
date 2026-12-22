@@ -97,11 +97,9 @@ class PlayerActionsTests(unittest.TestCase):
         for deferred, bounded in itertools.product((False, True), repeat=2):
             with self.subTest(deferred=deferred, bounded=bounded):
                 for key, value in (("LD_DEFER_TASK_CARDS", deferred), ("LD_BOUNDED_HISTORY", bounded)):
-                    os.environ.pop(key, None)
-                    if value:
-                        os.environ[key] = "1"
+                    os.environ[key] = "1" if value else "0"
                 self.assertEqual(task_cards.defer_hidden(True), deferred)
-                self.assertEqual(history_bounded.enabled(), bounded)
+                self.assertEqual(history_bounded.enabled(True), bounded)
                 self.factory.reset_mock()
                 window = self.window()
                 menus = self.menus(window)

@@ -28,6 +28,7 @@ from unittest import mock
 import guikit as kit
 from testkit import BRIDGE, ROOT, needs
 from apple.shared.test_isolation import child_code
+os.environ['LD_BOUNDED_HISTORY'] = '0'     # 历史页的用例按旧列表的控件写；新列表在 test_history_bounded 里测
 
 if kit.HAVE_QT:
     from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
