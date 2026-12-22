@@ -20,44 +20,54 @@ This fork adds macOS and iOS builds to the upstream project. The default branch 
 
 Use only three levels: Sonnet medium, Opus low and Opus high. Whoever starts a session names both the model and the effort. A coordinating session that can only pick a model uses Opus.
 
-| Work | Level |
+| Level | Work |
 | --- | --- |
-| Code with a clear goal, testable, about 600 lines or fewer | Sonnet medium |
-| Sync, migration, backup and restore, deletion, keys and privacy, concurrency and races, cross-module changes, bugs of unknown cause | Opus low |
-| New UI, mockups, layout | Opus low |
-| Planning, splitting tasks, coordination, ordinary review | Opus low |
-| High-risk review | Opus high, in a separate session |
-| Screenshot comparison, text edits from comments, long documents, repeated checking, operating the computer or web pages | Sonnet medium |
+| Opus low (the default for writing code) | All code not listed for Sonnet medium, and always (even a small spelled-out fix) sync, migration, backup and restore, deletion, keys and privacy, concurrency and races, cross-module changes and bugs of unknown cause; new UI, mockups, layout; planning, splitting tasks, coordination, ordinary review. When in doubt, use this |
+| Sonnet medium (only these) | A small fix of 200 lines or fewer whose change is already spelled out; adding tests; editing text and documentation; moving code; comparing screenshots with mockups; long documents |
+| Opus high | High-risk review, in a separate session |
 
-Move up when review still finds required fixes, or the same test fails after two fixes: stop, write down what was tried, and hand over to a new Opus low session. If Opus low fails too, use Opus high to find the root cause. Do not switch model inside a session.
+- Sonnet work that does not pass its first review goes straight to a new Opus low session.
+- Otherwise, move up when review still finds required fixes, or the same test fails after two fixes: stop, write down what was tried, and hand over to a new Opus low session. If Opus low fails too, use Opus high to find the root cause.
+- Do not switch model inside a session.
+
+### Trial: Opus low against Sonnet medium
+
+For ordinary features and ordinary bugs only; hard and small tasks do not take part. Tasks in the trial follow this assignment instead of the table above. After a job is split into tasks, assign them in turn without picking: odd-numbered to Opus low, even-numbered to Sonnet medium. The target is 12 tasks per side across five projects; a project does as many as it has.
 
 ## Pull requests
 
 - One topic per pull request: something that can be accepted and reverted together. One topic uses one session, one branch and one PR.
-- Aim for 200–600 changed lines including tests, not counting lock files, generated files and string tables. If more than 800 are expected, split before starting; UI topics may reach 1000 before splitting.
-- Combine small fixes with the same screen, module or cause, leftover suggestions from one review, and similar test fixes, up to about 600 lines. Do not wait more than half a day to fill a PR.
+- Size is total changed lines including tests, not counting lock files, generated files and string tables. Aim for 300–400 when the PR is opened and no more than 600 after review fixes. If it is not expected to fit, split before starting. UI topics may go up to 1000.
+- Under 300 lines, combine work on the same topic where possible (same screen, module or cause, leftover suggestions from one review, similar test fixes). If there is nothing to combine, open it alone; do not wait to make up the number.
+- Pure moves, deletions and documentation have no line limit.
 - Keep apart: high-risk and ordinary changes; changes that need the maintainer's decision and ones that do not; unrelated topics; pure moves and behavior changes.
 - Topics that edit the same file run one after another. Avoid stacked PRs; never more than two levels.
 - A third fix for the same problem within 72 hours: stop patching, find the root cause in a new Opus low session, then fix it once.
+- When a PR merges, leave one line in it: `model/effort | lines when opened | total lines | review rounds | required fixes in first review? | required fixes | sessions | moved up?`.
 
 ## Sessions
 
-- Put rules and the task brief at the start. Write, self-test, review and fix within an hour, and send fixes back to the session that wrote the code.
-- Do not wake a session idle for over an hour with more than about 70K tokens of context; start a new one with the task brief, the PR link and the open items.
-- Finish after one topic. Reuse the session only if the next topic edits the same files and context is under about 80K.
+- Put rules and the task brief at the start. Write, self-test, review and fix within an hour, and send fixes back to the session that wrote the code (except Sonnet work that does not pass its first review, see Models).
+- Small follow-up changes continue in the same session. Do not wake a session idle for over an hour; start a new one with the task brief, the PR link and the open items.
+- Finish after one topic. Reuse the session for another topic only if it edits the same files and context is under about 80K.
 - Do not poll. After the review passes, open the PR, subscribe to its events, turn on auto-merge where allowed, and end the turn. A high-risk PR is not queued until its review has passed and the coordinator has read the full diff.
 - Write full logs to files and keep failures and totals in the conversation. Search first, then read the parts needed.
 - Push once, after all tests and review fixes. Do not merge the default branch just to catch up; only for real conflicts.
 - Report back four things: result, PR, what was not verified, who needs to do what.
 
+## Merging
+
+- A PR that has passed review and checks, does not change an agreed UI design and releases nothing is merged directly, without asking the maintainer.
+- The hard rules above still need the maintainer's confirmation, and so does changing the UI design.
+- If permissions block a merge, do not work around it. State in the project chat which step was blocked and by which permission.
+
 ## Review
 
-- Every PR is reviewed, and never by its author. For an ordinary PR, save the task brief and `git diff origin/apple...HEAD` to two temporary files, give their paths to the `reviewer` agent without your own explanation, and paste its result into the PR unchanged.
+- Every PR is reviewed, never by its author, and by a newly started reviewer that gets only the task brief and the diff. For an ordinary PR, save the task brief and `git diff origin/apple...HEAD` to two temporary files, give their paths to the `reviewer` agent without your own explanation, and paste its result into the PR unchanged.
 - High-risk PRs (sync and sharing, database migration, backup and restore, import and export, deletion, keys and privacy, signing and release, changes to test thresholds or CI) are reviewed by a separate Opus high session.
 - At most one full review and one re-review of the fixes. More than five required fixes, or a failed re-review, means moving up a level.
 - Reviews report only bugs, data loss, leaks and departures from the task brief, not style.
 - UI changes go through the `ui-check` agent before review.
-- When a PR merges, leave one line in it: `model/effort | total lines | review rounds | required fixes | sessions | moved up?`.
 
 ## Before pushing
 
