@@ -32,7 +32,7 @@
 
 ## 四、iOS 版的特别说明
 
-- iOS 版只以**未签名安装包（IPA）**的形式提供源代码构建结果，不通过 App Store 或 TestFlight 分发，本仓库维护者不为任何人签名或代为安装。
+- iOS 版已提交 TestFlight 外部审核，正在审核。通过之前，只以**未签名安装包（IPA）**的形式提供源代码构建结果，请自行签名安装。iOS 版不通过 App Store 分发，本仓库维护者不为任何人签名或代为安装。
 - 你需要用自己的 Apple ID、通过 AltStore、SideStore、Sideloadly 等第三方工具自行签名安装。签名、安装和使用过程中产生的一切后果（包括 Apple ID 被限制、设备问题、数据丢失），由你自己承担。
 - 这些安装工具由各自的开发者提供，与本项目无关，请遵守它们的条款。
 
@@ -62,7 +62,7 @@ These terms apply to the unofficial macOS and iOS builds published by KlaraGraff
 
 **Your responsibility.** Check the source, the license, the platform's rules and your local law before you download. The app is only a tool: it does not provide, store or recommend any content, and it gives you no rights to third-party content. You alone are responsible for how you use it, not the original author, the Mac port author or the maintainers of this repository.
 
-**iOS builds.** We only publish unsigned IPA files. We do not distribute through the App Store or TestFlight and do not sign or install the app for anyone. You sign and install it yourself with your own Apple ID through third-party tools such as AltStore, SideStore or Sideloadly, at your own risk.
+**iOS builds.** We have submitted the iOS app for TestFlight external review, and it is still in review. Until it is approved, we only publish unsigned IPA files. We do not distribute through the App Store and do not sign or install the app for anyone. You sign and install the IPA yourself with your own Apple ID through third-party tools such as AltStore, SideStore or Sideloadly, at your own risk.
 
 **No warranty.** The software is provided "as is", free of charge, without any warranty. To the extent the law allows, the maintainers are not liable for any loss from using it. Nothing here excludes liability that the law does not allow to be excluded. This project has no official connection with Apple or any website or platform it works with.
 
