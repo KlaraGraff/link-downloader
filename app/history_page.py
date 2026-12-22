@@ -1,4 +1,5 @@
 """解析和下载历史、分区菜单、筛选与已下载标记。"""
+import bisect
 import datetime
 import logging
 import os
@@ -615,7 +616,8 @@ class HistoryPage:
             selected = None
         selected_id = selected.get('id') if selected else None
         selected_ids = set(self.hist_bounded_selected) if getattr(self, 'hist_picking', False) else set()
-        anchor = self._bounded_anchor()
+        # A place belongs to one list: another section, search or kind of record starts at its top.
+        anchor = self._bounded_anchor() if self.hist_scope == self._history_scope() else []
         loaded_ids = {row.get('id') for row in recs}
         self.hist_bounded_model.remove_ids(
             row.get('id') for row in self.hist_bounded_model.rows
@@ -656,33 +658,36 @@ class HistoryPage:
             self._load_more_bounded_history()
 
     def _bounded_anchor(self):
-        """The visible rows and their pixel offsets before a diff; none while the list is at its top."""
+        """The visible rows' places in the sort order and their pixel offsets; none while the list is at its top."""
         view, places = self.hist_bounded_view, []
         if view.verticalScrollBar().value() == 0:
             return places
         height = view.viewport().height()
         index = view.indexAt(QPoint(view.viewport().width() // 2, 0))
         while index.isValid() and (top := view.visualRect(index).top()) < height:
-            row = index.data(Qt.ItemDataRole.UserRole) or {}
-            places.append((row.get('id'), row.get('ts'), top))
+            places.append((self._sort_key(index.data(Qt.ItemDataRole.UserRole)), top))
             index = index.siblingAtRow(index.row() + 1)
         return places
+
+    @staticmethod
+    def _sort_key(row):
+        return -row['ts'], -row['id']           # the list runs from the newest record to the oldest
 
     def _restore_bounded_anchor(self, places):
         view = self.hist_bounded_view
         bar = view.verticalScrollBar()
-        if not places:
+        keys = [self._sort_key(row) for row in self.hist_bounded_model.rows]
+        if not places or not keys:
             # Stay at the top: a new record must not hide above it, nor the current row pull the list down.
             view.scrollToTop()
             return
-        # A record parsed again has a new time and moved to the top, so it no longer marks the place.
-        rows = {(row.get('id'), row.get('ts')): i for i, row in enumerate(self.hist_bounded_model.rows)}
-        for row_id, ts, offset in places:
-            if (row_id, ts) in rows:
-                index = self.hist_bounded_model.index(rows[row_id, ts], 0)
-                view.scrollTo(index, QListView.ScrollHint.PositionAtTop)
-                bar.setValue(bar.value() + view.visualRect(index).top() - offset)
-                return
+        # The place is a point in the sort order, not a record: records can be deleted, moved away or parsed again
+        # (a new time, so a new place). Line up the first row still in its place, else the next older one.
+        found = [(bisect.bisect_left(keys, key), key, offset) for key, offset in places]
+        row, _key, offset = next((f for f in found if f[0] < len(keys) and keys[f[0]] == f[1]), found[0])
+        index = self.hist_bounded_model.index(min(row, len(keys) - 1), 0)
+        view.scrollTo(index, QListView.ScrollHint.PositionAtTop)
+        bar.setValue(bar.value() + view.visualRect(index).top() - offset)
 
     def _load_more_bounded_history(self):
         if (not self._hist_bounded_has_more or self._hist_bounded_loading or

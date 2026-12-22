@@ -1664,8 +1664,59 @@ class BoundedHistoryTest(unittest.TestCase):
                 if at_top:
                     self.assertEqual(view.verticalScrollBar().value(), 0)
                 else:
-                    self.assertEqual(places[0][0], again['id'])
+                    self.assertEqual(places[0][0], page._sort_key(again))
                     self.assertIn(places[1], page._bounded_anchor())
+
+    def test_the_place_survives_when_every_visible_row_leaves_it(self):
+        for change, start in itertools.product(('parse again', 'delete', 'next page'), (170, 200)):
+            with self.subTest(change=change, start=start):
+                page = self._picking_page()
+                self._load_next_page(page)
+                view, model = page.hist_bounded_view, page.hist_bounded_model
+                view.verticalScrollBar().setValue(start * 63 + 20)
+                self.app.processEvents()
+                places = page._bounded_anchor()
+                gone = model.rows[start:start + len(places)]
+                older = model.rows[start + len(places)]
+                self.assertEqual([key for key, _top in places], [page._sort_key(row) for row in gone])
+                view.setCurrentIndex(model.index(start + 2, 0))
+                page.jobs.clear()
+                for row in gone:
+                    if change == 'parse again':
+                        self.db.add_parse('video', row['pkey'], row['title'], 'test', '', row['url'], '')
+                    else:
+                        self.db.delete_parse(row['id'])
+                if change == 'next page':
+                    self._load_next_page(page)
+                else:
+                    self._load_first_page(page, reset=False)
+                self.assertEqual(page._bounded_anchor()[0], (page._sort_key(older), places[0][1]))
+
+    def test_the_list_stays_at_its_end_when_nothing_older_is_left(self):
+        page = self._picking_page()
+        while page._hist_bounded_has_more:
+            self._load_next_page(page)
+        view, model = page.hist_bounded_view, page.hist_bounded_model
+        bar = view.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        self.app.processEvents()
+        for row in model.rows[-len(page._bounded_anchor()):]:
+            self.db.add_parse('video', row['pkey'], row['title'], 'test', '', row['url'], '')
+        self._load_first_page(page, reset=False)
+        self.assertGreater(bar.value(), 0)
+        self.assertEqual(bar.value(), bar.maximum())
+
+    def test_another_list_starts_at_its_top(self):
+        for change in ({'hist_mode': 'downloads'}, {'hist_kind': VIDEO}):
+            with self.subTest(change=change):
+                page = self._picking_page()
+                self._load_next_page(page)
+                page.hist_bounded_view.verticalScrollBar().setValue(200 * 63)
+                self.app.processEvents()
+                for name, value in change.items():
+                    setattr(page, name, value)
+                self._load_first_page(page)
+                self.assertEqual(page.hist_bounded_view.verticalScrollBar().value(), 0)
 
     def test_delete_loaded_row_after_next_page_is_removed_directly(self):
         # Paging and selection exercise the opt-in bounded list.
