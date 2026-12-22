@@ -586,7 +586,7 @@
         "app/widgets.py",
         "app/results_page.py"
       ],
-      "max_changed_lines": 205,
+      "max_changed_lines": 212,
       "reason": "Keep manager notifications independent of mounted cards. Preserve ordering with netdisk batches and tag settings across deferred mounts. Ignore malformed thumbnail entries. Clearing parse results keeps the covers of tasks without a mounted card, and a card title returns to the video title when a retry clears its file. Includes P25 viewport registration. GUI delegation counts under P07 and event dispatch under P18.",
       "upstream_pr": {
         "status": "none",

@@ -353,6 +353,10 @@ class ViewportTest(unittest.TestCase):
             task.video.info['thumbnail'] = f'https://example.invalid/{task.id}.jpg'
             thumbs.pixmaps[task.video.info['thumbnail']] = QPixmap(2, 2)
         thumbs.pixmaps['https://example.invalid/unused.jpg'] = QPixmap(2, 2)
+        for info in ({'thumbnail': 5}, {'thumbnail': {'a': 1}, 'thumbnails': [None, {'url': 7}]}):
+            damaged = self.fixture.task()  # an old saved task must not break clearing
+            damaged.video.info.update(info)
+            self.h.manager.restore(damaged)
         with patch.object(thumbs, 'request') as request:
             thumbs.release(self.cards.cover_urls())
             self.assertEqual(len(thumbs.pixmaps), len(self.tasks))
