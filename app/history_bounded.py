@@ -1,10 +1,11 @@
 """Bounded native history list enabled by explicit opt-in on all platforms."""
 import os
 
-from PySide6.QtCore import QAbstractListModel, QModelIndex, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QAbstractListModel, QEvent, QItemSelectionModel, QModelIndex, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QListView, QHBoxLayout, QStyle, QStyledItemDelegate, QToolTip, QWidget
 
+from . import icons
 from .cloud_ui import CloudMixin
 from .history_rows import build_row_actions, describe_download, describe_parse, repeats_delete
 from .theme import PLATFORM_COLORS, P, c
@@ -265,6 +266,20 @@ class HistoryListView(QListView):
             signal.connect(self.invalidate_actions)
         model.dataChanged.connect(self._row_changed)
 
+    @property
+    def picking(self):
+        return self._history_window is not None and self._history_window.hist_picking
+
+    def selectionCommand(self, index, event=None):
+        """While picking, only a click or a key on a row changes what is picked.
+
+        Without an event Qt toggles a row that code makes current (setCurrentIndex).
+        A drag would toggle every row it crosses.
+        """
+        if self.picking and (event is None or event.type() == QEvent.Type.MouseMove):
+            return QItemSelectionModel.SelectionFlag.NoUpdate
+        return super().selectionCommand(index, event)
+
     def invalidate_actions(self):
         self.hide_actions()
         self._pressed_key = None
@@ -428,12 +443,23 @@ class HistoryDelegate(QStyledItemDelegate):
         painter.save()
         painter.setClipRect(option.rect, Qt.ClipOperation.IntersectClip)
         selected = option.state & QStyle.StateFlag.State_Selected
+        picking = getattr(self.parent(), 'picking', False)
+        checked, selected = picking and selected, selected and not picking      # like the old list: a check box only
         if selected:
             painter.fillRect(option.rect, option.palette.highlight())
         elif option.state & QStyle.StateFlag.State_MouseOver:
             painter.fillRect(option.rect, option.palette.alternateBase())
         painter.translate(option.rect.topLeft())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        indent = 28 if picking else 0
+        if picking:
+            box = QRectF(12.5, 23.5, 15, 15)
+            painter.setPen(Qt.NoPen if checked else QPen(c('border_focus'), 1))
+            painter.setBrush(c('primary') if checked else c('field'))
+            painter.drawRoundedRect(box, 4, 4)
+            if checked:
+                icons.paint(painter, 'check', box.adjusted(1, 1, -1, -1), c('on_primary'), 2.4)
+            painter.translate(indent, 0)
         highlight = option.palette.highlightedText().color()
         painter.setFont(px_font(12))
         tag_width = min(104, QFontMetrics(painter.font()).horizontalAdvance(desc.platform) + 26)
@@ -454,7 +480,7 @@ class HistoryDelegate(QStyledItemDelegate):
 
         label(desc.platform, QRectF(31, 20, tag_width - 22, 22), 'text2')
         reserved = self.action_width if index.row() == self.action_row else 0
-        width = max(1, option.rect.width() - 126 - reserved)
+        width = max(1, option.rect.width() - 126 - indent - reserved)
         label(index.data(Qt.ItemDataRole.AccessibleDescriptionRole), QRectF(116, 32, width, 22), 'text3')
         painter.setFont(px_font(14))
         missing = self.downloads and not index.data(Qt.ItemDataRole.UserRole).get('exists', True)
