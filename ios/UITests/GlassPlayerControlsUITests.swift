@@ -1,6 +1,98 @@
 import XCTest
 
+extension XCUIApplication {
+    /// A tap on the empty part of the video, away from every control.
+    func tapEmptyVideo() {
+        coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.35)).tap()
+    }
+
+    /// Brings the controls up if they faded, then taps one of them.
+    func tapPlayerControl(_ identifier: String) {
+        let button = buttons[identifier]
+        for _ in 0..<3 {
+            if !button.waitForExistence(timeout: 1) { tapEmptyVideo() }
+            if button.waitForExistence(timeout: 2), button.isHittable {
+                button.tap()
+                return
+            }
+        }
+        XCTFail("Player control \(identifier) never appeared")
+    }
+
+    func tapPlayerMenu(_ items: String...) {
+        tapPlayerControl("mediaPlayer.more")
+        for item in items {
+            let button = buttons[item].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 5), "Menu item \(item)")
+            button.tap()
+        }
+    }
+}
+
 final class GlassPlayerControlsUITests: XCTestCase {
+    func testMenuAndSpeedChoiceOutlastIdleThenHideAndCloseInPortrait() throws {
+        continueAfterFailure = false
+        guard let sample = ProcessInfo.processInfo.environment["LD_SAMPLE_VIDEO"] else {
+            throw XCTSkip("Provide a silent video of at least 60 seconds via TEST_RUNNER_LD_SAMPLE_VIDEO")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-LD_UITEST_ISOLATED", "-LD_UITEST_OPEN_PLAYER", sample,
+                               "-AppleLanguages", "(en)"]
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertLessThan(app.frame.width, app.frame.height)
+        let more = app.buttons["mediaPlayer.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 10))
+        app.tapPlayerControl("mediaPlayer.more")
+        let speed = app.buttons["Playback speed"]
+        XCTAssertTrue(speed.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["danmaku.toggle"].exists, "No comments file, so no comment entries")
+        XCTAssertFalse(app.buttons["Subtitles"].exists)
+        XCTAssertFalse(app.buttons["Audio"].exists)
+        sleep(6)
+        XCTAssertTrue(speed.exists, "Menu stays open past the idle time")
+        XCTAssertTrue(more.exists, "Controls stay under the open menu")
+        speed.tap()
+        let fast = app.buttons["mediaPlayer.speed.1.5"]
+        XCTAssertTrue(fast.waitForExistence(timeout: 5))
+        sleep(6)
+        XCTAssertTrue(fast.exists, "Speed choice stays open past the idle time")
+        XCTAssertTrue(more.exists)
+        capture("speed-choice")
+        fast.tap()
+        XCTAssertTrue(more.waitForNonExistence(timeout: 8), "The idle timer restarts afterwards")
+        app.tapPlayerMenu("Playback speed")
+        XCTAssertTrue(app.buttons["mediaPlayer.speed.1.5"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["mediaPlayer.speed.1.5"].isSelected, "Current speed is marked")
+        app.buttons["mediaPlayer.speed.1.0"].tap()
+
+        // Scrub while playing: the controls must still fade afterwards.
+        let slider = app.sliders["mediaPlayer.progress"]
+        XCTAssertTrue(more.waitForNonExistence(timeout: 8))
+        app.tapEmptyVideo() // fresh idle time, so the controls cannot fade mid-gesture
+        XCTAssertTrue(slider.waitForExistence(timeout: 3))
+        slider.adjust(toNormalizedSliderPosition: 0.3)
+        XCTAssertTrue(more.waitForNonExistence(timeout: 9))
+        capture("portrait-hidden")
+        app.tapEmptyVideo()
+        XCTAssertTrue(more.waitForExistence(timeout: 3))
+        capture("portrait-shown")
+        XCTAssertEqual(app.buttons.matching(identifier: "mediaPlayer.close").count, 1)
+        app.tapPlayerControl("mediaPlayer.close")
+        XCTAssertTrue(app.buttons["打开侧边栏"].waitForExistence(timeout: 8))
+    }
+
+    func testLaunchArgumentRestoresSystemControls() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-LD_UITEST_ISOLATED", "-LD_UITEST_OPEN_PLAYER",
+                               NSTemporaryDirectory() + "ld-uitest-player-sample.mp4",
+                               "-LD_SYSTEM_PLAYER", "YES"]
+        app.launch()
+        defer { app.terminate() }
+        XCTAssertTrue(app.buttons["mediaPlayer.close"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["mediaPlayer.more"].exists)
+    }
+
     func testLandscapeHideRevealScrubAndDismiss() throws {
         continueAfterFailure = false
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -17,7 +109,7 @@ final class GlassPlayerControlsUITests: XCTestCase {
         try ("<i>" + rows.joined() + "</i>").write(to: root.appendingPathComponent("player.xml"),
                                                     atomically: true, encoding: .utf8)
         let app = XCUIApplication()
-        app.launchArguments = ["-LD_UITEST_ISOLATED", "-LD_GLASS_PLAYER", "-LD_UITEST_OPEN_PLAYER", video.path]
+        app.launchArguments = ["-LD_UITEST_ISOLATED", "-LD_UITEST_OPEN_PLAYER", video.path]
         app.launch()
         defer {
             app.terminate()
@@ -40,7 +132,7 @@ final class GlassPlayerControlsUITests: XCTestCase {
         XCTAssertFalse(app.buttons["mediaPlayer.more"].exists)
         capture("glass-hidden")
 
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.25, dy: 0.35)).tap()
+        app.tapEmptyVideo()
         XCTAssertTrue(play.waitForExistence(timeout: 3))
         play.tap()
         slider.adjust(toNormalizedSliderPosition: 0.7)

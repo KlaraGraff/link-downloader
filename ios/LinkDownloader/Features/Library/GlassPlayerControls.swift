@@ -5,7 +5,7 @@ import SwiftUI
 /// SwiftUI cancels the previous sleep whenever the ticket changes. Reject a
 /// stale completion as well, in case an interaction arrived as sleep ended.
 struct PlayerControlVisibility {
-    enum Hold: Hashable { case scrub, menu, routePicker, voiceOver }
+    enum Hold: Hashable { case scrub, menu, settings, routePicker, voiceOver }
 
     private(set) var visible = true
     private(set) var status: AVPlayer.TimeControlStatus = .paused
@@ -51,13 +51,77 @@ struct PlayerControlVisibility {
     }
 }
 
+/// The position a seek is heading to. `currentTime()` still reports the old one until the seek
+/// lands, so skips and the progress thumb read this first.
+struct PendingSeek {
+    private(set) var target: Double?
+    private var latest = 0
+
+    mutating func begin(_ seconds: Double) -> Int {
+        latest += 1
+        target = seconds
+        return latest
+    }
+
+    /// Nil until the duration is known.
+    mutating func skip(by delta: Double, from current: Double, duration: Double) -> (seconds: Double, id: Int)? {
+        let seconds = (target ?? current) + delta
+        guard seconds.isFinite, duration.isFinite else { return nil }
+        let clamped = min(duration, max(0, seconds))
+        return (clamped, begin(clamped))
+    }
+
+    /// An older seek is reported as interrupted when a newer one starts; keep the newer target.
+    mutating func finish(_ id: Int) {
+        if id == latest { target = nil }
+    }
+}
+
+@MainActor
+private final class PlayerSeeker {
+    private let player: AVPlayer
+    private var pending = PendingSeek()
+
+    init(_ player: AVPlayer) { self.player = player }
+
+    var position: Double { pending.target ?? player.currentTime().seconds }
+
+    func seek(to seconds: Double) {
+        send(seconds, pending.begin(seconds))
+    }
+
+    func skip(_ delta: Double) {
+        guard let duration = player.currentItem?.duration.seconds,
+              let next = pending.skip(by: delta, from: player.currentTime().seconds, duration: duration) else { return }
+        send(next.seconds, next.id)
+    }
+
+    private func send(_ seconds: Double, _ id: Int) {
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
+                    toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in self?.pending.finish(id) }
+        }
+    }
+}
+
 struct GlassPlayerControls: View {
     let player: AVPlayer
+    let danmaku: DanmakuControls
+    let subtitles: SubtitleControls
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var visibility = PlayerControlVisibility()
-    @State private var showSpeeds = false
+    @State private var showSettings = false
+    @State private var media = PlayerMediaOptions()
+    @State private var seeker: PlayerSeeker
+
+    init(player: AVPlayer, danmaku: DanmakuControls, subtitles: SubtitleControls) {
+        self.player = player
+        self.danmaku = danmaku
+        self.subtitles = subtitles
+        _seeker = State(initialValue: PlayerSeeker(player))
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -68,10 +132,12 @@ struct GlassPlayerControls: View {
                     .onTapGesture { visibility.toggle() }
                     .accessibilityHidden(true)
                 if visibility.visible {
-                    controls
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 16)
-                        .transition(.opacity)
+                    glassContainer {
+                        controls
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 16)
+                    }
+                    .transition(.opacity)
                 }
             }
             .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: visibility.visible)
@@ -85,13 +151,26 @@ struct GlassPlayerControls: View {
         }
         // Keep all controls reachable even while VoiceOver moves between them.
         .onChange(of: voiceOver, initial: true) { visibility.hold(.voiceOver, active: voiceOver) }
-        .onChange(of: showSpeeds) { visibility.hold(.menu, active: showSpeeds) }
+        .onChange(of: showSettings) { visibility.hold(.settings, active: showSettings) }
+        .task { media = await PlayerMediaOptions.load(player.currentItem) }
         .task(id: visibility.ticket) { [ticket = visibility.ticket] in
             guard let ticket else { return }
             do {
                 try await Task.sleep(for: .milliseconds(3600))
                 visibility.expire(ticket)
             } catch { return }
+        }
+        // Outside the dark, white-tinted environment above, so the form keeps system colours.
+        .sheetHost(isPresented: $showSettings, danmaku: danmaku)
+    }
+
+    @ViewBuilder
+    private func glassContainer<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        if #available(iOS 26, *) {
+            // Spacing below the layout gaps, so neighbouring shapes do not merge.
+            GlassEffectContainer(spacing: 4, content: content)
+        } else {
+            content()
         }
     }
 
@@ -107,46 +186,56 @@ struct GlassPlayerControls: View {
                 }
                 Spacer()
                 HStack(spacing: 12) {
-                    PlayerProgress(player: player) { visibility.hold(.scrub, active: $0) }
-                    control("ellipsis", "更多", "more") { showSpeeds = true }
-                        .confirmationDialog("播放速度", isPresented: $showSpeeds, titleVisibility: .visible) {
-                            ForEach([Float(0.5), 1, 1.25, 1.5, 2], id: \.self) { speed in
-                                Button(String(format: "%g×", speed)) {
-                                    player.defaultRate = speed
-                                    if player.rate != 0 { player.rate = speed }
-                                }
-                            }
+                    PlayerProgress(player: player, seeker: seeker) { visibility.hold(.scrub, active: $0) }
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 18, weight: .semibold))
+                        .frame(width: 48, height: 48)
+                        .playerGlass(Circle())
+                        .accessibilityHidden(true)
+                        .overlay {
+                            PlayerMenuButton(elements: menuElements) { visibility.hold(.menu, active: $0) }
                         }
                 }
             }
             HStack(spacing: 32) {
-                control("gobackward.10", "后退 10 秒", "back", size: 58) { skip(-10) }
+                control("gobackward.10", "后退 10 秒", "back", size: 58) { seeker.skip(-10) }
                 let paused = visibility.status == .paused
-                control(paused ? "play.fill" : "pause.fill", paused ? "播放" : "暂停", "playPause", size: 80) {
+                let buffering = visibility.status == .waitingToPlayAtSpecifiedRate
+                control(paused ? "play.fill" : "pause.fill", paused ? "播放" : "暂停", "playPause",
+                        size: 80, busy: buffering) {
                     if paused {
-                        if let duration = player.currentItem?.duration, player.currentTime() >= duration {
-                            player.seek(to: .zero)
+                        if let duration = player.currentItem?.duration.seconds, seeker.position >= duration {
+                            seeker.seek(to: 0)
                         }
                         player.play()
                     } else {
                         player.pause()
                     }
                 }
-                control("goforward.10", "前进 10 秒", "forward", size: 58) { skip(10) }
+                control("goforward.10", "前进 10 秒", "forward", size: 58) { seeker.skip(10) }
             }
         }
         .buttonStyle(.plain)
     }
 
     private func control(_ symbol: String, _ label: LocalizedStringKey, _ id: String,
-                         size: CGFloat = 48, action: @escaping () -> Void) -> some View {
+                         size: CGFloat = 48, busy: Bool = false,
+                         action: @escaping () -> Void) -> some View {
         Button {
             visibility.reveal()
             action()
         } label: {
             Image(systemName: symbol)
                 .font(.system(size: size * 0.38, weight: .semibold))
+                .opacity(busy ? 0 : 1)
                 .frame(width: size, height: size)
+                .overlay {
+                    if busy {
+                        ProgressView()
+                            .controlSize(.large)
+                            .accessibilityIdentifier("mediaPlayer.buffering")
+                    }
+                }
                 .contentShape(Circle())
                 .playerGlass(Circle())
         }
@@ -154,15 +243,98 @@ struct GlassPlayerControls: View {
         .accessibilityIdentifier("mediaPlayer." + id)
     }
 
-    private func skip(_ delta: Double) {
-        let seconds = player.currentTime().seconds + delta
-        guard seconds.isFinite, let duration = player.currentItem?.duration.seconds, duration.isFinite else { return }
-        player.seek(to: CMTime(seconds: min(duration, max(0, seconds)), preferredTimescale: 600),
-                    toleranceBefore: .zero, toleranceAfter: .zero)
+    private func menuElements() -> [UIMenuElement] {
+        let subtitleCount = subtitles.tracks.count + media.subtitleOptions.count
+        let content = PlayerMenuContent(danmakuAvailable: danmaku.available, subtitleChoices: subtitleCount,
+                                        audioTracks: media.audioOptions.count,
+                                        pictureInPicture: danmaku.pictureInPicture?.isPossible == true)
+        return content.groups.map { group in
+            UIMenu(options: .displayInline, children: group.map(menuElement))
+        }
+    }
+
+    private func menuElement(_ item: PlayerMenuContent.Item) -> UIMenuElement {
+        switch item {
+        case .showDanmaku:
+            return action(String(localized: "Show danmaku"), "danmaku.toggle", image: "text.bubble",
+                          on: danmaku.options.enabled) { danmaku.options.enabled.toggle() }
+        case .danmakuSettings:
+            return action(String(localized: "Danmaku settings"), "danmaku.settings",
+                          image: "slider.horizontal.3") { showSettings = true }
+        case .speed:
+            let choices = [Float(0.5), 1, 1.25, 1.5, 2].map { speed in
+                action(String(format: "%g×", speed), "mediaPlayer.speed.\(speed)",
+                       on: player.defaultRate == speed) {
+                    player.defaultRate = speed
+                    if player.rate != 0 { player.rate = speed }
+                }
+            }
+            return submenu(String(localized: "Playback speed"), "gauge.with.needle", choices)
+        case .subtitles:
+            return submenu(String(localized: "Subtitles"), "captions.bubble", subtitleElements())
+        case .audio:
+            let selected = media.audio.flatMap { player.currentItem?.currentMediaSelection.selectedMediaOption(in: $0) }
+            let tracks = media.audioOptions.enumerated().map { index, option in
+                action(option.displayName, "mediaPlayer.audio.\(index)", on: option == selected) {
+                    if let group = media.audio { player.currentItem?.select(option, in: group) }
+                }
+            }
+            return submenu(String(localized: "Audio"), "waveform", tracks)
+        case .pictureInPicture:
+            return action(String(localized: "Picture in Picture"), "mediaPlayer.pictureInPicture", image: "pip.enter") {
+                danmaku.pictureInPicture?.start()
+            }
+        }
+    }
+
+    /// External files first (their choice is remembered per video), then tracks inside the file.
+    private func subtitleElements() -> [UIMenuElement] {
+        let group = media.legible
+        let embedded = group.flatMap { player.currentItem?.currentMediaSelection.selectedMediaOption(in: $0) }
+        let select = { (option: AVMediaSelectionOption?) in
+            if let group { player.currentItem?.select(option, in: group) }
+        }
+        var elements = [action(String(localized: "Off"), "subtitle.off",
+                               on: subtitles.selection == nil && embedded == nil) {
+            subtitles.selection = nil
+            select(nil)
+        }]
+        elements += subtitles.tracks.map { track in
+            action(track.label, "subtitle.track.\(track.id)", on: subtitles.selection == track.id) {
+                subtitles.selection = track.id
+                select(nil)
+            }
+        }
+        elements += media.subtitleOptions.enumerated().map { index, option in
+            action(option.displayName, "subtitle.embedded.\(index)",
+                   on: subtitles.selection == nil && option == embedded) {
+                subtitles.selection = nil
+                select(option)
+            }
+        }
+        return elements
+    }
+
+    private func submenu(_ title: String, _ image: String, _ children: [UIMenuElement]) -> UIMenu {
+        UIMenu(title: title, image: UIImage(systemName: image), children: children)
+    }
+
+    private func action(_ title: String, _ id: String, image: String? = nil, on: Bool = false,
+                        handler: @escaping () -> Void) -> UIAction {
+        let action = UIAction(title: title, image: image.flatMap { UIImage(systemName: $0) },
+                              state: on ? .on : .off) { _ in handler() }
+        action.accessibilityIdentifier = id
+        return action
     }
 }
 
 private extension View {
+    func sheetHost(isPresented: Binding<Bool>, danmaku: DanmakuControls) -> some View {
+        sheet(isPresented: isPresented) {
+            DanmakuSettingsForm(controls: danmaku) { isPresented.wrappedValue = false }
+        }
+    }
+
     @ViewBuilder
     func playerGlass<S: Shape>(_ shape: S) -> some View {
         if #available(iOS 26, *) {
@@ -175,6 +347,7 @@ private extension View {
 
 private struct PlayerProgress: View {
     let player: AVPlayer
+    let seeker: PlayerSeeker
     let editing: (Bool) -> Void
     @State private var duration = 0.0
     @State private var seconds = 0.0
@@ -209,7 +382,7 @@ private struct PlayerProgress: View {
             while !Task.isCancelled {
                 if !dragging, let length = player.currentItem?.duration.seconds, length.isFinite, length > 0 {
                     duration = length
-                    let position = player.currentTime().seconds
+                    let position = seeker.position
                     if position.isFinite { seconds = min(length, max(0, position)) }
                 }
                 do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
@@ -218,8 +391,7 @@ private struct PlayerProgress: View {
     }
 
     private func seek() {
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
-                    toleranceBefore: .zero, toleranceAfter: .zero)
+        seeker.seek(to: seconds)
     }
 
     private func time(_ value: Double) -> String {
