@@ -96,6 +96,7 @@ def probe(root):
             win._task_cards.ensure(task)
         pump()
         viewport = win._task_cards.viewport
+        assert bool(viewport) == (os.getenv("LD_DEFER_TASK_CARDS") != "0")  # on by default on macOS
         if viewport:
             viewport.bar.setValue(viewport.bar.maximum())
             pump(400)

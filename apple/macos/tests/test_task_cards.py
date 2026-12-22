@@ -47,8 +47,12 @@ class TaskCardsTest(unittest.TestCase):
             os.environ['LD_DEFER_TASK_CARDS'] = '1'
             self.assertTrue(defer_hidden(True))
             self.assertFalse(defer_hidden(False))
+            os.environ['LD_DEFER_TASK_CARDS'] = 'yes'
+            self.assertTrue(defer_hidden(True))
+            self.assertFalse(defer_hidden(False))
             os.environ['LD_DEFER_TASK_CARDS'] = '0'
             self.assertFalse(defer_hidden(True))
+            self.assertFalse(defer_hidden(False))
 
     def test_eager_opt_out_mounts_hidden_views(self):
         with patch.dict(os.environ, LD_DEFER_TASK_CARDS='0'):
