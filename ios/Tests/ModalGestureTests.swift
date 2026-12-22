@@ -332,7 +332,7 @@ final class ModalGestureTests: XCTestCase {
             XCTAssertEqual(sheet.detents.count, 1)
             XCTAssertEqual(sheet.selectedDetentIdentifier ?? .large, .large)
         }
-        XCTAssertGreaterThan(loginVC.view.frame.height, window.bounds.height * 0.78)
+        XCTAssertGreaterThan(loginVC.view.frame.height, fullSheetMinimumHeight(in: window, compactRatio: 0.78))
 
         router.activeSheet = nil
         try await waitForNoPresentedVC(from: rootHost, timeout: 3.0)
@@ -358,7 +358,7 @@ final class ModalGestureTests: XCTestCase {
         )
         let webLoginVC = try await waitForPresentedVC(from: loginHost, timeout: 3.0)
         try await Task.sleep(nanoseconds: 350_000_000)
-        XCTAssertGreaterThan(webLoginVC.view.frame.height, window.bounds.height * 0.75)
+        XCTAssertGreaterThan(webLoginVC.view.frame.height, fullSheetMinimumHeight(in: window, compactRatio: 0.75))
         if let webSheet = webLoginVC.sheetPresentationController {
             XCTAssertEqual(webSheet.detents.count, 1)
             XCTAssertFalse(webSheet.prefersScrollingExpandsWhenScrolledToEdge)
@@ -413,6 +413,12 @@ final class ModalGestureTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    /// A `.large` sheet nearly fills an iPhone window. On iPad the system centers a fixed-size card instead
+    /// (660 pt tall on an 11-inch iPad), so a share of the window height does not apply there.
+    private func fullSheetMinimumHeight(in window: UIWindow, compactRatio: CGFloat) -> CGFloat {
+        window.traitCollection.horizontalSizeClass == .regular ? 600 : window.bounds.height * compactRatio
+    }
 
     private func makeActiveTestWindow() throws -> UIWindow {
         let scene = UIApplication.shared.connectedScenes

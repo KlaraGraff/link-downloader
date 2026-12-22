@@ -739,7 +739,8 @@ final class LiveDownloadQueueTests: XCTestCase {
             )
             await queue.recoverAfterLaunch()
             await queue.resume(taskID: "A")
-            try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .failed }
+            // The queue shows the new status before the row is written, so wait for the row itself.
+            try await waitUntil(timeout: 5) { (try? await store.fetchTask(id: "A"))?.status == .failed }
             let task = try await store.fetchTask(id: "A")
             XCTAssertTrue(task?.errorMessage?.contains("重新解析") == true)
             XCTAssertNil(task?.savedURI)
@@ -781,7 +782,8 @@ final class LiveDownloadQueueTests: XCTestCase {
                 "url": "https://example.invalid/A", "options": [["label": "360P"]]
             ], fallbackURL: "")
             let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
-            try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .failed }
+            // The queue shows the new status before the row is written, so wait for the row itself.
+            try await waitUntil(timeout: 5) { (try? await store.fetchTask(id: task.id))?.status == .failed }
             let row = try await store.fetchTask(id: task.id)
             XCTAssertEqual(row?.mediaKey, "Fixture:A")
             XCTAssertEqual(row?.sourceURL, "https://example.invalid/A")
@@ -2928,8 +2930,10 @@ extension LiveDownloadQueueTests {
             netGuard: GatedGuard(gate: nil), paths: paths, sessionConfiguration: .ephemeral)
         let identifier = LiveBackgroundTransfer.defaultSessionIdentifier
         let fired = expectation(description: "late registered callback")
-        transfer.handleBackgroundSessionFinished(identifier: identifier, timeout: .milliseconds(100))
-        try await waitUntil(timeout: 1) { await gate.waiting }
+        // Keep the normal 25 s deadline: a short one can expire before the handler registers and drop this
+        // finish, and could also fire the handler by itself. Here only the finish can fire it in time.
+        transfer.handleBackgroundSessionFinished(identifier: identifier)
+        try await waitUntil(timeout: 5) { await gate.waiting }
         await transfer.handleBackgroundSessionEvents(identifier: identifier) { fired.fulfill() }
         await gate.release()
         await fulfillment(of: [fired], timeout: 2)
