@@ -926,6 +926,70 @@ class BoundedHistoryTest(unittest.TestCase):
         QApplication.sendEvent(view, wheel)
         self.assertGreater(view.verticalScrollBar().value(), 0)
 
+    def test_a_wheel_the_list_cannot_use_stops_there(self):
+        page = self._picking_page()
+        page.resize(1400, 700)
+        self.app.processEvents()
+        view, bar, seen = page.hist_bounded_view, page.hist_bounded_view.verticalScrollBar(), []
+        real = view.wheelEvent
+
+        def wheel(e):
+            seen.append(e)
+            self.assertLess(len(seen), 5, 'the scroll bar handed the wheel back to the view')
+            real(e)
+
+        view.wheelEvent = wheel
+        in_row = view.viewport().mapTo(page, QPoint(100, 100))
+        for start, delta in ((0, QPoint(0, 120)), (bar.maximum(), QPoint(0, -120)), (500, QPoint(120, 0))):
+            for pos in (view.mapTo(page, QPoint(20, 100)), in_row):
+                with self.subTest(start=start, delta=delta, pos=pos):
+                    bar.setValue(start)
+                    seen.clear()
+                    # Through the window system, so an ignored wheel climbs to the parent like a real one.
+                    QTest.wheelEvent(page.windowHandle(), QPointF(pos), delta)
+                    self.app.processEvents()
+                    self.assertEqual(bar.value(), start)
+                    self.assertIn(len(seen), (1, 2))        # from the row, then once more from the view
+
+    def test_a_refresh_rereads_picked_rows_on_older_pages(self):
+        page = self._picking_page()
+        page._pick_history(True)
+        self._load_next_page(page)
+        model = page.hist_bounded_model
+        row_id = model.rows[200]['id']
+        page._reselect_history({row_id})
+        page._pick_count()
+        self.db.rename_parse(row_id, 'New name')
+        self._load_first_page(page, reset=False)
+        self.assertEqual(model.index(200, 0).data(), 'New name')
+        self.assertEqual(page.hist_bounded_selected, {row_id})
+
+    def test_next_page_asked_for_during_a_refresh_leaves_no_gap(self):
+        page = self._picking_page()
+        self._load_next_page(page)
+        page.jobs.clear()
+        page._refresh_history()
+        page._load_more_bounded_history()
+        results = [(done, work()) for work, done in page.jobs]      # one worker, so results land in order
+        for done, result in results:
+            done(result)
+        self._load_next_page(page)
+        self.assertEqual([row['id'] for row in page.hist_bounded_model.rows],
+                         [row['id'] for row in self.db.parses(limit=300)])
+
+    def test_the_column_stays_put_when_the_scroll_bar_appears(self):
+        page = self._picking_page()
+        view = page.hist_bounded_view
+        place = (view.viewport().x(), view.viewport().width())
+        with self.db._lock:
+            self.db.conn.execute('DELETE FROM parses WHERE id > 3')
+            self.db.conn.commit()
+        self._load_first_page(page)
+        QTest.qWait(50)
+        self.assertEqual(view.model().rowCount(), 3)
+        self.assertFalse(view.verticalScrollBar().isVisible())
+        self.assertEqual((view.viewport().x(), view.viewport().width()), place)
+
     def test_grid_view_matches_the_old_list(self):
         from app.library_ui import VideoCard, VideoGrid
         pages = []
