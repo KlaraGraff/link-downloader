@@ -5,9 +5,10 @@ import SwiftUI
 import UIKit
 import os
 
-/// Explicit compact-drawer row background resolution for `SidebarMenuView`.
+/// Row background resolution for `SidebarMenuView`.
 /// Every row in the compact drawer (including the modal `设置` button) must set an explicit
 /// `.listRowBackground` so `.listStyle(.sidebar)` never falls back to an opaque white cell fill.
+/// In the iPad split view only the row of the page on screen gets a fill; the others keep the system background.
 enum SidebarCompactRowBackground: Equatable {
     case selected
     case clear
@@ -18,7 +19,9 @@ enum SidebarCompactRowBackground: Equatable {
         selectedDestination: AppDestination,
         isCompactDrawer: Bool
     ) -> Self {
-        guard isCompactDrawer else { return .systemDefault }
+        guard isCompactDrawer else {
+            return selectedDestination == destination ? .selected : .systemDefault
+        }
         // Settings opens as a modal sheet rather than a persistent sidebar selection.
         if destination == .settings {
             return .clear
@@ -528,6 +531,23 @@ private struct NavigationStackAccessibilityHider: UIViewRepresentable {
     func updateUIView(_ uiView: ProbeView, context: Context) { uiView.hidesHostedView = isHidden }
 }
 
+/// Fill behind the current page's row in the iPad split view, matching the system's own selected sidebar row.
+private struct SplitSidebarSelectionFill: View {
+    let fallbackColor: Color
+
+    private static let configuration: UIBackgroundConfiguration = {
+        var state = UICellConfigurationState(traitCollection: UITraitCollection(userInterfaceIdiom: .pad))
+        state.isSelected = true
+        return UIBackgroundConfiguration.listSidebarCell().updated(for: state)
+    }()
+
+    var body: some View {
+        let configuration = Self.configuration
+        RoundedRectangle(cornerRadius: configuration.cornerRadius > 0 ? configuration.cornerRadius : 10)
+            .fill(configuration.backgroundColor.map { Color(uiColor: $0) } ?? fallbackColor)
+    }
+}
+
 /// Claude-inspired sidebar menu using native SwiftUI `List` and `Section`s mirroring Android `Drawer`.
 private struct SidebarMenuView: View {
     let isCompactDrawer: Bool
@@ -681,31 +701,15 @@ private struct SidebarMenuView: View {
         return trimmed.first.map(String.init) ?? "链"
     }
 
-    private var iPadSidebarSelection: Binding<AppDestination?> {
-        Binding(
-            get: { router.sidebarDestination },
-            set: { newValue in
-                guard let target = newValue, target != router.sidebarDestination else { return }
-                router.navigate(to: target)
-            }
-        )
-    }
-
-    @ViewBuilder
+    /// Rows are buttons in both layouts. Do not use `List(selection:)` here: whenever the selection of a list in a
+    /// `NavigationSplitView` sidebar changes, SwiftUI empties the path of the detail `NavigationStack`, so every page
+    /// that also moves the selection was closed again right after it opened.
     private var sidebarList: some View {
-        if isCompactDrawer {
-            List {
-                sidebarListContent
-            }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
-        } else {
-            List(selection: iPadSidebarSelection) {
-                sidebarListContent
-            }
-            .listStyle(.sidebar)
-            .scrollContentBackground(.hidden)
+        List {
+            sidebarListContent
         }
+        .listStyle(.sidebar)
+        .scrollContentBackground(.hidden)
     }
 
     @ViewBuilder
@@ -772,10 +776,9 @@ private struct SidebarMenuView: View {
                     .foregroundStyle(palette.text)
             }
         }
-        .listRowBackground(compactRowBackgroundView(for: .settings))
+        .listRowBackground(rowBackgroundView(for: .settings))
     }
 
-    @ViewBuilder
     private func sidebarRow(destination: AppDestination, badgeCount: Int = 0) -> some View {
         let isSelected = isDestinationSelected(destination)
         let rowLabel = HStack(spacing: 12) {
@@ -787,39 +790,31 @@ private struct SidebarMenuView: View {
                 .foregroundStyle(palette.text)
         }
 
-        if isCompactDrawer {
-            Button {
-                navigate(destination)
-            } label: {
-                rowLabel
-            }
-            .badge(badgeCount > 0 ? Text("\(badgeCount)").monospacedDigit() : nil)
-            .badgeProminence(.increased)
-            .contentTransition(.numericText())
-            .animation(
-                Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
-                value: badgeCount
-            )
-            .listRowBackground(compactRowBackgroundView(for: destination))
-        } else {
+        return Button {
+            navigate(destination)
+        } label: {
             rowLabel
-                .tag(destination)
-                .badge(badgeCount > 0 ? Text("\(badgeCount)").monospacedDigit() : nil)
-                .badgeProminence(.increased)
-                .contentTransition(.numericText())
-                .animation(
-                    Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
-                    value: badgeCount
-                )
         }
+        .badge(badgeCount > 0 ? Text("\(badgeCount)").monospacedDigit() : nil)
+        .badgeProminence(.increased)
+        .contentTransition(.numericText())
+        .animation(
+            Motion.resolve(.snappy(duration: 0.22), reduceMotion: reduceMotion),
+            value: badgeCount
+        )
+        .listRowBackground(rowBackgroundView(for: destination))
+        .accessibilityIdentifier("sidebar-\(destination.persistedState.kind)")
+        .accessibilityAddTraits(isSelected && !isCompactDrawer ? .isSelected : [])
     }
 
-    private func compactRowBackgroundView(for destination: AppDestination) -> AnyView? {
+    private func rowBackgroundView(for destination: AppDestination) -> AnyView? {
         switch SidebarCompactRowBackground.resolve(
             destination: destination,
             selectedDestination: router.sidebarDestination,
             isCompactDrawer: isCompactDrawer
         ) {
+        case .selected where !isCompactDrawer:
+            return AnyView(SplitSidebarSelectionFill(fallbackColor: palette.selected))
         case .selected:
             return AnyView(RoundedRectangle(cornerRadius: 10).fill(palette.selected))
         case .clear:
@@ -860,23 +855,14 @@ private struct SidebarMenuView: View {
                         Text(section.name)
                             .foregroundStyle(palette.text)
                     }
-                    Group {
-                        if isCompactDrawer {
-                            Button {
-                                navigate(sectionDestination)
-                            } label: {
-                                sectionLabel
-                            }
-                            .listRowBackground(
-                                isSelected
-                                    ? RoundedRectangle(cornerRadius: 10).fill(palette.selected)
-                                    : RoundedRectangle(cornerRadius: 10).fill(.clear)
-                            )
-                        } else {
-                            sectionLabel
-                                .tag(sectionDestination)
-                        }
+                    Button {
+                        navigate(sectionDestination)
+                    } label: {
+                        sectionLabel
                     }
+                    .listRowBackground(rowBackgroundView(for: sectionDestination))
+                    .accessibilityIdentifier("sidebar-section-\(section.id)")
+                    .accessibilityAddTraits(isSelected && !isCompactDrawer ? .isSelected : [])
                     .badge(section.itemCount > 0 ? Text("\(section.itemCount)").monospacedDigit() : nil)
                     .contentTransition(.numericText())
                     .animation(
