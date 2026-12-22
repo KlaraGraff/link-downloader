@@ -122,6 +122,7 @@ class HistoryHarness(QMainWindow, HistoryPage, CloudMixin):
         self._cloud_sig = _CloudSignals()
         self._cloud_rec_views = {}
         self.cloud = None
+        self.thumbs = SimpleNamespace(raw_data=lambda _url: None, _download=lambda *_args: b'')
         self.page_widget = self._build_history_page()
         self.setCentralWidget(self.page_widget)
 
@@ -144,6 +145,11 @@ class HistoryHarness(QMainWindow, HistoryPage, CloudMixin):
                                             title.toolTip(), title.accessibleName(), meta.accessibleName(), meta.toolTip()))
         return rows
 
+    def _empty_state(self, title, sub):
+        w = clear_widget(); w.setObjectName('emptyState'); layout = QVBoxLayout(w)
+        w.texts = (title, sub)
+        for text in w.texts: layout.addWidget(QLabel(text))
+        return w
     def _page_header(self, title, right_widgets=(), sub=None):
         w = clear_widget(); layout = QVBoxLayout(w); row = QHBoxLayout()
         row.addWidget(QLabel(title)); row.addStretch(1)
@@ -696,6 +702,154 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertEqual({i.data(Qt.ItemDataRole.UserRole)['id'] for i in view.selectionModel().selectedRows()},
                          picked)
 
+    def _picking_page(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        page.resize(900, 700)
+        page.show()
+        page.rows = {}
+        self._load_first_page(page)
+        return page
+
+    def _picked_urls(self, page):
+        page.submitted = ''
+        page._send_history()
+        return page.submitted.splitlines()
+
+    def test_rows_clicked_before_picking_are_not_picked(self):
+        page = self._picking_page()
+        view, model = page.hist_bounded_view, page.hist_bounded_model
+        view.setCurrentIndex(model.index(0, 0))          # what a click or a right-click leaves behind
+        page._pick_history(True)
+        self.assertEqual((page.hist_bounded_selected, page.hist_send.isEnabled()), (set(), False))
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(model.index(2, 0)).center())
+        self.assertEqual(self._picked_urls(page), [model.rows[2]['url']])
+
+    def test_click_toggles_and_drag_does_not_sweep_rows(self):
+        page = self._picking_page()
+        page._pick_history(True)
+        view, model = page.hist_bounded_view, page.hist_bounded_model
+
+        def centre(row):
+            return view.visualRect(model.index(row, 0)).center()
+
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=centre(0))
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=centre(1))
+        self.assertEqual(page.hist_bounded_selected, {model.rows[0]['id'], model.rows[1]['id']})
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=centre(0))
+        self.assertEqual(page.hist_bounded_selected, {model.rows[1]['id']})
+        QTest.mousePress(view.viewport(), Qt.LeftButton, pos=centre(3))
+        for row in (4, 5):
+            move = QMouseEvent(QEvent.MouseMove, QPointF(centre(row)), QPointF(view.viewport().mapToGlobal(centre(row))),
+                               Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
+            QApplication.sendEvent(view.viewport(), move)
+        QTest.mouseRelease(view.viewport(), Qt.LeftButton, pos=centre(5))
+        self.assertEqual(page.hist_bounded_selected, {model.rows[1]['id'], model.rows[3]['id']})
+
+    def test_removing_the_current_row_picks_nothing_else(self):
+        page = self._picking_page()
+        page._pick_history(True)
+        view, model = page.hist_bounded_view, page.hist_bounded_model
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(model.index(2, 0)).center())
+        self.assertEqual(view.currentIndex().row(), 2)
+        page._delete_parse(model.rows[2])
+        self.assertEqual((view.selectionModel().selectedRows(), page.hist_bounded_selected), ([], set()))
+        self.assertFalse(page.hist_send.isEnabled())
+
+    def test_refresh_keeps_picks_from_older_pages(self):
+        page = self._picking_page()
+        page._pick_history(True)
+        model = page.hist_bounded_model
+        self._load_next_page(page)
+        older = model.rows[200]
+        page._reselect_history({older['id']})
+        page._pick_count()
+        self.db.add_parse('video', 'brand-new', 'Added meanwhile', 'test', '', 'https://example.test/new', '')
+        self._load_first_page(page, reset=False)
+        self.assertEqual(model.rows[0]['url'], 'https://example.test/new')
+        self.assertEqual(page.hist_bounded_selected, {older['id']})
+        self.assertEqual(self._picked_urls(page), [older['url']])
+
+    def test_next_page_keeps_picks_on_rows_that_moved(self):
+        page = self._picking_page()
+        page._pick_history(True)
+        model = page.hist_bounded_model
+        moved = model.rows[20]
+        page._reselect_history({moved['id']})
+        page._pick_count()
+        with self.db._lock:
+            self.db.conn.execute('UPDATE parses SET ts=ts+1000 WHERE id=?', (moved['id'],))
+            self.db.conn.commit()
+        self._load_next_page(page)
+        self.assertEqual(model.rows[0]['id'], moved['id'])
+        self.assertEqual(self._picked_urls(page), [moved['url']])
+
+    def test_grid_view_matches_the_old_list(self):
+        from app.library_ui import VideoCard, VideoGrid
+        pages = []
+        for flag in ('0', '1'):
+            os.environ['LD_BOUNDED_HISTORY'] = flag
+            page = HistoryHarness(self.db)
+            self.addCleanup(page.close)
+            page.settings.library_view = 'grid'
+            page.hist_mode = 'downloads'
+            page.resize(900, 700)
+            page.show()
+            self._load_first_page(page)
+            pages.append(page)
+        cards = [[(c.rec['id'], c.title, c.bits, c.exists) for c in p.findChild(VideoGrid).findChildren(VideoCard)]
+                 for p in pages]
+        self.assertEqual(len(cards[0]), 150)
+        self.assertEqual(cards[0], cards[1])
+        bounded = pages[1]
+        self.assertEqual((bounded.hist_scroll.isVisible(), bounded.hist_bounded_view.isVisible()), (True, False))
+        self.assertFalse(bounded.hist_view.isHidden())
+        bounded.settings.library_view = 'list'
+        self._load_first_page(bounded)
+        self.assertEqual((bounded.hist_scroll.isVisible(), bounded.hist_bounded_view.isVisible()), (False, True))
+        self.assertEqual(bounded.hist_bounded_model.rowCount(), 150)
+        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.assertIsNone(bounded.findChild(VideoGrid))
+        bounded.settings.library_view = 'grid'
+        bounded.hist_mode = 'parses'                  # parse records have no covers
+        self._load_first_page(bounded)
+        self.assertTrue(bounded.hist_bounded_view.isVisible())
+
+    def test_empty_states_match_the_old_list(self):
+        db = History(os.path.join(self.tmp.name, 'empty.db'))
+        self.addCleanup(db.conn.close)
+        pages = []
+        for flag in ('0', '1'):
+            os.environ['LD_BOUNDED_HISTORY'] = flag
+            page = HistoryHarness(db)
+            self.addCleanup(page.close)
+            page.show()
+            pages.append(page)
+
+        def texts(page):
+            return [w.texts for i in range(page.hist_list.count())
+                    if (w := page.hist_list.itemAt(i).widget()) and w.objectName() == 'emptyState']
+
+        for mode, search in (('parses', ''), ('downloads', ''), ('parses', 'nothing'), ('downloads', 'nothing')):
+            with self.subTest(mode=mode, search=search):
+                for page in pages:
+                    page.hist_mode = mode
+                    page.hist_search.setText(search)
+                    self._load_first_page(page)
+                self.assertEqual(len(texts(pages[0])), 1)
+                self.assertEqual(texts(pages[0]), texts(pages[1]))
+                self.assertTrue(pages[1].hist_scroll.isVisible())
+                self.assertFalse(pages[1].hist_bounded_view.isVisible())
+        bounded = pages[1]
+        db.add_parse('video', 'one', 'One', 'test', '', 'https://example.test/one', '')
+        bounded.hist_mode = 'parses'
+        bounded.hist_search.setText('')
+        self._load_first_page(bounded)
+        self.assertTrue(bounded.hist_bounded_view.isVisible())
+        self.assertFalse(bounded.hist_scroll.isVisible())
+        self.assertEqual(texts(bounded), [])
+
     def test_mode_switches_keep_one_delegate(self):
         os.environ['LD_BOUNDED_HISTORY'] = '1'
         page = HistoryHarness(self.db)
@@ -1066,8 +1220,8 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertIs(QApplication.focusWidget(), self.view)
         self.assertEqual(self.view.currentIndex().data(Qt.ItemDataRole.UserRole)['id'], ident)
 
-    def _load_first_page(self, page):
-        page._refresh_history(reset=True)
+    def _load_first_page(self, page, reset=True):
+        page._refresh_history(reset=reset)
         work, done = page.jobs[-1]
         done(work())
         self.app.processEvents()
