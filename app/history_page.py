@@ -404,8 +404,12 @@ class HistoryPage:
         if self.hist_submitting or not self.hist_picking or self.hist_scope != self._history_scope():
             return
         if getattr(self, 'hist_bounded_view', None) is not None:
-            picked = [row['url'].strip() for row in self.hist_bounded_model.rows
-                      if row.get('id') in self.hist_bounded_selected]
+            # A move or rename may not have been redrawn yet, so ask the database (by ID only) once more.
+            ids, sec = list(self.hist_bounded_selected), self.hist_section
+            live = self.history.parses(self.hist_scope[3], len(ids), None if sec else self.hist_kind, sec, ids=ids)
+            picked = [row['url'].strip() for row in live]
+            if ids and not picked:
+                self._refresh_history()
         else:
             picked = [row.rec['url'].strip() for row in self.hist_rows if row.pick.isChecked()]
         if not picked:
@@ -466,14 +470,19 @@ class HistoryPage:
                 total = h.parse_count(kind, sec_id)
             counts = {None: h.parse_count(), VIDEO: h.parse_count(kind=VIDEO), PAN: h.parse_count(kind=PAN),
                       'downloads': h.count(kind=VIDEO)}
-            present_ids = h.existing_ids(loaded_ids, 'downloads' if mode == 'downloads' else 'parses')
+            # Loaded rows that still belong on screen, so one moved or renamed out of the filter goes away.
+            matching = h.recent if mode == 'downloads' else h.parses
+            present = matching(search, len(loaded_ids), section=sec_id, ids=loaded_ids,
+                               kind=VIDEO if mode == 'downloads' else kind)
+            if bounded and mode == 'parses':        # only parses can be picked, so only they keep older pages
+                prepare_rows(cloud, present, False, secs)
             visible = recs[:page_size]
             if bounded:
                 prepare_rows(cloud, visible, mode == 'downloads', secs)
             cursor = (visible[-1]['ts'], visible[-1]['id']) if visible else None
             return {'secs': secs, 'recs': recs, 'total': total, 'counts': counts, 'search': search, 'limit': limit,
                     'page_size': page_size, 'cursor': cursor, 'has_more': len(recs) > page_size,
-                    'present_ids': present_ids,
+                    'present_ids': {r['id'] for r in present}, 'retained': present,
                     'metas': metas if grid else None}
 
         def done(m):
@@ -611,7 +620,7 @@ class HistoryPage:
             if row.get('id') not in m.get('present_ids', loaded_ids))
         if selected_ids and recs:
             # A background refresh only reads the first page. Keep the older pages, or their picks are lost.
-            self.hist_bounded_model.merge_head(recs)
+            self.hist_bounded_model.merge_head(recs, m.get('retained', ()))
         else:
             self.hist_bounded_model.set_rows(recs)
             self._hist_bounded_cursor = m.get('cursor')
@@ -624,7 +633,7 @@ class HistoryPage:
             if isinstance(old, HistoryDelegate):
                 old.deleteLater()           # setItemDelegate does not free the one it replaces
             self._hist_delegate_downloads = downloads
-        row = next((i for i, item in enumerate(recs) if item.get('id') == selected_id), -1)
+        row = next((i for i, item in enumerate(self.hist_bounded_model.rows) if item.get('id') == selected_id), -1)
         if row >= 0:
             self.hist_bounded_view.setCurrentIndex(self.hist_bounded_model.index(row, 0))
         self._restore_bounded_anchor(anchor)
@@ -682,10 +691,9 @@ class HistoryPage:
         loaded_ids = frozenset(row.get('id') for row in self.hist_bounded_model.rows)
         # Refresh the previous page as it becomes retained. Older pages are
         # rechecked on return to the viewport, keeping probes bounded per load.
-        previous = [dict(row) for row in self.hist_bounded_model.rows[-150:]]
+        previous = {row['id'] for row in self.hist_bounded_model.rows[-150:]}
         cloud = self.hist_bounded_model.begin_query(mode == 'downloads')
         sections = {key: dict(sec) for key, sec in self.sections.items()}
-        table = 'downloads' if mode == 'downloads' else 'parses'
         h = self.history
 
         def work():
@@ -706,9 +714,12 @@ class HistoryPage:
                 visible = recs[:150]
                 head = head[:150]
                 head_ids = {row['id'] for row in head}
-                retained = [row for row in previous if row['id'] not in head_ids]
+                matching = h.recent if mode == 'downloads' else h.parses
+                loaded = matching(search, len(loaded_ids), section=sec_id, ids=list(loaded_ids),
+                                  kind=VIDEO if mode == 'downloads' else kind)
+                present = {row['id'] for row in loaded}
+                retained = [row for row in loaded if row['id'] in previous - head_ids]
                 prepare_rows(cloud, head + retained + visible, mode == 'downloads', sections)
-                present = h.existing_ids(loaded_ids, table)
                 return (head, visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor,
                         len(recs) > 150, present, retained)
             except Exception as exc:  # noqa: BLE001
@@ -718,6 +729,11 @@ class HistoryPage:
         def done(result):
             self._hist_bounded_loading = False
             if gen != self._hist_gen or self._history_scope() != (mode, kind_sel, section, search):
+                return
+            if cursor != self._hist_bounded_cursor:
+                # A refresh that was already running went back to the first page: this page would leave a gap.
+                # At the bottom no further scroll would ask again, so ask now.
+                self._bounded_history_scrolled(self.hist_bounded_view.verticalScrollBar().value())
                 return
             if result is None:
                 self.hist_bounded_model.end_query()

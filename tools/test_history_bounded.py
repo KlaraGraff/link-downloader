@@ -15,7 +15,7 @@ from apple.shared.test_isolation import install_test_isolation, require_offscree
 _ISO_ROOT = install_test_isolation()
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QAccessible, QEnterEvent, QHelpEvent, QImage, QMouseEvent, QPainter, QShortcut
+from PySide6.QtGui import QAccessible, QEnterEvent, QHelpEvent, QImage, QMouseEvent, QPainter, QShortcut, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QListView, QMainWindow, QHBoxLayout, QLabel, QStyleOptionViewItem, QToolTip, QVBoxLayout
 
@@ -784,6 +784,226 @@ class BoundedHistoryTest(unittest.TestCase):
         self._load_next_page(page)
         self.assertEqual(model.rows[0]['id'], moved['id'])
         self.assertEqual(self._picked_urls(page), [moved['url']])
+
+    def test_records_moved_or_renamed_away_leave_the_list_and_the_picks(self):
+        for mode in ('parses', 'downloads'):
+            with self.subTest(mode=mode):
+                kind = PAN if mode == 'parses' else VIDEO
+                table, move = (('parses', self.db.move_parses) if mode == 'parses' else ('downloads', self.db.move))
+                here, there = self.db.create_section('here', kind=kind), self.db.create_section('there', kind=kind)
+                with self.db._lock:
+                    self.db.conn.execute(f'UPDATE {table} SET kind=?', (kind,))
+                    self.db.conn.commit()
+                move([row[0] for row in self.db.conn.execute(f'SELECT id FROM {table}').fetchall()], here)
+                os.environ['LD_BOUNDED_HISTORY'] = '1'
+                page = HistoryHarness(self.db)
+                self.addCleanup(page.close)
+                page.hist_mode, page.hist_section = mode, here
+                self._load_first_page(page)
+                self._load_next_page(page)
+                model = page.hist_bounded_model
+                ids = [row['id'] for row in model.rows]
+                self.assertEqual(len(ids), 300)
+                if mode == 'parses':
+                    page._pick_history(True)
+                    page._reselect_history({ids[3], ids[4], ids[200], ids[201]})
+                    page._pick_count()
+                # One from the first page and one from an older page, then the refresh the move triggers.
+                move([ids[3], ids[200]], there)
+                self._load_first_page(page, reset=False)
+                self.assertFalse({ids[3], ids[200]} & {row['id'] for row in model.rows})
+                if mode == 'parses':
+                    self.assertEqual(page.hist_bounded_selected, {ids[4], ids[201]})
+                    self.assertEqual(page.hist_send.text(), '重新解析（2）')
+                    # The next page read drops them too.
+                    move([ids[201]], there)
+                    self._load_next_page(page)
+                    self.assertEqual(page.hist_bounded_selected, {ids[4]})
+                    self.assertEqual(len(self._picked_urls(page)), 1)
+
+    def test_renamed_out_of_the_search_leaves_the_picks(self):
+        page = self._picking_page()
+        page.hist_search.setText('History row')
+        self._load_first_page(page)
+        page._pick_history(True)
+        first, second = page.hist_bounded_model.rows[:2]
+        page._reselect_history({first['id'], second['id']})
+        page._pick_count()
+        self.db.rename_parse(first['id'], 'Elsewhere')
+        with self.db._lock:
+            self.db.conn.execute("UPDATE parses SET title='x', url='x' WHERE id=?", (first['id'],))
+            self.db.conn.commit()
+        self._load_first_page(page, reset=False)
+        self.assertEqual(self._picked_urls(page), [second['url']])
+
+    def test_picking_outlines_the_current_row_for_the_keyboard_only(self):
+        page = self._picking_page()
+        page._pick_history(True)
+        view, model = page.hist_bounded_view, page.hist_bounded_model
+        page.activateWindow()
+
+        def outline(row):
+            rect = view.visualRect(model.index(row, 0))
+            return view.viewport().grab().toImage().pixelColor(rect.center().x(), rect.top() + 1)
+
+        plain = outline(5)
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(model.index(1, 0)).center())
+        view.setFocus()
+        self.assertEqual(outline(1), outline(5))        # a mouse click looks as it did in the old list
+        picked = set(page.hist_bounded_selected)
+        QTest.keyClick(view, Qt.Key_Down)
+        self.app.processEvents()
+        self.assertEqual(view.currentIndex().row(), 2)
+        self.assertNotEqual(outline(2), plain)
+        self.assertEqual(page.hist_bounded_selected, picked)    # moving alone picks nothing
+
+    def test_current_row_from_an_older_page_survives_a_refresh(self):
+        page = self._picking_page()
+        page._pick_history(True)
+        self._load_next_page(page)
+        model, view = page.hist_bounded_model, page.hist_bounded_view
+        page._reselect_history({model.rows[0]['id']})
+        page._pick_count()
+        current = model.rows[200]['id']
+        view.setCurrentIndex(model.index(200, 0))
+        self.db.add_parse('video', 'brand-new', 'Added meanwhile', 'test', '', 'https://example.test/new', '')
+        self._load_first_page(page, reset=False)
+        self.assertEqual(model.rows[view.currentIndex().row()]['id'], current)
+
+    def test_list_sits_in_the_old_list_column(self):
+        for width in (700, 900, 1400):
+            columns = []
+            for flag in ('0', '1'):
+                os.environ['LD_BOUNDED_HISTORY'] = flag
+                page = HistoryHarness(self.db)
+                self.addCleanup(page.close)
+                page.resize(width, 600)
+                page.show()
+                self._load_first_page(page)
+                QTest.qWait(50)
+                if flag == '1':
+                    target = page.hist_bounded_view.viewport()
+                else:
+                    target = page.hist_list.itemAt(0).widget()
+                columns.append((target.mapTo(page, QPoint()).x(), target.width()))
+            with self.subTest(width=width):
+                self.assertEqual(columns[0], columns[1])
+
+    def test_a_short_scroll_does_not_load_the_next_page(self):
+        page = self._picking_page()
+        page.jobs.clear()
+        bar = page.hist_bounded_view.verticalScrollBar()
+        bar.setValue(200)
+        self.assertEqual(page.jobs, [])
+        bar.setValue(bar.maximum())
+        self.assertEqual(len(page.jobs), 1)
+
+    def test_a_record_moved_before_the_refresh_lands_is_not_sent(self):
+        page = self._picking_page()
+        page._pick_history(True)
+        model = page.hist_bounded_model
+        first, second = model.rows[:2]
+        page._reselect_history({first['id'], second['id']})
+        page._pick_count()
+        with self.db._lock:
+            self.db.conn.execute("UPDATE parses SET title='x', url='x' WHERE id=?", (first['id'],))
+            self.db.conn.commit()
+        page.hist_search.blockSignals(True)
+        page.hist_search.setText('History row')
+        page.hist_search.blockSignals(False)
+        page.hist_scope = page._history_scope()
+        self.assertEqual(self._picked_urls(page), [second['url']])     # no refresh ran
+
+    def test_the_wheel_scrolls_beside_the_column(self):
+        page = self._picking_page()
+        page.resize(1400, 700)
+        self.app.processEvents()
+        view = page.hist_bounded_view
+        self.assertGreater(view.viewport().x(), 100)
+        at = QPointF(20, 100)
+        wheel = QWheelEvent(at, view.mapToGlobal(at), QPoint(0, -120), QPoint(0, -120), Qt.NoButton,
+                            Qt.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(view, wheel)
+        self.assertGreater(view.verticalScrollBar().value(), 0)
+
+    def test_a_wheel_the_list_cannot_use_stops_there(self):
+        page = self._picking_page()
+        page.resize(1400, 700)
+        self.app.processEvents()
+        view, bar, seen = page.hist_bounded_view, page.hist_bounded_view.verticalScrollBar(), []
+        real = view.wheelEvent
+
+        def wheel(e):
+            seen.append(e)
+            self.assertLess(len(seen), 5, 'the scroll bar handed the wheel back to the view')
+            real(e)
+
+        view.wheelEvent = wheel
+        in_row = view.viewport().mapTo(page, QPoint(100, 100))
+        for start, delta in ((0, QPoint(0, 120)), (bar.maximum(), QPoint(0, -120)), (500, QPoint(120, 0))):
+            for pos in (view.mapTo(page, QPoint(20, 100)), in_row):
+                with self.subTest(start=start, delta=delta, pos=pos):
+                    bar.setValue(start)
+                    seen.clear()
+                    # Through the window system, so an ignored wheel climbs to the parent like a real one.
+                    QTest.wheelEvent(page.windowHandle(), QPointF(pos), delta)
+                    self.app.processEvents()
+                    self.assertEqual(bar.value(), start)
+                    self.assertIn(len(seen), (1, 2))        # from the row, then once more from the view
+
+    def test_a_refresh_rereads_picked_rows_on_older_pages(self):
+        page = self._picking_page()
+        page._pick_history(True)
+        self._load_next_page(page)
+        model = page.hist_bounded_model
+        row_id = model.rows[200]['id']
+        page._reselect_history({row_id})
+        page._pick_count()
+        self.db.rename_parse(row_id, 'New name')
+        self._load_first_page(page, reset=False)
+        self.assertEqual(model.index(200, 0).data(), 'New name')
+        self.assertEqual(page.hist_bounded_selected, {row_id})
+        # A page asked for before the refresh lands must not bring the old name back.
+        page.jobs.clear()
+        self.db.rename_parse(row_id, 'Newer name')
+        page._refresh_history()
+        page._load_more_bounded_history()
+        for done, result in [(done, work()) for work, done in page.jobs]:
+            done(result)
+        self.assertEqual((model.rowCount(), model.index(200, 0).data()), (450, 'Newer name'))
+
+    def test_next_page_asked_for_during_a_refresh_leaves_no_gap(self):
+        page = self._picking_page()
+        self._load_next_page(page)
+        self.app.processEvents()
+        page.jobs.clear()
+        page._refresh_history()
+        bar = page.hist_bounded_view.verticalScrollBar()
+        bar.setValue(bar.maximum())                 # asks for the next page
+        self.assertEqual(len(page.jobs), 2)
+        results = [(done, work()) for work, done in page.jobs]      # one worker, so results land in order
+        page.jobs.clear()
+        for done, result in results:
+            done(result)
+            self.app.processEvents()
+        self.assertEqual((bar.value(), len(page.jobs)), (bar.maximum(), 1))     # still at the bottom, and asked again
+        work, done = page.jobs[-1]
+        done(work())
+        self.assertEqual([row['id'] for row in page.hist_bounded_model.rows],
+                         [row['id'] for row in self.db.parses(limit=300)])
+
+    def test_the_column_stays_put_when_the_scroll_bar_appears(self):
+        page = self._picking_page()
+        view = page.hist_bounded_view
+        place = (view.viewport().x(), view.viewport().width())
+        with self.db._lock:
+            self.db.conn.execute('DELETE FROM parses WHERE id > 3')
+            self.db.conn.commit()
+        self._load_first_page(page)
+        QTest.qWait(50)
+        self.assertEqual(view.model().rowCount(), 3)
+        self.assertFalse(view.verticalScrollBar().isVisible())
+        self.assertEqual((view.viewport().x(), view.viewport().width()), place)
 
     def test_grid_view_matches_the_old_list(self):
         from app.library_ui import VideoCard, VideoGrid

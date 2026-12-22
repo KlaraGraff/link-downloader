@@ -1,15 +1,18 @@
 """Bounded native history list enabled by explicit opt-in on all platforms."""
 import os
 
-from PySide6.QtCore import QAbstractListModel, QEvent, QItemSelectionModel, QModelIndex, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import (QAbstractListModel, QEvent, QItemSelectionModel, QMargins, QModelIndex, QRectF, QSize, Qt,
+                            QTimer)
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import QListView, QHBoxLayout, QStyle, QStyledItemDelegate, QToolTip, QWidget
+from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QListView, QStyle, QStyledItemDelegate,
+                               QToolTip, QWidget)
 
 from . import icons
 from .cloud_ui import CloudMixin
 from .history_rows import build_row_actions, describe_download, describe_parse, repeats_delete
 from .theme import PLATFORM_COLORS, P, c
 from .ui import plain_tip, px_font
+from .ui_kit import COLUMN
 
 
 DESCRIPTION = Qt.ItemDataRole.UserRole + 1
@@ -243,6 +246,7 @@ class HistoryListView(QListView):
         self._action_widget = None
         self._action_row = -1
         self._action_width = 0
+        self.keyboard_focus = False
         self.setMouseTracking(True)
         self.viewport().setMouseTracking(True)
         self._action_strip = QWidget(self.viewport())
@@ -257,6 +261,11 @@ class HistoryListView(QListView):
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide_actions)
         self.verticalScrollBar().valueChanged.connect(self.hide_actions)
+        # Look and scroll like the old list: no frame, page background, pixel steps.
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.viewport().setAutoFillBackground(False)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.verticalScrollBar().setSingleStep(24)
 
     def set_history_window(self, window):
         self._history_window = window
@@ -322,7 +331,23 @@ class HistoryListView(QListView):
         if not self._keeps_picks(event):
             super().mouseReleaseEvent(event)
 
+    def _set_keyboard_focus(self, on):
+        """The current row is outlined while picking only when the keyboard is in use."""
+        if on != self.keyboard_focus:
+            self.keyboard_focus = on
+            self.viewport().update()
+
+    def keyPressEvent(self, event):
+        self._set_keyboard_focus(True)
+        super().keyPressEvent(event)
+
+    def focusInEvent(self, event):
+        if event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason):
+            self._set_keyboard_focus(True)
+        super().focusInEvent(event)
+
     def mousePressEvent(self, event):
+        self._set_keyboard_focus(False)
         if self._keeps_picks(event):
             return
         # Without pointer movement, the second half of a double-click on trash lands on the next row itself.
@@ -372,9 +397,9 @@ class HistoryListView(QListView):
         self._action_layout.activate()
         rect = self.visualRect(index)
         self._action_strip.adjustSize()
-        self._action_strip.move(max(0, self.viewport().width() - self._action_strip.width() - 4),
-                                rect.top() + (rect.height() - self._action_strip.height()) // 2)
-        self._action_width = self._action_strip.width() + 4
+        self._action_strip.move(max(0, self.viewport().width() - self._action_strip.width() - 6),
+                                rect.top() + (rect.height() - 1 - self._action_strip.height()) // 2)
+        self._action_width = self._action_strip.width() + 6
         self._set_delegate_action_row(self._action_row, self._action_width)
         self._hide_timer.stop()
         self._action_strip.show()
@@ -395,9 +420,29 @@ class HistoryListView(QListView):
             self._action_widget.deleteLater()
             self._action_widget = None
 
+    def event(self, event):
+        # Qt drops a wheel over the margins beside the column; the old list scrolls there too. wheelEvent picks the
+        # scroll bar by direction. Its sendEvent never climbs back to this view, so this cannot recurse.
+        if event.type() == QEvent.Type.Wheel:
+            self.hide_actions()
+            self.wheelEvent(event)
+            return event.isAccepted()
+        return super().event(event)
+
     def resizeEvent(self, event):
         self.hide_actions()
         super().resizeEvent(event)
+        self._centre_column()
+
+    def _centre_column(self):
+        """The old list's column (32 px lane each side, then ui_kit.centered), scroll bar at the window edge."""
+        width = min(COLUMN, max(1, round((self.width() - 64) * 100 / 102)))    # ui_kit.centered's 1:100:1
+        left = max(0, (self.width() - width) // 2)
+        bar = self.verticalScrollBar()
+        right = max(0, self.width() - width - left - (bar.sizeHint().width() if bar.isVisible() else 0))
+        margins = QMargins(left, 0, right, 0)
+        if margins != self.viewportMargins():
+            self.setViewportMargins(margins)
 
     def eventFilter(self, watched, event):
         if watched is self.viewport():
@@ -423,7 +468,7 @@ class HistoryDelegate(QStyledItemDelegate):
         self.action_width = 0
 
     def sizeHint(self, option, index):
-        return QSize(0, 62)
+        return QSize(0, 63)       # the old row and its separator
 
     def helpEvent(self, event, view, option, index):
         if event.type() == event.Type.ToolTip:
@@ -445,12 +490,20 @@ class HistoryDelegate(QStyledItemDelegate):
         selected = option.state & QStyle.StateFlag.State_Selected
         picking = getattr(self.parent(), 'picking', False)
         checked, selected = picking and selected, selected and not picking      # like the old list: a check box only
-        if selected:
-            painter.fillRect(option.rect, option.palette.highlight())
-        elif option.state & QStyle.StateFlag.State_MouseOver:
-            painter.fillRect(option.rect, option.palette.alternateBase())
-        painter.translate(option.rect.topLeft())
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        row_rect = option.rect.adjusted(0, 0, 0, -1)
+        if index.row() < index.model().rowCount() - 1:
+            painter.fillRect(option.rect.x() + 12, option.rect.bottom(), option.rect.width() - 24, 1, c('border'))
+        if selected or option.state & QStyle.StateFlag.State_MouseOver or index.row() == self.action_row:
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(c('selected' if selected else 'hover'))
+            painter.drawRoundedRect(QRectF(row_rect), 10, 10)
+        if (picking and option.state & QStyle.StateFlag.State_HasFocus
+                and getattr(self.parent(), 'keyboard_focus', False)):
+            painter.setPen(QPen(c('text3'), 1.5))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(QRectF(row_rect).adjusted(1, 1, -1, -1), 9, 9)
+        painter.translate(option.rect.topLeft())
         indent = 28 if picking else 0
         if picking:
             box = QRectF(12.5, 23.5, 15, 15)
@@ -460,10 +513,9 @@ class HistoryDelegate(QStyledItemDelegate):
             if checked:
                 icons.paint(painter, 'check', box.adjusted(1, 1, -1, -1), c('on_primary'), 2.4)
             painter.translate(indent, 0)
-        highlight = option.palette.highlightedText().color()
         painter.setFont(px_font(12))
         tag_width = min(104, QFontMetrics(painter.font()).horizontalAdvance(desc.platform) + 26)
-        painter.setPen(QPen(highlight if selected else c('border_strong'), 1))
+        painter.setPen(QPen(c('border_strong'), 1))
         painter.setBrush(Qt.NoBrush)
         painter.drawRoundedRect(QRectF(12.5, 20.5, tag_width - 1, 21), 10.5, 10.5)
         painter.setPen(Qt.NoPen)
@@ -473,7 +525,7 @@ class HistoryDelegate(QStyledItemDelegate):
         def label(text, rect, color):
             if '\n' in text or '\r' in text:
                 text = ' '.join(text.split())
-            painter.setPen(highlight if selected else c(color))
+            painter.setPen(c(color))
             metrics = QFontMetrics(painter.font())
             painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter,
                              metrics.elidedText(text, Qt.ElideRight, int(rect.width())))
