@@ -31,12 +31,15 @@ def probe(root):
     from apple.macos.adapters import player
 
     bootstrap.install_gui_adapters()
-    from PySide6.QtCore import QEventLoop, QPoint, QTimer
+    from PySide6.QtCore import QEventLoop, QPoint, Qt, QTimer
+    from PySide6.QtTest import QTest
     from app import core, gui, library_ui
 
     app = gui.setup_app(["MenuProbe"])
     app.setQuitOnLastWindowClosed(False)
-    win = gui.MainWindow(None)
+    # A tree without ffmpeg/ would open a modal warning at startup; the menu checks need no ffmpeg.
+    with patch.object(gui, "ffmpeg_dir", lambda: str(root)):
+        win = gui.MainWindow(None)
     win.show()
 
     def pump(ms=200):
@@ -137,8 +140,12 @@ def probe(root):
             view.scrollTo(last)
             check(lambda: win._bounded_history_menu(view.visualRect(last).center()), "打开", bounded_path)
             assert view.currentIndex() == last
-            win._bounded_history_activated(last)
-            assert opened.pop() == bounded_path
+            # A real double-click: the app opens a row only if the press landed on it.
+            centre = view.visualRect(last).center()
+            QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=centre)
+            QTest.mouseDClick(view.viewport(), Qt.MouseButton.LeftButton, pos=centre)
+            assert opened == [bounded_path], opened
+            opened.clear()
     if enabled:
         messages = []
         with patch.object(player_client, "_executable", lambda: root / "absent"), patch.object(
@@ -146,7 +153,7 @@ def probe(root):
         ):
             menu(lambda: win._item_menu(record, point), "打开", "播放")
             pump(1200)
-            assert "播放器不可用，请用「打开文件」" in messages, messages
+            assert "播放器不可用，请在任务列表中选择「打开文件」，或在历史记录中选择「打开」" in messages, messages
             win._stop_player()
     else:
         assert not hasattr(win, "_player_client")
