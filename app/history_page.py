@@ -691,7 +691,7 @@ class HistoryPage:
         loaded_ids = frozenset(row.get('id') for row in self.hist_bounded_model.rows)
         # Refresh the previous page as it becomes retained. Older pages are
         # rechecked on return to the viewport, keeping probes bounded per load.
-        previous = [dict(row) for row in self.hist_bounded_model.rows[-150:]]
+        previous = {row['id'] for row in self.hist_bounded_model.rows[-150:]}
         cloud = self.hist_bounded_model.begin_query(mode == 'downloads')
         sections = {key: dict(sec) for key, sec in self.sections.items()}
         h = self.history
@@ -714,11 +714,12 @@ class HistoryPage:
                 visible = recs[:150]
                 head = head[:150]
                 head_ids = {row['id'] for row in head}
-                retained = [row for row in previous if row['id'] not in head_ids]
-                prepare_rows(cloud, head + retained + visible, mode == 'downloads', sections)
                 matching = h.recent if mode == 'downloads' else h.parses
-                present = {r['id'] for r in matching(search, len(loaded_ids), section=sec_id, ids=list(loaded_ids),
-                                                     kind=VIDEO if mode == 'downloads' else kind)}
+                loaded = matching(search, len(loaded_ids), section=sec_id, ids=list(loaded_ids),
+                                  kind=VIDEO if mode == 'downloads' else kind)
+                present = {row['id'] for row in loaded}
+                retained = [row for row in loaded if row['id'] in previous - head_ids]
+                prepare_rows(cloud, head + retained + visible, mode == 'downloads', sections)
                 return (head, visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor,
                         len(recs) > 150, present, retained)
             except Exception as exc:  # noqa: BLE001
@@ -727,9 +728,12 @@ class HistoryPage:
 
         def done(result):
             self._hist_bounded_loading = False
-            # A refresh that was already running may have gone back to the first page: this page would leave a gap.
-            if (gen != self._hist_gen or self._history_scope() != (mode, kind_sel, section, search)
-                    or cursor != self._hist_bounded_cursor):
+            if gen != self._hist_gen or self._history_scope() != (mode, kind_sel, section, search):
+                return
+            if cursor != self._hist_bounded_cursor:
+                # A refresh that was already running went back to the first page: this page would leave a gap.
+                # At the bottom no further scroll would ask again, so ask now.
+                self._bounded_history_scrolled(self.hist_bounded_view.verticalScrollBar().value())
                 return
             if result is None:
                 self.hist_bounded_model.end_query()

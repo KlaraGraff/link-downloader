@@ -963,17 +963,32 @@ class BoundedHistoryTest(unittest.TestCase):
         self._load_first_page(page, reset=False)
         self.assertEqual(model.index(200, 0).data(), 'New name')
         self.assertEqual(page.hist_bounded_selected, {row_id})
+        # A page asked for before the refresh lands must not bring the old name back.
+        page.jobs.clear()
+        self.db.rename_parse(row_id, 'Newer name')
+        page._refresh_history()
+        page._load_more_bounded_history()
+        for done, result in [(done, work()) for work, done in page.jobs]:
+            done(result)
+        self.assertEqual((model.rowCount(), model.index(200, 0).data()), (450, 'Newer name'))
 
     def test_next_page_asked_for_during_a_refresh_leaves_no_gap(self):
         page = self._picking_page()
         self._load_next_page(page)
+        self.app.processEvents()
         page.jobs.clear()
         page._refresh_history()
-        page._load_more_bounded_history()
+        bar = page.hist_bounded_view.verticalScrollBar()
+        bar.setValue(bar.maximum())                 # asks for the next page
+        self.assertEqual(len(page.jobs), 2)
         results = [(done, work()) for work, done in page.jobs]      # one worker, so results land in order
+        page.jobs.clear()
         for done, result in results:
             done(result)
-        self._load_next_page(page)
+            self.app.processEvents()
+        self.assertEqual((bar.value(), len(page.jobs)), (bar.maximum(), 1))     # still at the bottom, and asked again
+        work, done = page.jobs[-1]
+        done(work())
         self.assertEqual([row['id'] for row in page.hist_bounded_model.rows],
                          [row['id'] for row in self.db.parses(limit=300)])
 
