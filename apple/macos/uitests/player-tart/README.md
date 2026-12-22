@@ -42,7 +42,9 @@ Use separate processes because the adapter is installed at startup. The probe
 uses temporary APPDATA, a real MainWindow, synthetic completed tasks and
 QTimer to inspect active menus. It captures Play snapshots and external opens
 in process. The missing-helper case uses the real client with an absent
-executable path. The source tree can warn about an unbuilt pan engine.
+executable path. The source tree can warn about an unbuilt pan engine. The
+probe suppresses the startup warning about a missing ffmpeg/ folder, so it
+needs only the fixture clip from make_fixture.sh.
 
 ```bash
 export PYTHONPATH="$PWD"
