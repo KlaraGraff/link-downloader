@@ -141,8 +141,8 @@ class TaskView(Card):
                 return True
             return False
 
-        if self.name is not None and task.filepath and changed('path', task.filepath):
-            self.name.set_full_text(os.path.basename(task.filepath), task.filepath)
+        if self.name is not None and changed('path', task.filepath):       # 重新下载时会清空，名字也要换回标题
+            self.name.set_full_text(os.path.basename(task.filepath) or task.video.title, task.filepath or None)
         if self.compact and force:
             self._icon.setPixmap(icons.pixmap('download', c('text3'), 15))
         state = PROGRESS_STATE.get(s, 'running')

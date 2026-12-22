@@ -1002,7 +1002,7 @@ class ResultsPage:
         self._tg_clear_cards()
         self.sniff_remove(update=False)
         # 不再显示的封面缩略图马上释放（下载页里的任务还在用的留着）
-        self.thumbs.release(tv.cover_url for tv in self.task_views.values() if shiboken6.isValid(tv))
+        self.thumbs.release(self._task_cards.cover_urls())
         self._update_res_label()
 
     def _failed_cards(self):

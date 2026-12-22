@@ -55,6 +55,14 @@ class TaskCards:
         h.task_list.insertWidget(index, view)
         h.task_views[task.id] = view
 
+    def cover_urls(self):
+        """下载页还要用的封面。延迟创建时，没有卡片的任务也算，滚回去才不用重新读取。"""
+        h = self.host
+        if not self.defer:
+            return [view.cover_url for view in h.task_views.values() if self.valid(view)]
+        from .widgets import cover_url
+        return [cover_url(task.video.info) for task in h.manager.tasks]
+
     def add_line(self, task, row):
         h = self.host
         if self.defer and self.visible_page() != 'parse':

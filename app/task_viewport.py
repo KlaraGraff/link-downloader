@@ -2,7 +2,7 @@
 from bisect import bisect_right
 import logging
 
-from PySide6.QtCore import QEvent, QObject, QTimer
+from PySide6.QtCore import QAbstractAnimation, QCoreApplication, QEvent, QObject, QTimer
 from PySide6.QtWidgets import QLabel
 
 
@@ -148,6 +148,35 @@ class TaskViewport(QObject):
             self.layout.insertSpacing(slot, self.offsets[-1] - self.offsets[cursor])
         self.layout.activate()
         self.area.widget().layout().activate()
+        # Resize the content now. Otherwise one frame shows the new scroll position
+        # with the old rows, and the old range can cut that position short.
+        QCoreApplication.sendEvent(self.area, QEvent(QEvent.LayoutRequest))
+
+    def place(self, mounted, old, pos):
+        # Rows above the viewport changed size: keep the visible rows still and
+        # let a running wheel animation or thumb drag continue from there.
+        area, handle = self.area, self.area.overlay
+        lo, hi = self.bar.minimum(), self.bar.maximum()
+        grab = handle._drag
+        if grab and hi > lo:
+            span = max(1.0, handle._track()[1] - handle._thumb()[1])
+            grab_y = grab[0] + (old - grab[1]) * span / (hi - lo)
+        area._moving = True  # these scroll changes must not cancel the animation
+        try:
+            self.arrange(mounted)
+            self.bar.setValue(pos)
+        finally:
+            area._moving = False
+        now = self.bar.value()
+        if grab and hi > lo:
+            handle._drag = (grab_y, now)
+        anim = area._anim
+        if now != old and anim.state() == QAbstractAnimation.Running:
+            anim.blockSignals(True)
+            anim.setStartValue(anim.startValue() + now - old)
+            anim.setEndValue(anim.endValue() + now - old)
+            anim.blockSignals(False)
+            area._target += now - old
 
     def render(self):
         if self.busy or self.cards.visible_page() != 'tasks':
@@ -160,8 +189,11 @@ class TaskViewport(QObject):
             self.busy = False
 
     def update_rows(self):
-        pos = self.bar.value()
+        old = pos = self.bar.value()
         row = self.row_at(pos)
+        # The top row may just have been removed: hold the next one that is left.
+        while row < len(self.keys) and self.keys[row] not in self.rows:
+            row += 1
         anchor = self.keys[row] if pos and row < len(self.keys) else None
         delta = pos - self.offsets[row]
         rebuild = self.dirty
@@ -192,5 +224,4 @@ class TaskViewport(QObject):
             if anchor in self.index:
                 pos = self.offsets[self.index[anchor]] + delta
         if rebuild:
-            self.arrange(mounted)
-            self.bar.setValue(pos)
+            self.place(mounted, old, pos)

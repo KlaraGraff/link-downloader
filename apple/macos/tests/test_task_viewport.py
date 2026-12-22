@@ -1,6 +1,7 @@
 """Exercise Downloads offscreen. Set LD_VIEWPORT_10K=1 for the large release probe."""
 import os
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -222,6 +223,142 @@ class ViewportTest(unittest.TestCase):
         self.bar.setValue(self.bar.maximum())
         self.settle()
         self.assertEqual(self.h.task_views[task.id].status.text(), '73%')
+
+    def fail_every_third(self):
+        from app import core
+        for task in self.tasks[::3]:
+            task.status, task.error = core.FAILED, 'failure ' * 70
+            self.h.manager.on_update(task)
+        self.settle()
+
+    def tops(self):
+        return {key: view.y() - self.bar.value() for key, view in self.h.task_views.items()}
+
+    def finish_scroll(self, sign):
+        """Run the wheel animation. Rows must move together and never backwards."""
+        from PySide6.QtCore import QAbstractAnimation
+        moved, before = 0, self.tops()
+        deadline = time.monotonic() + 5
+        while self.area._anim.state() == QAbstractAnimation.Running or self.vp.timer.isActive():
+            self.assertLess(time.monotonic(), deadline)
+            self.app.processEvents()
+            after = self.tops()
+            steps = {after[key] - before[key] for key in after.keys() & before.keys()}
+            self.assertEqual(len(steps), 1)
+            self.assertGreaterEqual(min(steps) * sign, 0)
+            moved += min(steps)
+            before = after
+            time.sleep(0.002)
+        return moved
+
+    def test_title_follows_file_name_mounted_or_not(self):
+        from app import core
+        end = self.bar.maximum()
+        for task, home, away in ((self.tasks[-1], 0, end), (self.tasks[0], end, 0)):
+            title = task.video.title
+            self.bar.setValue(home)
+            for path, status, shown in (('/x/first.mp4', core.DONE, 'first.mp4'), ('', core.RUNNING, title),
+                                        ('/x/second.mp4', core.DONE, 'second.mp4'), ('', core.CANCELED, title)):
+                task.filepath, task.status = path, status
+                self.h.manager.on_update(task)
+                for pos in (home, away, home):  # updated in place, then mounted again
+                    self.bar.setValue(pos)
+                    self.settle()
+                    self.assertEqual(task.id in self.h.task_views, pos == home)
+                    if pos == home:
+                        name = self.h.task_views[task.id].name
+                        self.assertEqual((name.text(), name.accessibleName(), name.toolTip()),
+                                         (shown, shown, path or title))
+
+    def test_wheel_scroll_is_steady_while_rows_are_measured(self):
+        self.fail_every_third()
+        self.bar.setValue(5000)
+        self.settle()
+        self.area.scroll_by(-700)
+        self.assertEqual(self.finish_scroll(1), 700)
+        self.area.scroll_by(500)
+        self.assertEqual(self.finish_scroll(-1), -500)
+
+    def test_rows_added_or_removed_above_do_not_stop_the_wheel(self):
+        from app import task_events
+        for change in (lambda: self.h.manager.restore(self.fixture.task()),
+                       lambda: task_events.remove(self.h, self.tasks[-1])):
+            self.bar.setValue(3000)
+            self.settle()
+            self.area.scroll_by(400)
+            self.app.processEvents()
+            change()
+            self.assertEqual(self.finish_scroll(-1), -400)
+
+    def test_thumb_drag_survives_new_heights(self):
+        from PySide6.QtCore import QEvent, QPointF, Qt
+        from PySide6.QtGui import QMouseEvent
+        from PySide6.QtWidgets import QApplication
+        self.fail_every_third()
+        self.bar.setValue(5000)
+        self.settle()
+        handle = self.area.overlay
+        top, length = handle._thumb()
+        y = top + length / 2
+
+        def mouse(kind, at):
+            pos = QPointF(5, at)
+            QApplication.sendEvent(handle, QMouseEvent(kind, pos, handle.mapToGlobal(pos), Qt.LeftButton,
+                                                       Qt.LeftButton, Qt.NoModifier))
+
+        mouse(QEvent.MouseButtonPress, y)
+        shifted = 0
+        for _ in range(12):
+            y -= 2
+            mouse(QEvent.MouseMove, y)
+            value = self.bar.value()
+            self.settle()
+            shifted += self.bar.value() - value
+            before = self.bar.value()
+            mouse(QEvent.MouseMove, y)  # pointer has not moved
+            self.assertLessEqual(abs(self.bar.value() - before), 2)
+        self.assertGreater(shifted, 0)
+        mouse(QEvent.MouseButtonRelease, y)
+
+    def test_clear_many_rows_above_keeps_visible_rows_still(self):
+        from app import core, task_events
+        self.bar.setValue(3000)
+        self.settle()
+        row = self.vp.row_at(self.bar.value())
+        kept = self.vp.keys[row + 1]
+        y = self.tops()[kept]
+        finished = [next(t for t in self.tasks if t.id == key) for key in self.vp.keys[:row + 1]]
+        for task in finished:
+            task.status = core.DONE
+            self.h.manager.on_update(task)
+        for task in finished:
+            task_events.remove(self.h, task)
+        self.settle()
+        self.assertEqual(self.tops()[kept], y)
+        for task in list(self.h.manager.tasks):
+            task_events.remove(self.h, task)
+        self.settle()
+        self.assertFalse(self.h.task_views or self.vp.keys)
+        self.assertEqual(self.bar.maximum(), 0)
+        self.h.manager.restore(self.fixture.task())
+        self.settle()
+        self.assertEqual(len(self.h.task_views), 1)
+
+    def test_clearing_results_keeps_covers_of_unmounted_tasks(self):
+        from PySide6.QtGui import QPixmap
+        from app.widgets import ThumbLoader
+        thumbs = self.h.thumbs = ThumbLoader(lambda: '')
+        self.addCleanup(thumbs.pool.shutdown)
+        for task in self.tasks:
+            task.video.info['thumbnail'] = f'https://example.invalid/{task.id}.jpg'
+            thumbs.pixmaps[task.video.info['thumbnail']] = QPixmap(2, 2)
+        thumbs.pixmaps['https://example.invalid/unused.jpg'] = QPixmap(2, 2)
+        with patch.object(thumbs, 'request') as request:
+            thumbs.release(self.cards.cover_urls())
+            self.assertEqual(len(thumbs.pixmaps), len(self.tasks))
+            self.bar.setValue(self.bar.maximum())
+            self.settle()
+            request.assert_not_called()
 
     def test_quit_with_pending_work(self):
         from shiboken6 import isValid
