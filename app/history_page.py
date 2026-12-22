@@ -466,7 +466,10 @@ class HistoryPage:
                 total = h.parse_count(kind, sec_id)
             counts = {None: h.parse_count(), VIDEO: h.parse_count(kind=VIDEO), PAN: h.parse_count(kind=PAN),
                       'downloads': h.count(kind=VIDEO)}
-            present_ids = h.existing_ids(loaded_ids, 'downloads' if mode == 'downloads' else 'parses')
+            # Loaded rows that still belong on screen, so one moved or renamed out of the filter goes away.
+            matching = h.recent if mode == 'downloads' else h.parses
+            present_ids = {r['id'] for r in matching(search, len(loaded_ids), section=sec_id, ids=loaded_ids,
+                                                     kind=VIDEO if mode == 'downloads' else kind)}
             visible = recs[:page_size]
             if bounded:
                 prepare_rows(cloud, visible, mode == 'downloads', secs)
@@ -624,7 +627,7 @@ class HistoryPage:
             if isinstance(old, HistoryDelegate):
                 old.deleteLater()           # setItemDelegate does not free the one it replaces
             self._hist_delegate_downloads = downloads
-        row = next((i for i, item in enumerate(recs) if item.get('id') == selected_id), -1)
+        row = next((i for i, item in enumerate(self.hist_bounded_model.rows) if item.get('id') == selected_id), -1)
         if row >= 0:
             self.hist_bounded_view.setCurrentIndex(self.hist_bounded_model.index(row, 0))
         self._restore_bounded_anchor(anchor)
@@ -685,7 +688,6 @@ class HistoryPage:
         previous = [dict(row) for row in self.hist_bounded_model.rows[-150:]]
         cloud = self.hist_bounded_model.begin_query(mode == 'downloads')
         sections = {key: dict(sec) for key, sec in self.sections.items()}
-        table = 'downloads' if mode == 'downloads' else 'parses'
         h = self.history
 
         def work():
@@ -708,7 +710,9 @@ class HistoryPage:
                 head_ids = {row['id'] for row in head}
                 retained = [row for row in previous if row['id'] not in head_ids]
                 prepare_rows(cloud, head + retained + visible, mode == 'downloads', sections)
-                present = h.existing_ids(loaded_ids, table)
+                matching = h.recent if mode == 'downloads' else h.parses
+                present = {r['id'] for r in matching(search, len(loaded_ids), section=sec_id, ids=list(loaded_ids),
+                                                     kind=VIDEO if mode == 'downloads' else kind)}
                 return (head, visible, (visible[-1]['ts'], visible[-1]['id']) if visible else cursor,
                         len(recs) > 150, present, retained)
             except Exception as exc:  # noqa: BLE001
