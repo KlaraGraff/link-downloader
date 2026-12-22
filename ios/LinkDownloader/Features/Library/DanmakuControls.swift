@@ -6,6 +6,8 @@ final class DanmakuControls {
     var showingItems = false
     var available = false
     var pip = false
+    /// Set only for the glass player; the system controls run their own.
+    @ObservationIgnored var pictureInPicture: PlayerPictureInPicture?
     private static let key = "player.danmaku"
     var options: DanmakuOptions {
         didSet {
@@ -69,44 +71,54 @@ struct DanmakuButtons: View {
         .background(.regularMaterial, in: Capsule())
         .padding(.leading, 16).padding(.bottom, 112)
         .sheet(isPresented: $settings) {
-            NavigationStack {
-                Form {
-                    Toggle("Show danmaku", isOn: $controls.options.enabled)
-                    Stepper(value: $controls.options.blockLevel, in: 0...10) {
-                        LabeledContent("Block level", value: String(controls.options.blockLevel))
-                    }
-                    .accessibilityIdentifier("danmaku.blockLevel")
-                    LabeledContent("Density") {
-                        Picker("Density", selection: $controls.options.stride) {
-                            Text("Low").tag(4)
-                            Text("Medium").tag(2)
-                            Text("High").tag(1)
-                        }.pickerStyle(.segmented)
-                    }
-                    LabeledContent("Opacity") {
-                        Slider(value: $controls.options.opacity, in: 0.1...1)
-                    }
-                    LabeledContent("Font size") {
-                        Slider(value: $controls.options.size, in: 0.7...1.6, step: 0.1)
-                    }
-                    LabeledContent("Display area") {
-                        Picker("Display area", selection: $controls.options.area) {
-                            ForEach([25, 50, 75, 100], id: \.self) { percent in
-                                Text(verbatim: "\(percent)%").tag(percent)
-                            }
-                        }.pickerStyle(.segmented)
-                    }
+            DanmakuSettingsForm(controls: controls) { settings = false }
+        }
+    }
+}
+
+/// Shared by the old capsule and the glass player's menu.
+struct DanmakuSettingsForm: View {
+    @Bindable var controls: DanmakuControls
+    let done: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Toggle("Show danmaku", isOn: $controls.options.enabled)
+                Stepper(value: $controls.options.blockLevel, in: 0...10) {
+                    LabeledContent("Block level", value: String(controls.options.blockLevel))
                 }
-                .navigationTitle("Danmaku settings")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    Button("Done") { settings = false }
-                        .accessibilityIdentifier("danmaku.done")
+                .accessibilityIdentifier("danmaku.blockLevel")
+                LabeledContent("Density") {
+                    Picker("Density", selection: $controls.options.stride) {
+                        Text("Low").tag(4)
+                        Text("Medium").tag(2)
+                        Text("High").tag(1)
+                    }.pickerStyle(.segmented)
+                }
+                LabeledContent("Opacity") {
+                    Slider(value: $controls.options.opacity, in: 0.1...1)
+                }
+                LabeledContent("Font size") {
+                    Slider(value: $controls.options.size, in: 0.7...1.6, step: 0.1)
+                }
+                LabeledContent("Display area") {
+                    Picker("Display area", selection: $controls.options.area) {
+                        ForEach([25, 50, 75, 100], id: \.self) { percent in
+                            Text(verbatim: "\(percent)%").tag(percent)
+                        }
+                    }.pickerStyle(.segmented)
                 }
             }
-            .presentationDetents([.fraction(0.5), .large])
-            .presentationCompactAdaptation(.none)
-            .presentationDragIndicator(.visible)
+            .navigationTitle("Danmaku settings")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                Button("Done", action: done)
+                    .accessibilityIdentifier("danmaku.done")
+            }
         }
+        .presentationDetents([.fraction(0.5), .large])
+        .presentationCompactAdaptation(.none)
+        .presentationDragIndicator(.visible)
     }
 }

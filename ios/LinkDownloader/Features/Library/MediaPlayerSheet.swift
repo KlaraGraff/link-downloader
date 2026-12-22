@@ -32,7 +32,8 @@ struct MediaPlayerTarget: Identifiable, Equatable {
 /// photos and loading/error states keep a navigation bar with a close button.
 struct MediaPlayerSheet: View {
     let target: MediaPlayerTarget
-    private let glassControls = ProcessInfo.processInfo.arguments.contains("-LD_GLASS_PLAYER")
+    /// Fallback to the old controls: the `-LD_SYSTEM_PLAYER YES` launch argument, or the same defaults key.
+    private let glassControls = !UserDefaults.standard.bool(forKey: "LD_SYSTEM_PLAYER")
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
@@ -78,8 +79,10 @@ struct MediaPlayerSheet: View {
                             .allowsHitTesting(false)
                     }
                     if glassControls {
-                        if !danmaku.pip {
-                            GlassPlayerControls(player: player)
+                        if danmaku.pip {
+                            closeButton // the player can still be left while the video is in its window
+                        } else {
+                            GlassPlayerControls(player: player, danmaku: danmaku, subtitles: subtitles)
                         }
                     } else {
                         if (danmaku.available || !subtitles.tracks.isEmpty) && !danmaku.pip {
@@ -87,6 +90,15 @@ struct MediaPlayerSheet: View {
                                 .frame(maxHeight: .infinity, alignment: .bottom)
                         }
                         closeButton
+                    }
+                    // UI tests read whether comments are on screen; the menu cannot carry that.
+                    if LinkDownloaderApp.isUITestIsolated, danmaku.available {
+                        Color.clear
+                            .frame(width: 1, height: 1)
+                            .allowsHitTesting(false)
+                            .accessibilityElement()
+                            .accessibilityIdentifier("danmaku.state")
+                            .accessibilityValue(danmaku.showingItems ? "visible" : "hidden")
                     }
                     if let time = resume.hint, !glassControls || !danmaku.pip {
                         ResumeHint(time: time) {
@@ -275,7 +287,8 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
         controller.showsPlaybackControls = !glassControls
         controller.player = player
         controller.videoGravity = .resizeAspect
-        controller.allowsPictureInPicturePlayback = true
+        // The glass player runs its own (`PlayerPictureInPicture`); two must not compete.
+        controller.allowsPictureInPicturePlayback = !glassControls
         controller.view.backgroundColor = .black
         context.coordinator.install(on: controller, target: target, lookup: lookup)
         return controller

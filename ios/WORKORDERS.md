@@ -1,5 +1,8 @@
 # iOS 版并行拆单与工期评估（WORKORDERS）
 
+> [!WARNING]
+> **历史文件，不要照做。** 这是项目早期的派单表。里面的派单方式、提交署名、「不 push」和工期都已过时。现行规矩见仓库根目录的 [AGENTS.md](../AGENTS.md)。
+
 > 2026-12-15 制定。基于 `ios/PLAN.md`（含第 13 节里程碑 M1–M13、第 15 节接口定稿）与已落盘的协议 / Stub 骨架（`ios/Packages/{CoreKit,PanKit,MediaKit}`、`ios/LinkDownloader/Features/*/*ViewModel.swift`）。
 >
 > **使用方式**：下方「工单总表」用于调度；每个 `## WO-XX` 小节都是**自包含的 worker 任务书**，协调者可直接整节复制粘贴派单。

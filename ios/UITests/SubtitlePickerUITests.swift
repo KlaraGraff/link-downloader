@@ -16,11 +16,13 @@ final class SubtitlePickerUITests: XCTestCase {
         try "WEBVTT\n\n00:00:00.000 --> 00:00:30.000\nFixture subtitle\n".write(
             to: root.appendingPathComponent("sample.en.vtt"), atomically: true, encoding: .utf8)
         let app = XCUIApplication()
-        app.launchArguments = ["-LD_UITEST_ISOLATED", "-LD_UITEST_OPEN_PLAYER", video.path]
+        app.launchArguments = ["-LD_UITEST_ISOLATED", "-LD_UITEST_OPEN_PLAYER", video.path, "-AppleLanguages", "(en)"]
         app.launch()
         defer { app.terminate() }
-        let picker = app.buttons["subtitle.picker"]
-        XCTAssertTrue(picker.waitForExistence(timeout: 10))
+        let more = app.buttons["mediaPlayer.more"]
+        XCTAssertTrue(more.waitForExistence(timeout: 10))
+        // The clip is as long as its single cue (30 s); pause so menu steps cannot outrun it.
+        app.tapPlayerControl("mediaPlayer.playPause")
         func capture(_ name: String) {
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
             shot.name = name
@@ -29,8 +31,7 @@ final class SubtitlePickerUITests: XCTestCase {
         }
         for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
             XCUIDevice.shared.orientation = orientation
-            XCTAssertTrue(picker.waitForExistence(timeout: 5))
-            picker.tap()
+            app.tapPlayerMenu("Subtitles")
             capture("subtitle-picker-\(orientation.rawValue)")
             let track = app.buttons["subtitle.track.sample.en.vtt"]
             XCTAssertTrue(track.waitForExistence(timeout: 5))
@@ -39,7 +40,7 @@ final class SubtitlePickerUITests: XCTestCase {
             XCTAssertTrue(caption.waitForExistence(timeout: 5))
             XCTAssertEqual(caption.label, "Fixture subtitle")
             capture("subtitle-cue-\(orientation.rawValue)")
-            picker.tap()
+            app.tapPlayerMenu("Subtitles")
             XCTAssertTrue(app.buttons["subtitle.off"].waitForExistence(timeout: 5))
             capture("subtitle-picker-with-cue-\(orientation.rawValue)")
             app.buttons["subtitle.off"].tap()

@@ -33,9 +33,8 @@ final class MediaPlayerFullScreenUITests: XCTestCase {
         let video = app.otherElements["mediaPlayer.video"]
         XCTAssertTrue(video.waitForExistence(timeout: Self.uiTimeout))
         let close = app.buttons["mediaPlayer.close"]
-        if !close.isHittable { video.tap() } // reveal the system playback controls
         XCTAssertTrue(close.waitForExistence(timeout: Self.uiTimeout), "Player should offer a close button")
-        close.tap()
+        app.tapPlayerControl("mediaPlayer.close")
         // On Home only; the button that opens the sidebar does not exist on iPad, where the sidebar always shows.
         XCTAssertTrue(app.buttons["下载列表"].waitForExistence(timeout: Self.uiTimeout), "Close should return to Home")
         XCTAssertTrue(video.waitForNonExistence(timeout: Self.uiTimeout), "Player should be dismissed")
@@ -49,7 +48,7 @@ final class MediaPlayerFullScreenUITests: XCTestCase {
         let close = app.buttons["mediaPlayer.close"]
         XCTAssertTrue(close.waitForExistence(timeout: Self.uiTimeout))
         sleep(7)
-        close.tap()
+        app.tapPlayerControl("mediaPlayer.close") // controls have faded by now
         XCTAssertTrue(close.waitForNonExistence(timeout: Self.uiTimeout))
         app.terminate()
         app.launch()

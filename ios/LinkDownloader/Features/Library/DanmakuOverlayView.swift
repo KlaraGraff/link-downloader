@@ -38,6 +38,14 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
         self.controller = controller
         controller.delegate = self
         host.addSubview(self)
+        // Off unless `-LD_GLASS_PIP YES`: it adds a second player layer to every video, the app declares
+        // no background audio mode, and it has not been tried on a device.
+        if !controller.showsPlaybackControls, UserDefaults.standard.bool(forKey: "LD_GLASS_PIP") {
+            controls.pictureInPicture = PlayerPictureInPicture(player: player, host: host) { [weak self] active in
+                self?.controls.pip = active
+                self?.refresh()
+            }
+        }
         let isolated = LinkDownloaderApp.isUITestIsolated
         sourceTask = Task { [weak self] in
             let xml = await Task.detached(priority: .utility) { () -> Data? in
@@ -84,6 +92,8 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
         observers.removeAll()
         if let jump { NotificationCenter.default.removeObserver(jump) }
         controller = nil
+        controls.pictureInPicture?.stop()
+        controls.pictureInPicture = nil
         link?.invalidate()
         link = nil
         removeFromSuperview()
