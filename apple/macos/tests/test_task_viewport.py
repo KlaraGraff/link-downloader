@@ -346,16 +346,23 @@ class ViewportTest(unittest.TestCase):
 
     def test_clearing_results_keeps_covers_of_unmounted_tasks(self):
         from PySide6.QtGui import QPixmap
-        from app.widgets import ThumbLoader
+        from app.widgets import ThumbLoader, cover_url
         thumbs = self.h.thumbs = ThumbLoader(lambda: '')
         self.addCleanup(thumbs.pool.shutdown)
         for task in self.tasks:
             task.video.info['thumbnail'] = f'https://example.invalid/{task.id}.jpg'
             thumbs.pixmaps[task.video.info['thumbnail']] = QPixmap(2, 2)
         thumbs.pixmaps['https://example.invalid/unused.jpg'] = QPixmap(2, 2)
-        for info in ({'thumbnail': 5}, {'thumbnail': {'a': 1}, 'thumbnails': [None, {'url': 7}]}):
-            damaged = self.fixture.task()  # an old saved task must not break clearing
+        # No damaged saved task may break clearing, whichever field is wrong.
+        wrong = (5, True, 1.5, 'text', {'a': 1}, [5], [[]], [None, {'url': 7}], [{'url': {}}])
+        for info in [{'thumbnail': x} for x in wrong if x != 'text'] + [{'thumbnails': x} for x in wrong]:
+            damaged = self.fixture.task()
             damaged.video.info.update(info)
+            self.h.manager.restore(damaged)
+        for info in (None, 5, 'text', []):
+            damaged = self.fixture.task()
+            damaged.video.info = info
+            self.assertEqual(cover_url(info), '')
             self.h.manager.restore(damaged)
         with patch.object(thumbs, 'request') as request:
             thumbs.release(self.cards.cover_urls())
