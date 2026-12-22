@@ -1,5 +1,6 @@
 """Keep the native Downloads scroll area and replace unmounted runs with spacers."""
 from bisect import bisect_right
+import heapq
 import logging
 
 from PySide6.QtCore import QAbstractAnimation, QCoreApplication, QEvent, QObject, QTimer
@@ -9,6 +10,7 @@ from PySide6.QtWidgets import QLabel
 class TaskViewport(QObject):
     BUFFER = 3
     RETRIES = 2
+    BATCH = 4  # cards loaded per frame while a screen reader is on
 
     def __init__(self, cards, area):
         super().__init__(area)
@@ -28,6 +30,10 @@ class TaskViewport(QObject):
         self.dirty = False
         self.busy = False
         self.failures = {}  # key -> attempts in this visible range
+        self.assistive = None  # callable: is VoiceOver on?
+        self.watch = QTimer(self)
+        self.watch.timeout.connect(self.check_assistive)
+        self.everything = False
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.drain)
@@ -43,6 +49,31 @@ class TaskViewport(QObject):
                 self.render()
             self.schedule()
         return False
+
+    def watch_assistive(self, is_on):
+        # A screen reader only finds cards that exist, so it gets all of them, as in the plain list.
+        self.assistive = is_on
+        self.everything = is_on()
+        self.watch.start(3000)
+
+    def check_assistive(self):
+        if self.cards.visible_page() == 'tasks' and self.assistive() != self.everything:
+            self.everything = not self.everything
+            self.request_frame()
+
+    def mount(self, key):
+        """Scroll to a row, so that its card is loaded. None if that fails."""
+        self.render()
+        if key not in self.index:
+            return None
+        top, end = self.offsets[self.index[key]], self.offsets[self.index[key] + 1]
+        height = self.area.viewport().height()
+        if top < self.bar.value():
+            self.bar.setValue(top)
+        elif end > self.bar.value() + height:
+            self.bar.setValue(end - height)
+        self.render()
+        return self.host.task_views.get(key)
 
     def schedule(self):
         if self.cards.visible_page() == 'tasks':
@@ -89,7 +120,17 @@ class TaskViewport(QObject):
     def wanted(self, pos):
         first = max(0, self.row_at(pos) - self.BUFFER)
         last = self.row_at(pos + self.area.viewport().height()) + self.BUFFER + 1
-        return self.keys[first:last]
+        near = self.keys[first:last]
+        if not self.everything:
+            return near
+        views = self.host.task_views
+        have = {*near, *views, *self.failures}
+        rest = [k for k in self.keys if k not in have and self.rows[k] is not None
+                and self.host.manager.contains(self.rows[k])]
+        if len(rest) > self.BATCH:
+            self.request_frame()
+        rest = heapq.nsmallest(self.BATCH, rest, key=lambda k: abs(self.index[k] - first))
+        return near + [k for k in (*views, *self.failures) if k in self.index and k not in near] + rest
 
     @staticmethod
     def pinned(view):

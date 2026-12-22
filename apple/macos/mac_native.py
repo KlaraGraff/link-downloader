@@ -365,6 +365,12 @@ def activate():
     NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
 
 
+def voice_over():
+    """「旁白」是不是开着"""
+    from AppKit import NSWorkspace
+    return bool(NSWorkspace.sharedWorkspace().isVoiceOverEnabled())
+
+
 def translate_menu():
     """屏幕左上角的应用菜单换成中文。Qt 创建它的时候翻译还没装上，自带的中文翻译里也没有这几条。"""
     from AppKit import NSApplication
