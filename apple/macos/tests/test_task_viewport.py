@@ -234,8 +234,8 @@ class ViewportTest(unittest.TestCase):
     def tops(self):
         return {key: view.y() - self.bar.value() for key, view in self.h.task_views.items()}
 
-    def finish_scroll(self, sign):
-        """Run the wheel animation. Rows must move together and never backwards."""
+    def finish_scroll(self, sign, only=None):
+        """Run the wheel animation. Rows (or one row) must move together and never backwards."""
         from PySide6.QtCore import QAbstractAnimation
         moved, before = 0, self.tops()
         deadline = time.monotonic() + 5
@@ -243,7 +243,8 @@ class ViewportTest(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline)
             self.app.processEvents()
             after = self.tops()
-            steps = {after[key] - before[key] for key in after.keys() & before.keys()}
+            steps = {after[key] - before[key] for key in after.keys() & before.keys()
+                     if only in (None, key)}
             self.assertEqual(len(steps), 1)
             self.assertGreaterEqual(min(steps) * sign, 0)
             moved += min(steps)
@@ -289,6 +290,65 @@ class ViewportTest(unittest.TestCase):
             self.app.processEvents()
             change()
             self.assertEqual(self.finish_scroll(-1), -400)
+
+    def test_loaded_rows_changing_above_keep_visible_rows_still(self):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QWidget
+        from app import core, task_events
+        h = self.h
+
+        def drop(key):
+            task_events.remove(h, h.task_views[key].task)
+
+        def retry(key):  # the long error text goes away and the row shrinks
+            task = h.task_views[key].task
+            task.status, task.error = core.RUNNING, ''
+            h.manager.on_update(task)
+
+        def add_pan(_key):
+            pan = h.pan_views[1] = QWidget()
+            pan.setFixedHeight(150)
+            h.task_list.insertWidget(0, pan)
+            self.cards.pan_added(1)
+
+        def drop_pan(_key):
+            self.cards.pan_removed(1)
+            h.pan_views.pop(1).setParent(None)
+
+        for change in (drop, retry, add_pan, drop_pan):
+            for start, wheel in ((0, 0), (300, 300), (300, -400)):  # distance from the bottom
+                with self.subTest(change=change.__name__, start=start, wheel=wheel):
+                    if change is add_pan and 1 in h.pan_views:
+                        drop_pan(None)
+                    elif change is drop_pan and 1 not in h.pan_views:
+                        add_pan(None)
+                    self.bar.setValue(self.bar.maximum() - start)
+                    self.settle()
+                    above = self.vp.keys[self.vp.row_at(self.bar.value()) - 1]
+                    if change is retry:
+                        task = h.task_views[above].task
+                        task.status, task.error = core.FAILED, 'failure ' * 70
+                        h.manager.on_update(task)
+                        self.settle()
+                        self.bar.setValue(self.bar.maximum() - start)
+                        self.settle()
+                    kept = self.vp.keys[self.vp.row_at(self.bar.value()) + 1]
+                    self.assertIn(above, h.task_views)
+                    if wheel:
+                        self.area.scroll_by(wheel)
+                    y = self.tops()[kept]
+                    change(above)
+                    for _ in range(4):  # the layout may run before the frame timer
+                        self.app.sendPostedEvents(None, QEvent.LayoutRequest)
+                        self.assertEqual(self.tops()[kept], y)
+                    if wheel:
+                        self.assertEqual(self.finish_scroll(-1 if wheel > 0 else 1, kept), -wheel)
+                    self.settle()
+                    if not wheel:
+                        self.assertEqual(self.tops()[kept], y)
+        with patch.object(self.vp, 'render') as render:  # nothing keeps drawing afterwards
+            self.settle()
+            render.assert_not_called()
 
     def test_thumb_drag_survives_new_heights(self):
         from PySide6.QtCore import QEvent, QPointF, Qt

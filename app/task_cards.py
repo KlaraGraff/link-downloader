@@ -123,6 +123,7 @@ class TaskCards:
         page = self.visible_page()
         if page == 'tasks':
             if self.viewport:
+                self.refresh_stale(page)  # 先刷新：文字变了行高会变，再一起排位置
                 self.viewport.render()
             # 从最新的开始，跳过已经插入的网盘卡片，避免反复在布局头部插入。
             self.needs_flush = False

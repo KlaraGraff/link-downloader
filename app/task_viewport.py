@@ -37,6 +37,10 @@ class TaskViewport(QObject):
 
     def eventFilter(self, obj, event):
         if event.type() in (QEvent.Resize, QEvent.LayoutRequest, QEvent.Show):
+            if obj is self.column and event.type() == QEvent.LayoutRequest and not getattr(self.host, '_shutting_down', False):
+                # A mounted row was removed, added or resized. Correct the position before
+                # the scroll range follows: a cut-off value stops the wheel and loses the anchor.
+                self.render()
             self.schedule()
         return False
 
@@ -53,10 +57,10 @@ class TaskViewport(QObject):
         if getattr(self.host, '_shutting_down', False):
             return
         page = self.cards.visible_page()
+        if page in ('tasks', 'parse'):
+            self.cards.refresh_stale(page)  # first: a new text can change row heights
         if page == 'tasks':
             self.render()
-        if page in ('tasks', 'parse'):
-            self.cards.refresh_stale(page)
 
     def add(self, key, task):
         self.rows[key] = task
@@ -142,6 +146,7 @@ class TaskViewport(QObject):
                 self.layout.insertSpacing(slot, self.offsets[i] - self.offsets[cursor])
                 slot += 1
             self.layout.insertWidget(slot, mounted[key])
+            mounted[key].show()  # a new netdisk row is shown later and would take no space yet
             slot += 1
             cursor = i + 1
         if cursor < len(self.keys):
