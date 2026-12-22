@@ -672,6 +672,48 @@ class BoundedHistoryTest(unittest.TestCase):
                     with self.subTest(bounded=bounded, mode=mode, move=move):
                         self._double_click_trash(mode, bounded, move)
 
+    def test_a_real_double_click_on_trash_does_not_open_the_next_row(self):
+        # Through the window, so Qt itself turns the second click into a double-click: the list view forwards
+        # it to mousePressEvent as a new press with no timestamp.
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        followed, activated = [], []
+        page._reparse_record = followed.append
+        page.rows = {}
+        page.resize(900, 700)
+        page.show()
+        self._load_first_page(page)
+        view = page.hist_bounded_view
+        view.doubleClicked.connect(activated.append)
+
+        def click(pos, double=False):
+            send = QTest.mouseDClick if double else QTest.mouseClick
+            send(page.windowHandle(), Qt.LeftButton, Qt.NoModifier, pos)
+            self._finish_jobs(page)
+
+        view.show_actions_for(view.model().index(0, 0))
+        self.app.processEvents()
+        button = next(b for tip, b in view._action_widget.buttons.items() if tip.startswith('删除'))
+        spot = button.mapTo(page, button.rect().center())
+        before = self.db.parse_count()
+        click(spot, double=True)
+        self.assertEqual((self.db.parse_count(), followed), (before - 1, []))
+
+        # A pause later the same spot deletes again, and a double-click elsewhere on a row works as before.
+        QTest.qWait(1000)
+        view.show_actions_for(view.model().index(0, 0))
+        self.app.processEvents()
+        click(spot)
+        self.assertEqual((self.db.parse_count(), followed), (before - 2, []))
+        second = view.model().rows[1]['id']
+        row = view.visualRect(view.model().index(1, 0))
+        QTest.qWait(1000)
+        activated.clear()
+        click(view.viewport().mapTo(page, QPoint(row.left() + 60, row.center().y())), double=True)
+        self.assertEqual([r['id'] for r in followed][:1], [second])
+        self.assertEqual(len(activated), 1)
+
     def test_double_click_on_trash_in_a_long_legacy_list(self):
         for mode in ('parses', 'downloads'):
             with self.subTest(mode=mode):

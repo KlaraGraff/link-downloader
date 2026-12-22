@@ -244,6 +244,7 @@ class HistoryListView(QListView):
         super().__init__(parent)
         self._history_window = None
         self._pressed_key = None
+        self._double_click_at = None
         self._action_key = None
         self._action_widget = None
         self._action_row = -1
@@ -353,9 +354,18 @@ class HistoryListView(QListView):
         if self._keeps_picks(event):
             return
         # Without pointer movement, the second half of a double-click on trash lands on the next row itself.
-        repeat = repeats_delete(self._history_window, event.globalPosition().toPoint(), event.timestamp())
+        at = event.timestamp() if self._double_click_at is None else self._double_click_at
+        repeat = repeats_delete(self._history_window, event.globalPosition().toPoint(), at)
         self._pressed_key = None if repeat else self._key(self.indexAt(event.position().toPoint()))
         super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        # Qt forwards this to mousePressEvent as a new press whose timestamp is 0.
+        self._double_click_at = event.timestamp()
+        try:
+            super().mouseDoubleClickEvent(event)
+        finally:
+            self._double_click_at = None
 
     def pressed_row(self, index):
         if self._pressed_key is not None and self._pressed_key == self._key(index):
