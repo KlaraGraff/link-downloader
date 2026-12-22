@@ -1,6 +1,11 @@
 import XCTest
 
 final class SubtitlePickerUITests: XCTestCase {
+    override func tearDownWithError() throws {
+        // Not in a `defer`: those are skipped when a failure stops the test, leaving the next one in landscape.
+        XCUIDevice.shared.orientation = .portrait
+    }
+
     func testPickerAndCuePortraitAndLandscape() throws {
         let sample = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "silent-subtitle", withExtension: "mp4"))
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -13,10 +18,7 @@ final class SubtitlePickerUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-LD_UITEST_ISOLATED", "-LD_UITEST_OPEN_PLAYER", video.path, "-AppleLanguages", "(en)"]
         app.launch()
-        defer {
-            app.terminate()
-            XCUIDevice.shared.orientation = .portrait
-        }
+        defer { app.terminate() }
         let more = app.buttons["mediaPlayer.more"]
         XCTAssertTrue(more.waitForExistence(timeout: 10))
         // The clip is as long as its single cue (30 s); pause so menu steps cannot outrun it.

@@ -37,8 +37,8 @@ final class NavigationSwipeUITests: XCTestCase {
 
     // MARK: - 1. Home -> Downloads -> left-edge swipe returns Home without opening sidebar (N1)
 
-    func testHomeToDownloadsLeftEdgeSwipeReturnsHomeWithoutOpeningSidebar() {
-        let app = launchIsolatedApp()
+    func testHomeToDownloadsLeftEdgeSwipeReturnsHomeWithoutOpeningSidebar() throws {
+        let app = try launchIsolatedApp()
 
         openDownloads(in: app)
         leftEdgeSwipeRight(in: app)
@@ -48,8 +48,8 @@ final class NavigationSwipeUITests: XCTestCase {
 
     // MARK: - 2. Home -> Downloads toolbar back button matches left-edge swipe (N1)
 
-    func testHomeToDownloadsToolbarBackAndSwipeMatch() {
-        let app = launchIsolatedApp()
+    func testHomeToDownloadsToolbarBackAndSwipeMatch() throws {
+        let app = try launchIsolatedApp()
 
         // Path A: Toolbar native Back button
         openDownloads(in: app)
@@ -67,8 +67,8 @@ final class NavigationSwipeUITests: XCTestCase {
 
     // MARK: - 3. Downloads right-to-left swipe never opens sidebar or Settings (N1 / D2)
 
-    func testDownloadsRightToLeftSwipeNeverOpensSidebarOrSettings() {
-        let app = launchIsolatedApp()
+    func testDownloadsRightToLeftSwipeNeverOpensSidebarOrSettings() throws {
+        let app = try launchIsolatedApp()
 
         openDownloads(in: app)
 
@@ -82,8 +82,8 @@ final class NavigationSwipeUITests: XCTestCase {
 
     // MARK: - 4. Settings sheet nested subscreens back-swipe pops 1 level without opening sidebar (N2 / D2)
 
-    func testSettingsSheetNestedSubscreensBackSwipePopsOneLevelWithoutOpeningSidebar() {
-        let app = launchIsolatedApp()
+    func testSettingsSheetNestedSubscreensBackSwipePopsOneLevelWithoutOpeningSidebar() throws {
+        let app = try launchIsolatedApp()
 
         // Open Settings sheet from sidebar
         openSidebarViaButton(in: app)
@@ -126,8 +126,8 @@ final class NavigationSwipeUITests: XCTestCase {
 
     // MARK: - 5. Telegram channel back-swipe pops without opening sidebar (N2 / N6 / N15)
 
-    func testTelegramChannelBackSwipePopsWithoutOpeningSidebar() {
-        let app = launchIsolatedApp()
+    func testTelegramChannelBackSwipePopsWithoutOpeningSidebar() throws {
+        let app = try launchIsolatedApp()
 
         openSidebarViaButton(in: app)
         let telegramRow = app.buttons["Telegram"]
@@ -160,8 +160,8 @@ final class NavigationSwipeUITests: XCTestCase {
 
     // MARK: - 6. Home root left-edge swipe opens sidebar and hides offscreen accessibility (N7 / N8)
 
-    func testHomeRootLeftEdgeSwipeOpensSidebarAndHidesOffscreenAccessibility() {
-        let app = launchIsolatedApp()
+    func testHomeRootLeftEdgeSwipeOpensSidebarAndHidesOffscreenAccessibility() throws {
+        let app = try launchIsolatedApp()
 
         // Closed state: offscreen sidebar controls must be hidden from accessibility tree
         XCTAssertTrue(app.buttons["打开侧边栏"].isHittable)
@@ -188,8 +188,8 @@ final class NavigationSwipeUITests: XCTestCase {
 
     // MARK: - 7. Downloads leading swipe shows button only (no auto-fire) and never fires on back swipe (N4 / D3)
 
-    func testDownloadsLeadingSwipeDoesNotAutoFireOnBackSwipe() {
-        let app = launchIsolatedApp()
+    func testDownloadsLeadingSwipeDoesNotAutoFireOnBackSwipe() throws {
+        let app = try launchIsolatedApp()
 
         openDownloads(in: app)
 
@@ -223,8 +223,8 @@ final class NavigationSwipeUITests: XCTestCase {
 
     // MARK: - 8. Login and WebLoginSheet swipes stay isolated from sidebar (N12)
 
-    func testLoginAndWebLoginSheetSwipeStaysIsolatedFromSidebar() {
-        let app = launchIsolatedApp()
+    func testLoginAndWebLoginSheetSwipeStaysIsolatedFromSidebar() throws {
+        let app = try launchIsolatedApp()
 
         // Open LoginView sheet from Home '+' menu
         let moreButton = app.buttons["更多操作"]
@@ -267,7 +267,9 @@ final class NavigationSwipeUITests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func launchIsolatedApp() -> XCUIApplication {
+    private func launchIsolatedApp() throws -> XCUIApplication {
+        try XCTSkipIf(UIDevice.current.userInterfaceIdiom == .pad,
+                      "These tests start from the slide-out sidebar layout; iPad shows a permanent sidebar instead")
         let app = XCUIApplication()
         app.launchArguments = ["-LD_UITEST_ISOLATED"]
         app.launch()

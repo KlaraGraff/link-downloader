@@ -1,6 +1,11 @@
 import XCTest
 
 final class DanmakuOverlayUITests: XCTestCase {
+    override func tearDownWithError() throws {
+        // Not in a `defer`: those are skipped when a failure stops the test, leaving the next one in landscape.
+        XCUIDevice.shared.orientation = .portrait
+    }
+
     func testVisibleItemsAndToggle() throws {
         guard let sample = ProcessInfo.processInfo.environment["LD_SAMPLE_VIDEO"] else {
             throw XCTSkip("Provide a silent video of at least 35 seconds via TEST_RUNNER_LD_SAMPLE_VIDEO")
@@ -20,12 +25,11 @@ final class DanmakuOverlayUITests: XCTestCase {
                                                     atomically: true, encoding: .utf8)
         let app = XCUIApplication()
         app.launchArguments = ["-LD_UITEST_ISOLATED", "-LD_UITEST_OPEN_PLAYER", video.path,
-                               "-AppleLanguages", "(zh-Hans)"]
+                               "-AppleLanguages", "(zh-Hans)",
+                               // Hides choices saved by an earlier run: a value that is not data reads as unset.
+                               "-player.danmaku", "default"]
         app.launch()
-        defer {
-            app.terminate()
-            XCUIDevice.shared.orientation = .portrait
-        }
+        defer { app.terminate() }
         // Present once a valid comments file is loaded; its value says whether comments are on screen.
         let state = app.descendants(matching: .any)["danmaku.state"].firstMatch
         XCTAssertTrue(state.waitForExistence(timeout: 10))

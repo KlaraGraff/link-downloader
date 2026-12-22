@@ -30,6 +30,11 @@ extension XCUIApplication {
 }
 
 final class GlassPlayerControlsUITests: XCTestCase {
+    override func tearDownWithError() throws {
+        // Not in a `defer`: those are skipped when a failure stops the test, leaving the next one in landscape.
+        XCUIDevice.shared.orientation = .portrait
+    }
+
     func testMenuAndSpeedChoiceOutlastIdleThenHideAndCloseInPortrait() throws {
         continueAfterFailure = false
         guard let sample = ProcessInfo.processInfo.environment["LD_SAMPLE_VIDEO"] else {
@@ -79,7 +84,7 @@ final class GlassPlayerControlsUITests: XCTestCase {
         capture("portrait-shown")
         XCTAssertEqual(app.buttons.matching(identifier: "mediaPlayer.close").count, 1)
         app.tapPlayerControl("mediaPlayer.close")
-        XCTAssertTrue(app.buttons["打开侧边栏"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["下载列表"].waitForExistence(timeout: 8))
     }
 
     func testLaunchArgumentRestoresSystemControls() {
@@ -111,10 +116,7 @@ final class GlassPlayerControlsUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-LD_UITEST_ISOLATED", "-LD_UITEST_OPEN_PLAYER", video.path]
         app.launch()
-        defer {
-            app.terminate()
-            XCUIDevice.shared.orientation = .portrait
-        }
+        defer { app.terminate() }
         let close = app.buttons["mediaPlayer.close"]
         XCTAssertTrue(close.waitForExistence(timeout: 10))
         XCUIDevice.shared.orientation = .landscapeLeft
@@ -144,7 +146,8 @@ final class GlassPlayerControlsUITests: XCTestCase {
         let parts = elapsed.split(separator: ":").compactMap { Int($0) }
         XCTAssertGreaterThan(parts.reduce(0) { $0 * 60 + $1 }, 15, elapsed)
         close.tap()
-        XCTAssertTrue(app.buttons["打开侧边栏"].waitForExistence(timeout: 8))
+        // On Home only; the button that opens the sidebar does not exist on iPad, where the sidebar always shows.
+        XCTAssertTrue(app.buttons["下载列表"].waitForExistence(timeout: 8))
         XCTAssertFalse(app.otherElements["mediaPlayer.video"].exists)
     }
 
