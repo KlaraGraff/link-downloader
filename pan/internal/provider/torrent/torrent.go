@@ -181,11 +181,7 @@ func (m *Manager) clientFor(private bool) (*torrent.Client, error) {
 	if m.testConfig != nil {
 		m.testConfig(cfg)
 	}
-	cl, err := torrent.NewClient(cfg)
-	if err != nil && cfg.ListenPort != 0 { // 上次的端口被别的软件占了：换一个
-		cfg.ListenPort = 0
-		cl, err = torrent.NewClient(cfg)
-	}
+	cl, err := newClient(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("BT 组件启动失败：%w", err)
 	}

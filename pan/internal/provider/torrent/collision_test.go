@@ -182,7 +182,7 @@ func collisionSeed(t *testing.T, info metainfo.Info, mi *metainfo.MetaInfo) *tor
 		ClientBaseDir: dir, DisableMmap: true,
 		FilePathMaker: func(o storage.FilePathMakerOpts) string { return fmt.Sprint(o.File.TorrentOffset) },
 	})
-	cl, err := torrent.NewClient(cfg)
+	cl, err := newClient(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}

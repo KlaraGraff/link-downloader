@@ -76,8 +76,8 @@
         "pan/internal/provider/telegram/telegram.go",
         "pan/internal/provider/torrent/torrent.go"
       ],
-      "max_changed_lines": 6,
-      "reason": "Telegram device info switch lacks case \"ios\"; torrent client needs mobile connection cap on iOS to avoid fd/memory exhaustion.",
+      "max_changed_lines": 14,
+      "reason": "Telegram device info switch lacks case \"ios\"; torrent client needs mobile connection cap on iOS to avoid fd/memory exhaustion. torrent.go also starts its client through newClient (P34).",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "3-line stdlib runtime.GOOS == \"ios\" addition alongside existing android/darwin cases."
@@ -821,6 +821,35 @@
         "PYTHONPATH=. QT_QPA_PLATFORM=offscreen python -Bu perf-report/history_probe.py --compare"
       ],
       "removal_condition": "Replaced by a current matched History performance report."
+    },
+    {
+      "id": "P34",
+      "title": "Start the BT client on a port whose UDP side is usable",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "windows",
+        "macos",
+        "ios",
+        "android"
+      ],
+      "files": [
+        "pan/internal/provider/torrent/listen.go",
+        "pan/internal/provider/torrent/listen_test.go",
+        "pan/internal/provider/torrent/collision_test.go",
+        "pan/internal/provider/torrent/swarm_test.go",
+        "pan/internal/provider/torrent/torrent_test.go"
+      ],
+      "max_changed_lines": 120,
+      "reason": "The torrent library picks a random TCP port and reuses it for UDP. Windows reserves blocks of UDP ports, so its retries can all fail and BT does not start.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Pick the port from the UDP side first."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "cd pan && go test ./internal/provider/torrent"
+      ],
+      "removal_condition": "Merged upstream, or the torrent library picks a UDP-usable port itself"
     }
   ]
 }
