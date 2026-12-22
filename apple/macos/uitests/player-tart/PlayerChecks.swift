@@ -44,7 +44,7 @@ final class PlayerChecks: GuestAppTestCase {
         ]
         try JSONSerialization.data(withJSONObject: [task]).write(to: data.dataDir.appendingPathComponent("tasks.json"))
         app.launchEnvironment["LD_MAC_PLAYER"] = nil
-        app.launchEnvironment["LD_DEFER_TASK_CARDS"] = "1"
+        app.launchEnvironment["LD_DEFER_TASK_CARDS"] = nil
         try launchOwnedApp()
         try element("title == %@ AND identifier ENDSWITH 'NavItem'", "下载").click()
         try element("title == %@", "全部继续").click()

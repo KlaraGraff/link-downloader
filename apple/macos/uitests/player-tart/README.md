@@ -51,9 +51,9 @@ probe
 LD_MAC_PLAYER=0 probe
 export LD_MAC_PLAYER=1
 probe
-LD_DEFER_TASK_CARDS=1 probe
+LD_DEFER_TASK_CARDS=0 probe
 LD_BOUNDED_HISTORY=0 probe
-LD_DEFER_TASK_CARDS=1 LD_BOUNDED_HISTORY=0 probe
+LD_DEFER_TASK_CARDS=0 LD_BOUNDED_HISTORY=0 probe
 ```
 
 Require six PASS lines. Only 0 disables Play. Every task and history row uses

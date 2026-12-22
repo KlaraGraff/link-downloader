@@ -12,7 +12,8 @@ class TagSettings(NamedTuple):
 
 
 def defer_hidden(mac):
-    return mac and os.environ.get('LD_DEFER_TASK_CARDS') == '1'
+    """macOS 默认打开，LD_DEFER_TASK_CARDS=0 退回一次建好全部卡片的旧列表；其他系统一直用旧列表。"""
+    return mac and os.environ.get('LD_DEFER_TASK_CARDS') != '0'
 
 
 class TaskCards:

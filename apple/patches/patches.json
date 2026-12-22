@@ -574,7 +574,7 @@
     },
     {
       "id": "P24",
-      "title": "Defer hidden download cards behind a macOS opt-in",
+      "title": "Defer hidden download cards by default on macOS",
       "category": "c_local_only",
       "platforms": [
         "macos"
@@ -590,7 +590,7 @@
       "reason": "Keep manager notifications independent of mounted cards. Preserve ordering with netdisk batches and tag settings across deferred mounts. Ignore malformed cover data in saved tasks. Clearing parse results keeps the covers of tasks without a mounted card, and a card title returns to the video title when a retry clears its file. Includes P25 viewport registration. GUI delegation counts under P07 and event dispatch under P18. Tells P35 when a card is added or removed.",
       "upstream_pr": {
         "status": "none",
-        "pitch": "Experimental macOS-only flag LD_DEFER_TASK_CARDS=1."
+        "pitch": "On by default on macOS only; LD_DEFER_TASK_CARDS=0 restores the old list."
       },
       "conflict_risk": "medium",
       "verified_by": [
@@ -612,7 +612,7 @@
       "reason": "Limit Qt card allocation to the visible range plus overscan. Rows measured, resized, added or removed above the viewport no longer cut a wheel animation short or make a thumb drag jump. Integration counts under P07 and P24. Loads one row on request for keyboard focus (P35), and every row, a few per frame, while VoiceOver is on.",
       "upstream_pr": {
         "status": "none",
-        "pitch": "Part of the macOS LD_DEFER_TASK_CARDS experiment."
+        "pitch": "Part of the macOS deferred task cards (P24), on by default."
       },
       "conflict_risk": "medium",
       "verified_by": [
