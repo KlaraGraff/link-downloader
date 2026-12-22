@@ -38,7 +38,9 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
         self.controller = controller
         controller.delegate = self
         host.addSubview(self)
-        if !controller.showsPlaybackControls {
+        // Off unless `-LD_GLASS_PIP YES`: it adds a second player layer to every video, the app declares
+        // no background audio mode, and it has not been tried on a device.
+        if !controller.showsPlaybackControls, UserDefaults.standard.bool(forKey: "LD_GLASS_PIP") {
             controls.pictureInPicture = PlayerPictureInPicture(player: player, host: host) { [weak self] active in
                 self?.controls.pip = active
                 self?.refresh()
