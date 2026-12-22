@@ -34,7 +34,7 @@ Move up when review still finds required fixes, or the same test fails after two
 ## Pull requests
 
 - One topic per pull request: something that can be accepted and reverted together. One topic uses one session, one branch and one PR.
-- Aim for 200–600 changed lines including tests, not counting lock files, generated files and string tables. UI topics may reach 1000. Split before starting if more is expected.
+- Aim for 200–600 changed lines including tests, not counting lock files, generated files and string tables. If more than 800 are expected, split before starting; UI topics may reach 1000 before splitting.
 - Combine small fixes with the same screen, module or cause, leftover suggestions from one review, and similar test fixes, up to about 600 lines. Do not wait more than half a day to fill a PR.
 - Keep apart: high-risk and ordinary changes; changes that need the maintainer's decision and ones that do not; unrelated topics; pure moves and behavior changes.
 - Topics that edit the same file run one after another. Avoid stacked PRs; never more than two levels.
