@@ -486,7 +486,7 @@ class HistoryPage:
         self.hist_rows = []
         lay = self.hist_list
         if MAC:
-            focused = QApplication.focusWidget()
+            focused = self.window().focusWidget()
             if isinstance(focused, HistoryRow) and self.hist_scroll.isAncestorOf(focused):
                 self.hist_scroll.setFocus()
         while lay.count() > 1:

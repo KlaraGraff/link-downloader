@@ -603,6 +603,18 @@ class BoundedHistoryTest(unittest.TestCase):
                 self.app.processEvents()
                 self.assertEqual(db.count(), 1)
                 self.assertIs(QApplication.focusWidget(), page.hist_scroll)
+                if mac:
+                    row = page.hist_list.itemAt(0).widget()
+                    QTest.mouseClick(page.windowHandle(), Qt.LeftButton, Qt.NoModifier, row.mapTo(page, QPoint(200, 30)))
+                    self.view.activateWindow()
+                    self.app.processEvents()
+                    self.assertFalse(page.isActiveWindow())
+                    self.assertIs(page.focusWidget(), row)
+                    self._load_first_page(page)
+                    self.assertFalse(page.isActiveWindow())
+                    page.activateWindow()
+                    self.app.processEvents()
+                    self.assertIs(QApplication.focusWidget(), page.hist_scroll)
                 page.close()
 
     def test_pending_filter_and_cross_table_reveal(self):
