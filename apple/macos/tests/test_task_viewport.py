@@ -382,19 +382,25 @@ class ViewportTest(unittest.TestCase):
 
     def test_clear_many_rows_above_keeps_visible_rows_still(self):
         from app import core, task_events
-        self.bar.setValue(3000)
-        self.settle()
-        row = self.vp.row_at(self.bar.value())
-        kept = self.vp.keys[row + 1]
-        y = self.tops()[kept]
-        finished = [next(t for t in self.tasks if t.id == key) for key in self.vp.keys[:row + 1]]
-        for task in finished:
-            task.status = core.DONE
-            self.h.manager.on_update(task)
-        for task in finished:
-            task_events.remove(self.h, task)
-        self.settle()
-        self.assertEqual(self.tops()[kept], y)
+        for offset in (0, 40, 80):  # the top row is cut at different heights, as with other fonts
+            self.bar.setValue(3000 + offset)
+            self.settle()
+            row = self.vp.row_at(self.bar.value())
+            kept = self.vp.keys[row + 1]
+            y = self.tops()[kept]
+            # The newest row stays: with nothing above it, the kept row could only move to the top.
+            finished = [next(t for t in self.tasks if t.id == key) for key in self.vp.keys[1:row + 1]]
+            for task in finished:
+                task.status = core.DONE
+                self.h.manager.on_update(task)
+            for task in finished:
+                task_events.remove(self.h, task)
+            self.settle()
+            self.assertEqual(self.tops()[kept], y)
+            for task in finished:
+                self.h.manager.restore(self.fixture.task())
+            self.tasks = list(self.h.manager.tasks)
+            self.settle()
         for task in list(self.h.manager.tasks):
             task_events.remove(self.h, task)
         self.settle()
