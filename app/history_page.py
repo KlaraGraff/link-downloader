@@ -404,8 +404,13 @@ class HistoryPage:
         if self.hist_submitting or not self.hist_picking or self.hist_scope != self._history_scope():
             return
         if getattr(self, 'hist_bounded_view', None) is not None:
-            picked = [row['url'].strip() for row in self.hist_bounded_model.rows
-                      if row.get('id') in self.hist_bounded_selected]
+            # A move or rename may not have been redrawn yet, so ask the database (by ID only) once more.
+            ids, sec = list(self.hist_bounded_selected), self.hist_section
+            live = {r['id'] for r in self.history.parses(self.hist_scope[3], len(ids), None if sec else self.hist_kind,
+                                                          sec, ids=ids)}
+            picked = [row['url'].strip() for row in self.hist_bounded_model.rows if row.get('id') in live]
+            if ids and not picked:
+                self._refresh_history()
         else:
             picked = [row.rec['url'].strip() for row in self.hist_rows if row.pick.isChecked()]
         if not picked:

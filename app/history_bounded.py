@@ -4,7 +4,7 @@ import os
 from PySide6.QtCore import (QAbstractListModel, QEvent, QItemSelectionModel, QMargins, QModelIndex, QRectF, QSize, Qt,
                             QTimer)
 from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
-from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QListView, QStyle, QStyledItemDelegate,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QFrame, QHBoxLayout, QListView, QStyle, QStyledItemDelegate,
                                QToolTip, QWidget)
 
 from . import icons
@@ -419,6 +419,13 @@ class HistoryListView(QListView):
             self._action_widget.hide()
             self._action_widget.deleteLater()
             self._action_widget = None
+
+    def event(self, event):
+        # Qt ignores a wheel over the margins beside the column; the old list scrolls there too.
+        if event.type() == QEvent.Type.Wheel:
+            self.hide_actions()
+            return QApplication.sendEvent(self.verticalScrollBar(), event)
+        return super().event(event)
 
     def resizeEvent(self, event):
         self.hide_actions()

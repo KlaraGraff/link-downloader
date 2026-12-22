@@ -15,7 +15,7 @@ from apple.shared.test_isolation import install_test_isolation, require_offscree
 _ISO_ROOT = install_test_isolation()
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt
-from PySide6.QtGui import QAccessible, QEnterEvent, QHelpEvent, QImage, QMouseEvent, QPainter, QShortcut
+from PySide6.QtGui import QAccessible, QEnterEvent, QHelpEvent, QImage, QMouseEvent, QPainter, QShortcut, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QListView, QMainWindow, QHBoxLayout, QLabel, QStyleOptionViewItem, QToolTip, QVBoxLayout
 
@@ -897,6 +897,34 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertEqual(page.jobs, [])
         bar.setValue(bar.maximum())
         self.assertEqual(len(page.jobs), 1)
+
+    def test_a_record_moved_before_the_refresh_lands_is_not_sent(self):
+        page = self._picking_page()
+        page._pick_history(True)
+        model = page.hist_bounded_model
+        first, second = model.rows[:2]
+        page._reselect_history({first['id'], second['id']})
+        page._pick_count()
+        with self.db._lock:
+            self.db.conn.execute("UPDATE parses SET title='x', url='x' WHERE id=?", (first['id'],))
+            self.db.conn.commit()
+        page.hist_search.blockSignals(True)
+        page.hist_search.setText('History row')
+        page.hist_search.blockSignals(False)
+        page.hist_scope = page._history_scope()
+        self.assertEqual(self._picked_urls(page), [second['url']])     # no refresh ran
+
+    def test_the_wheel_scrolls_beside_the_column(self):
+        page = self._picking_page()
+        page.resize(1400, 700)
+        self.app.processEvents()
+        view = page.hist_bounded_view
+        self.assertGreater(view.viewport().x(), 100)
+        at = QPointF(20, 100)
+        wheel = QWheelEvent(at, view.mapToGlobal(at), QPoint(0, -120), QPoint(0, -120), Qt.NoButton,
+                            Qt.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+        QApplication.sendEvent(view, wheel)
+        self.assertGreater(view.verticalScrollBar().value(), 0)
 
     def test_grid_view_matches_the_old_list(self):
         from app.library_ui import VideoCard, VideoGrid
