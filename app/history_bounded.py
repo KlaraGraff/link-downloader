@@ -6,7 +6,7 @@ from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QListView, QHBoxLayout, QStyle, QStyledItemDelegate, QToolTip, QWidget
 
 from .cloud_ui import CloudMixin
-from .history_rows import build_row_actions, describe_download, describe_parse
+from .history_rows import build_row_actions, describe_download, describe_parse, repeats_delete
 from .theme import PLATFORM_COLORS, P, c
 from .ui import plain_tip, px_font
 
@@ -293,8 +293,26 @@ class HistoryListView(QListView):
         row = self.action_row(index)
         return (self._history_window.hist_scope, row['id']) if row else None
 
+    def _keeps_picks(self, event):
+        """A right-click during multi-selection must not replace the picked rows."""
+        window = self._history_window
+        return (window is not None and window.hist_picking and
+                bool((event.button() | event.buttons()) & Qt.MouseButton.RightButton))
+
+    def mouseMoveEvent(self, event):
+        if not self._keeps_picks(event):
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if not self._keeps_picks(event):
+            super().mouseReleaseEvent(event)
+
     def mousePressEvent(self, event):
-        self._pressed_key = self._key(self.indexAt(event.position().toPoint()))
+        if self._keeps_picks(event):
+            return
+        # Without pointer movement, the second half of a double-click on trash lands on the next row itself.
+        repeat = repeats_delete(self._history_window, event.globalPosition().toPoint(), event.timestamp())
+        self._pressed_key = None if repeat else self._key(self.indexAt(event.position().toPoint()))
         super().mousePressEvent(event)
 
     def pressed_row(self, index):

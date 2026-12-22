@@ -25,7 +25,7 @@ from app.history import History, PAN, VIDEO
 from app.history_rows import HistoryRow, ParseRow
 from app.ui import PlatformTag
 from app.widgets import ElidedLabel
-from app.history_bounded import HistoryModel, enabled
+from app.history_bounded import HistoryDelegate, HistoryModel, enabled
 from app.history_page import HistoryPage
 from app.ui_kit import clear_widget
 
@@ -558,6 +558,153 @@ class BoundedHistoryTest(unittest.TestCase):
             QTest.mouseRelease(trash, Qt.LeftButton)
             delete.assert_called_once_with(model.rows[0])
             reparse.assert_not_called()
+
+    def _hover_legacy_row(self, page):
+        row = page.hist_list.itemAt(0).widget()
+        QApplication.sendEvent(row, QEnterEvent(QPointF(1, 1), QPointF(1, 1), QPointF(1, 1)))
+        self.app.processEvents()
+        return row
+
+    def _click_at(self, widget, pos, at, press=QEvent.MouseButtonPress):
+        """Click with an explicit input time; QTest spaces its own clicks out past the double-click interval."""
+        for kind, held in ((press, Qt.LeftButton), (QEvent.MouseButtonRelease, Qt.NoButton)):
+            event = QMouseEvent(kind, QPointF(pos), QPointF(widget.mapToGlobal(pos)),
+                                Qt.LeftButton, held, Qt.NoModifier)
+            event.setTimestamp(at)
+            QApplication.sendEvent(widget, event)
+
+    def _click_under(self, page, area, pos, at):
+        """Move 1 px and click whatever widget is now under the pointer."""
+        # sendEvent, not QTest.mouseMove: Qt drops a move to where the pointer already is.
+        point = QPointF(pos + QPoint(1, 0))
+        QApplication.sendEvent(area, QMouseEvent(QEvent.MouseMove, point, QPointF(area.mapToGlobal(pos)),
+                                                 Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+        self.app.processEvents()
+        if page.hist_bounded_view is None:
+            self._hover_legacy_row(page)
+        target = area.childAt(pos + QPoint(1, 0)) or area
+        self._click_at(target, target.mapFrom(area, pos + QPoint(1, 0)), at)
+
+    def _finish_jobs(self, page):
+        while page.jobs:
+            work, done = page.jobs.pop(0)
+            done(work())
+        self.app.processEvents()
+
+    def _double_click_trash(self, mode, bounded, move=True, show_more=False):
+        if bounded:
+            os.environ['LD_BOUNDED_HISTORY'] = '1'
+        else:
+            os.environ.pop('LD_BOUNDED_HISTORY', None)
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        page.rows = {}
+        page.cloud = SimpleNamespace(uploaded_info=lambda path: False, group_state=lambda group: None)
+        page.cloud_uploaded = lambda path: False
+        page.cloud_watch_record = lambda *args: None
+        page.hist_mode = mode
+        followed = []
+        page._reparse_record = page._reparse_url = followed.append
+        self.enterContext(patch('app.history_page.os.startfile', create=True, side_effect=followed.append))
+        self.enterContext(patch('app.history_page.os.path.exists', return_value=True))
+        page.resize(900, 700)
+        page.show()
+        page._refresh_history(reset=True)
+        self._finish_jobs(page)
+        if show_more:
+            page._more_history()
+            self._finish_jobs(page)
+            self.assertEqual(sum(isinstance(page.hist_list.itemAt(i).widget(), (HistoryRow, ParseRow))
+                                 for i in range(page.hist_list.count())), 450)
+
+        def trash_under_first_row():
+            self.app.processEvents()          # settle first-show layout before hovering
+            if bounded:
+                view = page.hist_bounded_view
+                view.show_actions_for(view.model().index(0, 0))
+                self.app.processEvents()
+                area, buttons = view.viewport(), view._action_widget.buttons
+            else:
+                row = self._hover_legacy_row(page)
+                area, buttons = page.hist_scroll.viewport(), row.ops.buttons
+            button = next(b for tip, b in buttons.items() if tip.startswith('删除'))
+            return area, button, button.mapTo(area, button.rect().center())
+
+        def count():
+            return self.db.count(kind=VIDEO) if mode == 'downloads' else self.db.parse_count()
+
+        before = count()
+        area, button, pos = trash_under_first_row()
+        interval = QApplication.doubleClickInterval()
+        self._click_at(button, button.rect().center(), 10000)
+        self._finish_jobs(page)
+        # Rebuilding a long legacy list can hold the second click back past the interval.
+        QTest.qWait(interval + 50)
+        second = 10000 + interval // 2
+        if move:
+            self._click_under(page, area, pos, second)
+        else:
+            target = area.childAt(pos) or area          # no hover, so this is the row itself
+            at = target.mapFrom(area, pos)
+            self._click_at(target, at, second)
+            self._click_at(target, at, second, QEvent.MouseButtonDblClick)
+        self._finish_jobs(page)
+        self.assertEqual(count(), before - 1)
+        self.assertEqual(followed, [], 'the second click must not act on the next row')
+
+        # A later, separate click on the same spot still deletes.
+        _, button, _ = trash_under_first_row()
+        self._click_at(button, button.rect().center(), 10000 + interval + 50)
+        self._finish_jobs(page)
+        self.assertEqual(count(), before - 2)
+        page.close()
+
+    def test_double_click_on_trash_deletes_one_record(self):
+        for bounded in (True, False):
+            for mode in ('parses', 'downloads'):
+                for move in (True, False):
+                    with self.subTest(bounded=bounded, mode=mode, move=move):
+                        self._double_click_trash(mode, bounded, move)
+
+    def test_double_click_on_trash_in_a_long_legacy_list(self):
+        for mode in ('parses', 'downloads'):
+            with self.subTest(mode=mode):
+                self._double_click_trash(mode, False, show_more=True)
+
+    def test_right_click_keeps_multi_selection(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        page.resize(900, 700)
+        page.show()
+        self._load_first_page(page)
+        view = page.hist_bounded_view
+        page._pick_history(True)
+
+        def centre(row):
+            return view.visualRect(view.model().index(row, 0)).center()
+
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=centre(0))
+        QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.ControlModifier, centre(1))
+        picked = set(page.hist_bounded_selected)
+        self.assertEqual(len(picked), 2)
+        for row in (3, 0):
+            QTest.mousePress(view.viewport(), Qt.RightButton, pos=centre(row))
+            QTest.mouseMove(view.viewport(), centre(row + 1))
+            QTest.mouseRelease(view.viewport(), Qt.RightButton, pos=centre(row + 1))
+            self.assertEqual(page.hist_bounded_selected, picked)
+        self.assertEqual({i.data(Qt.ItemDataRole.UserRole)['id'] for i in view.selectionModel().selectedRows()},
+                         picked)
+
+    def test_mode_switches_keep_one_delegate(self):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        for mode in ('downloads', 'parses', 'downloads', 'parses'):
+            page.hist_mode = mode
+            self._load_first_page(page)
+        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        self.assertEqual(len(page.hist_bounded_view.findChildren(HistoryDelegate)), 1)
 
     def test_legacy_download_focus_and_reveal(self):
         os.environ['LD_BOUNDED_HISTORY'] = '0'
