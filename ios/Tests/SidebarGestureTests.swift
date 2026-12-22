@@ -477,7 +477,15 @@ final class SidebarGestureTests: XCTestCase {
             .clear
         )
 
-        // Regular-width iPad split view defers row backgrounds to native `List(selection:)`.
+        // Regular-width iPad split view fills only the current page's row; the rest keep the system background.
+        XCTAssertEqual(
+            SidebarCompactRowBackground.resolve(
+                destination: .home,
+                selectedDestination: router.sidebarDestination,
+                isCompactDrawer: false
+            ),
+            .selected
+        )
         XCTAssertEqual(
             SidebarCompactRowBackground.resolve(
                 destination: .settings,
