@@ -1718,6 +1718,158 @@ class BoundedHistoryTest(unittest.TestCase):
                 self._load_first_page(page)
                 self.assertEqual(page.hist_bounded_view.verticalScrollBar().value(), 0)
 
+    def _place_page(self, mode, pages=1):
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        page = HistoryHarness(self.db)
+        self.addCleanup(page.close)
+        page.cloud = SimpleNamespace(uploaded_info=lambda path: False, group_state=lambda group: None)
+        page.hist_mode = mode
+        page.resize(900, 700)
+        page.show()
+        self._load_first_page(page)
+        for _ in range(pages):
+            self._load_next_page(page)
+        page.jobs.clear()
+        return page
+
+    def _touch(self, mode, row_id, ts):
+        with self.db._lock:
+            self.db.conn.execute(f'UPDATE {mode} SET ts=? WHERE id=?', (ts, row_id))
+            self.db.conn.commit()
+
+    def _revealed(self, page):
+        """The ID of the record that Command-R acts on."""
+        for row in page.hist_bounded_model.rows:
+            row['filepath'] = f'/fixture/{row["id"]}'
+        with patch('app.history_page.os.path.exists', return_value=True), \
+                patch('app.history_page.reveal_in_explorer') as reveal:
+            page._reveal_history_download()
+        return int(reveal.call_args.args[0].rsplit('/', 1)[1]) if reveal.called else None
+
+    def _current_id(self, page):
+        return (page.hist_bounded_view.currentIndex().data(Qt.ItemDataRole.UserRole) or {}).get('id')
+
+    def test_current_row_keeps_its_record_when_rows_join_on_both_sides(self):
+        for mode, land, selected in itertools.product(('parses', 'downloads'), ('page', 'refresh', 'refresh, page'),
+                                                      (True, False)):
+            with self.subTest(mode=mode, land=land, selected=selected):
+                page = self._place_page(mode)
+                view, model = page.hist_bounded_view, page.hist_bounded_model
+                current = model.rows[100]
+                older = (self.db.recent if mode == 'downloads' else self.db.parses)(limit=1000)[-2:]
+                view.setCurrentIndex(model.index(100, 0))
+                if not selected:
+                    view.clearSelection()
+                self._touch(mode, older[0]['id'], model.rows[50]['ts'])
+                self._touch(mode, older[1]['id'], model.rows[150]['ts'])
+                if 'refresh' in land:
+                    self._load_first_page(page, reset=False)
+                if 'page' in land:
+                    self._load_next_page(page)
+                self.assertEqual(self._current_id(page), current['id'])
+                self.assertEqual(self._revealed(page), current['id'] if selected and mode == 'downloads' else None)
+
+    def test_no_current_row_when_its_record_is_gone(self):
+        for mode, change, land in itertools.product(('parses', 'downloads'), ('delete', 'move'),
+                                                    ('page', 'refresh', 'button')):
+            if (change, land) == ('move', 'button'):
+                continue
+            with self.subTest(mode=mode, change=change, land=land):
+                downloads = mode == 'downloads'
+                page = self._place_page(mode)
+                view, model = page.hist_bounded_view, page.hist_bounded_model
+                if change == 'move':
+                    move = self.db.move if downloads else self.db.move_parses
+                    kind = VIDEO if downloads else PAN
+                    here, there = (self.db.create_section(f'{name} {mode} {land}', kind=kind) for name in 'ab')
+                    move([row['id'] for row in model.rows], here)
+                    page.hist_section = here
+                    self._load_first_page(page)
+                    page._hist_bounded_has_more = True
+                gone = model.rows[100]['id']
+                view.setCurrentIndex(model.index(100, 0))
+                if change == 'move':
+                    move([gone], there)
+                else:
+                    (self.db.delete if downloads else self.db.delete_parse)(gone)
+                if land == 'button':
+                    page._remove_bounded_history_id(gone, mode)
+                elif land == 'page':
+                    self._load_next_page(page)
+                else:
+                    self._load_first_page(page, reset=False)
+                self.assertNotIn(gone, [row['id'] for row in model.rows])
+                self.assertFalse(view.currentIndex().isValid())
+                self.assertFalse(view.selectionModel().hasSelection())
+                self.assertIsNone(self._revealed(page))
+
+    def test_next_page_keeps_picks_and_the_current_row_apart(self):
+        for deleted in (False, True):
+            with self.subTest(deleted=deleted):
+                page = self._place_page('parses')
+                view, model = page.hist_bounded_view, page.hist_bounded_model
+                page._pick_history(True)
+                picks = {model.rows[i]['id'] for i in (20, 120)}
+                page._reselect_history(picks)
+                current = model.rows[100]['id']
+                view.setCurrentIndex(model.index(100, 0))
+                older = self.db.parses(limit=1000)[-2:]
+                self._touch('parses', older[0]['id'], model.rows[50]['ts'])
+                self._touch('parses', older[1]['id'], model.rows[150]['ts'])
+                if deleted:
+                    self.db.delete_parse(current)
+                self._load_next_page(page)
+                self.assertEqual(self._current_id(page), None if deleted else current)
+                self.assertEqual(page.hist_bounded_selected, picks)
+
+    def _click_filter(self, page, mode):
+        if mode == 'downloads':
+            HistoryPage._show_downloads_here(page)
+        else:
+            HistoryPage._filter_kind(page, None)
+
+    def test_clicking_the_selected_filter_moves_nothing(self):
+        for mode, picking, loading in (('parses', False, False), ('parses', True, False), ('parses', False, True),
+                                       ('downloads', False, False), ('downloads', False, True)):
+            with self.subTest(mode=mode, picking=picking, loading=loading):
+                page = self._place_page(mode, pages=2)
+                view, model = page.hist_bounded_view, page.hist_bounded_model
+                page._pick_history(picking)
+                view.setCurrentIndex(model.index(390, 0))
+                picks = {model.rows[i]['id'] for i in (10, 395)} if picking else set()
+                if picking:
+                    page._reselect_history(picks)
+                view.scrollTo(model.index(400, 0), QListView.ScrollHint.PositionAtTop)
+                self.app.processEvents()
+                page.jobs.clear()
+                ids, place, current = [row['id'] for row in model.rows], page._bounded_anchor(), self._current_id(page)
+                if loading:
+                    page._load_more_bounded_history()
+                self._click_filter(page, mode)
+                self.assertEqual(len(page.jobs), 1 + loading)
+                for done, result in [(done, work()) for work, done in page.jobs]:
+                    done(result)
+                    self.app.processEvents()
+                self.assertEqual([row['id'] for row in model.rows], ids)
+                self.assertEqual((page._bounded_anchor(), self._current_id(page)), (place, current))
+                self.assertEqual((page.hist_picking, page.hist_bounded_selected), (picking, picks))
+                other = 'parses' if mode == 'downloads' else 'downloads'
+                self._click_filter(page, other)
+                self._finish_jobs(page)
+                self.assertEqual((view.verticalScrollBar().value(), model.rowCount()), (0, 150))
+                self.assertFalse(view.currentIndex().isValid())
+
+    def test_clicking_the_selected_filter_on_an_empty_list(self):
+        self.db.clear()
+        self.db.clear_parses()
+        for mode in ('parses', 'downloads'):
+            with self.subTest(mode=mode):
+                page = self._place_page(mode, pages=0)
+                self._click_filter(page, mode)
+                self._finish_jobs(page)
+                self.assertEqual(page.hist_bounded_model.rowCount(), 0)
+                self.assertIsNone(self._revealed(page))
+
     def test_delete_loaded_row_after_next_page_is_removed_directly(self):
         # Paging and selection exercise the opt-in bounded list.
         os.environ["LD_BOUNDED_HISTORY"] = "1"
