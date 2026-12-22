@@ -1,4 +1,5 @@
 """Headless bounded-history coverage using a disposable SQLite fixture."""
+import itertools
 import os
 import sys
 import tempfile
@@ -1019,22 +1020,41 @@ class BoundedHistoryTest(unittest.TestCase):
         self._load_next_page(page)
         self.app.processEvents()
         page.jobs.clear()
-        for i in range(150):        # a whole page of new records: the refresh cannot keep the older ones
-            self.db.add_parse('video', f'newer:{i}', f'Newer {i}', 'test', '', '', 'fixture')
         page._refresh_history()
         bar = page.hist_bounded_view.verticalScrollBar()
         bar.setValue(bar.maximum())                 # asks for the next page
         self.assertEqual(len(page.jobs), 2)
-        results = [(done, work()) for work, done in page.jobs]      # one worker, so results land in order
-        page.jobs.clear()
-        for done, result in results:
+        for done, result in [(done, work()) for work, done in page.jobs]:   # one worker, so results land in order
             done(result)
             self.app.processEvents()
-        self.assertEqual((bar.value(), len(page.jobs)), (bar.maximum(), 1))     # still at the bottom, and asked again
-        work, done = page.jobs[-1]
-        done(work())
         self.assertEqual([row['id'] for row in page.hist_bounded_model.rows],
-                         [row['id'] for row in self.db.parses(limit=300)])
+                         [row['id'] for row in self.db.parses(limit=450)])
+
+    def test_next_page_is_asked_for_again_when_a_refresh_overtakes_it(self):
+        for refresh_first in (True, False):
+            with self.subTest(refresh_first=refresh_first):
+                page = self._picking_page()
+                self.app.processEvents()
+                page.jobs.clear()
+                bar = page.hist_bounded_view.verticalScrollBar()
+                self.db.delete_parse(page.hist_bounded_model.rows[-1]['id'])    # the refresh ends at another row
+                if refresh_first:
+                    page._refresh_history()
+                bar.setValue(bar.maximum())
+                if not refresh_first:
+                    page._refresh_history()
+                results = [(done, work()) for work, done in page.jobs]
+                self.assertEqual(len(results), 2)
+                page.jobs.clear()
+                for done, result in results:
+                    done(result)
+                    self.app.processEvents()
+                while page.jobs:                    # at the bottom no scroll would ask again
+                    work, done = page.jobs.pop(0)
+                    done(work())
+                ids = [row['id'] for row in page.hist_bounded_model.rows]
+                self.assertGreaterEqual(len(ids), 299)
+                self.assertEqual(ids, [row['id'] for row in self.db.parses(limit=len(ids))])
 
     def test_the_column_stays_put_when_the_scroll_bar_appears(self):
         page = self._picking_page()
@@ -1561,6 +1581,71 @@ class BoundedHistoryTest(unittest.TestCase):
                 self._load_first_page(page, reset=False)
                 self.assertEqual((model.rowCount(), page._bounded_anchor()), (count - 1, top))
                 self.assertTrue(all('_description' in row for row in model.rows))
+
+    def test_records_that_join_the_loaded_part_appear_in_their_place(self):
+        # Moved into the section, renamed to match the search, or a whole page of new ones: by refresh and by paging.
+        os.environ['LD_BOUNDED_HISTORY'] = '1'
+        cloud = SimpleNamespace(uploaded_info=lambda path: False, group_state=lambda group: None)
+        for mode, by_paging in itertools.product(('parses', 'downloads'), (False, True)):
+            downloads = mode == 'downloads'
+            read = self.db.recent if downloads else self.db.parses
+            move = self.db.move if downloads else self.db.move_parses
+            rename = self.db.rename if downloads else self.db.rename_parse
+            section = self.db.create_section(f'S {mode} {by_paging}', kind='video' if downloads else PAN)
+            every = [row['id'] for row in read(limit=1000)]
+            move(every[::2], section)
+            for change in ('move', 'search', 'new'):
+                with self.subTest(mode=mode, by_paging=by_paging, change=change):
+                    page = HistoryHarness(self.db)
+                    self.addCleanup(page.close)
+                    page.cloud, page.hist_mode = cloud, mode
+                    page.hist_section = section if change == 'move' else None
+                    if change == 'search':
+                        page.hist_search.setText('History')
+                        with self.db._lock:
+                            self.db.conn.execute(f"UPDATE {mode} SET title='x', custom_title='' WHERE id=?", (every[201],))
+                            self.db.conn.commit()
+                    page.resize(900, 700)
+                    page.show()
+                    self._load_first_page(page)
+                    self._load_next_page(page)
+                    view, model = page.hist_bounded_view, page.hist_bounded_model
+                    self.assertEqual(model.rowCount(), 300)
+                    view.scrollTo(model.index(250, 0), QListView.ScrollHint.PositionAtTop)
+                    self.app.processEvents()
+                    page.jobs.clear()
+                    top = page._bounded_anchor()
+                    if change == 'move':
+                        joined = every[401:421:2]
+                        move(joined, section)
+                    elif change == 'search':
+                        joined = [every[201]]
+                        rename(every[201], 'History again')
+                    else:
+                        for i in range(200):
+                            if downloads:
+                                self.db.add_record(f'n{by_paging}:{i}', 'New', 'test', '', '', '', 'fixture', 1)
+                            else:
+                                self.db.add_parse('video', f'n{by_paging}:{i}', 'New', 'test', '', '', 'fixture')
+                        joined = [row['id'] for row in read(limit=200)]
+                    if by_paging:
+                        self._load_next_page(page)
+                    else:
+                        self._load_first_page(page, reset=False)
+                    ids = [row['id'] for row in model.rows]
+                    self.assertEqual(len(ids), 300 + len(joined) + 150 * by_paging)
+                    self.assertLessEqual(set(joined), set(ids))
+                    self.assertEqual(ids, [row['id'] for row in read(
+                        page.hist_search.text(), len(ids), section=page.hist_section)])
+                    self.assertEqual(page._bounded_anchor(), top)
+                    self.assertTrue(all('_description' in row for row in model.rows))
+
+    def test_a_new_record_shows_when_the_list_is_at_the_top(self):
+        page = self._picking_page()
+        self.db.add_parse('video', 'brand-new', 'Added meanwhile', 'test', '', 'https://example.test/new', '')
+        self._load_first_page(page, reset=False)
+        view = page.hist_bounded_view
+        self.assertEqual(view.indexAt(QPoint(100, 10)).data(), 'Added meanwhile')
 
     def test_delete_loaded_row_after_next_page_is_removed_directly(self):
         # Paging and selection exercise the opt-in bounded list.

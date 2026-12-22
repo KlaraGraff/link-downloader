@@ -191,14 +191,6 @@ class HistoryModel(QAbstractListModel):
         self.endInsertRows()
         return len(rows)
 
-    def merge_head(self, rows, retained=()):
-        """Merge a freshly read head while retaining already loaded tail rows."""
-        head = list(rows)
-        ids = {row.get('id') for row in head}
-        refreshed = {row['id']: row for row in retained}
-        merged = head + [refreshed.get(row['id'], row) for row in self.rows if row['id'] not in ids]
-        self.set_rows(merged)
-
     def remove_ids(self, row_ids):
         """Remove deleted records using row notifications instead of a reset."""
         remove = set(row_ids)
