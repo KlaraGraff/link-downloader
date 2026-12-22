@@ -1,4 +1,5 @@
 import AVKit
+import os
 import UIKit
 
 /// Picture in picture for the glass player. With system controls off AVKit offers no button, so this
@@ -22,6 +23,8 @@ final class PlayerPictureInPicture: NSObject, @preconcurrency AVPictureInPicture
               let layer = view.layer as? AVPlayerLayer else { return nil }
         self.changed = changed
         super.init()
+        // Off the main thread: this talks to the system audio service.
+        Task.detached(priority: .userInitiated) { PlayerPictureInPicture.configureAudio() }
         layer.player = player
         layer.videoGravity = .resizeAspect
         view.isUserInteractionEnabled = false
@@ -32,6 +35,18 @@ final class PlayerPictureInPicture: NSObject, @preconcurrency AVPictureInPicture
         controller?.delegate = self
         // Swiping home keeps playing in a window, as the system controls did.
         controller?.canStartPictureInPictureAutomaticallyFromInline = true
+    }
+
+    /// Picture in picture needs this category, and also `audio` in `UIBackgroundModes`, which the app does
+    /// not declare yet. It makes videos ignore the silent switch, so it must not run with the feature off.
+    /// `AVPlayer` activates the session itself when it starts playing.
+    nonisolated static func configureAudio() {
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        } catch {
+            Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Player")
+                .error("Audio category failed: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     func start() { controller?.startPictureInPicture() }

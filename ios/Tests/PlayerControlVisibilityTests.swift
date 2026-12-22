@@ -100,6 +100,15 @@ final class PlayerControlVisibilityTests: XCTestCase {
                        [[.speed, .pictureInPicture]])
     }
 
+    func testPictureInPictureAudioUsesThePlaybackCategory() throws {
+        let session = AVAudioSession.sharedInstance()
+        let (category, mode) = (session.category, session.mode)
+        defer { try? session.setCategory(category, mode: mode) }
+        PlayerPictureInPicture.configureAudio()
+        XCTAssertEqual(session.category, .playback)
+        XCTAssertEqual(session.mode, .moviePlayback)
+    }
+
     func testTwoQuickSkipsAddUpWhileTheFirstSeekIsStillRunning() throws {
         var pending = PendingSeek()
         let first = try XCTUnwrap(pending.skip(by: 10, from: 5, duration: 100))
