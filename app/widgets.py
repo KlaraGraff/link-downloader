@@ -290,11 +290,12 @@ class _ThumbSignal(QObject):
 
 
 def cover_url(info):
-    url = info.get('thumbnail') or ''
-    if not url:
-        thumbs = [t for t in info.get('thumbnails') or [] if isinstance(t, dict) and t.get('url')]
-        if thumbs:
-            url = thumbs[-1]['url']
+    info = info if isinstance(info, dict) else {}       # 旧任务存下的信息可能是坏的，哪一项坏了都不能报错
+    url = info.get('thumbnail')
+    if not url or not isinstance(url, str):
+        thumbs = info.get('thumbnails')
+        urls = [t.get('url') for t in thumbs if isinstance(t, dict)] if isinstance(thumbs, (list, tuple)) else []
+        url = next((u for u in reversed(urls) if u and isinstance(u, str)), '')
     if url.startswith('//'):
         url = 'https:' + url
     elif url.startswith('http://') and 'hdslb.com' in url:

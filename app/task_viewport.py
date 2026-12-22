@@ -1,14 +1,16 @@
 """Keep the native Downloads scroll area and replace unmounted runs with spacers."""
 from bisect import bisect_right
+import heapq
 import logging
 
-from PySide6.QtCore import QEvent, QObject, QTimer
+from PySide6.QtCore import QAbstractAnimation, QCoreApplication, QEvent, QObject, QTimer
 from PySide6.QtWidgets import QLabel
 
 
 class TaskViewport(QObject):
     BUFFER = 3
     RETRIES = 2
+    BATCH = 4  # cards loaded per frame while a screen reader is on
 
     def __init__(self, cards, area):
         super().__init__(area)
@@ -28,6 +30,10 @@ class TaskViewport(QObject):
         self.dirty = False
         self.busy = False
         self.failures = {}  # key -> attempts in this visible range
+        self.assistive = None  # callable: is VoiceOver on?
+        self.watch = QTimer(self)
+        self.watch.timeout.connect(self.check_assistive)
+        self.everything = False
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
         self.timer.timeout.connect(self.drain)
@@ -37,8 +43,37 @@ class TaskViewport(QObject):
 
     def eventFilter(self, obj, event):
         if event.type() in (QEvent.Resize, QEvent.LayoutRequest, QEvent.Show):
+            if obj is self.column and event.type() == QEvent.LayoutRequest and not getattr(self.host, '_shutting_down', False):
+                # A mounted row was removed, added or resized. Correct the position before
+                # the scroll range follows: a cut-off value stops the wheel and loses the anchor.
+                self.render()
             self.schedule()
         return False
+
+    def watch_assistive(self, is_on):
+        # A screen reader only finds cards that exist, so it gets all of them, as in the plain list.
+        self.assistive = is_on
+        self.everything = is_on()
+        self.watch.start(3000)
+
+    def check_assistive(self):
+        if self.cards.visible_page() == 'tasks' and self.assistive() != self.everything:
+            self.everything = not self.everything
+            self.request_frame()
+
+    def mount(self, key):
+        """Scroll to a row, so that its card is loaded. None if that fails."""
+        self.render()
+        if key not in self.index:
+            return None
+        top, end = self.offsets[self.index[key]], self.offsets[self.index[key] + 1]
+        height = self.area.viewport().height()
+        if top < self.bar.value():
+            self.bar.setValue(top)
+        elif end > self.bar.value() + height:
+            self.bar.setValue(end - height)
+        self.render()
+        return self.host.task_views.get(key)
 
     def schedule(self):
         if self.cards.visible_page() == 'tasks':
@@ -53,10 +88,10 @@ class TaskViewport(QObject):
         if getattr(self.host, '_shutting_down', False):
             return
         page = self.cards.visible_page()
+        if page in ('tasks', 'parse'):
+            self.cards.refresh_stale(page)  # first: a new text can change row heights
         if page == 'tasks':
             self.render()
-        if page in ('tasks', 'parse'):
-            self.cards.refresh_stale(page)
 
     def add(self, key, task):
         self.rows[key] = task
@@ -85,7 +120,17 @@ class TaskViewport(QObject):
     def wanted(self, pos):
         first = max(0, self.row_at(pos) - self.BUFFER)
         last = self.row_at(pos + self.area.viewport().height()) + self.BUFFER + 1
-        return self.keys[first:last]
+        near = self.keys[first:last]
+        if not self.everything:
+            return near
+        views = self.host.task_views
+        have = {*near, *views, *self.failures}
+        rest = [k for k in self.keys if k not in have and self.rows[k] is not None
+                and self.host.manager.contains(self.rows[k])]
+        if len(rest) > self.BATCH:
+            self.request_frame()
+        rest = heapq.nsmallest(self.BATCH, rest, key=lambda k: abs(self.index[k] - first))
+        return near + [k for k in (*views, *self.failures) if k in self.index and k not in near] + rest
 
     @staticmethod
     def pinned(view):
@@ -142,12 +187,42 @@ class TaskViewport(QObject):
                 self.layout.insertSpacing(slot, self.offsets[i] - self.offsets[cursor])
                 slot += 1
             self.layout.insertWidget(slot, mounted[key])
+            mounted[key].show()  # a new netdisk row is shown later and would take no space yet
             slot += 1
             cursor = i + 1
         if cursor < len(self.keys):
             self.layout.insertSpacing(slot, self.offsets[-1] - self.offsets[cursor])
         self.layout.activate()
         self.area.widget().layout().activate()
+        # Resize the content now. Otherwise one frame shows the new scroll position
+        # with the old rows, and the old range can cut that position short.
+        QCoreApplication.sendEvent(self.area, QEvent(QEvent.LayoutRequest))
+
+    def place(self, mounted, old, pos):
+        # Rows above the viewport changed size: keep the visible rows still and
+        # let a running wheel animation or thumb drag continue from there.
+        area, handle = self.area, self.area.overlay
+        lo, hi = self.bar.minimum(), self.bar.maximum()
+        grab = handle._drag
+        if grab and hi > lo:
+            span = max(1.0, handle._track()[1] - handle._thumb()[1])
+            grab_y = grab[0] + (old - grab[1]) * span / (hi - lo)
+        area._moving = True  # these scroll changes must not cancel the animation
+        try:
+            self.arrange(mounted)
+            self.bar.setValue(pos)
+        finally:
+            area._moving = False
+        now = self.bar.value()
+        if grab and hi > lo:
+            handle._drag = (grab_y, now)
+        anim = area._anim
+        if now != old and anim.state() == QAbstractAnimation.Running:
+            anim.blockSignals(True)
+            anim.setStartValue(anim.startValue() + now - old)
+            anim.setEndValue(anim.endValue() + now - old)
+            anim.blockSignals(False)
+            area._target += now - old
 
     def render(self):
         if self.busy or self.cards.visible_page() != 'tasks':
@@ -160,8 +235,11 @@ class TaskViewport(QObject):
             self.busy = False
 
     def update_rows(self):
-        pos = self.bar.value()
+        old = pos = self.bar.value()
         row = self.row_at(pos)
+        # The top row may just have been removed: hold the next one that is left.
+        while row < len(self.keys) and self.keys[row] not in self.rows:
+            row += 1
         anchor = self.keys[row] if pos and row < len(self.keys) else None
         delta = pos - self.offsets[row]
         rebuild = self.dirty
@@ -192,5 +270,4 @@ class TaskViewport(QObject):
             if anchor in self.index:
                 pos = self.offsets[self.index[anchor]] + delta
         if rebuild:
-            self.arrange(mounted)
-            self.bar.setValue(pos)
+            self.place(mounted, old, pos)

@@ -14,6 +14,7 @@ import ast
 import collections
 import contextlib
 import dataclasses
+import gc
 import inspect
 import json
 import os
@@ -31,10 +32,11 @@ from apple.shared.test_isolation import child_code
 os.environ['LD_BOUNDED_HISTORY'] = '0'     # 历史页的用例按旧列表的控件写；新列表在 test_history_bounded 里测
 
 if kit.HAVE_QT:
+    import shiboken6
     from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
     from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QGuiApplication, QImage
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QLineEdit, QSystemTrayIcon
+    from PySide6.QtWidgets import QAbstractSpinBox, QComboBox, QLineEdit, QSystemTrayIcon, QWidget
 
     from app import (
         app_update, avatar, bili_dialog, bili_lists, bilibili, browser, cloud_help, collection, comment_ui, config, core, episode_dialog,
@@ -1038,6 +1040,17 @@ class CardTest(kit.Smoke):
         for what, make in (('列表', lambda: kit.list_row().card), ('正在解析', parsing)):
             with self.subTest(what):
                 self.check(what, make)
+
+    def test_card_widgets_belong_to_qt(self):
+        """卡片里的控件由 Qt 删，Python 不能也以为归自己删：PySide6 6.12.0 在先放控件、后把那一行加进卡片时会弄错（PYSIDE-3479），
+        垃圾回收时有机会删两遍，整个程序崩掉"""
+        for key in ('video', 'gallery'):
+            with self.subTest(key):
+                row, = kit.parse(key)
+                # 不能用 findChildren 找：它会顺手把归属改对，就看不出来了
+                inside = [w for w in gc.get_objects() if isinstance(w, QWidget) and shiboken6.isValid(w) and row.card.isAncestorOf(w)]
+                self.assertGreater(len(inside), 5)
+                self.assertEqual([], [type(w).__name__ for w in inside if shiboken6.ownedByPython(w)])
 
     def test_presets(self):
         """输入框下面选的清晰度：已经解析好的卡片跟着换"""

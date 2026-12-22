@@ -22,6 +22,7 @@ class TaskCards:
         self.valid = valid
         self.defer = defer
         self.viewport = None
+        self.keys = None  # Tab 焦点（只有 macOS 有，见 task_keys）
         self.pending = {}  # 按首次通知顺序；网盘批次也在同一布局的最上方插入
         self.lines = {}
         self.tags = {}
@@ -34,26 +35,40 @@ class TaskCards:
         return h.page if h.isVisible() and not h.isMinimized() else None
 
     def pan_added(self, batch_id):
+        if self.keys:
+            self.keys.adopt(self.host.pan_views[batch_id])
         if self.viewport:
             self.viewport.add(('pan', batch_id), None)
         elif self.pending:
             self.pending[('pan', batch_id)] = None
 
     def pan_removed(self, batch_id):
+        if self.keys:
+            self.keys.leaving(('pan', batch_id))
         if self.viewport:
             self.viewport.remove(('pan', batch_id))
         self.pending.pop(('pan', batch_id), None)
 
     def new_view(self, task, compact):
-        if not self.defer:
-            return self.make_view(self.host, task, compact=compact)
-        return self.make_view(self.host, task, compact=compact, tag_settings=self.tags.get(task.id))
+        extra = {'tag_settings': self.tags.get(task.id)} if self.defer else {}
+        view = self.make_view(self.host, task, compact=compact, **extra)
+        if self.keys and not compact:
+            self.keys.adopt(view)
+        return view
 
     def mount(self, task, index):
         h = self.host
         view = self.new_view(task, compact=False)
         h.task_list.insertWidget(index, view)
         h.task_views[task.id] = view
+
+    def cover_urls(self):
+        """下载页还要用的封面。延迟创建时，没有卡片的任务也算，滚回去才不用重新读取。"""
+        h = self.host
+        if not self.defer:
+            return [view.cover_url for view in h.task_views.values() if self.valid(view)]
+        from .widgets import cover_url
+        return [cover_url(task.video.info) for task in h.manager.tasks]
 
     def add_line(self, task, row):
         h = self.host
@@ -115,6 +130,7 @@ class TaskCards:
         page = self.visible_page()
         if page == 'tasks':
             if self.viewport:
+                self.refresh_stale(page)  # 先刷新：文字变了行高会变，再一起排位置
                 self.viewport.render()
             # 从最新的开始，跳过已经插入的网盘卡片，避免反复在布局头部插入。
             self.needs_flush = False
@@ -157,6 +173,8 @@ class TaskCards:
     def remove(self, task):
         h = self.host
         tid = task.id
+        if self.keys:
+            self.keys.leaving(tid)
         self.pending.pop(tid, None)
         self.lines.pop(tid, None)
         self.tags.pop(tid, None)

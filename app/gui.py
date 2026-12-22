@@ -536,7 +536,13 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         v.addWidget(area, 1)
         if self._task_cards.defer:
             from .task_viewport import TaskViewport
-            self._task_cards.viewport = TaskViewport(self._task_cards, area)
+            viewport = self._task_cards.viewport = TaskViewport(self._task_cards, area)
+            if MAC:
+                from apple.macos.mac_native import voice_over
+                viewport.watch_assistive(voice_over)
+        if MAC:
+            from .task_keys import TaskKeys
+            self._task_cards.keys = TaskKeys(self._task_cards, area)
         return page
 
     def _empty_state(self, title, sub):
@@ -593,6 +599,12 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._place_toast()
         if getattr(self, 'side_grip', None) is not None:
             self.side_grip.place()
+
+    def focusNextPrevChild(self, forward):
+        cards = getattr(self, '_task_cards', None)
+        if cards is None or not cards.keys:
+            return super().focusNextPrevChild(forward)
+        return cards.keys.step(forward, lambda: super(MainWindow, self).focusNextPrevChild(forward))
 
     def changeEvent(self, e):
         super().changeEvent(e)
