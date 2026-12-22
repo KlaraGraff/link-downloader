@@ -480,26 +480,25 @@
     },
     {
       "id": "P20",
-      "title": "Run CoreKit tests on pull requests targeting apple (#51)",
+      "title": "Run the Downloads viewport test in the desktop CI job",
       "category": "c_local_only",
       "platforms": [
-        "ios",
         "macos"
       ],
       "files": [
         ".github/workflows/ci.yml"
       ],
-      "max_changed_lines": 21,
-      "reason": "The Apple fork runs the serial CoreKit debug suite on Xcode 27.3 to match local verification and avoid a Swift task allocator abort on 26.6. P25 exercises the Qt viewport offscreen in the existing desktop job.",
+      "max_changed_lines": 4,
+      "reason": "Exercise the P25 Qt viewport offscreen in the existing desktop job. CoreKit unit tests run on a local Mac through apple/ci/mac_checks.sh.",
       "upstream_pr": {
         "status": "none",
-        "pitch": "The apple branch and its CoreKit package are specific to this fork."
+        "pitch": "The tested viewport is specific to this fork."
       },
       "conflict_risk": "low",
       "verified_by": [
-        "swift test --package-path ios/Packages/CoreKit -c debug --no-parallel"
+        "QT_QPA_PLATFORM=offscreen python -m unittest apple.macos.tests.test_task_viewport"
       ],
-      "removal_condition": "Equivalent CoreKit coverage moves to an Apple-owned workflow"
+      "removal_condition": "The viewport test moves to an Apple-owned workflow"
     },
     {
       "id": "P21",
