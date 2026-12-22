@@ -17,7 +17,7 @@ paths:
 
 ## Local Mac checks that replace GitHub macOS runners
 
-Commit first, then run on a Mac with Xcode 27.3. The script refuses a working tree with local changes. It tests the commit merged with the current `apple`, as the GitHub jobs did.
+Commit first, then run on a Mac with Xcode 27.3. Never run the `corekit` and `sideload` modes at the same time: they share one worktree. The script refuses a working tree with local changes. It tests the commit merged with the current `apple`, as the GitHub jobs did.
 
 | The PR changes | Run |
 | --- | --- |
@@ -27,6 +27,6 @@ Commit first, then run on a Mac with Xcode 27.3. The script refuses a working tr
 
 - Paste the script's last line, which names the mode, the PR commit and the `apple` commit, into the PR. A new commit needs a new run.
 - A result also expires when `apple` gains changes to the paths in its row. Just before merging, run `git fetch origin apple` and `git diff --name-only <apple commit in the result> origin/apple -- <paths in the row>`; if it lists anything, run the check again. For this reason, do not set auto-merge on a PR that needs a Mac check.
-- Exception to not using GitHub macOS runners: the local script never reads `mac-build.yml`, so a PR that changes that file, and only such a PR, needs one manual run on its final commit: `gh api -X POST repos/KlaraGraff/link-downloader/actions/workflows/mac-build.yml/dispatches -f ref=<branch>`. The `sideload` job must pass; put the run link and the current `apple` commit in the PR. A manual run signs and publishes nothing. Signing, upload and draft release steps stay untested until a release tag.
+- Exception to not using GitHub macOS runners: the local script never reads `mac-build.yml`, so a PR that changes that file, and only such a PR, needs one manual run on its final commit. The run tests the branch as it is, without merging `apple`, so the branch must contain the current `apple`; if it does not, merge `apple` in first (this is not merging just to catch up). Start the run with `gh api -X POST repos/KlaraGraff/link-downloader/actions/workflows/mac-build.yml/dispatches -f ref=<branch>`. The `sideload` job must pass; put the run link and the current `apple` commit in the PR. A manual run signs and publishes nothing. Signing, upload and draft release steps stay untested until a release tag.
 - Code from outside this repository, such as a PR from another fork, does not run on the Mac without the maintainer's approval (see the hard rules in `AGENTS.md`).
 - Do not register a personal Mac as a GitHub Actions runner: the repository is public.

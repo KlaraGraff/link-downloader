@@ -24,7 +24,7 @@ Use only three levels: Sonnet medium, Opus low and Opus high. Whoever starts a s
 | Level | Work |
 | --- | --- |
 | Opus low (the default for writing code) | All code not listed for Sonnet medium, and always (even a small spelled-out fix) sync, migration, backup and restore, deletion, keys and privacy, concurrency and races, cross-module changes and bugs of unknown cause; new UI, mockups, layout; planning, splitting tasks, coordination, ordinary review. When in doubt, use this |
-| Sonnet medium (only these) | A small fix of 200 lines or fewer whose change is already spelled out; adding tests; editing text and documentation; moving code; comparing screenshots with mockups; long documents |
+| Sonnet medium (only these) | A small fix of 200 lines or fewer whose change is already spelled out; adding tests; editing text and documentation; moving code; comparing screenshots with mockups; long documents; repeated checking; operating a computer or web pages |
 | Opus high | High-risk review, in a separate session |
 
 - Sonnet work that does not pass its first review goes straight to a new Opus low session.
@@ -33,19 +33,19 @@ Use only three levels: Sonnet medium, Opus low and Opus high. Whoever starts a s
 
 ### Trial: Opus low against Sonnet medium
 
-For ordinary features and ordinary bugs only; hard and small tasks do not take part. Tasks in the trial follow this assignment instead of the table above. After a job is split into tasks, assign them in turn without picking: odd-numbered to Opus low, even-numbered to Sonnet medium. The target is 12 tasks per side across five projects; a project does as many as it has.
+For ordinary features and ordinary bugs only; hard and small tasks do not take part. Tasks in the trial follow this assignment instead of the table above. After a job is split into tasks, assign them in turn without picking: odd-numbered to Opus low, even-numbered to Sonnet medium. The target is 12 PRs per side across five projects, and the trial runs until they are filled.
 
 ## Pull requests
 
 - One topic per pull request: something that can be accepted and reverted together. One topic uses one session, one branch and one PR.
-- Size is total changed lines including tests, not counting lock files, generated files and string tables. Aim for 300–400 when the PR is opened and no more than 600 after review fixes. If it is not expected to fit, split before starting. UI topics may go up to 1000.
+- Size is total changed lines including tests, not counting lock files, generated files and string tables. Aim for 300–400 when the PR is opened and no more than 600 after review fixes. If it is not expected to fit, split before starting. UI topics have the same limits.
 - Under 300 lines, combine work on the same topic where possible (same screen, module or cause, leftover suggestions from one review, similar test fixes). If there is nothing to combine, open it alone; do not wait to make up the number.
 - Pure moves, deletions and documentation have no line limit.
 - Keep apart: high-risk and ordinary changes; changes that need the maintainer's decision and ones that do not; unrelated topics; pure moves and behavior changes.
 - Topics that edit the same file run one after another. Avoid stacked PRs; never more than two levels.
 - PR CI runs nothing on macOS. A PR that needs a Mac check (see `.claude/rules/ci-and-tests.md`) is merged by hand, never by auto-merge, and only when a passing result for its head commit is recorded in the PR and has not expired.
 - A third fix for the same problem within 72 hours: stop patching, find the root cause in a new Opus low session, then fix it once.
-- When a PR merges, leave one line in it: `model/effort | lines when opened | total lines | review rounds | required fixes in first review? | required fixes | sessions | moved up?`.
+- When a PR merges, leave one line in it: `model/effort | lines when opened | total lines | review rounds | required fixes in first review? | required fixes | sessions | moved up? | in the trial?`.
 
 ## Sessions
 
