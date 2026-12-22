@@ -26,11 +26,12 @@ final class DanmakuOverlayUITests: XCTestCase {
             app.terminate()
             XCUIDevice.shared.orientation = .portrait
         }
-        let toggle = app.buttons["danmaku.toggle"]
-        XCTAssertTrue(toggle.waitForExistence(timeout: 10))
+        // Present once a valid comments file is loaded; its value says whether comments are on screen.
+        let state = app.descendants(matching: .any)["danmaku.state"].firstMatch
+        XCTAssertTrue(state.waitForExistence(timeout: 10))
         func expect(_ value: String) {
             print("AX query \(Date().timeIntervalSince1970)")
-            let match = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: toggle)
+            let match = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: state)
             XCTAssertEqual(XCTWaiter.wait(for: [match], timeout: 5), .completed)
         }
         func capture(_ name: String) {
@@ -48,17 +49,27 @@ final class DanmakuOverlayUITests: XCTestCase {
                 XCUIDevice.shared.orientation = .landscapeLeft
             }
             capture(orientation)
+            app.tapPlayerControl("mediaPlayer.more")
+            XCTAssertTrue(app.buttons["danmaku.toggle"].waitForExistence(timeout: 4))
+            capture(orientation + "-menu")
+            app.tapEmptyVideo() // dismiss the menu
             print("Open sheet \(Date().timeIntervalSince1970)")
-            app.buttons["danmaku.settings"].tap()
+            app.tapPlayerMenu("danmaku.settings")
             let done = app.buttons["danmaku.done"]
             XCTAssertTrue(done.waitForExistence(timeout: 4))
             capture(orientation + "-settings")
             print("Close sheet \(Date().timeIntervalSince1970)")
             done.tap()
         }
-        toggle.tap()
+        app.tapPlayerMenu("danmaku.toggle")
         expect("hidden")
-        toggle.tap()
+        // Settings stay reachable while comments are off.
+        app.tapPlayerMenu("danmaku.settings")
+        XCTAssertTrue(app.buttons["danmaku.done"].waitForExistence(timeout: 4))
+        sleep(5)
+        XCTAssertTrue(app.buttons["danmaku.done"].exists)
+        app.buttons["danmaku.done"].tap()
+        app.tapPlayerMenu("danmaku.toggle")
         expect("visible")
     }
 }
