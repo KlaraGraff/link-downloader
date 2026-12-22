@@ -590,7 +590,10 @@ class HistoryPage:
         self._hist_bounded_has_more = bool(m.get('has_more'))
         if not getattr(self, '_hist_delegate_downloads', None) == downloads:
             self.hist_bounded_view.hide_actions()
+            old = self.hist_bounded_view.itemDelegate()
             self.hist_bounded_view.setItemDelegate(HistoryDelegate(downloads, self.hist_bounded_view))
+            if isinstance(old, HistoryDelegate):
+                old.deleteLater()           # setItemDelegate does not free the one it replaces
             self._hist_delegate_downloads = downloads
         row = next((i for i, item in enumerate(recs) if item.get('id') == selected_id), -1)
         if row >= 0:

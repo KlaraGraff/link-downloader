@@ -1,9 +1,10 @@
 """历史页和侧边栏的下载记录与解析记录。"""
 import os
+import time
 from typing import NamedTuple
-from PySide6.QtCore import QPoint, QRectF, Qt
+from PySide6.QtCore import QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import QGuiApplication, QPainter
-from PySide6.QtWidgets import QCheckBox, QHBoxLayout, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QCheckBox, QHBoxLayout, QVBoxLayout, QWidget
 from . import core
 from .history import PAN
 from .theme import c
@@ -68,6 +69,13 @@ def row_action_specs(win, row, downloads):
     )
 
 
+def repeats_delete(win, pos):
+    """Whether a click at global pos is the second half of a double-click on a trash button."""
+    spot, at = getattr(win, '_row_delete_click', (None, 0))
+    return spot is not None and spot.contains(pos) and (
+        time.monotonic() - at < QApplication.doubleClickInterval() / 1000)
+
+
 def build_row_actions(win, row, downloads, parent=None, resolve=None):
     actions = clear_widget()
     if parent is not None:
@@ -79,10 +87,17 @@ def build_row_actions(win, row, downloads, parent=None, resolve=None):
 
     def invoke(button, slot):
         target = resolve() if resolve else row
-        if target is None:
+        # A deleted row's neighbour slides under the pointer with its own buttons.
+        if target is None or repeats_delete(win, button.mapToGlobal(button.rect().center())):
             return
         if slot:
+            # Read the position first: the slot may tear the button down.
+            margin = QApplication.startDragDistance()
+            spot = QRect(button.mapToGlobal(QPoint()), button.size()).adjusted(-margin, -margin, margin, margin)
             slot(target)
+            if button.accessibleName().startswith('删除'):
+                # Stamp after the slot, so a second click queued behind a slow delete still counts.
+                win._row_delete_click = (spot, time.monotonic())
         else:
             menu = win._item_menu if downloads else win._parse_menu
             menu(target, button.mapToGlobal(QPoint(0, button.height() + 4)))
@@ -149,7 +164,7 @@ class HistoryRow(QWidget):
         super().leaveEvent(e)
 
     def mouseDoubleClickEvent(self, e):
-        if self.exists:
+        if self.exists and not repeats_delete(self.win, e.globalPosition().toPoint()):
             os.startfile(self.h['filepath'])
 
     def paintEvent(self, e):
@@ -207,7 +222,8 @@ class ParseRow(QWidget):
         super().leaveEvent(e)
 
     def mouseReleaseEvent(self, e):
-        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+        if (e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint())
+                and not repeats_delete(self.win, e.globalPosition().toPoint())):
             if not self.pick.isHidden():
                 self.pick.click()
             else:
