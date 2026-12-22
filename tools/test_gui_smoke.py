@@ -41,7 +41,7 @@ if kit.HAVE_QT:
     from app import (
         app_update, avatar, bili_dialog, bili_lists, bilibili, browser, cloud_help, collection, comment_ui, config, core, episode_dialog,
         explain, folder_dialog, gallery_ui, gdrive, gui, help_guide, help_ui, history, library_ui, login_check, login_ui, pan, pan_ui,
-        search_panel, section_dialog, settings_dialog, site_login, tg_ui, ui, update_ui, widgets,
+        search_panel, section_dialog, settings_dialog, site_login, tg_ui, titlebar, ui, update_ui, widgets,
     )
 
 WIN = ENGINE = None
@@ -385,7 +385,7 @@ def open_section():
 def open_settings():
     kit.step(WIN._open_settings, settings_dialog.SettingsPanel)
     WIN._open_settings()
-    QTest.mouseClick(WIN.settings_panel, Qt.LeftButton, pos=QPoint(2, 2))           # 点面板外面：关掉
+    QTest.mouseClick(WIN.settings_panel, Qt.LeftButton, pos=QPoint(2, titlebar.TITLE_H + 2))       # 点面板外面：关掉。最上面一行是标题栏，按住是拖窗口
     assert not kit.shown(WIN.settings_panel)
 
 

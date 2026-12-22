@@ -151,6 +151,7 @@ class LogTrap(logging.Handler):
 
 # 没有屏幕时 Qt 自己会说的几句，和软件无关：没有系统字体、不能把窗口提到最前面之类
 QT_FINE = re.compile(r'Cannot find font directory|Qt no longer ships fonts|FT_New_Face failed|This plugin does not support'
+                     r'|^Populating font family aliases took \d+ ms\. Replace uses of missing font family "Microsoft YaHei UI"'       # Mac 上没有微软雅黑
                      r'|No such signal QPlatformNativeInterface::systemTrayWindowChanged')         # Linux 上 offscreen 没有托盘接口
 
 
@@ -744,13 +745,22 @@ def listed():
     return out
 
 
+# 名单是在 Windows 上写的。设置里「软件更新」那一条，Mac 版写的是另外两句（settings_dialog 里按系统分）
+MAC = sys.platform == 'darwin'
+ABOUT = ('SettingsPanel', '文字', '新版本发布在 GitHub。用安装包装的可以在软件里直接下载并安装；免安装版下载新的压缩包，解压成一个新的文件夹来用。设…')
+MAC_ABOUT = {('SettingsPanel', '文字', '当前版本 N.N.N（Mac 移植版）'),
+             ('SettingsPanel', '文字', '这是按 GPL-N.N 维护的非官方 Mac 版，新版本发布在 GitHub。有新版本时可在浏览器打开下载页获取 DMG…')}
+
+
 def same_as_list(test):
     """这一条测试里看得见的，和名单上的一样不一样"""
     if SAVE_LIST:
         _new[test] = [x for x in WORDS if not any(x in had for had in _new.values())]
         return
     want = listed()
-    # 名单是在 Windows 上写的。Mac 用系统自己的红绿灯，窗口里没有画出来的这几个按钮
+    if MAC:
+        want = {name: MAC_ABOUT | items - {ABOUT} if ABOUT in items else items for name, items in want.items()}
+    # Mac 用系统自己的红绿灯，窗口里没有画出来的这几个按钮
     native = {('MainWindow', '按钮', x) for x in ('最小化', '最大化', '还原', '关闭')} if WIN.frameless.buttons is None else ()
     gone = [x for x in sorted(want.get(test, ())) if x not in WORDS and x not in native]
     more = [x for x in WORDS if not any(x in had for had in want.values())]
