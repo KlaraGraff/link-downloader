@@ -1,6 +1,6 @@
 链接解析下载器 · Windows 随包组件
 电脑安装包与免安装包使用同一份程序目录，安装器另用 Inno Setup。共用组件和项目的完整 GPL-3.0 文本见下方的「项目和共用组件」。
-Qt / PySide6 / shiboken6 6.12.0 · Copyright The Qt Company Ltd. and contributors · 本程序通过独立 DLL 动态使用 Qt，所列 Qt 库采用 LGPL-3.0。使用者可用接口兼容的修改版本替换这些库，可为调试相关修改而逆向工程。源码见 https://download.qt.io/archive/qt/6.12/6.12.0/ 和 https://code.qt.io/cgit/pyside/pyside-setup.git/ ，对应标记 v6.12.0。Qt 附带的第三方组件见 https://doc.qt.io/qt-6/licenses-used-in-qt.html 。
+Qt / PySide6 / shiboken6 6.12.1 · Copyright The Qt Company Ltd. and contributors · 本程序通过独立 DLL 动态使用 Qt，所列 Qt 库采用 LGPL-3.0。使用者可用接口兼容的修改版本替换这些库，可为调试相关修改而逆向工程。源码见 https://download.qt.io/archive/qt/6.12/6.12.1/ 和 https://code.qt.io/cgit/pyside/pyside-setup.git/ ，对应标记 v6.12.1。Qt 附带的第三方组件见 https://doc.qt.io/qt-6/licenses-used-in-qt.html 。
 FFmpeg 与 ffprobe 作为外部程序运行，使用共享库。本构建启用 GPL 和 version3。ffmpeg/LICENSE.txt 与 FFmpeg 源码中的 COPYING.GPLv3 相同。
 主项目源码见 https://github.com/FFmpeg/FFmpeg/tree/5993347a1b84a88892ac66a8ef981f7f18e9997c 。该次构建没有给 FFmpeg 主项目另加补丁。
 Windows x64 版来自 yt-dlp/FFmpeg-Builds。随附的两个程序、七个动态库及许可文本均与上游文件的 SHA-256 一致，构建记录见 https://github.com/yt-dlp/FFmpeg-Builds/actions/runs/39311218581 ，上游的日志和产物保留到 2027-01-17。
@@ -11,7 +11,7 @@ Windows x64 版来自 yt-dlp/FFmpeg-Builds。随附的两个程序、七个动�
 以上是来源索引。下方列出实际配置参数。
 Windows 运行库文件的版权归 Microsoft 及相应权利人所有。安装器和运行库不因本项目采用 GPL 而改变授权。
 Microsoft Visual C++ Runtime（x64）随 CPython 提供 VCRUNTIME 14.51.36247.0，PySide6 和 shiboken6 提供 MSVCP、VCRUNTIME 14.44.35211.0，zxing_cpp 提供文件名带摘要的 MSVCP 14.40.33810.0。具体文件见下方。适用条款见 https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files 。这些文件属于 Microsoft，不适用 GPL、LGPL 或其他开源许可，本项目不提供其源码，也没有修改其内容。随 CPython 和 zxing_cpp 提供的文件带 Microsoft 的数字签名，后者只是文件名由打包工具 delvewheel 加了摘要后缀。随 PySide6、shiboken6 提供的文件由 The Qt Company 重新签名。上文关于 Qt 库可替换、可为调试而逆向的说明不适用于这些文件。这些运行库文件只能作为本软件的一部分使用和再分发，不得修改、不得单独分发、不得反向工程（法律明确允许的除外），也不得使其受任何要求公开源码或允许他人修改的许可约束。继续使用或再分发本软件，即表示同意按这些条件使用这些文件。
-Qt 组件包括 qtbase、qtsvg 和 qtimageformats，使用 6.12.0 对应源码中的第三方说明。图像插件中的 JPEG 实现为 libjpeg-turbo 3.2.0。This software is based in part on the work of the Independent JPEG Group.
+Qt 组件包括 qtbase、qtsvg 和 qtimageformats，使用 6.12.1 对应源码中的第三方说明。图像插件中的 JPEG 实现为 libjpeg-turbo 3.2.1。This software is based in part on the work of the Independent JPEG Group.
 PySide6 的软件渲染库 opengl32sw.dll 含 Mesa 11.2.2 及 LLVM 3.6.2。Mesa 上游见 https://archive.mesa3d.org/older-versions/11.x/11.2.2/ 。对应 Qt 预编译库见 https://download.qt.io/development_releases/prebuilt/llvmpipe/windows/ ，LLVM 源码见 https://releases.llvm.org/3.6.2/llvm-3.6.2.src.tar.xz 。
 curl_cffi 0.16.3 使用 curl-impersonate 2.2.2 的 x86_64-win32 动态库，源码及补丁见 https://github.com/lexiforest/curl-impersonate/tree/v2.2.2 。其构建清单列出 curl 8.21.0、BoringSSL 156c7b75ae9b8c3b3f847acf264f17594c3859fb、Brotli 1.2.0、nghttp2 1.63.0、ngtcp2 1.20.0、nghttp3 1.15.0、zlib 1.3.1、Zstandard 1.5.7。
 
@@ -141,7 +141,7 @@ lukechampine.com/blake3@v1.1.6
 rsc.io/qr@v0.2.0
 
 构建与运行组件
-Qt 6.12.0
+Qt 6.12.1
 Inno Setup 6
 SQLite 3.50.4
 FFmpeg N-127709-g5993347a1b-20261019
@@ -149,8 +149,8 @@ CPython 3.13.16 · OpenSSL 3.5.9
 
 PyInstaller 实际收集的 Python 发行物及启动器
 pyinstaller==6.22.3
-PySide6_Essentials==6.12.0
-shiboken6==6.12.0
+PySide6_Essentials==6.12.1
+shiboken6==6.12.1
 cffi==2.1.1
 curl_cffi==0.16.3
 zxing-cpp==3.2.2
@@ -180,7 +180,7 @@ setuptools 内嵌 · tomli==2.4.0
 setuptools 内嵌 · wheel==0.46.3
 setuptools 内嵌 · zipp==3.23.0
 
-━━ Qt 6.12.0 · qt/qtbase v6.12.0 LICENSES/LGPL-3.0-only.txt · GNU LGPL v3 ━━
+━━ Qt 6.12.1 · qt/qtbase v6.12.1 LICENSES/LGPL-3.0-only.txt · GNU LGPL v3 ━━
 
                    GNU LESSER GENERAL PUBLIC LICENSE
                        Version 3, 29 June 2007
@@ -4408,7 +4408,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Copyright 2019 Google LLC
 Apache License 2.0
 
-━━ qtbase · Freetype 2 2.14.3 ━━
+━━ qtbase · Freetype 2 2.15.0 ━━
 
 Copyright (c) 2007-2014 Adobe Systems Incorporated
 Copyright (c) 2004-2026 Albert Chin-A-Young
@@ -5127,7 +5127,7 @@ Except as contained in this notice, the name of The Open Group shall not be
 used in advertising or otherwise to promote the sale, use or other dealings
 in this Software without prior written authorization from The Open Group.
 
-━━ qtbase · HarfBuzz-NG 14.5.0 ━━
+━━ qtbase · HarfBuzz-NG 15.1.0 ━━
 
 Copyright © 2010-2022  Google, Inc.
 Copyright © 2015-2020  Ebrahim Byagowi
@@ -5207,7 +5207,7 @@ shall not be misrepresented as the original profile.
 
 (original source location: http://www.color.org/srgbprofiles.xalter)
 
-━━ qtbase · LibJPEG-turbo 3.2.0 ━━
+━━ qtbase · LibJPEG-turbo 3.2.1 ━━
 
 Independent JPEG Group License and BSD 3-Clause "New" or "Revised" License
 
@@ -5424,7 +5424,7 @@ We specifically permit and encourage the use of this software as the basis of
 commercial products, provided that all warranty or liability claims are
 assumed by the product vendor.
 
-━━ qtbase · LibPNG 1.6.58 ━━
+━━ qtbase · LibPNG 1.6.59 ━━
 
 Copyright (c) 1995-2026 The PNG Reference Library Authors
 Copyright (c) 2000-2026 Cosmin Truta
@@ -6006,14 +6006,14 @@ BSD 3-clause "New" or "Revised" License
 Written by Alexander Peslyak - better known as Solar Designer <solar@openwall.com> - in 2001, and placed in the public domain. There's absolutely no warranty.
 Public Domain
 
-━━ qtbase · MD4C 0.5.3 ━━
+━━ qtbase · MD4C 0.6.0 ━━
 
-Copyright © 2016-2024 Martin Mitáš
+Copyright © 2016-2026 Martin Mitáš
 MIT License
 
 # The MIT License (MIT)
 
-Copyright © 2016-2024 Martin Mitáš
+Copyright © 2016-2026 Martin Mitáš
 
 Permission is hereby granted, free of charge, to any person obtaining a
 copy of this software and associated documentation files (the “Software”),
@@ -6038,7 +6038,7 @@ IN THE SOFTWARE.
 Written by Colin Plumb in 1993, no copyright is claimed. Ian Jackson <ian@chiark.greenend.org.uk>.
 Public Domain
 
-━━ qtbase · PCRE2 10.48 ━━
+━━ qtbase · PCRE2 10.49 ━━
 
 Copyright (c) 1997-2007 University of Cambridge
 Copyright (c) 2007-2024 Philip Hazel
@@ -6150,7 +6150,7 @@ PCRE2, it must respect the condition, but if package B is software that
 includes package A, the condition is not imposed on package B unless it uses
 PCRE2 independently.
 
-━━ qtbase · PCRE2 - Stack-less Just-In-Time Compiler 10.48 ━━
+━━ qtbase · PCRE2 - Stack-less Just-In-Time Compiler 10.49 ━━
 
 Copyright Zoltan Herczeg
 BSD 2-clause "Simplified" License
@@ -6387,9 +6387,9 @@ Copyright (C) 2012-2014 Daniel J. Bernstein <djb@cr.yp.to>
 Copyright (C) 2016 Intel Corporation
 Creative Commons Zero v1.0 Universal
 
-━━ qtbase · TinyCBOR 7.0 ━━
+━━ qtbase · TinyCBOR 7.1 ━━
 
-Copyright (C) 2015-2025 Intel Corporation
+Copyright (C) 2015-2026 Intel Corporation
 MIT License
 
 MIT License
@@ -6422,7 +6422,7 @@ LCS-Telegraphics License
 The text and information contained in this file may be freely used,
 copied, or distributed without compensation or licensing restrictions.
 
-━━ qtbase · Data Compression Library (zlib) 1.3.2 ━━
+━━ qtbase · Data Compression Library (zlib) 1.4 ━━
 
 (C) 1995-2026 Jean-loup Gailly and Mark Adler
 zlib License
@@ -6714,7 +6714,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-━━ qtbase · XSVG ━━
+━━ qtbase · XSVG 0.2.1 ━━
 
 Copyright 2002 USC/Information Sciences Institute
 Historical Permission Notice and Disclaimer - sell variant

@@ -369,8 +369,8 @@
         "app/config.py",
         "tools/test_gui_smoke.py"
       ],
-      "max_changed_lines": 125,
-      "reason": "A failed copy left a partial import that startup silently applied. Stage in a sibling directory, verify a ready manifest and quarantine unmarked or incomplete generations. Includes the P01 executable suffix in config.py and P30 cold-start isolation in the GUI smoke tests.",
+      "max_changed_lines": 140,
+      "reason": "A failed copy left a partial import that startup silently applied. Stage in a sibling directory, verify a ready manifest and quarantine unmarked or incomplete generations. Includes the P01 executable suffix in config.py and P30 cold-start isolation in the GUI smoke tests, and the P36 widget ownership test.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Upstream PR candidate: a failed desktop import must never replace live data on restart."
@@ -876,6 +876,33 @@
         "QT_QPA_PLATFORM=offscreen python -m unittest apple.macos.tests.test_task_keys"
       ],
       "removal_condition": "Native macOS Downloads list or equivalent upstream keyboard support"
+    },
+    {
+      "id": "P36",
+      "title": "Update PySide6 to 6.12.1 for the widget ownership fix",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "windows",
+        "macos"
+      ],
+      "files": [
+        "requirements.txt",
+        "constraints.txt",
+        "notices/windows.txt",
+        "notices/manifest.json"
+      ],
+      "max_changed_lines": 140,
+      "reason": "PySide6 6.12.0 leaves Python as owner of widgets whose row is filled before it is added to a layout (PYSIDE-3479), so garbage collection can delete them twice. Includes the matching Windows notices and hashes. The regression test in tools/test_gui_smoke.py is counted under P15.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Upstream pins 6.12.0 too, so its desktop builds have the same ownership bug."
+      },
+      "conflict_risk": "medium",
+      "verified_by": [
+        "QT_QPA_PLATFORM=offscreen python -X utf8 tools/test_gui_smoke.py CardTest.test_card_widgets_belong_to_qt",
+        "python tools/notices.py"
+      ],
+      "removal_condition": "Upstream pins PySide6 6.12.1 or later"
     }
   ]
 }
