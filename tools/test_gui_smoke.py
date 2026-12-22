@@ -1062,6 +1062,30 @@ class CardTest(kit.Smoke):
                 self.assertGreater(len(inside), 5)
                 self.assertEqual([], [type(w).__name__ for w in inside if shiboken6.ownedByPython(w)])
 
+    def test_wires_survive_collection(self):
+        """同一类控件在 Python 里共用一个 QMetaObject，另一个被垃圾回收时，手上这个会被当成已删除（PySide6 6.12）：
+        读接线读到一半赶上自动回收，也得读完"""
+        from PySide6.QtWidgets import QPushButton, QVBoxLayout
+        kept, real = QPushButton(), QPushButton.receivers
+        kept.clicked.connect(lambda: None)
+        want = kit._wires(kept)
+
+        def receivers(signal):
+            if gc.isenabled():          # 代替这时正好来的一次自动回收
+                gc.collect()
+            return real(kept, signal)
+        kept.receivers = receivers
+        self.addCleanup(gc.enable if gc.isenabled() else gc.disable)
+        gc.disable()                    # 垃圾先留着，读到一半才收
+        box, other = QWidget(), QPushButton()
+        QVBoxLayout(box).addWidget(other)
+        other.metaObject()
+        box.ring = [box, other]         # 绕成圈的，只有垃圾回收能收走
+        del box, other
+        gc.enable()
+        self.assertEqual(kit._wires(kept), want)
+        self.assertTrue(gc.isenabled())
+
     def test_presets(self):
         """输入框下面选的清晰度：已经解析好的卡片跟着换"""
         row, = kit.parse('video')

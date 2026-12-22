@@ -20,6 +20,7 @@ import copy
 import ctypes
 import faulthandler
 import functools
+import gc
 import importlib.util
 import inspect
 import json
@@ -973,11 +974,17 @@ _NOT_USE = {'destroyed', 'objectNameChanged', 'windowTitleChanged', 'windowIconC
 
 def _wires(x):
     """这个东西的每个信号接了几根线：{信号名: 几根}。改名、删掉这类和「动了有没有反应」无关的不看"""
-    mo, out = x.metaObject(), {}
-    for m in map(mo.method, range(mo.methodCount())):
-        name = m.name().data().decode()
-        if m.methodType() == QMetaMethod.MethodType.Signal and name not in _NOT_USE:
-            out[name] = out.get(name, 0) + x.receivers(SIGNAL(m.methodSignature().data().decode()))
+    out, collecting = {}, gc.isenabled()
+    gc.disable()        # 同一类控件共用一个 mo，读到一半另一个被回收，它就被当成已删除（PySide6 6.12）
+    try:
+        mo = x.metaObject()
+        for m in map(mo.method, range(mo.methodCount())):
+            name = m.name().data().decode()
+            if m.methodType() == QMetaMethod.MethodType.Signal and name not in _NOT_USE:
+                out[name] = out.get(name, 0) + x.receivers(SIGNAL(m.methodSignature().data().decode()))
+    finally:
+        if collecting:
+            gc.enable()
     return out
 
 
