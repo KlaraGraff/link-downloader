@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import json
 import logging
 import os
@@ -112,6 +113,7 @@ def has_legacy_data(folder):
 
 
 PENDING = os.path.join(DATA, 'import_pending')
+IMPORTED = 0x494d5054     # 写在历史库的 application_id 里：刚从别处换上的，打开时要重新编号
 _READY = '.ready.json'
 
 
@@ -184,6 +186,35 @@ def _stage_import(src):
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def _replace_history(src, dest):
+    """在旁边备好带记号的副本，再一次换上。没换成时，现在的历史和它的编号都不变。"""
+    import sqlite3
+    new = dest + '.importing'
+    try:
+        for ext in ('', '-wal'):
+            if os.path.exists(src + ext):
+                shutil.copy2(src + ext, new + ext)
+                os.chmod(new + ext, 0o600)      # 原件可能是只读的（光盘、备份），历史库要能写
+        db = sqlite3.connect(new)
+        try:
+            db.execute(f'PRAGMA application_id={IMPORTED}')
+            db.execute('PRAGMA journal_mode=DELETE')        # 日志并进库里
+        except sqlite3.DatabaseError as exc:
+            # 本来就是坏的：照样换上，打开历史时会另存并新建
+            if getattr(exc, 'sqlite_errorcode', 0) & 0xff not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                raise OSError(f'导入历史失败：{exc}') from exc
+        finally:
+            db.close()
+        for ext in ('-wal', '-shm', '-journal'):        # 现在这份库的日志不能留给新库
+            if os.path.exists(dest + ext):
+                os.remove(dest + ext)
+        os.replace(new, dest)
+    finally:
+        for ext in ('', '-wal', '-shm', '-journal'):
+            with contextlib.suppress(OSError):
+                os.remove(new + ext)
+
+
 def import_legacy(src, overwrite=True, dest=DATA):
     """把旧版程序文件夹里的数据复制到数据目录（原文件保留）。返回复制了哪些。"""
     if os.fspath(dest) == PENDING:
@@ -194,12 +225,16 @@ def import_legacy(src, overwrite=True, dest=DATA):
         s, d = os.path.join(src, name), os.path.join(dest, name)
         if not os.path.exists(s) or (os.path.exists(d) and not overwrite):
             continue
-        if os.path.isdir(s):
+        if dest == DATA and name in ('history.db-wal', 'history.db-shm') and 'history.db' in done:
+            continue        # 已经并进库里
+        if dest == DATA and name == 'history.db':
+            _replace_history(s, d)
+        elif os.path.isdir(s):
             shutil.copytree(s, d, dirs_exist_ok=True)
         else:
             shutil.copy2(s, d)
         done.append(name)
-    if 'history.db' in done:
+    if 'history.db' in done and dest != DATA:
         # 旧文件夹里没有 -wal / -shm 时，数据目录里残留的旧 -wal 会和新库对不上
         for ext in ('-wal', '-shm'):
             if not os.path.exists(os.path.join(src, 'history.db' + ext)):
