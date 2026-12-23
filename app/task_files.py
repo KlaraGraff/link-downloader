@@ -78,8 +78,13 @@ def _copy_new(source, dest, expected=None):
         identity = os.fstat(hidden.fileno())
         try:
             with hidden:
-                shutil.copyfileobj(src, hidden)
-                hidden.flush()
+                try:
+                    shutil.copyfileobj(src, hidden)
+                    hidden.flush()
+                finally:            # ExFAT、FAT 的空文件写进数据后会换编号，失败时才认得出该删的是它
+                    with contextlib.suppress(OSError):
+                        hidden.flush()
+                    identity = os.fstat(hidden.fileno())
                 os.fsync(hidden.fileno())
                 stamp = _stamp(os.fstat(hidden.fileno()))
                 hidden.seek(0)
