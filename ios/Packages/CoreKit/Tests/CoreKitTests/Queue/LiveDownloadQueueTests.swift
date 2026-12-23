@@ -648,6 +648,79 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertTrue(didRemux)
     }
 
+    /// iOS can move the container on an update: rows and manifests keep the old absolute paths.
+    func testReadyTasksSurviveContainerMove() async throws {
+        let fm = FileManager.default
+        for gallery in [false, true] {
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? fm.removeItem(at: root) }
+            let old = StoragePaths.temporary(root: root.appendingPathComponent("old"))
+            let paths = StoragePaths.temporary(root: root.appendingPathComponent("new"))
+            let oldWork = old.workDirectory(forTaskID: "A")
+            let work = paths.workDirectory(forTaskID: "A")
+            let neighbour = paths.workDirectory(forTaskID: "B")
+            try fm.createDirectory(at: work, withIntermediateDirectories: true)
+            try fm.createDirectory(at: neighbour, withIntermediateDirectories: true)
+            for name in ["merged.mp4", "a.jpg", "s.srt", "d.xml"] {
+                try Data(name.utf8).write(to: work.appendingPathComponent(name))
+            }
+            let manifest: [String: Any] = gallery ? [
+                "taskID": "A", "mediaKey": "Fixture:A", "source": "https://example.invalid/A", "title": "A", "tag": "图",
+                "index": 0, "count": 1, "files": [oldWork.appendingPathComponent("a.jpg").absoluteString], "pairs": []
+            ] : [
+                "ordinaryVideo": true, "taskID": "A", "mediaKey": "Fixture:A", "sourceURL": "https://example.invalid/A",
+                "filename": "merged.mp4", "fileSizeBytes": 10, "title": "A", "tag": "360P", "usedIndex": 0,
+                "fileExtension": "mp4", "burnedDanmaku": false, "notes": [],
+                "subs": [["path": oldWork.appendingPathComponent("s.srt").path, "lang": "zh", "ext": "srt"]],
+                "danmakuXMLPath": oldWork.appendingPathComponent("d.xml").path
+            ]
+            try JSONSerialization.data(withJSONObject: manifest)
+                .write(to: work.appendingPathComponent(gallery ? ".gallery-save.json" : ".merged_ready.json"))
+
+            let oldFile = old.documentsCategoryDir(.video).appendingPathComponent("完成.mp4")
+            let store = try GRDBDownloadStore(paths: paths)
+            try await store.upsertTask(DownloadTaskRecord(
+                id: "A", title: "A", platform: "Fixture", optionLabel: "360P", status: .failed,
+                mediaKey: "Fixture:A", sourceURL: "https://example.invalid/A", workDirectory: oldWork.path
+            ))
+            try await store.upsertTask(DownloadTaskRecord(
+                id: "done", title: "完成", platform: "Fixture", optionLabel: "360P", status: .done,
+                workDirectory: old.workDirectory(forTaskID: "done").path, savedURI: oldFile.absoluteString
+            ))
+            let queue = LiveDownloadQueue(
+                store: store, progressStore: LiveProgressStore(), pythonRuntime: FakePythonRuntime(),
+                mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()), library: FakeLibrary(),
+                backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .files)),
+                paths: paths, notifier: NoopNotifier()
+            )
+            await queue.recoverAfterLaunch()
+            let finished = await queue.tasks().first { $0.id == "done" }
+            XCTAssertEqual(finished?.savedURI.flatMap(URL.init(string:))?.path,
+                           paths.documentsCategoryDir(.video).appendingPathComponent("完成.mp4").path)
+
+            await queue.retry(taskID: "A")
+            try await waitUntil(timeout: 5) {
+                await queue.tasks().first { $0.id == "A" }?.status.isActive == false
+            }
+            let row = await queue.tasks().first { $0.id == "A" }
+            XCTAssertEqual(row?.status, .done, row?.errorMessage ?? "")
+            if !gallery {
+                let video = try XCTUnwrap(row?.savedURI.flatMap(URL.init(string:)))
+                XCTAssertEqual(try Data(contentsOf: video), Data("merged.mp4".utf8))
+                for category in [ExtraFileCategory.subtitles, .danmaku] {
+                    let extras = try? fm.contentsOfDirectory(atPath: paths.documentsCategoryDir(category).path)
+                    XCTAssertEqual(extras?.count, 1, category.rawValue)
+                }
+            }
+            // Only this task's own folder goes; nothing is written at the old place.
+            XCTAssertFalse(fm.fileExists(atPath: work.path))
+            XCTAssertTrue(fm.fileExists(atPath: neighbour.path))
+            XCTAssertFalse(fm.fileExists(atPath: oldWork.path))
+        }
+    }
+
     func testRelaunchRejectsSameTitleReadyArtifactWithoutMatchingIdentity() async throws {
         for identity in [
             [:], ["taskID": "A", "mediaKey": "Fixture:B", "sourceURL": "https://example.invalid/A"],
