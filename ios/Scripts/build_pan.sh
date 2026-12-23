@@ -48,10 +48,15 @@ if [[ -z "${GOPROXY:-}" ]]; then
   if [[ -d "$LOCAL_GOPROXY" ]]; then
     export GOPROXY="file://$LOCAL_GOPROXY,https://proxy.golang.org|https://goproxy.cn|direct"
   else
+    echo "No local Go proxy at $LOCAL_GOPROXY; using the network."
     export GOPROXY="https://proxy.golang.org|https://goproxy.cn|direct"
   fi
 fi
 export GOFLAGS="${GOFLAGS:-"-modcacherw"}"
+
+echo "Using go:       $GO_BIN ($("$GO_BIN" version))"
+echo "Using modcache: $(go env GOMODCACHE)"
+echo "Using proxy:    $GOPROXY"
 
 find_gomobile_bin_dir() {
   local candidates=(
@@ -75,17 +80,15 @@ find_gomobile_bin_dir() {
 if GOMOBILE_BIN_DIR="$(find_gomobile_bin_dir)"; then
   export PATH="$GOMOBILE_BIN_DIR:$PATH"
 else
-  echo "Installing gomobile and gobind into $GOPATH/bin..."
+  echo "gomobile and gobind not found; installing them into $GOPATH/bin..."
   mkdir -p "$GOPATH/bin"
   go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261210021432-8278c22f72ca
   go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261210021432-8278c22f72ca
   export PATH="$GOPATH/bin:$PATH"
 fi
 
-echo "Using go:       $GO_BIN ($("$GO_BIN" version))"
 echo "Using gomobile: $(command -v gomobile)"
 echo "Using gobind:   $(command -v gobind)"
-echo "Using modcache: $(go env GOMODCACHE)"
 
 # ---------------------------------------------------------------------------
 # 1. Copy upstream pan/ -> ios/Build/pan/ (upstream pan/ stays untouched)
