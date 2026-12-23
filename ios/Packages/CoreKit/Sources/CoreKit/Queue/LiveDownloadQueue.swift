@@ -1057,21 +1057,26 @@ public actor LiveDownloadQueue: DownloadQueue {
                 return false
             }
 
-            guard let selection = liveHandles[taskID], !selection.key.isEmpty else {
+            let selection = liveHandles[taskID].flatMap { $0.key.isEmpty ? nil : $0 }
+            // The app was closed while the system finished this download.
+            let finished = selection == nil ? await finishedInBackground(activeRecord, workDir: workDir) : nil
+            guard selection != nil || finished != nil else {
                 throw QueueControlError.expiredSelection
             }
 
-            let handle = selection.key
-            let needsBoth = (selection.option?.streamCount ?? 1) >= 2
-            let wantsAudio = selection.option?.kind == .audio
-            let wantsM4A = wantsAudio && selection.option?.container.lowercased() == "m4a"
+            let handle = selection?.key
+            let needsBoth = finished.map { ($0.files?.count ?? 0) >= 2 } ?? ((selection?.option?.streamCount ?? 1) >= 2)
+            let wantsAudio = finished.map { $0.audioOnly == true } ?? (selection?.option?.kind == .audio)
+            let wantsM4A = wantsAudio && selection?.option?.container.lowercased() == "m4a"
 
             // Reconcile only after establishing that this task can resume.
-            _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
+            if finished == nil {
+                _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
+            }
             if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
 
             // 1. Download (or Clip extraction if clipRange + postProcessor.exportClip is configured).
-            if let clipRange = activeRecord.clipRange,
+            if let handle, let clipRange = activeRecord.clipRange,
                let clipHandler = postProcessor.exportClip {
                 let clipProgress: @Sendable (Double) -> Void = { [progressStore, backgroundTransfer] fraction in
                     Task.detached(priority: .utility) {
@@ -1122,7 +1127,13 @@ public actor LiveDownloadQueue: DownloadQueue {
                 }
             }
 
-            let response = try await invokeDownload(taskID: taskID, record: activeRecord, handle: handle, workDir: workDir)
+            let response: RawDownloadResult
+            if let finished {
+                response = finished
+            } else {
+                response = try await invokeDownload(
+                    taskID: taskID, record: activeRecord, handle: handle ?? "", workDir: workDir)
+            }
             if let errorText = response.error, !errorText.isEmpty {
                 if response.cancelled == true || isStopping(taskID: taskID) {
                     throw QueueControlError.interrupted
@@ -1341,7 +1352,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             // 6. Optional danmaku burning (if enabled and composer wired).
             var danmakuXML: URL?
             var burnedDanmaku = false
-            if exportPlan?.video != false, activeRecord.flags.danmaku, let burnHandler = postProcessor.burnDanmaku {
+            if let handle, exportPlan?.video != false, activeRecord.flags.danmaku, let burnHandler = postProcessor.burnDanmaku {
                 await persistTransition(taskID: taskID, to: .burning)
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "生成弹幕版")
                 do {
@@ -1375,7 +1386,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                     notes.append("弹幕版生成失败，已保存原视频（\(error.localizedDescription)）")
                 }
                 if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
-            } else if activeRecord.flags.hasDanmakuSource == true, ext.lowercased() != "gif" {
+            } else if let handle, activeRecord.flags.hasDanmakuSource == true, ext.lowercased() != "gif" {
                 // The clip fast path already returned. Whole-video fallbacks use the original clock.
                 let result = try? await prepareDanmaku(handle: handle, index: usedIndex,
                     workDir: workDir, area: activeRecord.flags.danmakuAreaPercent, exportedRange: exportPlan?.range)
@@ -1723,6 +1734,27 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
         let normalized = code.lowercased()
         return normalized == "key_error" || normalized == "keyerror" || normalized == "indexerror"
+    }
+
+    /// The result of a download that finished in the background, rebuilt from its handoff plan.
+    /// Nil unless every byte was reconciled and the plan and files match the task; the files then stay as they are.
+    private func finishedInBackground(_ record: DownloadTaskRecord, workDir: URL) async -> RawDownloadResult? {
+        guard let chunks = try? await store.fetchChunks(taskID: record.id, states: nil),
+              LiveBackgroundTransfer.isReconciled(taskID: record.id, chunks: chunks, paths: paths),
+              let plan = BackgroundHandoffPlanStore.load(taskID: record.id, paths: paths)?.finish,
+              let files = plan.verifiedFiles(for: record, in: workDir) else { return nil }
+        // These need the parsed page, which is gone.
+        var missing = ["下载记录"]
+        if record.flags.subtitles, !plan.audioOnly { missing.append("字幕") }
+        if record.flags.hasDanmakuSource == true { missing.append("弹幕") }
+        if record.flags.cover { missing.append("封面和简介") }
+        let note = "App 关闭后在后台下完，没有保存\(missing.joined(separator: "、"))"
+        return RawDownloadResult(
+            extractAudio: plan.extractAudio, audioOnly: plan.audioOnly, video_key: plan.videoKey,
+            files: files.map(\.path), subs: nil, title: plan.title, tag: plan.tag, index: plan.index, fallback: nil,
+            ext: files.count == 1 ? files[0].pathExtension : "mp4", note: note, gallery: nil, count: nil, images: nil,
+            gif: plan.gifMaxBytes, live_pairs: nil, error: nil, cancelled: nil
+        )
     }
 
     private func invokeDownload(

@@ -733,6 +733,32 @@ def _ensure_vdstate_for_exact_stream(part_path: str, state_path: str, exact_size
         pass
 
 
+def _finish_plan(info: dict[str, Any], opt: Any, index: int, fmts: dict[str, Any], work_dir: str) -> dict[str, Any] | None:
+    """What `download` would return once every stream is complete, so the app can merge and save after a restart,
+    when this parse result is gone. None when Python still has to repair the finished file."""
+    from app.history import video_key
+
+    if info.get("extractor_key") == "Twitter":
+        return None  # `download` runs fix_mp4_ctts on these files
+    files = []
+    for fid, _est in opt.streams:
+        f = fmts.get(fid) or {}
+        path = _bridge._fast_path(info, f, fid, work_dir)
+        size = os.path.getsize(path) if os.path.exists(path) else int(f.get("filesize") or 0)
+        files.append({"name": os.path.basename(path), "size": size})
+    convert = getattr(opt, "convert", "")
+    return {
+        "videoKey": video_key(info) or "",
+        "title": info.get("title") or info.get("id") or "",
+        "tag": getattr(opt, "tag", ""),
+        "index": index,
+        "audioOnly": getattr(opt, "kind", "") == "audio",
+        "extractAudio": convert == "m4a",
+        "gifMaxBytes": opt.limit if convert == "gif" else None,
+        "files": files,
+    }
+
+
 def handoff_export(
     task_id: str,
     work_dir: str | None = None,
@@ -881,6 +907,7 @@ def handoff_export(
             "supportsBackgroundHandoff": bool(stream_plans),
             "reason": None if stream_plans else "没有可交接的剩余直链区间",
             "streams": stream_plans,
+            "finish": _finish_plan(info, opt, idx, fmts, resolved_work_dir) if stream_plans else None,
         }
 
     # Fallback: scan `.part.vdstate` files directly inside `resolved_work_dir` (e.g. offline/unit tests).

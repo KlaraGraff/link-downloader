@@ -3,13 +3,14 @@ import XCTest
 @testable import CoreKit
 
 final class LiveBackgroundTransferTests: XCTestCase {
-    private func saveTestPlan(id: String, part: URL, total: Int64, pre: Int64 = 0, paths: StoragePaths) throws {
+    private func saveTestPlan(id: String, part: URL, total: Int64, pre: Int64 = 0,
+                              finish: BackgroundFinishPlan? = nil, paths: StoragePaths) throws {
         let stream = BackgroundHandoffStreamMeta(
             streamIndex: 0, urlCandidates: [], partFilePath: part.path, stateFilePath: part.path + ".vdstate",
             totalBytes: total, preHandoffDownloadedBytes: pre
         )
         try BackgroundHandoffPlanStore.save(BackgroundHandoffPlan(
-            taskID: id, totalBytes: total, preHandoffDownloadedBytes: pre, streams: [stream]
+            taskID: id, totalBytes: total, preHandoffDownloadedBytes: pre, streams: [stream], finish: finish
         ), paths: paths)
     }
 
@@ -623,6 +624,26 @@ final class LiveBackgroundTransferTests: XCTestCase {
 
     /// Cold launch may finish assembling local bytes, but cannot select media through the old handle.
     func testRecoverAfterLaunchPreservesReconciledBackgroundTaskForReselection() async throws {
+        try await exerciseRelaunchAfterBackgroundFinish(finish: nil, saves: false)
+    }
+
+    func testRelaunchSavesBackgroundDownloadOnlyWhenEverythingMatches() async throws {
+        func plan(title: String = "重启后自动收尾任务", key: String = "BiliBili:BVLaunch", index: Int = 0,
+                  name: String = "video.mp4", size: Int64 = 32_000, audio: Int64? = nil) -> BackgroundFinishPlan {
+            BackgroundFinishPlan(videoKey: key, title: title, tag: "1080P", index: index, audioOnly: false,
+                                 extractAudio: false, gifMaxBytes: nil, files: [.init(name: name, size: size)]
+                                    + (audio.map { [.init(name: "audio.m4a", size: $0)] } ?? []))
+        }
+        try await exerciseRelaunchAfterBackgroundFinish(finish: plan(), saves: true)
+        // The audio stream was complete before the handoff, so it has no chunks.
+        try await exerciseRelaunchAfterBackgroundFinish(finish: plan(audio: 5), saves: true)
+        for wrong in [plan(title: "别的标题"), plan(key: "BiliBili:BVOther"), plan(index: 1),
+                      plan(name: "missing.mp4"), plan(name: "../video.mp4"), plan(size: 31_999), plan(audio: 6)] {
+            try await exerciseRelaunchAfterBackgroundFinish(finish: wrong, saves: false)
+        }
+    }
+
+    private func exerciseRelaunchAfterBackgroundFinish(finish: BackgroundFinishPlan?, saves: Bool) async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreKit-P0-41-Launch-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
@@ -669,6 +690,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
             platform: "B站",
             optionLabel: "1080P",
             status: .paused,
+            flags: DownloadFlags(subtitles: true, cover: true),
             mediaKey: "BiliBili:BVLaunch",
             sourceURL: "https://www.bilibili.com/video/BVLaunch",
             optionIndex: 0,
@@ -689,7 +711,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
             )
         ])
 
-        try saveTestPlan(id: taskID, part: partURL, total: Int64(totalSize), pre: 16_000, paths: paths)
+        try Data("audio".utf8).write(to: workDir.appendingPathComponent("audio.m4a"))
+        try saveTestPlan(id: taskID, part: partURL, total: Int64(totalSize), pre: 16_000, finish: finish, paths: paths)
         let runtime = Tier2EndToEndMockRuntime(
             fullPayload: fullPayload,
             initialDownloadedBytes: 16_000,
@@ -715,7 +738,11 @@ final class LiveBackgroundTransferTests: XCTestCase {
             netGuard: netGuard,
             preferencesStore: prefsStore,
             paths: paths,
-            postProcessor: .passthrough,
+            postProcessor: MediaPostProcessor(merge: { video, audio, output, _ in
+                XCTAssertEqual([video.lastPathComponent, audio.lastPathComponent], ["video.mp4", "audio.m4a"])
+                try (Data(contentsOf: video) + Data(contentsOf: audio)).write(to: output)
+                return output
+            }),
             notifier: notifier
         )
 
@@ -723,7 +750,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
 
         let deadline = Date().addingTimeInterval(5.0)
         while Date() < deadline {
-            if await queue.tasks().first(where: { $0.id == taskID })?.status == .failed {
+            if await queue.tasks().first(where: { $0.id == taskID })?.status == (saves ? .done : .failed) {
                 break
             }
             try await Task.sleep(nanoseconds: 25_000_000)
@@ -731,6 +758,16 @@ final class LiveBackgroundTransferTests: XCTestCase {
 
         let finalTasks = await queue.tasks()
         let finalRecord = try XCTUnwrap(finalTasks.first(where: { $0.id == taskID }))
+        if saves {
+            XCTAssertEqual(finalRecord.status, .done, finalRecord.errorMessage ?? "")
+            let saved = try XCTUnwrap(finalRecord.savedURI.flatMap(URL.init(string:)))
+            let expected = finish?.files.count == 2 ? fullPayload + Data("audio".utf8) : fullPayload
+            XCTAssertEqual(try Data(contentsOf: saved), expected)
+            XCTAssertEqual(finalRecord.note, "App 关闭后在后台下完，没有保存下载记录、字幕、封面和简介")
+            let calls = await runtime.downloadCalls
+            XCTAssertEqual(calls, 0)
+            return
+        }
         XCTAssertEqual(finalRecord.status, .failed)
         XCTAssertTrue(finalRecord.errorMessage?.contains("重新解析") == true)
         XCTAssertNil(finalRecord.savedURI)

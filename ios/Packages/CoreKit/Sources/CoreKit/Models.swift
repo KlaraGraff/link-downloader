@@ -998,17 +998,20 @@ public struct HandoffExportPayload: Sendable, Equatable, Codable {
     public let supportsBackgroundHandoff: Bool
     public let reason: String?
     public let streams: [HandoffStreamPlan]
+    public let finish: BackgroundFinishPlan?
 
     public init(
         taskID: String,
         supportsBackgroundHandoff: Bool,
         reason: String? = nil,
-        streams: [HandoffStreamPlan] = []
+        streams: [HandoffStreamPlan] = [],
+        finish: BackgroundFinishPlan? = nil
     ) {
         self.taskID = taskID
         self.supportsBackgroundHandoff = supportsBackgroundHandoff
         self.reason = reason
         self.streams = streams
+        self.finish = finish
     }
 }
 
