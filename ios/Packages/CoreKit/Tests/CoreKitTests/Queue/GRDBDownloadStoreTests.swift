@@ -206,7 +206,7 @@ final class GRDBDownloadStoreTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let dbURL = tempDir.appendingPathComponent("ios.sqlite", isDirectory: false)
-        let store = GRDBDownloadStore(lazyDatabaseURL: dbURL, fallbackToInMemoryOnFailure: false)
+        let store = GRDBDownloadStore(lazyDatabaseURL: dbURL)
 
         // Init must perform zero directory creation or SQLite file opening.
         XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.path))
@@ -240,11 +240,19 @@ final class GRDBDownloadStoreTests: XCTestCase {
         try await store.upsertTask(DownloadTaskRecord(
             id: "new", title: "新任务", platform: "B站", optionLabel: "1080P", status: .paused))
 
+        let problem = await store.openProblem()
+        XCTAssertEqual(problem, .damagedFileKept)
+
         let reopened = GRDBDownloadStore(lazyDatabaseURL: url)
+        let none = await reopened.openProblem()
+        XCTAssertNil(none)
         let ids = try await reopened.fetchAllTasks().map(\.id)
         XCTAssertEqual(ids, ["new"])
         let kept = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent.hasPrefix("ios.sqlite.broken-") }
+            .filter {
+                let name = $0.lastPathComponent
+                return name.hasPrefix("ios.sqlite.broken-") && !name.hasSuffix("-wal") && !name.hasSuffix("-shm")
+            }
         XCTAssertEqual(try kept.map { try Data(contentsOf: $0) }, [damaged])
     }
 
@@ -262,6 +270,8 @@ final class GRDBDownloadStoreTests: XCTestCase {
             try await store.upsertTask(task)
             XCTFail("A task that can't be saved must not look saved")
         } catch {}
+        let problem = await store.openProblem()
+        XCTAssertEqual(problem, .unavailable)
         XCTAssertEqual(try Data(contentsOf: dir), Data("x".utf8))
 
         try fm.removeItem(at: dir)

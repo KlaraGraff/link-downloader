@@ -23,19 +23,15 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     /// Creates a store without performing any disk or SQLite I/O on the calling thread.
     /// The underlying WAL `DatabasePool` is opened and migrated lazily off the main thread
     /// on the first async query or `warmUp()` call.
-    public init(lazyDatabaseURL: URL, fallbackToInMemoryOnFailure: Bool = true) {
-        self.writerProvider = LazyDatabaseWriterProvider(
-            lazyDatabaseURL: lazyDatabaseURL,
-            fallbackToInMemoryOnFailure: fallbackToInMemoryOnFailure
-        )
+    /// A damaged file is renamed and kept, and a new one is started. Any other failure is thrown to the
+    /// caller and the next call tries again, so a task that can't be saved never looks saved.
+    public init(lazyDatabaseURL: URL) {
+        self.writerProvider = LazyDatabaseWriterProvider(lazyDatabaseURL: lazyDatabaseURL)
     }
 
     /// Convenience lazy initializer using `StoragePaths.iosDatabaseURL` (zero main-thread I/O).
-    public convenience init(lazyPaths: StoragePaths, fallbackToInMemoryOnFailure: Bool = true) {
-        self.init(
-            lazyDatabaseURL: lazyPaths.iosDatabaseURL,
-            fallbackToInMemoryOnFailure: fallbackToInMemoryOnFailure
-        )
+    public convenience init(lazyPaths: StoragePaths) {
+        self.init(lazyDatabaseURL: lazyPaths.iosDatabaseURL)
     }
 
     /// Creates an isolated in-memory database (ideal for fast unit tests).
@@ -59,6 +55,49 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         }
     }
 
+    public enum OpenProblem: Sendable, Equatable {
+        /// The old file was damaged. It was renamed and a new, empty one is in use.
+        case damagedFileKept
+        /// The file could not be opened this time.
+        case unavailable
+    }
+
+    /// What went wrong while opening the file, if anything. Opens it when needed.
+    public func openProblem() async -> OpenProblem? {
+        do {
+            _ = try await writerProvider.resolve()
+            return await writerProvider.keptDamagedFile ? .damagedFileKept : nil
+        } catch {
+            Self.logger.error("Task database unavailable: \(error.localizedDescription, privacy: .public)")
+            return .unavailable
+        }
+    }
+
+    /// Opens the database. Only a file SQLite itself reports as damaged is set aside.
+    fileprivate static func openOrReplaceDamaged(databaseURL: URL) throws -> (pool: DatabasePool, keptDamaged: Bool) {
+        do {
+            return (try openOnDisk(databaseURL: databaseURL), false)
+        } catch let error as DatabaseError
+            where error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB {
+            logger.error("Task database damaged: \(error.localizedDescription, privacy: .public)")
+            try setAside(databaseURL: databaseURL)
+            return (try openOnDisk(databaseURL: databaseURL), true)
+        }
+    }
+
+    /// Side files go first: a leftover `-wal` must never be replayed into the new database.
+    private static func setAside(databaseURL: URL) throws {
+        let fm = FileManager.default
+        let kept = databaseURL.path + ".broken-\(UUID().uuidString)"
+        for suffix in ["-wal", "-shm", ""] where fm.fileExists(atPath: databaseURL.path + suffix) {
+            try fm.moveItem(atPath: databaseURL.path + suffix, toPath: kept + suffix)
+        }
+        var url = URL(fileURLWithPath: kept)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+    }
+
     fileprivate static func openOnDisk(databaseURL: URL) throws -> DatabasePool {
         let directory = databaseURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -70,6 +109,11 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
 
         let pool = try DatabasePool(path: databaseURL.path, configuration: config)
         try Self.migrator.migrate(pool)
+        // Damage can sit in the task pages while the header is fine.
+        try pool.read { db in
+            let rows = try Row.fetchCursor(db, sql: "SELECT * FROM downloads")
+            while try rows.next() != nil {}
+        }
 
         var excludedURL = databaseURL
         var values = URLResourceValues()
@@ -432,19 +476,17 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
 private actor LazyDatabaseWriterProvider {
     private var writer: (any DatabaseWriter)?
     private let databaseURL: URL?
-    private let fallbackToInMemoryOnFailure: Bool
-    private var openingTask: Task<any DatabaseWriter, Error>?
+    private(set) var keptDamagedFile = false
+    private var openingTask: Task<(pool: DatabasePool, keptDamaged: Bool), Error>?
 
     init(eagerWriter: any DatabaseWriter) {
         self.writer = eagerWriter
         self.databaseURL = nil
-        self.fallbackToInMemoryOnFailure = false
     }
 
-    init(lazyDatabaseURL: URL, fallbackToInMemoryOnFailure: Bool) {
+    init(lazyDatabaseURL: URL) {
         self.writer = nil
         self.databaseURL = lazyDatabaseURL
-        self.fallbackToInMemoryOnFailure = fallbackToInMemoryOnFailure
     }
 
     var isOpened: Bool {
@@ -456,31 +498,23 @@ private actor LazyDatabaseWriterProvider {
             return writer
         }
         if let openingTask {
-            return try await openingTask.value
+            return try await openingTask.value.pool
         }
         guard let databaseURL else {
             let mem = try GRDBDownloadStore.openInMemory()
             self.writer = mem
             return mem
         }
-        let allowFallback = fallbackToInMemoryOnFailure
-        let task = Task.detached(priority: .utility) { () throws -> any DatabaseWriter in
-            do {
-                return try GRDBDownloadStore.openOnDisk(databaseURL: databaseURL)
-            } catch {
-                guard allowFallback else { throw error }
-                GRDBDownloadStore.logger.error(
-                    "Failed to open GRDB database on disk (\(error.localizedDescription, privacy: .public)); falling back to in-memory store"
-                )
-                return try GRDBDownloadStore.openInMemory()
-            }
+        let task = Task.detached(priority: .utility) {
+            try GRDBDownloadStore.openOrReplaceDamaged(databaseURL: databaseURL)
         }
         openingTask = task
         do {
             let resolved = try await task.value
-            self.writer = resolved
+            self.writer = resolved.pool
+            self.keptDamagedFile = resolved.keptDamaged
             self.openingTask = nil
-            return resolved
+            return resolved.pool
         } catch {
             self.openingTask = nil
             throw error

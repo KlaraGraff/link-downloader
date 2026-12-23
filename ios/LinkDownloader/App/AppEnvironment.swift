@@ -35,6 +35,8 @@ final class AppEnvironment {
 
     var isEngineReady: Bool
     var startupErrorMessage: String?
+    /// Set when the saved task list could not be read; shown once as a system alert.
+    var taskListProblem: GRDBDownloadStore.OpenProblem?
     var activeTaskCount: Int = 0
     var recentDownloads: [HistoryItem] = []
     var sections: [LibrarySection] = []
@@ -321,10 +323,7 @@ final class AppEnvironment {
             }
         )
 
-        let downloadStore: any DownloadStore = GRDBDownloadStore(
-            lazyPaths: paths,
-            fallbackToInMemoryOnFailure: true
-        )
+        let downloadStore: any DownloadStore = GRDBDownloadStore(lazyPaths: paths)
 
         let backgroundTransfer = LiveBackgroundTransfer(
             store: downloadStore,
@@ -439,6 +438,7 @@ final class AppEnvironment {
                     Self.logger.error("pythonRuntime.start() failed: \(error.localizedDescription, privacy: .public)")
                 }
 
+                let taskListProblem = await (coreServices.downloadStore as? GRDBDownloadStore)?.openProblem()
                 await coreServices.downloadQueue.recoverAfterLaunch()
                 _ = try? await coreServices.backgroundTransfer.reconcilePendingChunks()
 
@@ -454,7 +454,7 @@ final class AppEnvironment {
                 let recent = await coreServices.library.recentDownloads(limit: 12)
                 let secs = await coreServices.library.sections().filter { !$0.isHidden }
                 let active = tasks.filter(\.status.isActive).count + panTasks.filter(\.isActive).count
-                return (diag, active, recent, secs, startError, tasks, panTasks)
+                return (diag, active, recent, secs, startError, tasks, panTasks, taskListProblem)
             }.value
 
             guard let self else { return }
@@ -463,6 +463,7 @@ final class AppEnvironment {
             self.recentDownloads = startupOutcome.2
             self.sections = startupOutcome.3
             self.startupErrorMessage = startupOutcome.4
+            self.taskListProblem = startupOutcome.7
             self.applyQueueSnapshot(startupOutcome.5)
             self.syncPanContinuedProcessing(for: startupOutcome.6)
             self.isEngineReady = true

@@ -102,6 +102,23 @@ struct LinkDownloaderApp: App {
                 .environment(router)
                 .environment(environment)
                 .syncProxyLifecycle(environment: environment)
+                .alert(
+                    "无法读取下载任务列表",
+                    isPresented: Binding(
+                        get: { environment.taskListProblem != nil },
+                        set: { if !$0 { environment.taskListProblem = nil } }
+                    ),
+                    presenting: environment.taskListProblem
+                ) { _ in
+                    Button("好", role: .cancel) {}
+                } message: { problem in
+                    switch problem {
+                    case .damagedFileKept:
+                        Text("任务列表文件已损坏。原文件已保留，并新建了空列表。已保存的视频和下载记录不受影响。")
+                    case .unavailable:
+                        Text("暂时打不开任务列表，以前的任务没有显示。请检查存储空间，然后重新打开 App。")
+                    }
+                }
                 .onOpenURL { url in
                     router.handleIncomingURL(url)
                 }
