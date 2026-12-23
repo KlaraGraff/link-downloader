@@ -538,11 +538,6 @@ final class HomeAndTasksTests: XCTestCase {
                            sourceURL: Self.coverLink, savedURI: uri)
     }
 
-    private func coverHistory(title: String = "视频", uri: String, at time: Double = 1) -> HistoryItem {
-        HistoryItem(id: 7, title: "视频（改过名）", platform: "B站", sourceURL: Self.coverLink, savedURI: uri, sizeBytes: 1,
-                    createdAt: Date(timeIntervalSince1970: time), originalTitle: title)
-    }
-
     func testCoverBeforeAndDuringDownloadOpensNothing() async throws {
         var result = try await lookUpCover()
         XCTAssertEqual(result, .notReady(started: false))
@@ -557,25 +552,43 @@ final class HomeAndTasksTests: XCTestCase {
     func testCoverOpensNewestFileThatStillExists() async throws {
         let tasks = [coverTask(.done, uri: "photos://old", at: 1), coverTask(.done, uri: "file:///new.m4a", at: 2)]
         var result = try await lookUpCover(tasks: tasks)
-        XCTAssertEqual(result, .found(.localFile(URL(fileURLWithPath: "/new.m4a")), nil))
+        XCTAssertEqual(result, .found(.localFile(URL(fileURLWithPath: "/new.m4a"))))
         result = try await lookUpCover(tasks: tasks, missing: ["file:///new.m4a"])
-        XCTAssertEqual(result, .found(.photoLibrary(localIdentifier: "old"), nil))
+        XCTAssertEqual(result, .found(.photoLibrary(localIdentifier: "old")))
         result = try await lookUpCover(tasks: tasks, missing: ["file:///new.m4a", "photos://old"])
         XCTAssertEqual(result, .missing)
         // Downloading again: the copy already there still plays.
         result = try await lookUpCover(tasks: [coverTask(.running, at: 3)] + tasks)
-        XCTAssertEqual(result, .found(.localFile(URL(fileURLWithPath: "/new.m4a")), nil))
+        XCTAssertEqual(result, .found(.localFile(URL(fileURLWithPath: "/new.m4a"))))
     }
 
-    func testCoverUsesHistoryWhenTheTaskIsGone() async throws {
+    func testCoverUsesHistoryOfTheSameVideoOnly() async throws {
         var result = try await lookUpCover(hits: [HistoryHit(quality: "1080P", uri: "photos://hit", timestamp: 1)])
-        XCTAssertEqual(result, .found(.photoLibrary(localIdentifier: "hit"), nil))
-        let item = coverHistory(uri: "photos://row")
-        result = try await lookUpCover(history: [item])
-        XCTAssertEqual(result, .found(.photoLibrary(localIdentifier: "row"), item))
-        // Another video from the same page.
-        result = try await lookUpCover(history: [coverHistory(title: "视频 2", uri: "photos://row")])
+        XCTAssertEqual(result, .found(.photoLibrary(localIdentifier: "hit")))
+        // Another video of the same post can have the same link and title.
+        let other = HistoryItem(id: 7, title: "视频", platform: "B站", sourceURL: Self.coverLink,
+                                savedURI: "photos://other", sizeBytes: 1)
+        result = try await lookUpCover(tasks: [coverTask(.done, uri: "photos://other", key: "BiliBili:2")], history: [other])
         XCTAssertEqual(result, .notReady(started: false))
+    }
+
+    func testCoverStillOpensAfterTheTaskListIsCleared() async throws {
+        let queue = FakeDownloadQueue()
+        let vm = HomeViewModel(parseService: MockParseService(), downloadQueue: queue, panEngine: FakePanEngine(),
+                               mediaSaver: FileSaver())
+        await vm.submitVideoURLs([Self.coverLink])
+        let cardID = try XCTUnwrap(vm.cards.first?.id)
+        let task = try await vm.enqueueCard(cardID: cardID)
+        let record = try XCTUnwrap(task)
+        let done = record.updating(status: .done, savedURI: "photos://mine")
+        vm.rememberSavedFile(.taskCompleted(coverTask(.done, uri: "photos://other"), toastMessage: ""))
+        vm.rememberSavedFile(.taskCompleted(done, toastMessage: ""))
+        await queue.cancel(taskID: record.id)
+        await queue.clearFinished()
+        let left = await queue.tasks()
+        XCTAssertTrue(left.isEmpty)
+        let result = await vm.downloadedMedia(cardID: cardID)
+        XCTAssertEqual(result, .found(.photoLibrary(localIdentifier: "mine")))
     }
 
     func testCoverFindsTaskEnqueuedFromCardWithoutVideoKey() async throws {

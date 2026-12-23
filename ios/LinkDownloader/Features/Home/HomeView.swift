@@ -846,19 +846,15 @@ struct HomeView: View {
               viewModel.cards.contains(where: { $0.id == card.id }), let media = card.parsedMedia else { return }
         let verb = media.isGallery ? "查看" : "播放"
         switch result {
-        case .found(.localFile(let url), let history):
+        case .found(.localFile(let url)):
             if RootMediaPresenter.playableExtensions.contains(url.pathExtension.lowercased()) {
-                playerTarget = MediaPlayerTarget(title: media.title, source: .localFile(url), history: history)
+                playerTarget = MediaPlayerTarget(title: media.title, source: .localFile(url))
             } else {
                 quickLookURL = url
             }
-        case .found(.photoLibrary(let id), let history):
-            playerTarget = MediaPlayerTarget(
-                title: media.title,
-                source: .photoLibrary(localIdentifier: id),
-                history: history
-            )
-        case .found(.missing, _), .missing:
+        case .found(.photoLibrary(let id)):
+            playerTarget = MediaPlayerTarget(title: media.title, source: .photoLibrary(localIdentifier: id))
+        case .found(.missing), .missing:
             router.showToast("原文件不存在或已被移动，可以再次下载")
         case .notReady(let started):
             router.showToast(started ? "还没下完，下完后点封面就能\(verb)" : "还没下载，下完后点封面就能\(verb)")
