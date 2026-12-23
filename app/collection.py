@@ -10,6 +10,7 @@ import re
 import urllib.parse
 
 from . import bilibili
+from .fsutil import clean_text
 
 MAX_ENTRIES = 1000
 MAX_PAGES = 3000        # B站 合集里每集的分P都展开时，最多列这么多行
@@ -219,4 +220,4 @@ def from_playlist(pl, kind=None):
                 e['playlet'] = {'id': str(e['id']), 'title': e['title']}
     if (pl or {}).get('uploader'):
         col['uploader'] = pl['uploader']
-    return col
+    return clean_text(col)

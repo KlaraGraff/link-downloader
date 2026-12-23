@@ -4,6 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from .. import collection, explain, core
+from ..fsutil import clean_text
 
 
 @dataclass
@@ -145,7 +146,7 @@ class Parser:
             on_error(url, core.HDR_ONLY_MSG, '')
             return
         if probe:      # 从选集里加入的视频不用再查一遍所属合集
-            video.collection = collection.probe(info, url, lambda u: self._flat(u, settings))
+            video.collection = clean_text(collection.probe(info, url, lambda u: self._flat(u, settings)))
         on_result(url, video)
 
     def _bili_list(self, url, settings, on_expand, on_error, on_status=None):
@@ -182,6 +183,7 @@ class Parser:
 
     @staticmethod
     def _make(url, info, settings, locked=''):
+        info = clean_text(info)
         return ParsedVideo(
             url=url, info=info,
             title=info.get('title') or info.get('id') or url,

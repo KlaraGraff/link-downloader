@@ -11,6 +11,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from .. import danmaku, danmaku_seg, fastdl, ffprog, fragfix, core
 from ..config import ffmpeg_dir
+from ..fsutil import clean_text
 from .redaction import redact
 
 _EXE = '.exe' if os.name == 'nt' else ''
@@ -793,7 +794,7 @@ class DownloadManager:
             retired.set()
         if task._stop:
             raise fastdl.Cancelled()
-        new = y.YoutubeDL.sanitize_info(result, True)
+        new = clean_text(y.YoutubeDL.sanitize_info(result, True))
         if new.get('_type') == 'playlist' or not (new.get('formats') or new.get('url')):
             raise y.DownloadError(f'重新解析 {url} 没有拿到下载地址')
         expected = old.get('vd_source_id') or old.get('id')

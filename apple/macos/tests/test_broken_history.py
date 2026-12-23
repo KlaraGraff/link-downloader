@@ -54,6 +54,19 @@ class BrokenHistoryTest(unittest.TestCase):
             raw = f.read()
         self.check_started_again(raw)
 
+    def test_damage_that_breaks_the_error_message(self):
+        history, _ = self.open()
+        history.conn.close()
+        with open(self.path, 'rb') as f:
+            raw = f.read()
+        raw = raw.replace(b'tabledownloadsdownloads', b'table\xff\xfewnloadsdownloads', 1).replace(
+            b'CREATE TABLE downloads', b'CREATE \xff\xfeBLE downloads', 1)
+        with open(self.path, 'wb') as f:
+            f.write(raw)
+        with self.assertRaises(UnicodeDecodeError):
+            History(self.path)
+        self.check_started_again(raw)
+
     def damaged_with_log(self):
         """A damaged database whose latest records are only in its -wal. Returns the bytes of both."""
         source = os.path.join(self.folder, 'source.db')

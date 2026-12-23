@@ -141,7 +141,12 @@ def _dump_array(out, items):
         if start:
             out.write(', ')
         # 去掉每批的外层方括号，批间沿用 json.dump 的默认分隔符。
-        out.write(json.dumps(items[start:start + batch], ensure_ascii=False, default=str)[1:-1])
+        text = json.dumps(items[start:start + batch], ensure_ascii=False, default=str)
+        try:
+            text.encode('utf-8')
+        except UnicodeEncodeError:      # 一个任务里有半个表情，不能让整份列表都存不下来
+            text = json.dumps(items[start:start + batch], default=str)
+        out.write(text[1:-1])
     out.write(']')
 
 

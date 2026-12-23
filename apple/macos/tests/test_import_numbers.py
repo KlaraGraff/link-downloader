@@ -3,7 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation
 
@@ -85,6 +85,27 @@ class ImportNumbersTest(unittest.TestCase):
         with patch('os.replace', look):
             config.import_legacy(self.old, dest=self.data)
         self.assertEqual(seen, [config.IMPORTED])
+
+    def test_files_of_a_stopped_import_are_not_mixed_in(self):
+        for ext in ('', '-wal', '-shm', '-journal'):
+            with open(self.path + '.importing' + ext, 'wb') as f:
+                f.write(b'garbage' * 1000)
+        with patch('sqlite3.connect', wraps=sqlite3.connect) as connect:
+            connect.side_effect = lambda path, *a, **k: (self.assertEqual(
+                [n for n in os.listdir(self.data) if n.startswith('history.db.importing')], ['history.db.importing']), DEFAULT)[1]
+            config.import_legacy(self.old, dest=self.data)
+        self.check(self.open())
+        self.assertEqual(os.listdir(self.data), ['history.db'])
+
+    def test_unreadable_damage_does_not_stop_the_app(self):
+        path = os.path.join(self.old, 'history.db')
+        with open(path, 'rb') as f:
+            raw = f.read()
+        with open(path, 'wb') as f:             # a broken name in the table list, which SQLite quotes in its message
+            f.write(raw.replace(b'tabledownloadsdownloads', b'table\xff\xfewnloadsdownloads', 1).replace(b'CREATE TABLE downloads', b'CREATE \xff\xfeBLE downloads', 1))
+        with self.assertRaises(OSError):
+            config.import_legacy(self.old, dest=self.data)
+        self.assertEqual(self.open().recent()[0]['title'], '现在的')
 
     def test_a_read_only_copy_becomes_writable(self):
         os.chmod(os.path.join(self.old, 'history.db'), 0o400)
