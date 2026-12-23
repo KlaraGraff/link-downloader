@@ -227,6 +227,49 @@ final class GRDBDownloadStoreTests: XCTestCase {
         XCTAssertEqual(resourceValues.isExcludedFromBackup, true)
     }
 
+    func testDamagedDatabaseIsKeptAndNewTasksArePersisted() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: dir) }
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("ios.sqlite")
+        let damaged = Data(repeating: 0x41, count: 8192)
+        try damaged.write(to: url)
+
+        let store = GRDBDownloadStore(lazyDatabaseURL: url)
+        try await store.upsertTask(DownloadTaskRecord(
+            id: "new", title: "新任务", platform: "B站", optionLabel: "1080P", status: .paused))
+
+        let reopened = GRDBDownloadStore(lazyDatabaseURL: url)
+        let ids = try await reopened.fetchAllTasks().map(\.id)
+        XCTAssertEqual(ids, ["new"])
+        let kept = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("ios.sqlite.broken-") }
+        XCTAssertEqual(try kept.map { try Data(contentsOf: $0) }, [damaged])
+    }
+
+    func testUnavailableDatabaseReportsErrorAndRecovers() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        // A file where the folder should be: the database can't be opened, but nothing is damaged.
+        let dir = root.appendingPathComponent("blocked")
+        try Data("x".utf8).write(to: dir)
+        let store = GRDBDownloadStore(lazyDatabaseURL: dir.appendingPathComponent("ios.sqlite"))
+        let task = DownloadTaskRecord(id: "a", title: "A", platform: "B站", optionLabel: "1080P", status: .paused)
+        do {
+            try await store.upsertTask(task)
+            XCTFail("A task that can't be saved must not look saved")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: dir), Data("x".utf8))
+
+        try fm.removeItem(at: dir)
+        try await store.upsertTask(task)
+        let ids = try await store.fetchAllTasks().map(\.id)
+        XCTAssertEqual(ids, ["a"])
+    }
+
     func testAtomicReplaceChunksBatchDownloadingFlushAndZeroNewMigrations() async throws {
         let store = try GRDBDownloadStore.inMemory()
 
