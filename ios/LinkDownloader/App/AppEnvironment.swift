@@ -625,6 +625,8 @@ final class AppEnvironment {
             }
             self.systemPausedPanIDs.formUnion(pausedIDs)
             await self.resumePanIfAllowed()
+            // Last, so that a slow worker does not take the time of the other tasks.
+            await coreServices.downloadQueue.waitForStops(until: isExpired)
         }
     }
 

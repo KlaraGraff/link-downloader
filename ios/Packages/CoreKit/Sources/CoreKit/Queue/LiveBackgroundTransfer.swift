@@ -78,6 +78,19 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
 
     private var onSuspendForHandoff: (@Sendable (String) async -> Bool)?
+    private var isHandoffWanted: (@Sendable (String) async -> Bool)?
+    private var onHandoffDropped: (@Sendable (String) async -> Void)?
+
+    /// Asked again right before the system download starts: the user may have stopped the task meanwhile.
+    func setHandoffCheck(_ check: @escaping @Sendable (String) async -> Bool) {
+        stateLock.withLock { isHandoffWanted = check }
+    }
+
+    /// Called when a suspended task gets no system download, so the queue can take it back.
+    func setHandoffDroppedHandler(_ handler: @escaping @Sendable (String) async -> Void) {
+        stateLock.withLock { onHandoffDropped = handler }
+    }
+
     private var onChunksReconciled: (@Sendable (_ taskIDs: [String], _ waitForCompletion: Bool) async -> Void)?
 
     private let delegateQueue: OperationQueue
@@ -431,6 +444,17 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 return (false, [])
             }
         }
+        let outcome = try await startHandoff(taskID: taskID, isExpired: isExpired)
+        if !outcome.eligible {
+            await stateLock.withLock { onHandoffDropped }?(taskID)
+        }
+        return outcome
+    }
+
+    private func startHandoff(
+        taskID: String,
+        isExpired: @Sendable () -> Bool
+    ) async throws -> (eligible: Bool, ranges: [BackgroundChunkRange]) {
         guard !isReclaiming(taskID), !isExpired() else {
             return (false, [])
         }
@@ -523,9 +547,6 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         }
 
         guard !chunkRecordsToInsert.isEmpty else { return (true, []) }
-        guard !isReclaiming(taskID), !isExpired() else {
-            return (false, [])
-        }
 
         let preHandoffDownloadedBytes = max(0, totalPlanBytes - totalRemainingBytes)
         let plan = BackgroundHandoffPlan(
@@ -534,21 +555,25 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             preHandoffDownloadedBytes: preHandoffDownloadedBytes,
             streams: streamMetas
         )
-        try BackgroundHandoffPlanStore.save(plan, paths: paths)
-        stateLock.withLock {
-            handoffPlansByTaskID[taskID] = plan
+        // `cancelAndReclaim` waits for this lock, so a stop either shows up in the check or cleans up what follows.
+        let (records, ranges) = (chunkRecordsToInsert, allRanges)
+        return try await pumpGate.withLock(for: taskID) {
+            let check = stateLock.withLock { isHandoffWanted }
+            let wanted = await check?(taskID) ?? true
+            guard wanted, !isReclaiming(taskID), !isExpired() else { return (false, []) }
+
+            try BackgroundHandoffPlanStore.save(plan, paths: paths)
+            stateLock.withLock { handoffPlansByTaskID[taskID] = plan }
+            let insertedChunks = try await store.replaceChunks(taskID: taskID, with: records)
+
+            // 5. Submit only up to `maxConcurrentTasks` (4) slices in a single batched `markChunksDownloading` transaction.
+            _ = try await pumpPendingChunksLocked(
+                forTaskID: taskID,
+                initialPendingChunks: insertedChunks,
+                fallbackMeta: nil
+            )
+            return (true, ranges)
         }
-
-        let insertedChunks = try await store.replaceChunks(taskID: taskID, with: chunkRecordsToInsert)
-
-        // 5. Submit only up to `maxConcurrentTasks` (4) slices in a single batched `markChunksDownloading` transaction.
-        _ = try await pumpPendingChunks(
-            forTaskID: taskID,
-            initialPendingChunks: insertedChunks,
-            fallbackMeta: nil
-        )
-
-        return (true, allRanges)
     }
 
     /// Pumps `.pending` chunks into `URLSession` up to `maxConcurrentTasks` (4) in-flight slices per task.
