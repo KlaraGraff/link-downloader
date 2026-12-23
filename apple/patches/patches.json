@@ -56,8 +56,8 @@
         "tools/offline/media.py",
         "tools/offline/updates.py"
       ],
-      "max_changed_lines": 145,
-      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks. Shared isolation replaces the standalone testkit APPDATA setup. Each download start refreshes saved file identities (P26).",
+      "max_changed_lines": 147,
+      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks. Shared isolation replaces the standalone testkit APPDATA setup. Each download start refreshes saved file identities, and each stop flushes the partial files (P26).",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Pure stdlib '.exe' if os.name == 'nt' else '' and module-level DANMAKU_FONT constant; also fixes upstream ubuntu-latest CI skipping ffmpeg tests."
@@ -632,8 +632,8 @@
         "app/task_files.py",
         "pan/internal/fsutil/publish_other.go"
       ],
-      "max_changed_lines": 205,
-      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive.",
+      "max_changed_lines": 260,
+      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive. Partial files are reused under a new number only if they were flushed to the disk when the task stopped.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Preserve user files during staged publication on removable volumes."
