@@ -24,6 +24,9 @@ final class HomeResultCard: Identifiable {
     var state: HomeCardState
     var lastClipRange: TimeRangeSeconds?
     var enqueuedCount: Int = 0
+    var enqueuedTaskIDs: Set<String> = []
+    /// Files saved by this card's tasks, kept after the task list is cleared.
+    var savedFiles: [String: Date] = [:]
     var isSavingCover: Bool = false
 
     init(
@@ -61,6 +64,15 @@ final class HomeResultCard: Identifiable {
         }
         return media.options[selectedOptionIndex]
     }
+}
+
+/// What a tap on a result card's cover finds.
+enum DownloadedMediaLookup: Equatable, Sendable {
+    case found(ResolvedMediaAsset)
+    /// Nothing to open yet; `started` when a task for it is still queued, running, paused or failed.
+    case notReady(started: Bool)
+    /// It was downloaded, but the file is gone.
+    case missing
 }
 
 /// Classification of incoming text routed to video, pan, Telegram, or mixed flows.
@@ -337,6 +349,11 @@ final class HomeViewModel {
         self.preferencesStore = core.preferencesStore
         self.mediaSaver = core.mediaSaver
         self.storagePaths = core.paths
+        Task { [weak self, queue = core.downloadQueue] in
+            for await event in await queue.events() {
+                self?.rememberSavedFile(event)
+            }
+        }
     }
 
     func loadDefaultPreferences() async {
@@ -678,6 +695,7 @@ final class HomeViewModel {
             pickedImageIndices: picked?.sorted()
         )
         card.enqueuedCount += 1
+        card.enqueuedTaskIDs.insert(record.id)
         return record
     }
 
@@ -741,6 +759,42 @@ final class HomeViewModel {
             }
         }
         return enqueuedCount
+    }
+
+    // MARK: - Open Downloaded File
+
+    /// Finds the newest file still present for this card. `videoKey` alone identifies a video: several
+    /// on one page can share both link and title, so History rows are not matched by those.
+    func downloadedMedia(cardID: String) async -> DownloadedMediaLookup {
+        guard let card = cards.first(where: { $0.id == cardID }), let media = card.parsedMedia else {
+            return .notReady(started: false)
+        }
+        let videoKey = media.videoKey ?? ""
+        let tasks = await downloadQueue.tasks().filter {
+            card.enqueuedTaskIDs.contains($0.id) || (!videoKey.isEmpty && $0.mediaKey == videoKey)
+        }
+
+        var saved: [(uri: String, date: Date)] = card.savedFiles.map { ($0.key, $0.value) }
+        saved += tasks.compactMap { task in task.savedURI.map { ($0, task.updatedAt) } }
+        saved += media.historyHits.map { ($0.uri, Date(timeIntervalSince1970: $0.timestamp)) }
+
+        for entry in saved.sorted(by: { $0.date > $1.date }) where !entry.uri.isEmpty {
+            let asset = await mediaSaver?.resolveAsset(savedURI: entry.uri) ?? .missing
+            if asset != .missing { return .found(asset) }
+        }
+        if tasks.contains(where: { $0.status.isActive || $0.status == .paused || $0.status == .failed }) {
+            return .notReady(started: true)
+        }
+        let wasDownloaded = !saved.isEmpty || tasks.contains { $0.status == .done }
+        return wasDownloaded ? .missing : .notReady(started: false)
+    }
+
+    /// A finished task may be cleared from the list before its cover is tapped.
+    func rememberSavedFile(_ event: DownloadQueueEvent) {
+        guard case .taskCompleted(let record, _) = event, let uri = record.savedURI else { return }
+        for card in cards where card.enqueuedTaskIDs.contains(record.id) {
+            card.savedFiles[uri] = record.updatedAt
+        }
     }
 
     // MARK: - Cover Save

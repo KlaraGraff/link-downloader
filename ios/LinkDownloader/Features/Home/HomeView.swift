@@ -1,5 +1,6 @@
 import CoreKit
 import PanKit
+import QuickLook
 import SwiftUI
 
 /// Home screen: Claude-style greeting empty state + parsed result cards + bottom composer with smart link routing (WO-05).
@@ -23,6 +24,8 @@ struct HomeView: View {
     @State private var pendingPostOptionsAction: (() -> Void)?
     @State private var isTorrentImporterPresented: Bool = false
     @State private var deferredAutoSubmitText: String?
+    @State private var playerTarget: MediaPlayerTarget?
+    @State private var quickLookURL: URL?
     @FocusState private var isInputFocused: Bool
 
     init(showsMenuButton: Bool, viewModel: HomeViewModel) {
@@ -269,6 +272,10 @@ struct HomeView: View {
             ) { result in
                 handleTorrentImportResult(result)
             }
+            .quickLookPreview($quickLookURL)
+            .fullScreenCover(item: $playerTarget) { target in
+                MediaPlayerSheet(target: target)
+            }
     }
 
     // MARK: - Empty Hero (M0 Greeting Preserved)
@@ -351,6 +358,9 @@ struct HomeView: View {
                                         router.showToast("保存封面失败：\(error.localizedDescription)")
                                     }
                                 }
+                            },
+                            onOpenDownloaded: {
+                                Task { await openDownloaded(card) }
                             },
                             onDownload: {
                                 Task { await enqueueCardAndNotify(cardID: card.id) }
@@ -826,6 +836,28 @@ struct HomeView: View {
             }
         } catch {
             router.showToast("加入下载失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func openDownloaded(_ card: HomeResultCard) async {
+        let result = await viewModel.downloadedMedia(cardID: card.id)
+        // A second tap, a page change or a removed card can come first; do not open on top of it.
+        guard playerTarget == nil, quickLookURL == nil, router.path.isEmpty,
+              viewModel.cards.contains(where: { $0.id == card.id }), let media = card.parsedMedia else { return }
+        let verb = media.isGallery ? "查看" : "播放"
+        switch result {
+        case .found(.localFile(let url)):
+            if RootMediaPresenter.playableExtensions.contains(url.pathExtension.lowercased()) {
+                playerTarget = MediaPlayerTarget(title: media.title, source: .localFile(url))
+            } else {
+                quickLookURL = url
+            }
+        case .found(.photoLibrary(let id)):
+            playerTarget = MediaPlayerTarget(title: media.title, source: .photoLibrary(localIdentifier: id))
+        case .found(.missing), .missing:
+            router.showToast("原文件不存在或已被移动，可以再次下载")
+        case .notReady(let started):
+            router.showToast(started ? "还没下完，下完后点封面就能\(verb)" : "还没下载，下完后点封面就能\(verb)")
         }
     }
 
