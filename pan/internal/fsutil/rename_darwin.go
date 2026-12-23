@@ -71,6 +71,9 @@ func copyNew(src, dst string, accept func(string, *os.File) bool) (map[string]os
 		if rel == "." {
 			rel = ""
 		}
+		if _, ok := AppleDouble(path); ok && accept != nil && !accepted(path, rel, accept) {
+			return nil // 随它说明的文件一起被系统删掉
+		}
 		var digest []byte
 		if !before.IsDir() {
 			digest, err = digestFile(path)
@@ -129,6 +132,15 @@ func copyNew(src, dst string, accept func(string, *os.File) bool) (map[string]os
 		}
 	}
 	return copied, nil
+}
+
+func accepted(path, rel string, accept func(string, *os.File) bool) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	return accept(rel, f)
 }
 
 func digestFile(path string) ([]byte, error) {

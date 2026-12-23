@@ -113,6 +113,24 @@ func (w *workFiles) accept(i int, h *os.File) bool {
 	return w.guard == nil || w.guard.Accept(w.rel(i), h)
 }
 
+// ExFAT、FAT 的空文件写进第一批数据后会换编号。句柄打开时核对过，照它更新。
+func (w *workFiles) written(i int, h *os.File) {
+	st, err := h.Stat()
+	if err != nil {
+		return
+	}
+	if p := filepath.Join(w.root, w.names[i]); w.owned[p] != nil {
+		w.owned[p] = st
+		return
+	}
+	if w.original != nil {
+		w.original = st
+	}
+	if w.guard != nil && w.guard.Written != nil {
+		w.guard.Written(w.relative(i), h)
+	}
+}
+
 func (w *workFiles) ownsSpillDir() bool {
 	st, err := os.Lstat(w.spill)
 	return err == nil && st.IsDir() && st.Mode()&os.ModeSymlink == 0 && os.SameFile(w.spillDir, st)

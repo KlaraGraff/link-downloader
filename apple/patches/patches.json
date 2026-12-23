@@ -293,7 +293,7 @@
         "pan/internal/fsutil/rename_darwin.go",
         "pan/internal/fsutil/rename_darwin_test.go"
       ],
-      "max_changed_lines": 600,
+      "max_changed_lines": 640,
       "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Mirrors rename_linux.go with renamex_np(RENAME_EXCL).",
       "upstream_pr": {
         "status": "none",
@@ -560,7 +560,7 @@
         "pan/internal/queue/types.go",
         "pan/internal/queue/system_pause_test.go"
       ],
-      "max_changed_lines": 330,
+      "max_changed_lines": 350,
       "reason": "Only the queue can atomically distinguish user pauses from running transfers still cancelling and preserve failed jobs. The shared manager budget also covers A18 publication collision retries.",
       "upstream_pr": {
         "status": "none",
@@ -913,6 +913,9 @@
         "ios"
       ],
       "files": [
+        "pan/internal/engine/download.go",
+        "pan/internal/fsutil/appledouble.go",
+        "pan/internal/provider/torrent/writers.go",
         "pan/internal/queue/files.go",
         "pan/internal/queue/files_unix.go",
         "pan/internal/queue/files_windows.go",
@@ -922,8 +925,8 @@
         "pan/internal/queue/volume_other.go",
         "pan/internal/queue/volume_test.go"
       ],
-      "max_changed_lines": 430,
-      "reason": "Saved file IDs include the device number, which can change for the same volume after a restart or reconnect. Unfinished tasks then failed for good. A drive pulled out during a download left a newer file without saved progress, which also failed for good; it now starts over in a new file. The same goes for any file that can't be recognized after a reconnect, as on ExFAT, where file numbers change too. The calls in manager.go are counted under P23.",
+      "max_changed_lines": 600,
+      "reason": "Saved file IDs include the device number, which can change for the same volume after a restart or reconnect. Unfinished tasks then failed for good. A drive pulled out during a download left a newer file without saved progress, which also failed for good; it now starts over in a new file. The same goes for any file that can't be recognized after a reconnect. On macOS an empty ExFAT or FAT file has a placeholder number, so the number is saved again once the file holds data, and the system's ._ files there don't block a torrent folder. The calls in manager.go are counted under P23.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Keep unfinished downloads on external drives and after a restart on Unix systems."

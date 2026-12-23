@@ -309,3 +309,110 @@ func TestTorrentStartsOverWhenUnclear(t *testing.T) {
 		sameFile(t, old, []byte("newer"))
 	}
 }
+
+// macOS 的 ExFAT、FAT：空文件用临时编号，有数据后才是固定编号。
+func emptyFilesHavePlaceholders(t *testing.T) {
+	real := fileID
+	fileID = func(f *os.File, st os.FileInfo) string {
+		id := real(f, st)
+		if dev, _, ok := strings.Cut(id, ":"); ok && st.Size() == 0 {
+			return dev + ":fffffffffffffffd"
+		}
+		return id
+	}
+	t.Cleanup(func() { fileID = real })
+}
+
+func TestDownloadWithPlaceholderNumbers(t *testing.T) {
+	emptyFilesHavePlaceholders(t)
+	m, id, path, data := reopenHalfway(t, func(*Task) {}) // 下到一半关掉，重新接上后设备号也变了
+	got := singleResult(t, m, id)
+	if got.Status != StatusCompleted || got.FilePath != path || got.Notice != "" {
+		t.Fatalf("应接着原文件下完：%s %s %s %s", got.Status, got.Error, got.FilePath, got.Notice)
+	}
+	sameFile(t, path, data)
+
+	srv := httptest.NewServer(&fileServer{data: data})
+	defer srv.Close()
+	got = singleResult(t, m, addURL(t, m, srv.URL+"/b.bin").ID)
+	if got.Status != StatusCompleted || got.Notice != "" {
+		t.Fatalf("普通下载应直接完成：%s %s", got.Status, got.Error)
+	}
+	sameFile(t, got.FilePath, data)
+}
+
+func TestTorrentWithPlaceholderNumbers(t *testing.T) {
+	emptyFilesHavePlaceholders(t)
+	m := newManager(t, t.TempDir(), t.TempDir(), nil, nil)
+	defer m.Close()
+	dir := t.TempDir()
+	v := &Task{ID: "x", Name: "out", SaveDir: dir, FilePath: filepath.Join(dir, "out"), Provider: share.Torrent, Tracking: true}
+	files := []string{"a", "empty"}
+	if err := m.prepareTorrent(context.Background(), v, files, nil); err != nil {
+		t.Fatal(err)
+	}
+	h, err := os.OpenFile(filepath.Join(v.workingPath(), "a"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	if _, err := h.Write([]byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	m.followFile(v, "a", h)
+	if err := m.recordTorrent(v, false, &engine.OutputGuard{}); err != nil {
+		t.Fatalf("自己写的文件应认得出：%v", err)
+	}
+	otherDevice(v.Outputs)
+	if err := m.preparePath(v, &engine.Source{RelativeFiles: files}); err != nil || v.Notice != "" {
+		t.Fatalf("应接着用原来的文件：%v %s", err, v.Notice)
+	}
+}
+
+// 换进来的文件不能借 followFile 混进来：只看一直开着的句柄。
+func TestReplacedFileIsNotFollowed(t *testing.T) {
+	emptyFilesHavePlaceholders(t)
+	dl := t.TempDir()
+	m := newManager(t, t.TempDir(), dl, nil, func(s *config.Settings) { s.MaxAutoRetries = 0 })
+	defer m.Close()
+	tail := make(chan struct{})
+	srv := httptest.NewServer(&fileServer{data: randBytes(4 << 20), tail: tail})
+	defer srv.Close()
+	id := addURL(t, m, srv.URL+"/a.bin").ID
+	waitFor(t, "开始有进度", func() bool { g, _ := m.Get(id); return g.Downloaded > 256<<10 })
+	part := filepath.Join(dl, "a.bin") + partialExt
+	if err := os.Rename(part, part+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(part, []byte("mine"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	close(tail)
+	if got := singleResult(t, m, id); got.Status != StatusFailed || !strings.Contains(got.Error, "已变动") {
+		t.Fatalf("不能认领换进来的文件：%s %s", got.Status, got.Error)
+	}
+	if err := m.Remove(id, true); err != nil {
+		t.Fatal(err)
+	}
+	sameFile(t, part, []byte("mine"))
+}
+
+// ExFAT 上系统给每个文件配一个 “._文件名”，不能因此不交付；别的文件仍要拦下。
+func TestTorrentTreeAllowsAppleDouble(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "pack.pandl")
+	put(t, filepath.Join(root, "b", "c"), []byte("data"))
+	keep, _ := identify(root, filepath.Join("b", "c"), false)
+	double := []byte("\x00\x05\x16\x07\x00\x02\x00\x00")
+	put(t, filepath.Join(root, "._b"), double)
+	put(t, filepath.Join(root, "b", "._c"), double)
+	if err := checkTorrentTree(root, []OutputFile{keep}); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string][]byte{"._other": double, filepath.Join("b", "._c"): []byte("mine")} {
+		put(t, filepath.Join(root, name), body)
+		if err := checkTorrentTree(root, []OutputFile{keep}); err == nil {
+			t.Fatalf("%s 不是系统配的文件，应当拦下", name)
+		}
+		os.Remove(filepath.Join(root, name))
+	}
+}

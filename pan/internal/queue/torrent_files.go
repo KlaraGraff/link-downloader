@@ -331,6 +331,9 @@ func checkTorrentTree(root string, outputs []OutputFile) error {
 		if err == nil && known[rel] && d.Type()&os.ModeSymlink == 0 {
 			return nil
 		}
+		if owner, ok := fsutil.AppleDouble(p); ok && err == nil && known[filepath.Join(filepath.Dir(rel), owner)] {
+			return nil
+		}
 		if err != nil || rel == "." {
 			return torrentChanged()
 		}

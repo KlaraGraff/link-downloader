@@ -270,3 +270,29 @@ func TestLateDestinationWinsWithoutExclusiveRename(t *testing.T) {
 		}
 	}
 }
+
+// ExFAT 的 “._文件名” 不是成品，也不能让整个文件夹交付不了。登记过的同名成品照常复制。
+func TestCopyTreeSkipsAppleDouble(t *testing.T) {
+	old := renameNoReplace
+	defer func() { renameNoReplace = old }()
+	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	if err := os.Mkdir(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	double := "\x00\x05\x16\x07rest"
+	for name, body := range map[string]string{"a": "data", "._a": double, "._own": double} {
+		if err := os.WriteFile(filepath.Join(src, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	accept := func(rel string, _ *os.File) bool { return rel == "a" || rel == "._own" }
+	copied, err := PublishChecked(src, dst, accept)
+	if err != nil || len(copied) != 2 || copied["a"] == nil || copied["._own"] == nil {
+		t.Fatalf("%v %v", copied, err)
+	}
+	if _, err := os.Lstat(filepath.Join(dst, "._a")); !os.IsNotExist(err) {
+		t.Fatal("系统配的文件不该当成品复制")
+	}
+}

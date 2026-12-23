@@ -31,6 +31,8 @@ type Options struct {
 
 	// 队列已独占创建文件时，在截断或续写前核对实际打开的句柄。
 	AcceptFile func(*os.File) error
+	// 每次刷盘成功后，把还开着的文件交给队列看一眼，见 queue.followFile。
+	Synced func(*os.File)
 }
 
 const unknownEnd = math.MaxInt64
@@ -333,6 +335,8 @@ func (d *Download) Checkpoint() State {
 	if d.file != nil && d.flushErr == nil {
 		if d.flushErr = d.file.Sync(); d.flushErr != nil {
 			d.stopIO()
+		} else if d.opts.Synced != nil {
+			d.opts.Synced(d.file)
 		}
 	}
 	if d.flushErr != nil {
@@ -498,6 +502,9 @@ func (d *Download) closeFile() error {
 	if d.file != nil {
 		if d.flushErr == nil {
 			d.flushErr = d.file.Sync() // 暂停和断网也要确认写入结果
+			if d.flushErr == nil && d.opts.Synced != nil {
+				d.opts.Synced(d.file)
+			}
 		}
 		if err := d.file.Close(); d.flushErr == nil {
 			d.flushErr = err

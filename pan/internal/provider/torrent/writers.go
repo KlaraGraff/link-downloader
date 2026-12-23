@@ -142,7 +142,8 @@ func (p *checkedPiece) WriteAt(b []byte, off int64) (int, error) {
 			continue
 		}
 		h := w.open[i]
-		if h == nil {
+		fresh := h == nil
+		if fresh {
 			// 大批种子不应耗尽手机的文件句柄。
 			if len(w.open) >= 64 {
 				for old, file := range w.open {
@@ -170,6 +171,9 @@ func (p *checkedPiece) WriteAt(b []byte, off int64) (int, error) {
 		}
 		count, err := h.WriteAt(b[:e.Length], e.Start)
 		n += count
+		if fresh && count > 0 {
+			w.work.written(i, h)
+		}
 		if err != nil {
 			return n, err
 		}

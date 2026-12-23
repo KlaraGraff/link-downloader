@@ -96,6 +96,25 @@ func (m *Manager) rebind(t *Task, path string) {
 	m.mu.Unlock()
 }
 
+// macOS 上 ExFAT、FAT 的空文件只有临时编号，写进第一批数据后才换成固定的，之后重新接上硬盘也不变。
+// h 是核对过归属、一直开着的句柄，它现在的编号就是这个文件的。
+func (m *Manager) followFile(t *Task, rel string, h *os.File) {
+	st, err := h.Stat()
+	if err != nil {
+		return
+	}
+	id := fileID(h, st)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := slices.IndexFunc(t.Outputs, func(f OutputFile) bool { return f.Relative == rel })
+	if id == "" || i < 0 || t.Outputs[i].ID == id {
+		return
+	}
+	t.Outputs = slices.Clone(t.Outputs)
+	t.Outputs[i].ID = id
+	m.saveLocked()
+}
+
 // 硬盘重新接过，路径上有文件，但认不出是不是原件。在 rebind 之后调用。
 func (t *Task) unclearAfterRemount() bool {
 	path := t.workingPath()
