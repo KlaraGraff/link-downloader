@@ -28,15 +28,24 @@ class RenderFiles:
         # 只认任务开始转码前核对过的旧成品。读视频参数、建工作目录期间也可能有人放进同名文件。
         self.original = original
         self.owned = {}
+        self.handles = {}
 
     def reserve(self, name):
         path = os.path.join(self.folder, name)
-        with open(path, 'xb') as f:
-            info = os.fstat(f.fileno())
-            self.owned[path] = [info.st_dev, info.st_ino]
+        f = open(path, 'xb')
+        info = os.fstat(f.fileno())
+        self.owned[path] = [info.st_dev, info.st_ino]
+        if os.name == 'nt':     # Windows 上开着就不能改名，文件编号也不会变
+            f.close()
+        else:
+            self.handles[path] = f
         return path
 
     def check(self, path):
+        if path in self.handles:
+            # macOS 的 ExFAT、FAT 盘上，空文件写进数据或清空重写后会换编号。照一直开着的原件更新。
+            info = os.fstat(self.handles[path].fileno())
+            self.owned[path] = [info.st_dev, info.st_ino]
         if (not self.directory or self.directory != signature(self.folder, True)
                 or not self.owned.get(path) or (signature(path) or [])[:2] != self.owned[path]):
             raise OSError('转码文件已变动，已保留原文件')
@@ -46,6 +55,8 @@ class RenderFiles:
             with contextlib.suppress(OSError):
                 self.check(path)
                 os.remove(path)
+        for f in self.handles.values():
+            f.close()
         if self.directory and self.directory == signature(self.folder, True):
             with contextlib.suppress(OSError):
                 os.rmdir(self.folder)  # 有其他文件就保留
@@ -69,11 +80,15 @@ class RenderFiles:
         parent = os.path.dirname(os.path.abspath(self.dst))
         with tempfile.NamedTemporaryFile(dir=parent, delete=False) as output:
             tmp = output.name
-            info = os.fstat(output.fileno())
-            identity = [info.st_dev, info.st_ino]
+            identity = None
             try:
-                with open(src, 'rb') as incoming:
-                    shutil.copyfileobj(incoming, output)
+                try:
+                    with open(src, 'rb') as incoming:
+                        shutil.copyfileobj(incoming, output)
+                    output.flush()
+                finally:            # 有数据之后编号才固定，见 check
+                    info = os.fstat(output.fileno())
+                    identity = [info.st_dev, info.st_ino]
                 output.close()
                 if (signature(tmp) or [])[:2] != identity:
                     raise OSError('临时文件已变动')

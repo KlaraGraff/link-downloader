@@ -632,7 +632,7 @@
         "app/task_files.py",
         "pan/internal/fsutil/publish_other.go"
       ],
-      "max_changed_lines": 295,
+      "max_changed_lines": 305,
       "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive. Partial files are reused under a new number only if they were flushed to the disk when the task stopped. Finished files are flushed before they get their final name (call sites in P01 and P16).",
       "upstream_pr": {
         "status": "none",
@@ -934,6 +934,28 @@
       "conflict_risk": "low",
       "verified_by": [
         "cd pan && go test ./internal/queue -run Renumbered"
+      ],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P39",
+      "title": "Recognize own render files on ExFAT and FAT",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos"
+      ],
+      "files": [
+        "app/render_files.py"
+      ],
+      "max_changed_lines": 40,
+      "reason": "macOS gives an empty file on ExFAT and FAT a placeholder number, so GIF conversion and danmaku burning took their own output for a replaced file and always failed there. The number is read again from the open file. The same line in task_files.py is counted under P26.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Convert to GIF and burn danmaku on ExFAT drives on macOS."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python -B -m unittest apple.macos.tests.test_exfat_numbers"
       ],
       "removal_condition": "Merged upstream"
     }
