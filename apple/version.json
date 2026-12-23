@@ -1,6 +1,6 @@
 {
-  "apple_release": 2,
-  "ios_build": 9,
+  "apple_release": 3,
+  "ios_build": 10,
   "fork_repo": "KlaraGraff/link-downloader",
   "upstream_repo": "MoyerZhang-Claude/link-downloader"
 }
