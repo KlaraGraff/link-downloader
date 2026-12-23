@@ -1,7 +1,6 @@
 """电脑版下载队列、进度与收尾。"""
 import contextlib
 import copy
-import glob
 import os
 import re
 import threading
@@ -9,7 +8,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from .. import danmaku, danmaku_seg, fastdl, ffprog, fragfix, core
+from .. import danmaku, danmaku_seg, fastdl, ffprog, fragfix, fsutil, core
 from ..config import ffmpeg_dir
 from ..fsutil import clean_text
 from .redaction import redact
@@ -880,7 +879,7 @@ class DownloadManager:
             # 等下载位时目录可能变化。拿到名额后先按语言跳过有冲突的附件。
             def available(lang):
                 try:
-                    for path in glob.glob(glob.escape(f'{base}.{lang}.') + '*'):
+                    for path in fsutil.starting_with(f'{base}.{lang}.'):
                         task.files.check(path)
                     return True
                 except OSError:
@@ -1057,7 +1056,7 @@ class DownloadManager:
         bases = [os.path.splitext(p)[0] for p in videos]
         files = []                      # 字幕文件和其中一个视频同名（只留弹幕版时已经改成和弹幕版同名）
         for lang in langs:
-            hit = next((p for b in bases for p in glob.glob(glob.escape(f'{b}.{lang}.') + '*')), None)
+            hit = next((p for b in bases for p in fsutil.starting_with(f'{b}.{lang}.')), None)
             if hit:
                 files.append((lang, hit))
         videos = [p for p in videos if os.path.splitext(p)[1].lower() in self._SUB_CODEC]
@@ -1107,21 +1106,24 @@ class DownloadManager:
         self.log('info', f'[任务{task.id}] 字幕已放进视频文件：{"、".join(core.sub_name(x, x in autos) for x, _ in files)}')
 
     @staticmethod
-    def _publish_audio(source, target, root=None):
-        from ..task_files import _move_new, flush, flush_folders
+    def _publish_audio(source, target, root=None, files=None):
+        from ..task_files import _move_new, flush, flush_folders, signature
         flush(source)
         base = os.path.splitext(target)[0]
         for i in range(1, 10001):
             path = target if i == 1 else f'{base} ({i}).m4a'
             try:
-                _move_new(source, path)
+                moved = _move_new(source, path)
             except FileExistsError:
                 continue
             try:
                 flush_folders(os.path.dirname(path), root or os.path.dirname(path))
             except OSError:
-                with contextlib.suppress(OSError):
-                    _move_new(path, source)     # 放回临时目录，随任务清理，重试不会多出一份
+                if signature(path) == moved[0]:     # 还是我们的才动
+                    with contextlib.suppress(OSError):
+                        _move_new(path, source, moved)      # 放回临时目录，随任务清理，重试不会多出一份
+                        if files:
+                            files.remember(source)          # 靠复制放回的换了编号，不重新登记就清理不掉
                 raise
             return path
         raise OSError('同名音频太多，请更换下载目录')
@@ -1135,6 +1137,9 @@ class DownloadManager:
         if task._stop:
             raise InterruptedError()
         temp = task.files.temp(task._expected_name)
+        if os.path.lexists(temp):       # 上次暂停剩下的半个文件：ffmpeg -n 会当成已经做完
+            task.files.check(temp)
+            os.remove(temp)
         try:
             # 不允许自动转码。过滤器同时拒绝实际为 MP3 等非 AAC 的音轨。
             run_ffmpeg([os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE), '-v', 'error', '-n', '-xerror',
@@ -1148,7 +1153,7 @@ class DownloadManager:
             task.files.remember(temp)
         if task._stop:
             raise InterruptedError()
-        return self._publish_audio(temp, task._expected_name, task.out_dir)
+        return self._publish_audio(temp, task._expected_name, task.out_dir, task.files)
 
     def _make_gif(self, task):
         """X 的动图：把下载下来的 MP4 转成 GIF，转好后删掉 MP4（想要 MP4 的可以选「MP4 视频」）"""
