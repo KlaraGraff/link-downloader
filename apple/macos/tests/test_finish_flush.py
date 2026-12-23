@@ -115,6 +115,29 @@ class FinishFlushTest(unittest.TestCase):
             core.DownloadManager._publish_audio(str(source), str(self.root / 'a.m4a'))
         self.assertEqual((source.exists(), (self.root / 'a.m4a').exists()), (True, False))
 
+    def test_audio_moved_back_by_copying(self):
+        # Drives without hard links copy instead, so the file that comes back is a new one.
+        self.errors = {'folder': errno.EIO}
+        final, real = self.root / 'a.m4a', self.sync
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                files = self.make().files
+                source = files.temp(str(final))
+                Path(source).write_bytes(b'x')
+                files.remember(source)
+
+                def sync(path):
+                    if replaced and os.path.isdir(path):
+                        final.unlink()
+                        final.write_bytes(b'someone else')
+                    real(path)
+                with patch('os.link', side_effect=OSError(errno.ENOTSUP, 'none')), patch.object(task_files, '_sync', sync), \
+                        self.assertRaises(OSError):
+                    core.DownloadManager._publish_audio(source, str(final), files=files)
+                self.assertEqual((os.path.exists(source), final.exists()), (not replaced, replaced))
+                files.cleanup()
+                self.assertEqual([p.name for p in self.root.iterdir()], ['a.m4a'] if replaced else [])
+
     def test_pictures(self):
         info = {'id': 'g', 'title': 'post', 'webpage_url': 'https://example.invalid/g'}
         option = core.QualityOption('all', 'all', 'gallery', 'gallery')
