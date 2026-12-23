@@ -165,16 +165,33 @@ def signature(path, directory=False):
 
 def _sync(path):
     """等内容真正写到盘上。macOS 的 fsync 只送到硬盘的缓存，突然拔掉还是会丢。"""
-    with open(path, 'rb') as f:
+    f = os.open(path, os.O_RDONLY)      # 目录也能打开
+    try:
         if sys.platform == 'darwin':
             import fcntl
             try:
-                fcntl.fcntl(f.fileno(), fcntl.F_FULLFSYNC)
+                fcntl.fcntl(f, fcntl.F_FULLFSYNC)
                 return
             except OSError as exc:
                 if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY):
                     raise
-        os.fsync(f.fileno())
+        os.fsync(f)
+    finally:
+        os.close(f)
+
+
+def flush(path):
+    """成品用上最终的名字之前先写到盘上，改名后再写它所在的文件夹（名字记在那里）：显示完成后马上拔掉硬盘，也不会剩一个
+    坏文件。只在下载线程里调用。有的网络盘不支持，那就和以前一样；真的写不进去要报错，不能算下载完成。
+    Windows 只读打开的文件不能这样写，保持原样。"""
+    if os.name == 'nt':
+        return
+    try:
+        _sync(path)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY, errno.ENOSYS,
+                             errno.EPERM, errno.EACCES, errno.EBADF):
+            raise
 
 
 def renumbered(saved, now):
@@ -450,9 +467,12 @@ class TaskFiles:
                 moved = []
                 try:
                     for p, target in targets.items():
+                        flush(p)
                         if signature(p) != parts[p][2] or _content_hash(p) != parts[p][3]:
                             raise OSError('下载文件已变化，请重新下载')
                         moved.append((p, _move_new(p, target, (parts[p][2], parts[p][3]))))
+                    for parent in {os.path.dirname(t) for t in targets.values()}:
+                        flush(parent)
                 except OSError as e:
                     for p, published in reversed(moved):
                         if published and signature(targets[p]) == published[0]:

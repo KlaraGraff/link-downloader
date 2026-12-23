@@ -743,6 +743,8 @@ class DownloadManager:
             hint = f'{len(errors)} 个文件下载失败：{msg}（点重试会接着下没下好的）' if got['done'] else msg
             self._fail_task(task, error=hint, error_raw=raw)
             return
+        if got['new'] and not self._flushed(task, os.path.dirname(completed[0])):
+            return
         task.outputs = [outputs[k] for k in sorted(outputs) if outputs[k]]
         task.filepath = task._expected_name
         if len(jobs) == 1:      # 只有一个文件：扩展名可能按真实格式改过
@@ -824,7 +826,22 @@ class DownloadManager:
             time.sleep(0.2)
         return bool(task._stop)
 
+    def _flushed(self, task, *paths):
+        """写到盘上才能算完成。写不进去就算失败，文件都留着。"""
+        from ..task_files import flush
+        try:
+            for path in paths:
+                flush(path)
+            return True
+        except OSError as e:
+            hint, raw = core.friendly_error(e, task.video.url)
+            self._fail_task(task, error=hint, error_raw=raw)
+            return False
+
     def _finish(self, task, exists=False):
+        # 直播边录边写在最终的位置，没有移出这一步
+        if task.live and task.filepath and not self._flushed(task, task.filepath, os.path.dirname(task.filepath)):
+            return
         task.progress, task.speed, task.eta, task.stage = 1.0, 0, None, ''
         size = _file_size(task.filepath)
         if size:
@@ -1086,12 +1103,14 @@ class DownloadManager:
 
     @staticmethod
     def _publish_audio(source, target):
-        from ..task_files import _move_new
+        from ..task_files import _move_new, flush
+        flush(source)
         base = os.path.splitext(target)[0]
         for i in range(1, 10001):
             path = target if i == 1 else f'{base} ({i}).m4a'
             try:
                 _move_new(source, path)
+                flush(os.path.dirname(path))
                 return path
             except FileExistsError:
                 continue
