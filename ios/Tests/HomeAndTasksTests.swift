@@ -538,6 +538,23 @@ final class HomeAndTasksTests: XCTestCase {
                            sourceURL: Self.coverLink, savedURI: uri)
     }
 
+    func testSavedNoticeKeepsTheQueueTextAndCountsQuickFinishes() {
+        let vm = HomeViewModel()
+        let start = Date(timeIntervalSince1970: 100)
+        func finish(_ text: String, after seconds: Double) {
+            vm.announceSaved(.taskCompleted(coverTask(.done, uri: "photos://x"), toastMessage: text), now: start + seconds)
+        }
+        vm.announceSaved(.taskUpdated(coverTask(.running)), now: start)
+        XCTAssertNil(vm.savedNotice)
+        finish("✓ 已保存到「文件」App", after: 0)
+        XCTAssertEqual(vm.savedNotice?.text, "✓ 已保存到「文件」App")
+        finish("✓ 已保存到系统相册", after: 1)
+        finish("✓ 已保存到系统相册", after: 3)
+        XCTAssertEqual(vm.savedNotice?.text, "✓ 3 个下载都已保存")
+        finish("✓ 已保存到系统相册", after: 10)
+        XCTAssertEqual(vm.savedNotice?.text, "✓ 已保存到系统相册")
+    }
+
     /// Holds every `enqueue` until released, like a slow database write.
     private actor SlowQueue: DownloadQueue {
         let base = FakeDownloadQueue()
@@ -678,7 +695,9 @@ final class HomeAndTasksTests: XCTestCase {
         let record = try XCTUnwrap(task)
         let done = record.updating(status: .done, savedURI: "photos://mine")
         vm.rememberSavedFile(.taskCompleted(coverTask(.done, uri: "photos://other"), toastMessage: ""))
+        XCTAssertEqual(vm.cards.first?.wasDownloaded, false, "No play sign for another video")
         vm.rememberSavedFile(.taskCompleted(done, toastMessage: ""))
+        XCTAssertEqual(vm.cards.first?.wasDownloaded, true)
         await queue.cancel(taskID: record.id)
         await queue.clearFinished()
         let left = await queue.tasks()

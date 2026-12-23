@@ -355,6 +355,16 @@ struct ResultCardView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(palette.border, lineWidth: 1)
         )
+        .overlay {
+            if card.wasDownloaded && !media.isGallery {
+                Image(systemName: "play.fill")
+                    .font(.caption)
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(.black.opacity(0.5), in: Circle())
+                    .transition(.opacity)
+            }
+        }
         .onTapGesture(perform: onOpenDownloaded)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("封面")
