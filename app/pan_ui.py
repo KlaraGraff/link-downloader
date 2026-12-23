@@ -7,6 +7,7 @@
 import base64
 import logging
 import os
+import secrets
 import subprocess
 
 import shiboken6
@@ -1801,7 +1802,8 @@ class PanMixin:
             if self.history:
                 bid = self.history.add_batch(provider, share_id, title, url, save_dir, ids)
             else:
-                bid = min([0, *self.pan_batches, *self._pan_receipts.values()]) - 1
+                # 没有历史库时用负数。起点随机：库外的云盘标记按编号记，不能碰上以前某次的
+                bid = min([-(1 << 40) - secrets.randbelow(1 << 50), *self.pan_batches, *self._pan_receipts.values()]) - 1
             b = Batch({'id': bid, 'provider': provider, 'share_id': share_id, 'title': title, 'url': url,
                        'save_dir': save_dir, 'task_ids': ids, 'ts': now(), 'state': 'active', 'record_id': None})
             self.pan_batches[b.id] = b

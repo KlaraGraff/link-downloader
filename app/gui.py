@@ -274,7 +274,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._nav_hist, self._nav_pos = [], -1     # 去过的页面（鼠标侧键后退 / 前进）
         self.sections = {}
         try:
-            self.history = History()
+            self.history, broken = History.open()
+            if broken:
+                log.warning('下载历史已损坏，原件另存为 %s', broken)
+                QTimer.singleShot(2500, lambda: self.notify(
+                    f'下载历史已损坏，从空白重新开始。原文件还在数据文件夹里：{os.path.basename(broken)}', 'error'))
         except Exception as e:  # noqa: BLE001 - 历史库打不开时不影响下载
             self.history = None
             log.warning('打开下载历史失败: %s', e)
