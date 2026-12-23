@@ -13,6 +13,7 @@ import uuid
 
 
 from .config import FILENAME_TEMPLATES
+from .fsutil import same_name
 
 
 _publish_lock = threading.Lock()
@@ -168,6 +169,17 @@ def signature(path, directory=False):
         return None
 
 
+def _shadow(path):
+    """exFAT 存不了扩展属性，macOS 会在旁边另放一个「._原名」。是它的才返回路径，内容不像的当成别人的文件。"""
+    folder, name = os.path.split(path)
+    shadow = os.path.join(folder, '._' + name)
+    with contextlib.suppress(OSError):
+        if signature(shadow):
+            with open(shadow, 'rb') as f:
+                if f.read(4) == b'\x00\x05\x16\x07':
+                    return shadow
+
+
 def _sync(path):
     """等内容真正写到盘上。macOS 的 fsync 只送到硬盘的缓存，突然拔掉还是会丢。"""
     f = os.open(path, os.O_RDONLY)      # 目录也能打开
@@ -287,14 +299,17 @@ class TaskFiles:
         """yt-dlp 的 temp 和最终输出分开。同名的另一个任务不会复用这些分片。"""
         parent, name = os.path.split(os.path.abspath(target))
         with self._lock:
+            known = {same_name(p): s for p, s in self._files.items()}
+            shadows = {same_name(x) for x in map(_shadow, self._files) if x}
             for folder, (original, identity) in self._dirs.items():
                 if not identity or original != target or signature(folder, True) != identity:
                     continue
                 # 暂停期间被换过文件、有人放进同名文件，整组都不接管。
                 if folder in self._active or all(
-                        self._files.get(p) and self._files[p] == signature(p)
+                        known.get(same_name(p)) and known[same_name(p)] == signature(p)
                         for p in (os.path.join(folder, x) for x in os.listdir(folder))
-                        if not re.search(r'\.old-[0-9a-f]{32}$', p)):  # 留存的旧资源，既不复用也不删
+                        if same_name(p) not in shadows
+                        and not re.search(r'\.old-[0-9a-f]{32}$', p)):  # 留存的旧资源，既不复用也不删
                     self._reuse(folder)
                     self._active.add(folder)
                     self.stream(os.path.join(folder, name))
@@ -535,10 +550,14 @@ class TaskFiles:
                     if os.path.dirname(path) == folder:
                         name = os.path.basename(path)
                         exact.update(name + x for x in ('', '.part', '.part.vdstate', '.part.vdstate.tmp', '.ytdl', '.ytdl.tmp'))
+                ours = {same_name(x): x for x in exact}
                 with contextlib.suppress(OSError):
-                    for name in os.listdir(folder):
-                        if name in exact or re.sub(r'-Frag\d+(?:\.part)?$', '', name) in exact:
-                            path = os.path.join(folder, name)
+                    for listed in map(same_name, os.listdir(folder)):
+                        whole = ours.get(listed)
+                        name = whole or ours.get(re.sub(r'-Frag\d+(?:\.part)?$', '', listed))
+                        if name:
+                            # 登记我们自己的写法，不用硬盘列出来的
+                            path = os.path.join(folder, name if whole else name + re.search(r'-Frag\d+(?:\.part)?$', listed)[0])
                             if path not in self._sealed:
                                 self.remember(path)
 
@@ -553,10 +572,14 @@ class TaskFiles:
                 now = signature(path)
                 if not stamp or not now or not self._inside(path) or renumbered(stamp, now) != now:
                     continue
+                shadow = _shadow(path)
                 try:
                     os.remove(path)
                 except OSError:
                     continue
+                if shadow:
+                    with contextlib.suppress(OSError):
+                        os.remove(shadow)       # 系统多半已经一起删了
                 del self._files[path]
                 removed += 1
             for folder, identity in list(self._subdirs.items()):

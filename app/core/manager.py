@@ -1,7 +1,6 @@
 """电脑版下载队列、进度与收尾。"""
 import contextlib
 import copy
-import glob
 import os
 import re
 import threading
@@ -9,7 +8,7 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from .. import danmaku, danmaku_seg, fastdl, ffprog, fragfix, core
+from .. import danmaku, danmaku_seg, fastdl, ffprog, fragfix, fsutil, core
 from ..config import ffmpeg_dir
 from ..fsutil import clean_text
 from .redaction import redact
@@ -880,7 +879,7 @@ class DownloadManager:
             # 等下载位时目录可能变化。拿到名额后先按语言跳过有冲突的附件。
             def available(lang):
                 try:
-                    for path in glob.glob(glob.escape(f'{base}.{lang}.') + '*'):
+                    for path in fsutil.starting_with(f'{base}.{lang}.'):
                         task.files.check(path)
                     return True
                 except OSError:
@@ -1057,7 +1056,7 @@ class DownloadManager:
         bases = [os.path.splitext(p)[0] for p in videos]
         files = []                      # 字幕文件和其中一个视频同名（只留弹幕版时已经改成和弹幕版同名）
         for lang in langs:
-            hit = next((p for b in bases for p in glob.glob(glob.escape(f'{b}.{lang}.') + '*')), None)
+            hit = next((p for b in bases for p in fsutil.starting_with(f'{b}.{lang}.')), None)
             if hit:
                 files.append((lang, hit))
         videos = [p for p in videos if os.path.splitext(p)[1].lower() in self._SUB_CODEC]

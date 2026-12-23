@@ -52,6 +52,39 @@ class VolumeRenumberTest(unittest.TestCase):
         task_store.save([self.task])
         return task_store.load()[0]
 
+    def test_cancel_after_the_drive_came_back_while_running(self):
+        self.renumber()
+        self.task.files.cleanup()
+        self.assertFalse(self.folder.exists())
+
+    def test_attribute_files_of_exfat(self):
+        # macOS keeps extended attributes in "._name" there. They belong to the recorded file, nothing else does.
+        double = b'\x00\x05\x16\x07' + b'\0' * 100
+        shadow = self.folder / '._a.mp4.part'
+        shadow.write_bytes(double)
+        self.assertEqual(self.reopen().files.temp(self.target), str(self.folder / 'a.mp4'))
+        for name, data in (('._a.mp4.part', b'someone else'), ('._other', double)):
+            with self.subTest(name=name, data=data[:4]):
+                (self.folder / name).write_bytes(data)
+                files = self.reopen().files
+                self.assertNotEqual(files.temp(self.target), str(self.folder / 'a.mp4'))
+                files.cleanup()
+                self.assertEqual((self.folder / name).read_bytes(), data)
+                (self.folder / name).unlink()
+                shadow.write_bytes(double)
+                self.part.write_bytes(b'x' * 1000)
+                self.task.files.remember(str(self.part))
+                self.task.files.sync()
+        self.task.files.cleanup()
+        self.assertFalse(self.folder.exists())
+
+    def test_attribute_file_of_a_replaced_file_is_kept(self):
+        shadow = self.folder / '._a.mp4.part'
+        shadow.write_bytes(b'\x00\x05\x16\x07')
+        self.part.write_bytes(b'someone else')
+        self.task.files.cleanup()
+        self.assertTrue(shadow.exists() and self.part.exists())
+
     def test_unflushed_files_start_over_but_are_cleaned(self):
         # Unplugged without ejecting: size and time can be right while the content never reached the disk.
         with patch.object(task_files, '_sync', side_effect=OSError(5, 'gone')):
