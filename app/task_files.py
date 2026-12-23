@@ -280,16 +280,24 @@ class TaskFiles:
                         if os.path.dirname(p) != folder and os.path.dirname(os.path.dirname(p)) != folder}
 
     def rebind(self):
-        """卷的设备号变了就更新登记，别的内容对不上照旧不认。硬盘可能是没弹出就拔掉的：大小、时间都对，
-        内容却没写完。没确认写到盘上的文件保留旧登记，不能续传，只能清理。停下来时在的文件少了一个，整组也是：
-        没有进度文件，预分配的 .part 看起来就是下完的。"""
+        """唯一能把登记换成新设备号的地方。硬盘可能是没弹出就拔掉的：大小、时间都对，内容却没写完。所以只有确认写到
+        盘上的才换，其余的设备号永久作废（None）：再保存、重开、换回旧编号都不能续传，只能清理。停下来时在的文件少了
+        一个，整组也作废：没有进度文件，预分配的 .part 看起来就是下完的。换了编号的目录同时停用，collect 不会重新认领。"""
         with self._lock:
             lost = {os.path.dirname(p) for p in self._synced if not signature(p)}
             for folder, entry in self._dirs.items():
-                entry[1] = renumbered(entry[1], signature(folder, True))
+                now = renumbered(entry[1], signature(folder, True))
+                if now != entry[1]:
+                    self._active.discard(folder)
+                    entry[1] = now
             for path, stamp in self._files.items():
+                now = renumbered(stamp, signature(path))
+                if now == stamp:
+                    continue
                 if self._synced.get(path) == stamp and os.path.dirname(path) not in lost:
-                    self._files[path] = self._synced[path] = renumbered(stamp, signature(path))
+                    self._files[path] = self._synced[path] = now
+                else:
+                    self._files[path] = [None, *stamp[1:]]
             for folder, stamp in self._subdirs.items():
                 self._subdirs[folder] = renumbered(stamp, signature(folder, True))
 

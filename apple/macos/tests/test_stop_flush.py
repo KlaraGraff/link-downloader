@@ -5,7 +5,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation
 
@@ -181,16 +181,24 @@ class StopFlushTest(unittest.TestCase):
         self.settle(waiting)
         self.assertEqual(self.manager._running, 0)
 
+    def test_cancel_a_waiting_task_at_once(self):
+        self.flushed.set()
+        again = self.start()
+        self.manager.pause(again)
+        self.settle(again)
+        busy, fresh = self.start(), self.make()     # the only slot is taken
+        self.manager.add(fresh)
+        self.manager.resume(again)
+        for task in (fresh, again):
+            self.assertEqual(task.status, core.QUEUED)
+            self.manager.cancel(task)
+            self.assertEqual((task.status, task._settled.is_set(), self.shown[-1]), (core.CANCELED, True, core.CANCELED))
+        self.assertEqual((self.manager._running, len(self.folders())), (1, 1))
+        self.manager.cancel(busy)
+        self.settle(busy)
+
     def test_closing_to_the_tray_does_not_wait(self):
-        try:
-            from app import gui
-        except ImportError as exc:
-            self.skipTest(str(exc))
-        from unittest.mock import MagicMock
+        from app import gui
         window = MagicMock(_shutting_down=False, _really_quit=False)
         gui.MainWindow.closeEvent(window, MagicMock())
         window._save_tasks.assert_called_once_with(wait=False)
-
-
-if __name__ == '__main__':
-    unittest.main()

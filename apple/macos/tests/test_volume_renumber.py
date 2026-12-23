@@ -9,7 +9,7 @@ from unittest.mock import patch
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation
 
 install_test_isolation()
-from app import core, task_files, task_store
+from app import config, core, task_files, task_store
 
 assert_runtime_isolated()
 
@@ -40,11 +40,11 @@ class VolumeRenumberTest(unittest.TestCase):
         task.status = core.PAUSED
         return task
 
-    def renumber(self):
+    def renumber(self, by=1):
         def lstat(path, *args, **kwargs):
             s = REAL(path, *args, **kwargs)
             fields = {k: getattr(s, k) for k in ('st_mode', 'st_ino', 'st_size', 'st_mtime_ns')}
-            return type('Stat', (), {**fields, 'st_dev': s.st_dev + 1})()
+            return type('Stat', (), {**fields, 'st_dev': s.st_dev + by})()
         # Only this module compares identities; the rest of the process keeps the real calls.
         self.enterContext(patch.object(task_files, 'os', _Os(lstat)))
 
@@ -52,38 +52,27 @@ class VolumeRenumberTest(unittest.TestCase):
         task_store.save([self.task])
         return task_store.load()[0]
 
-    def test_resume_after_restart(self):
-        task_store.save([self.task])
-        self.renumber()
-        files = task_store.load()[0].files
-        self.assertEqual(files.temp(self.target), str(self.folder / 'a.mp4'))
-
     def test_unflushed_files_start_over_but_are_cleaned(self):
         # Unplugged without ejecting: size and time can be right while the content never reached the disk.
         with patch.object(task_files, '_sync', side_effect=OSError(5, 'gone')):
             self.task.files._synced = {}
             self.task.files.sync()
-        task_store.save([self.task])
-        self.renumber()
-        files = task_store.load()[0].files
-        fresh = Path(files.temp(self.target)).parent
-        self.assertNotEqual(fresh, self.folder)
-        self.task.files = files         # still refused after one more restart
-        files = self.reopen().files
-        self.assertNotEqual(Path(files.temp(self.target)).parent, self.folder)
-        files.cleanup()
+        for by in (1, 1, 0):            # still refused after another restart, and when the first number comes back
+            task_store.save([self.task])
+            self.renumber(by)
+            self.task = task_store.load()[0]
+            self.assertNotEqual(Path(self.task.files.temp(self.target)).parent, self.folder)
+        self.task.files.cleanup()
         self.assertFalse(self.folder.exists())
 
     def test_tasks_from_older_versions(self):
         old = self.task.files.dump()
         del old['synced']
-        files = task_files.TaskFiles(str(self.disk))
-        files.restore(old)
-        self.assertEqual(Path(files.temp(self.target)).parent, self.folder)
-        self.renumber()
-        files = task_files.TaskFiles(str(self.disk))
-        files.restore(old)
-        self.assertNotEqual(Path(files.temp(self.target)).parent, self.folder)
+        for by in (0, 1):
+            self.renumber(by)
+            files = task_files.TaskFiles(str(self.disk))
+            files.restore(old)
+            self.assertEqual(Path(files.temp(self.target)).parent == self.folder, not by)
         files.cleanup()
         self.assertFalse(self.folder.exists())
 
@@ -165,14 +154,25 @@ class VolumeRenumberTest(unittest.TestCase):
         self.task.files.cleanup()
         self.assertFalse(self.folder.exists())
 
-    def test_cancel_after_restart_removes_own_files(self):
+    def test_resume_or_cancel_after_restart(self):
         task_store.save([self.task])
         self.renumber()
-        task_store.load()[0].files.cleanup()
+        files = task_store.load()[0].files
+        self.assertEqual(files.temp(self.target), str(self.folder / 'a.mp4'))
+        files.cleanup()
         self.assertFalse(self.folder.exists())
 
-    def test_plugged_in_again_while_running(self):
-        self.renumber()
+    def test_list_saved_while_a_retry_starts(self):
+        # The folder of the last attempt must not make the save claim unflushed files under the new number.
+        manager = core.DownloadManager(config.Settings, lambda *_: None, lambda *_: None)
+        for by, reused in ((1, True), (2, False)):      # flushed by setUp, then in use again without a flush
+            self.renumber(by)
+            self.task.status = core.RUNNING
+            with patch.object(core, 'site_cookies_fresh', lambda *_: task_store.save([self.task])), \
+                    patch.object(core, 'new_ydl', side_effect=OSError('stop here')):
+                manager._download(self.task)
+            self.assertEqual(self.task.status, core.FAILED)
+            self.assertEqual(self.task.files.temp(self.target) == str(self.folder / 'a.mp4'), reused)
         self.task.files.cleanup()
         self.assertFalse(self.folder.exists())
 
@@ -251,7 +251,3 @@ class _Os:
 
     def __getattr__(self, name):
         return getattr(os, name)
-
-
-if __name__ == '__main__':
-    unittest.main()
