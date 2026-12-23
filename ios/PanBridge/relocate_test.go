@@ -165,3 +165,62 @@ func (c counting) Write(p []byte) (int, error) {
 	c.wrote(n)
 	return n, err
 }
+
+func TestRelocateOnlyChangesTheContainerID(t *testing.T) {
+	const device = "/var/mobile/Containers/Data/Application/"
+	const simulator = "/Users/me/Devices/99999999-2222-3333-4444-555555555555/data/Containers/Data/Application/"
+	for _, c := range []struct{ path, current, want string }{
+		{device + oldID + "/Documents/网盘/a", device + newID + "/Documents/网盘", device + newID + "/Documents/网盘/a"},
+		{device + oldID + "/Documents/网盘", device + newID + "/Documents/网盘", device + newID + "/Documents/网盘"},
+		{"/private" + device + oldID + "/x", device + newID + "/Documents", device + newID + "/x"},
+		{device + oldID + "/x", "/private" + device + newID + "/Documents", "/private" + device + newID + "/x"},
+		{simulator + oldID + "/x", simulator + newID + "/Documents", simulator + newID + "/x"},
+		// 以下都要原样保留
+		{device + newID + "/x", device + newID + "/Documents", device + newID + "/x"},
+		{"/var/mobile/Containers/Shared/AppGroup/" + oldID + "/x", device + newID + "/Documents", "/var/mobile/Containers/Shared/AppGroup/" + oldID + "/x"},
+		{device + "folder/x", device + newID + "/Documents", device + "folder/x"},
+		{device + oldID + "/x", "/Users/me/Downloads", device + oldID + "/x"},
+		{"relative/x", device + newID + "/Documents", "relative/x"},
+		{"", device + newID + "/Documents", ""},
+	} {
+		if got := relocate(c.path, c.current); got != c.want {
+			t.Errorf("relocate(%q, %q) = %q，应为 %q", c.path, c.current, got, c.want)
+		}
+	}
+}
+
+func TestRelocateKeepsEverythingElse(t *testing.T) {
+	dir := t.TempDir()
+	current := "/var/mobile/Containers/Data/Application/" + newID + "/Documents"
+	old := strings.Replace(current, newID, oldID, 1)
+	tasks := filepath.Join(dir, "tasks.json")
+	read := func() string { b, _ := os.ReadFile(tasks); return string(b) }
+
+	save := `{"cleanups":[{"provider":"p","source":{"n":12345678901234567890}}],"later":1,"tasks":[` +
+		`{"id":"a","saveDir":"` + old + `","filePath":"` + old + `/a","root":"` + old + `","size":9007199254740993,"later":{"x":[1.50]}},` +
+		`"bad",{"id":"b","saveDir":7}]}`
+	_ = os.WriteFile(tasks, []byte(save), 0o600)
+	relocateSavedPaths(dir, current)
+	var got, want any
+	decode := func(s string, v *any) {
+		d := json.NewDecoder(strings.NewReader(s))
+		d.UseNumber()
+		if err := d.Decode(v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	decode(read(), &got)
+	decode(strings.ReplaceAll(save, oldID, newID), &want)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("改动了别的内容：\n%v\n%v", got, want)
+	}
+
+	// 已经是现在的位置、读不懂的文件：一个字节都不改。
+	for _, text := range []string{read(), `{"tasks":[{"saveDir":"` + old, `[]`, `null`, `{"tasks":{}}`} {
+		_ = os.WriteFile(tasks, []byte(text), 0o600)
+		relocateSavedPaths(dir, current)
+		if read() != text {
+			t.Errorf("不该改：%s", text)
+		}
+	}
+}
