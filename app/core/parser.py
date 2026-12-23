@@ -4,6 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from .. import collection, explain, core
+from ..fsutil import clean_text
 
 
 @dataclass
@@ -182,6 +183,7 @@ class Parser:
 
     @staticmethod
     def _make(url, info, settings, locked=''):
+        info = clean_text(info)
         return ParsedVideo(
             url=url, info=info,
             title=info.get('title') or info.get('id') or url,

@@ -213,7 +213,7 @@ class History:
     def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0, meta=None):
         """写一条下载记录，返回记录 ID（手机版的 filepath 是系统分配的 content:// 地址）。meta：详细信息（details.collect）。
         同一个视频 / 分享之前放进过哪个分区、改过名字，新记录沿用；否则按平台放进内置分区。"""
-        with self._lock:
+        with self._lock, self.conn:         # 中途出错整笔撤回，不能只删掉旧记录
             prev = self.conn.execute('SELECT section_id, custom_title FROM downloads WHERE vkey=? ORDER BY ts DESC LIMIT 1',
                                      (vkey,)).fetchone()
             if prev:
@@ -398,7 +398,7 @@ class History:
 
     def delete_section(self, section_id):
         """删除自建分区：里面的视频回到所属平台的内置分区（其它网站的就不在分区里），记录和文件都还在。内置分区不能删。"""
-        with self._lock:
+        with self._lock, self.conn:
             row = self.conn.execute('SELECT builtin FROM sections WHERE id=?', (int(section_id),)).fetchone()
             if not row or row[0]:
                 return False

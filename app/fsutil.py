@@ -28,6 +28,21 @@ def write_json(path, data, *, unique=False, **options):
         json.dump(data, f, **options)
 
 
+def clean_text(value):
+    """网站有时把表情切成半个，这种字符写不进文件、数据库，也不能当文件名。只去掉半个的，完整的表情照旧。"""
+    if isinstance(value, str):
+        try:
+            value.encode('utf-8')
+            return value
+        except UnicodeEncodeError:
+            return value.encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'ignore')
+    if isinstance(value, dict):
+        return {clean_text(k): clean_text(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(map(clean_text, value))
+    return value
+
+
 def sha256(path, block_size=1024 * 1024):
     with open(path, 'rb') as f:
         h = hashlib.sha256()
