@@ -83,7 +83,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private var onSuspendForHandoff: (@Sendable (String) async -> Bool)?
     private var isHandoffWanted: (@Sendable (String) async -> Bool)?
     private var onHandoffDropped: (@Sendable (String) async -> Void)?
-    private var waitForStops: (@Sendable () async -> Void)?
+    private var onHandoffRefused: (@Sendable (String) async -> Void)?
 
     /// Asked again right before the system download starts: the user may have stopped the task meanwhile.
     func setHandoffCheck(_ check: @escaping @Sendable (String) async -> Bool) {
@@ -95,8 +95,9 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         stateLock.withLock { onHandoffDropped = handler }
     }
 
-    func setStopWaiter(_ waiter: @escaping @Sendable () async -> Void) {
-        stateLock.withLock { waitForStops = waiter }
+    /// Called instead of the pause handler when the queue did not give away a task whose continued processing expired.
+    func setRefusalHandler(_ handler: @escaping @Sendable (String) async -> Void) {
+        stateLock.withLock { onHandoffRefused = handler }
     }
 
     private var onChunksReconciled: (@Sendable (_ taskIDs: [String], _ waitForCompletion: Bool) async -> Void)?
@@ -374,17 +375,15 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         switch (try? await prepareHandoffDetailed(taskID: taskID)) ?? .unsupported {
         case .handedOff:
             break
-        case .dropped:
-            await stateLock.withLock { waitForStops }?()
         case .unsupported:
             // Tier 2 cannot handle this stream (e.g. HLS/DASH): escalate to Tier 3.
             await pauseHandler?(taskID)
             await notifier.notifyBackgroundPaused(pausedCount: 1)
-        case .refused:
+        case .dropped:
             // Post-processing stages (`.merging`/`.converting`/`.burning`) are ineligible for
             // Tier 2 URLSession handoff; gracefully pause on Tier 1 expiration to preserve `work/`.
             // Non-pausable stages (`.saving`/`.finishing`) safely ignore `pause`.
-            await pauseHandler?(taskID)
+            await (stateLock.withLock { onHandoffRefused } ?? pauseHandler)?(taskID)
         }
     }
 
@@ -434,9 +433,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         case handedOff([BackgroundChunkRange])
         /// This download has no system download, so the caller pauses it.
         case unsupported
-        /// The queue did not give the task away.
-        case refused
-        /// The user stopped the task or came back meanwhile, or it is handed over already. The caller must leave it alone.
+        /// The queue did not give the task away, the user stopped it or came back meanwhile, or it is handed over
+        /// already. The caller must leave it alone.
         case dropped
     }
 
@@ -462,7 +460,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             if let suspend, !(await suspend(taskID)) {
                 // While this one waited, an earlier handoff may have started the system download, or found that
                 // there is none and left the pause to this newer trip.
-                guard await check?(taskID) == true else { return .refused }
+                guard await check?(taskID) == true else { return .dropped }
                 let chunks = try? await store.fetchChunks(taskID: taskID, states: nil)
                 return chunks?.isEmpty == true ? .unsupported : .dropped
             }
@@ -487,8 +485,9 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private func startHandoff(taskID: String, isExpired: @Sendable () -> Bool) async throws -> HandoffOutcome {
         guard !isReclaiming(taskID), !isExpired() else { return .dropped }
 
-        // 2. Signal Python to stop writing to `.part` / `.vdstate` (idempotent if already cancelled by suspendHandler).
-        await pythonRuntime.cancelTask(taskID: taskID)
+        // 2. Signal Python to stop writing to `.part` / `.vdstate`. The queue has done that already, and a second
+        //    signal could arrive late and stop the next worker.
+        if stateLock.withLock({ isHandoffWanted == nil }) { await pythonRuntime.cancelTask(taskID: taskID) }
         guard !isReclaiming(taskID), !isExpired() else {
             return .dropped
         }

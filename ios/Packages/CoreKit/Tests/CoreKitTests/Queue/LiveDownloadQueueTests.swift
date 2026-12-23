@@ -3160,7 +3160,7 @@ private actor StopOrderRuntime: PythonRuntime {
     private var holdsStopSignal = false
     private(set) var starts = 0
     private(set) var stopRequests: Set<String> = []
-    private(set) var ends: [Bool] = [] // whether each worker was cancelled
+    private(set) var stopSignals = 0
 
     init(url: URL) { self.url = url }
 
@@ -3180,7 +3180,11 @@ private actor StopOrderRuntime: PythonRuntime {
     func releaseStopSignal() { holdsStopSignal = false; stopSignal?.resume(); stopSignal = nil }
     func cancelTask(taskID: String) async {
         stopRequests.insert(taskID)
-        if holdsStopSignal { await withCheckedContinuation { stopSignal = $0 } }
+        stopSignals += 1
+        if holdsStopSignal {
+            await withCheckedContinuation { stopSignal = $0 }
+            finishStopping(taskID)
+        }
     }
 
     func call(function: String, argsJSON: String) async throws -> String {
@@ -3196,7 +3200,6 @@ private actor StopOrderRuntime: PythonRuntime {
             try VDStateFile.write(.init(total: 4_000, segments: [.init(start: 0, end: 4_000, done: 0)]),
                                   to: part.appendingPathExtension("vdstate"))
             await withCheckedContinuation { workers[id] = $0 }
-            ends.append(Task.isCancelled)
             return "{\"ok\":true,\"data\":{\"error\":\"已取消\",\"cancelled\":true}}"
         case PythonBridgeFunction.handoffExport:
             if holdsExport { await withCheckedContinuation { export = $0 } }
@@ -3531,14 +3534,62 @@ extension LiveDownloadQueueTests {
             await app.runtime.finishStopping(id)
             try await waitUntil(timeout: 5) { await app.status(id) != .running }
             if handsOff { await app.toForeground() } else { await app.queue.resume(taskID: id) }
-            try await waitUntil(timeout: 5) { await app.runtime.isWorking(id) }
-            await app.runtime.releaseStopSignal()
             try await Task.sleep(for: .milliseconds(50))
-            await app.runtime.finishStopping(id)
+            await app.runtime.releaseStopSignal() // stops whatever runs under this ID now
             await stop.value
-            try await waitUntil(timeout: 5) { await app.runtime.ends.count == 2 }
-            let wasHit = await app.runtime.ends[1]
-            XCTAssertFalse(wasHit, "hands off: \(handsOff)")
+            try await waitUntil(timeout: 5) { await app.runtime.isWorking(id) }
+            let status = await app.status(id)
+            XCTAssertEqual(status, .running, "hands off: \(handsOff)")
+            await app.runtime.finishStopping(id)
+        }
+    }
+
+    /// A handoff must not signal Python again: by then the user may be back and the next worker running.
+    func testHandoffSendsOneStopSignal() async throws {
+        let app = try makeStopOrder()
+        let id = try await app.add()
+        let handoff = Task { await app.toBackground([id]) }
+        try await waitUntil(timeout: 5) { await app.runtime.stopRequests.contains(id) }
+        await app.runtime.finishStopping(id)
+        await handoff.value
+        let signals = await app.runtime.stopSignals
+        XCTAssertEqual(signals, 1)
+    }
+
+    /// Continued processing expires when the user is back and the download runs again.
+    func testExpiredContinuedTaskSparesARestartedDownload() async throws {
+        let app = try makeStopOrder()
+        let id = try await app.add()
+        await app.runtime.holdStopSignal()
+        let expiration = Task { await app.transfer.handleContinuedTaskExpiration(taskID: id) }
+        try await waitUntil(timeout: 5) { await app.runtime.stopRequests.contains(id) }
+        await app.runtime.finishStopping(id)
+        try await waitUntil(timeout: 5) { await app.status(id) == .backgroundDownloading }
+        await app.toForeground()
+        await app.runtime.releaseStopSignal()
+        await expiration.value
+        let status = await app.status(id)
+        XCTAssertNotEqual(status, .paused)
+        try await waitUntil(timeout: 5) { await app.runtime.isWorking(id) }
+        await app.runtime.finishStopping(id)
+    }
+
+    /// A return that is slower than the app's limit takes a new handoff back. The app then hands over again.
+    func testHandingOverAgainAfterASlowReturn() async throws {
+        let app = try makeStopOrder()
+        let id = try await app.add()
+        for round in 1...2 {
+            let handoff = Task { await app.queue.handOver(to: app.transfer) { false } }
+            try await Task.sleep(for: .milliseconds(30))
+            await app.runtime.finishStopping(id)
+            await handoff.value
+            let status = await app.status(id)
+            XCTAssertEqual(status, .backgroundDownloading, "round \(round)")
+            let chunks = try await app.store.fetchChunks(taskID: id, states: nil)
+            XCTAssertEqual(chunks.count, 1)
+            guard round == 1 else { break }
+            await app.queue.reclaimFromBackground(taskIDs: []) // the slow return ends
+            try await waitUntil(timeout: 5) { await app.runtime.isWorking(id) }
         }
     }
 
