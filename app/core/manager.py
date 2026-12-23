@@ -140,6 +140,9 @@ class DownloadManager:
     def cancel(self, task):
         with self._lock:
             cleanup = task.status in (core.QUEUED, core.PAUSED, core.FAILED)
+            if cleanup and not task._settled.is_set():
+                self._transition(task, _stop='cancel')      # 下载线程还没交回名额，由它清理，否则重试会多开一个线程
+                return
             if cleanup:
                 self._transition(task, core.CANCELED)
                 task._settled.clear()
@@ -237,6 +240,7 @@ class DownloadManager:
             return True
 
     def _fail_task(self, task, *, error, error_raw, trace='', **changes):
+        task.files.sync()       # 可能要几秒。写完再改状态，期间仍算运行中，取消、退出都按运行中处理
         error, error_raw, trace = redact(error), redact(error_raw), redact(trace)
         self._transition(task, core.FAILED, error=error, error_raw=error_raw, **changes)
         # 用 app.log 的打码格式写一条，不多弹提示，也不重复发送到界面日志。
@@ -257,8 +261,17 @@ class DownloadManager:
                 self._merging.discard(task)
                 self._returning.pop(task, None)
                 self._slots.notify_all()
-                task._settled.set()
+                late = task._stop == 'cancel' and task.status in (core.PAUSED, core.FAILED)
+                if late:
+                    self._transition(task, core.CANCELED)
+                else:
+                    task._settled.set()
             try:
+                if late:
+                    try:
+                        self._cleanup_partial(task)
+                    finally:
+                        task._settled.set()
                 self.on_update(task)
             finally:
                 self._schedule()
@@ -418,6 +431,7 @@ class DownloadManager:
 
     def _download(self, task):
         task.outputs, task.attachments = None, {}
+        task.files.rebind()
         task.stage, task.error, task._stream_progress = '', '', {}
         task.speed, task.eta = 0, None
         task.recorded, task.ended, task.began = 0.0, False, core._now_name()       # 中途重新解析、重试时名字不变，不会留下两份封面
@@ -617,6 +631,8 @@ class DownloadManager:
             self._drop_old_partials(task, first_name)
 
     def _stopped(self, task):
+        if task._stop != 'cancel':
+            task.files.sync()       # 同 _fail_task。写的时候点了取消，下面照样算取消
         with self._lock:
             canceled = task._stop == 'cancel'
             self._transition(task, core.CANCELED if canceled else core.PAUSED, speed=0, eta=None)

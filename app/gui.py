@@ -1228,7 +1228,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             event.ignore()
             self.hide()
             self._save_settings()
-            self._save_tasks()
+            self._save_tasks(wait=False)
             if not self.settings.tray_hint_shown:
                 self.settings.tray_hint_shown = True
                 self._save_settings()
