@@ -303,7 +303,7 @@ final class AppEnvironment {
             allowsOnlineCoreUpdate: Self.distribution.allowsOnlineCoreUpdate
         )
         let helpService = PythonHelpService(runtime: pythonRuntime)
-        let libraryService = PythonLibraryService(runtime: pythonRuntime)
+        let libraryService = PythonLibraryService(runtime: pythonRuntime, paths: paths)
 
         let mediaSaver = NativeMediaSaver(
             paths: paths,

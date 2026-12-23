@@ -513,12 +513,13 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
             return exists ? .photoLibrary(localIdentifier: localID) : .missing
         }
 
-        return await Task.detached(priority: .utility) {
-            if let url = URL(string: savedURI), url.isFileURL {
+        return await Task.detached(priority: .utility) { [paths] in
+            let uri = paths.relocatedSavedURI(savedURI)
+            if let url = URL(string: uri), url.isFileURL {
                 return FileManager.default.fileExists(atPath: url.path) ? .localFile(url) : .missing
             }
-            if savedURI.hasPrefix("/") {
-                let url = URL(fileURLWithPath: savedURI)
+            if uri.hasPrefix("/") {
+                let url = URL(fileURLWithPath: uri)
                 return FileManager.default.fileExists(atPath: url.path) ? .localFile(url) : .missing
             }
             return .missing
