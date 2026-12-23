@@ -1137,6 +1137,9 @@ class DownloadManager:
         if task._stop:
             raise InterruptedError()
         temp = task.files.temp(task._expected_name)
+        if os.path.lexists(temp):       # 上次暂停剩下的半个文件：ffmpeg -n 会当成已经做完
+            task.files.check(temp)
+            os.remove(temp)
         try:
             # 不允许自动转码。过滤器同时拒绝实际为 MP3 等非 AAC 的音轨。
             run_ffmpeg([os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE), '-v', 'error', '-n', '-xerror',

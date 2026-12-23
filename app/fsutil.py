@@ -32,9 +32,10 @@ def same_name(name):
 def starting_with(prefix):
     """以 prefix 开头的文件，开头照 prefix 的写法返回，能和登记过的路径对上。"""
     folder, name = os.path.split(prefix)
-    want = same_name(name)
+    want = os.path.normcase(same_name(name))        # Windows 不分大小写
     try:
-        found = [prefix + same_name(n)[len(want):] for n in sorted(os.listdir(folder)) if same_name(n).startswith(want)]
+        found = [prefix + n[len(want):] for n in map(same_name, sorted(os.listdir(folder)))
+                 if os.path.normcase(n).startswith(want)]
     except OSError:
         return []
     return [p for p in found if os.path.lexists(p)]

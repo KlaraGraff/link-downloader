@@ -180,6 +180,13 @@ def _shadow(path):
                     return shadow
 
 
+def _rmdir(folder):
+    """只删真正空的目录。只剩「._」文件时，macOS 的 rmdir 会不看内容，把它们一起删掉。"""
+    if os.listdir(folder):
+        raise OSError(errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY), folder)
+    os.rmdir(folder)
+
+
 def _sync(path):
     """等内容真正写到盘上。macOS 的 fsync 只送到硬盘的缓存，突然拔掉还是会丢。"""
     f = os.open(path, os.O_RDONLY)      # 目录也能打开
@@ -572,7 +579,7 @@ class TaskFiles:
                 now = signature(path)
                 if not stamp or not now or not self._inside(path) or renumbered(stamp, now) != now:
                     continue
-                shadow = _shadow(path)
+                shadow = _shadow(path) if folder in self._dirs or folder in self._subdirs else None  # 外面的可能早就在
                 try:
                     os.remove(path)
                 except OSError:
@@ -587,12 +594,12 @@ class TaskFiles:
                     continue
                 if identity and self._inside(folder) and signature(folder, True) == identity:
                     with contextlib.suppress(OSError):
-                        os.rmdir(folder)  # 只收回本任务建立的空目录
+                        _rmdir(folder)  # 只收回本任务建立的空目录
                         del self._subdirs[folder]
             for folder, (original, identity) in list(self._dirs.items()):
                 if identity and (not old or old == original) and self._inside(folder) and signature(folder, True) == identity:
                     with contextlib.suppress(OSError):
-                        os.rmdir(folder)
+                        _rmdir(folder)
                         del self._dirs[folder]
             return removed
 

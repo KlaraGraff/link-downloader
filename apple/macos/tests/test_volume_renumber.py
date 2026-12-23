@@ -85,6 +85,17 @@ class VolumeRenumberTest(unittest.TestCase):
         self.task.files.cleanup()
         self.assertTrue(shadow.exists() and self.part.exists())
 
+    def test_attribute_files_that_were_there_before_are_kept(self):
+        picture, shadow = self.folder.parent / 'a.jpg', self.folder.parent / '._a.jpg'
+        shadow.write_bytes(b'\x00\x05\x16\x07')
+        picture.write_bytes(b'x')
+        self.task.files.remember(str(picture))
+        (self.folder / '._other').write_bytes(b'\x00\x05\x16\x07')
+        # The rmdir of macOS deletes every "._" file when nothing else is left in the folder.
+        with patch('os.rmdir', side_effect=AssertionError('removes files of others')):
+            self.task.files.cleanup()
+        self.assertEqual((picture.exists(), shadow.exists(), (self.folder / '._other').exists()), (False, True, True))
+
     def test_unflushed_files_start_over_but_are_cleaned(self):
         # Unplugged without ejecting: size and time can be right while the content never reached the disk.
         with patch.object(task_files, '_sync', side_effect=OSError(5, 'gone')):
