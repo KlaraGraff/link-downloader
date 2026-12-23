@@ -903,6 +903,34 @@
         "python tools/notices.py"
       ],
       "removal_condition": "Upstream pins PySide6 6.12.1 or later"
+    },
+    {
+      "id": "P37",
+      "title": "Follow a renumbered volume in the Pan queue",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos",
+        "ios"
+      ],
+      "files": [
+        "pan/internal/queue/files.go",
+        "pan/internal/queue/files_unix.go",
+        "pan/internal/queue/files_windows.go",
+        "pan/internal/queue/removal.go",
+        "pan/internal/queue/single_file.go",
+        "pan/internal/queue/volume_test.go"
+      ],
+      "max_changed_lines": 240,
+      "reason": "Saved file IDs include the device number, which can change for the same volume after a restart or reconnect. Unfinished tasks then failed for good. The call in manager.go is counted under P23.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Keep unfinished downloads on external drives and after a restart on Unix systems."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "cd pan && go test ./internal/queue -run Renumbered"
+      ],
+      "removal_condition": "Merged upstream"
     }
   ]
 }

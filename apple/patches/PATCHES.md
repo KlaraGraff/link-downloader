@@ -43,6 +43,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P34** | `b_upstream_pr` | new `pan/internal/provider/torrent/listen.go` + `listen_test.go`, `collision_test.go`, `swarm_test.go`, `torrent_test.go` in the same folder | 120 | low | not prepared yet (start the BT client on a UDP-usable port; call site in P02) | Merged upstream or fixed in the torrent library |
 | **P35** | `c_local_only` | new `app/task_keys.py`, `app/ui.py` | 290 | low | Tab focus, focus ring and icon button names for macOS Downloads cards (wiring in P07, P24 and P25) | Native macOS Downloads list or equivalent upstream keyboard support |
 | **P36** | `b_upstream_pr` | `requirements.txt`, `constraints.txt`, `notices/windows.txt`, `notices/manifest.json` | 140 | medium | not prepared yet (PySide6 6.12.1 fixes widget ownership, PYSIDE-3479; regression test counted in P15) | Upstream pins PySide6 6.12.1 or later |
+| **P37** | `b_upstream_pr` | `pan/internal/queue/files.go`, `pan/internal/queue/files_unix.go`, `pan/internal/queue/files_windows.go`, `pan/internal/queue/removal.go`, `pan/internal/queue/single_file.go`, new `pan/internal/queue/volume_test.go` | 240 | low | not prepared yet (saved file IDs follow a renumbered volume; call site in P23) | Merged upstream |
 
 ### P30 notes
 
