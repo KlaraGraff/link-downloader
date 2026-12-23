@@ -1161,59 +1161,6 @@ final class LiveDownloadQueueTests: XCTestCase {
         }
     }
 
-    /// Python needs time to stop. A cancel or pause made meanwhile must win over the background handoff.
-    func testStopRequestSurvivesBackgroundHandoffWhileWorkerStops() async throws {
-        enum Step { case cancel, pause, meteredPause, handoff }
-        let cases: [(steps: [Step], expected: DownloadStatus)] = [
-            ([.cancel, .handoff], .cancelled),
-            ([.pause, .handoff], .paused),
-            ([.cancel, .meteredPause], .cancelled),
-            ([.handoff, .pause], .paused),
-            ([.handoff, .cancel], .cancelled)
-        ]
-        for (steps, expected) in cases {
-            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: root) }
-            let paths = StoragePaths.temporary(root: root)
-            let runtime = SlowStopRuntime()
-            let queue = LiveDownloadQueue(
-                store: try GRDBDownloadStore(paths: paths), progressStore: LiveProgressStore(), pythonRuntime: runtime,
-                mediaSaver: FakeMediaSaver(), library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
-                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
-                preferencesStore: FakePreferencesStore(), paths: paths, notifier: NoopNotifier()
-            )
-            let id = try await queue.enqueue(
-                media: ParsedMedia(id: "A", key: "parse:1", title: "A", platform: "test", sourceURL: "https://example.invalid/A",
-                                   options: [MediaOption(id: 0, label: "1080P", container: "mp4", tag: "1080P")]),
-                optionIndex: 0, flags: DownloadFlags()
-            ).id
-            try await waitUntil(timeout: 5) { await runtime.downloading }
-
-            var handoff: Task<Bool, Never>?
-            for step in steps {
-                switch step {
-                case .cancel: await queue.cancel(taskID: id)
-                case .pause: await queue.pause(taskID: id, reason: .user)
-                case .meteredPause: await queue.pauseAll(reason: .meteredNetwork)
-                case .handoff:
-                    handoff = Task { await queue.suspendForBackgroundHandoff(taskID: id) }
-                    try await Task.sleep(for: .milliseconds(100)) // the handoff now waits for the worker
-                }
-            }
-            await runtime.finishStopping()
-            if let handoff {
-                let handedOff = await handoff.value
-                XCTAssertFalse(handedOff, "\(steps)")
-            }
-            try await waitUntil(timeout: 5) { await queue.tasks().first?.status != .running }
-            let status = await queue.tasks().first?.status
-            XCTAssertEqual(status, expected, "\(steps)")
-            // A task that is already paused or cancelled is not handed off either.
-            let again = await queue.suspendForBackgroundHandoff(taskID: id)
-            XCTAssertFalse(again, "\(steps)")
-        }
-    }
-
     func testMergeDiskSpacePreflightFailsWithClearErrorAndPreservesSourceStreams() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreKit-Queue-DiskCheck-\(UUID().uuidString)", isDirectory: true)
@@ -2410,25 +2357,6 @@ private actor PhotoChoiceRuntime: PythonRuntime {
     }
 }
 
-/// A download that ignores the cancel request until `finishStopping()`.
-private actor SlowStopRuntime: PythonRuntime {
-    private var continuation: CheckedContinuation<Void, Never>?
-    var downloading: Bool { continuation != nil }
-    func finishStopping() {
-        continuation?.resume()
-        continuation = nil
-    }
-    func start() async throws {}
-    func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
-    func diagnostics() async -> RuntimeDiagnostics { RuntimeDiagnostics(pythonVersion: "3.13", ytdlpVersion: "test", extractorCount: 1, preloadDurationMs: 1, isReady: true) }
-    func cancelTask(taskID: String) async {}
-    func call(function: String, argsJSON: String) async throws -> String {
-        guard function == PythonBridgeFunction.download else { return "{\"ok\":true,\"data\":{}}" }
-        await withCheckedContinuation { continuation = $0 }
-        return "{\"ok\":true,\"data\":{\"error\":\"已取消\",\"cancelled\":true}}"
-    }
-}
-
 private actor SkipExistingDualStreamRuntime: PythonRuntime {
     let videoSize: Int
     let audioSize: Int
@@ -3308,7 +3236,7 @@ extension LiveDownloadQueueTests {
         }
     }
 
-    private func makeStopOrder() throws -> StopOrder {
+    private func makeStopOrder(progress: any ProgressStore = LiveProgressStore()) throws -> StopOrder {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let paths = StoragePaths.temporary(root: root)
@@ -3319,7 +3247,6 @@ extension LiveDownloadQueueTests {
         configuration.protocolClasses = [QueueRangeMockURLProtocol.self]
         let runtime = StopOrderRuntime(url: url)
         let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
-        let progress = LiveProgressStore()
         let transfer = LiveBackgroundTransfer(
             store: store, pythonRuntime: runtime, progressStore: progress, netGuard: netGuard,
             notifier: NoopNotifier(), paths: paths, sessionConfiguration: configuration)
@@ -3328,6 +3255,46 @@ extension LiveDownloadQueueTests {
             library: FakeLibrary(), backgroundTransfer: transfer, netGuard: netGuard,
             preferencesStore: FakePreferencesStore(), paths: paths, notifier: NoopNotifier(), maxConcurrentDownloads: 2)
         return StopOrder(queue: queue, transfer: transfer, runtime: runtime, store: store, paths: paths)
+    }
+
+    /// Python needs time to stop. A cancel or pause made meanwhile must win over the background handoff.
+    func testStopRequestSurvivesBackgroundHandoffWhileWorkerStops() async throws {
+        enum Step { case cancel, pause, meteredPause, handoff }
+        let cases: [(steps: [Step], expected: DownloadStatus)] = [
+            ([.cancel, .handoff], .cancelled),
+            ([.pause, .handoff], .paused),
+            ([.cancel, .meteredPause], .cancelled),
+            ([.handoff, .pause], .paused),
+            ([.handoff, .cancel], .cancelled)
+        ]
+        for (steps, expected) in cases {
+            let app = try makeStopOrder()
+            let queue = app.queue
+            let id = try await app.add()
+
+            var handoff: Task<Bool, Never>?
+            for step in steps {
+                switch step {
+                case .cancel: await queue.cancel(taskID: id)
+                case .pause: await queue.pause(taskID: id, reason: .user)
+                case .meteredPause: await queue.pauseAll(reason: .meteredNetwork)
+                case .handoff:
+                    handoff = Task { await queue.suspendForBackgroundHandoff(taskID: id) }
+                    try await Task.sleep(for: .milliseconds(100)) // the handoff now waits for the worker
+                }
+            }
+            await app.runtime.finishStopping(id)
+            if let handoff {
+                let handedOff = await handoff.value
+                XCTAssertFalse(handedOff, "\(steps)")
+            }
+            try await waitUntil(timeout: 5) { await queue.tasks().first?.status != .running }
+            let status = await queue.tasks().first?.status
+            XCTAssertEqual(status, expected, "\(steps)")
+            // A task that is already paused or cancelled is not handed off either.
+            let again = await queue.suspendForBackgroundHandoff(taskID: id)
+            XCTAssertFalse(again, "\(steps)")
+        }
     }
 
     func testNetworkNeverRestartsWhatTheUserStopped() async throws {
@@ -3444,6 +3411,56 @@ extension LiveDownloadQueueTests {
         await app.runtime.finishStopping(next)
     }
 
+    /// Away, back and away again: only the last trip counts, whether the worker stops before or after it.
+    func testLeavingTwiceHandsTheDownloadOver() async throws {
+        for delay in [0, 1, 2, 4, 8, 80] {
+            let app = try makeStopOrder()
+            let id = try await app.add()
+            let returned = ReturnFlag()
+            let first = Task { await app.toBackground([id], isExpired: { returned.isSet }) }
+            try await Task.sleep(for: .milliseconds(30))
+            returned.set()
+            if delay < 80 { await app.runtime.finishStopping(id) }
+            await app.toForeground()
+            try await Task.sleep(for: .milliseconds(delay))
+            let second = Task { await app.toBackground([id]) }
+            for _ in 0..<20 { // stops every worker, also one that was started in between
+                try await Task.sleep(for: .milliseconds(10))
+                if await app.runtime.stopRequests.contains(id) { await app.runtime.finishStopping(id) }
+            }
+            await first.value
+            await second.value
+            let end = await app.status(id)
+            XCTAssertEqual(end, .backgroundDownloading, "after \(delay) ms")
+            let chunks = try await app.store.fetchChunks(taskID: id, states: nil)
+            XCTAssertEqual(chunks.count, 1, "after \(delay) ms")
+        }
+    }
+
+    /// The app does not list a task that the last trip is just giving back, because it still looks handed over.
+    func testLeavingWhileTheLastHandoffIsUndoneHandsOver() async throws {
+        let progress = HeldProgressStore()
+        let app = try makeStopOrder(progress: progress)
+        let id = try await app.add()
+        let returned = ReturnFlag()
+        let first = Task { await app.toBackground([id], isExpired: { returned.isSet }) }
+        try await waitUntil(timeout: 5) { await app.runtime.stopRequests.contains(id) }
+        returned.set()
+        await app.runtime.finishStopping(id)
+        try await waitUntil(timeout: 5) { await progress.isHeld } // the queue is taking the task back
+        let second = Task { await app.toBackground([]) }
+        try await Task.sleep(for: .milliseconds(30))
+        await progress.release()
+        for _ in 0..<20 { // a new worker may or may not have started before the second trip took over
+            try await Task.sleep(for: .milliseconds(10))
+            await app.runtime.finishStopping(id)
+        }
+        await first.value
+        await second.value
+        let status = await app.status(id)
+        XCTAssertEqual(status, .backgroundDownloading)
+    }
+
     func testPausingTwiceLeavesNothingToWaitFor() async throws {
         let app = try makeStopOrder()
         let id = try await app.add()
@@ -3475,4 +3492,23 @@ private final class ReturnFlag: @unchecked Sendable {
     private var value = false
     var isSet: Bool { lock.withLock { value } }
     func set() { lock.withLock { value = true } }
+}
+
+/// Holds the first `snapshot`.
+private actor HeldProgressStore: ProgressStore {
+    private var held: CheckedContinuation<Void, Never>?
+    private var didHold = false
+    var isHeld: Bool { held != nil }
+    func release() { held?.resume(); held = nil }
+    func snapshot() async -> [String: TaskProgress] {
+        if !didHold {
+            didHold = true
+            await withCheckedContinuation { held = $0 }
+        }
+        return [:]
+    }
+    func update(_ progress: TaskProgress) async {}
+    func updateBatch(_ items: [TaskProgress]) async {}
+    func consumeDirtySnapshot() async -> [String: TaskProgress] { [:] }
+    func remove(taskID: String) async {}
 }

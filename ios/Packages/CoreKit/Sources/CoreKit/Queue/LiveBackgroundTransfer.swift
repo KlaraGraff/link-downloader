@@ -51,6 +51,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private let customContinuedTaskSubmitter: ContinuedTaskSubmitter?
     private let chunkWriter = BackgroundChunkStreamWriter()
     private let pumpGate = TaskSerialGate()
+    private let handoffGate = TaskSerialGate()
 
     private let stateLock = NSLock()
     // The session can already be attached when UIKit registers the wake.
@@ -64,6 +65,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private var handoffPlansByTaskID: [String: BackgroundHandoffPlan] = [:]
     private var reclaimingTaskIDs: Set<String> = []
     private var discardingTaskIDs: Set<String> = []
+    /// Per task, the trip to the background that counts: a newer one replaces it, also for a handoff under way.
+    private var latestTrips: [String: (id: UUID, isExpired: @Sendable () -> Bool)] = [:]
     #if canImport(BackgroundTasks) && os(iOS)
     private var activeContinuedTasks: [String: AnyObject] = [:] // holds BGContinuedProcessingTask on iOS 26+
     #endif
@@ -428,9 +431,26 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         return ranges
     }
 
+    /// One handoff per task at a time. A newer trip to the background takes over the one under way.
+    /// `isExpired` is `nil` when a continued-processing task expires, which is not a trip of its own.
     private func prepareHandoffDetailed(
         taskID: String,
-        isExpired: @Sendable () -> Bool = { false }
+        isExpired: (@Sendable () -> Bool)? = nil
+    ) async throws -> (eligible: Bool, ranges: [BackgroundChunkRange]) {
+        let trip = UUID()
+        if let isExpired { stateLock.withLock { latestTrips[taskID] = (trip, isExpired) } }
+        defer { stateLock.withLock { if latestTrips[taskID]?.id == trip { latestTrips.removeValue(forKey: taskID) } } }
+        return try await handoffGate.withLock(for: taskID) {
+            try await suspendAndHandOff(taskID: taskID) { [weak self] in
+                guard let self else { return true }
+                return self.stateLock.withLock { self.latestTrips[taskID] }?.isExpired() ?? false
+            }
+        }
+    }
+
+    private func suspendAndHandOff(
+        taskID: String,
+        isExpired: @Sendable () -> Bool
     ) async throws -> (eligible: Bool, ranges: [BackgroundChunkRange]) {
         guard !isReclaiming(taskID), !isExpired() else {
             return (false, [])
@@ -929,7 +949,9 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         isExpired: (@Sendable () -> Bool)? = nil,
         onPauseTask: @escaping @Sendable (String) async -> Void
     ) async {
-        guard !activeTaskIDs.isEmpty else { return }
+        // A handoff left over from the last trip may be giving its task back right now. This trip needs it too.
+        let leftOver = stateLock.withLock { Array(latestTrips.keys) }.filter { !activeTaskIDs.contains($0) }
+        guard !activeTaskIDs.isEmpty || !leftOver.isEmpty else { return }
 
         let effectiveIsExpired: @Sendable () -> Bool
         #if canImport(UIKit) && os(iOS)
@@ -1000,7 +1022,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         #endif
 
         var pausedCount = 0
-        for taskID in activeTaskIDs {
+        for taskID in activeTaskIDs + leftOver {
             if effectiveIsExpired() { break }
             if await isContinuedProcessingActive(for: taskID) { continue }
             if effectiveIsExpired() { break }
