@@ -3455,11 +3455,13 @@ extension LiveDownloadQueueTests {
     }
 
     func testOpeningTheAppStartsATaskThatAWakeLeftQueued() async throws {
-        let app = try makeStopOrder()
-        let id = try await saveUnfinishedHandoff(.queued, in: app)
-        await app.queue.resumeAfterBackgroundReconciliation(taskIDs: [id], waitForCompletion: true)
-        await app.queue.recoverAfterLaunch()
-        try await waitUntil(timeout: 5) { await app.status(id) == .failed } // it asks for a new parse
+        for isLaunch in [true, false] {
+            let app = try makeStopOrder()
+            let id = try await saveUnfinishedHandoff(.queued, in: app)
+            await app.queue.resumeAfterBackgroundReconciliation(taskIDs: [id], waitForCompletion: true)
+            if isLaunch { await app.queue.recoverAfterLaunch() } else { await app.queue.reclaimFromBackground(taskIDs: []) }
+            try await waitUntil(timeout: 5) { await app.status(id) == .failed } // it asks for a new parse
+        }
     }
 
     /// Neither download was stopped by the user; the first one takes long to stop.
