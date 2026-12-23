@@ -3426,6 +3426,61 @@ extension LiveDownloadQueueTests {
         await app.runtime.finishStopping(next)
     }
 
+    private func saveUnfinishedHandoff(_ status: DownloadStatus, in app: StopOrder) async throws -> String {
+        let id = "from-last-launch"
+        let work = app.paths.workDirectory(forTaskID: id)
+        try await app.store.upsertTask(DownloadTaskRecord(
+            id: id, title: "B", platform: "test", optionLabel: "1080P", status: status, workDirectory: work.path))
+        try await app.store.insertChunks([BackgroundChunkRecord(
+            id: 0, taskID: id, streamIndex: 0, partFilePath: work.appendingPathComponent("v.mp4.part").path,
+            startOffset: 0, endOffset: 4_000, state: .pending)])
+        return id
+    }
+
+    /// After a restart only the system can go on with this download, so leaving the app must not cancel it.
+    func testLeavingTheAppKeepsASystemDownloadWithoutSelection() async throws {
+        let app = try makeStopOrder()
+        let id = try await saveUnfinishedHandoff(.backgroundDownloading, in: app)
+        await app.queue.recoverAfterLaunch()
+        let busy = [try await app.add(), try await app.add()]
+        await app.queue.resume(taskID: id)
+        var status = await app.status(id)
+        XCTAssertEqual(status, .queued)
+        await app.toBackground([id])
+        status = await app.status(id)
+        XCTAssertEqual(status, .backgroundDownloading)
+        let chunks = try await app.store.fetchChunks(taskID: id, states: nil)
+        XCTAssertEqual(chunks.count, 1)
+        for id in busy { await app.runtime.finishStopping(id) }
+    }
+
+    func testOpeningTheAppStartsATaskThatAWakeLeftQueued() async throws {
+        let app = try makeStopOrder()
+        let id = try await saveUnfinishedHandoff(.queued, in: app)
+        await app.queue.resumeAfterBackgroundReconciliation(taskIDs: [id], waitForCompletion: true)
+        await app.queue.recoverAfterLaunch()
+        try await waitUntil(timeout: 5) { await app.status(id) == .failed } // it asks for a new parse
+    }
+
+    /// Neither download was stopped by the user; the first one takes long to stop.
+    func testSlowWorkerDoesNotDelayTheNextHandoff() async throws {
+        let app = try makeStopOrder()
+        let slow = try await app.add()
+        let next = try await app.add()
+        let handoff = Task { await app.toBackground([slow, next]) }
+        try await waitUntil(timeout: 5) { await app.runtime.stopRequests.contains(next) }
+        await app.runtime.finishStopping(next)
+        try await waitUntil(timeout: 5) { (try? await app.store.fetchChunks(taskID: next, states: nil).count) == 1 }
+        let isSlow = await app.runtime.isWorking(slow)
+        XCTAssertTrue(isSlow)
+        await app.runtime.finishStopping(slow)
+        await handoff.value
+        for id in [slow, next] {
+            let status = await app.status(id)
+            XCTAssertEqual(status, .backgroundDownloading)
+        }
+    }
+
     /// Away, back and away again: only the last trip counts, whether the worker stops before or after it.
     func testLeavingTwiceHandsTheDownloadOver() async throws {
         for delay in [0, 1, 2, 4, 8, 80] {

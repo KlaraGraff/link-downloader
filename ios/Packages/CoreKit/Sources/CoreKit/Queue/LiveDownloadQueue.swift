@@ -641,7 +641,9 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         if current.status == .queued {
             await persistTransition(taskID: taskID, to: .backgroundDownloading)
-            return true
+            // Without a selection there is nothing to hand over again, so a system download still under way goes on.
+            guard liveHandles[taskID] == nil else { return true }
+            return (try? await store.fetchChunks(taskID: taskID, states: nil))?.isEmpty == true
         }
 
         backgroundHandingOffIDs.insert(taskID)
@@ -881,6 +883,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         if !deferredReadyIDs.isEmpty {
             await resumeAfterBackgroundReconciliation(taskIDs: deferredReadyIDs, waitForCompletion: false)
         }
+        await scheduleNextIfNeeded() // a task kept from a background wake may still wait for its turn
 
         broadcast(.snapshot(orderedTasks()))
     }
