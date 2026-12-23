@@ -9,9 +9,12 @@
 重命名：只改软件里显示的名字（custom_title），不动文件本身。
 pan_batches：网盘下载的批次（一批对应网盘引擎里的多个任务），给「下载」页用。
 """
+import contextlib
+import glob
 import hashlib
 import json
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -81,23 +84,41 @@ class History:
 
     @classmethod
     def open(cls, path=DB_PATH):
-        """打开历史。库坏了就把原件连同它的日志改名留着，另建一份新的。返回 (历史, 原件现在的位置)。
+        """打开历史。库坏了就把原件连同它的日志改名留着，换上一份新的。返回 (历史, 原件现在的位置)。
         只认 SQLite 明说的「不是数据库」「内容损坏」。被占用、没权限、磁盘出错照旧报错，不动文件。"""
-        self = cls.__new__(cls)
-        try:
-            self.__init__(path)
-            return self, ''
-        except sqlite3.DatabaseError as exc:
-            if hasattr(self, 'conn'):
-                self.conn.close()
-            if getattr(exc, 'sqlite_errorcode', 0) & 0xff not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
-                raise
-        kept = f'{path}.broken-{uuid.uuid4().hex[:8]}'
-        os.rename(path, kept)
-        for tail in ('-wal', '-shm'):
+        fresh = glob.glob(glob.escape(path) + '.new-*')     # 上次没换完：原件还在就重来，不在就接着换
+        if not (fresh and not os.path.exists(path)):
+            for old in fresh:
+                os.remove(old)
+            self = cls.__new__(cls)
+            try:
+                self.__init__(path)
+                return self, ''
+            except sqlite3.DatabaseError as exc:
+                if hasattr(self, 'conn'):
+                    self.conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)   # 关闭时不把日志写进坏库
+                    self.conn.close()
+                if getattr(exc, 'sqlite_errorcode', 0) & 0xff not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                    raise
+            fresh = [f'{path}.new-{uuid.uuid4().hex[:8]}']
+            cls._create(fresh[0])       # 先建好新库再动原件：磁盘满了等于什么都没发生，下次再试
+        kept = path + fresh[0][len(path):].replace('.new-', '.broken-')
+        for tail in ('-wal', '-journal', '-shm', ''):       # 库最后改名：中途停下，新库旁边也不会留着旧日志
             if os.path.exists(path + tail):
                 os.rename(path + tail, kept + tail)
-        return cls(path), kept
+        os.rename(fresh[0], path)
+        return cls(path), kept if os.path.exists(kept) else ''
+
+    @classmethod
+    def _create(cls, path):
+        """建一份接替坏库的新库。编号从一个很大的随机数往后排：云盘备份的标记和队列在库外按编号记着，
+        从 1 重来的话，旧标记会落到新下载头上，把它传上去、再把本地文件移进回收站。"""
+        new = cls(path)
+        with contextlib.closing(new.conn), new.conn:
+            start = (1 << 40) + secrets.randbelow(1 << 50)
+            new.conn.execute('DELETE FROM sqlite_sequence')
+            new.conn.executemany('INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)',
+                                 [(t, start) for t in ('downloads', 'sections', 'pan_batches', 'parses')])
 
     def _migrate(self):
         ver = self.conn.execute('PRAGMA user_version').fetchone()[0]

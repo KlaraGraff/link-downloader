@@ -3,7 +3,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation
 
@@ -54,14 +54,102 @@ class BrokenHistoryTest(unittest.TestCase):
             raw = f.read()
         self.check_started_again(raw)
 
-    def test_leftover_journal_moves_along(self):
-        for name in ('', '-wal', '-shm'):
-            with open(self.path + name, 'wb') as f:
-                f.write(b'garbage' * 1000)
-        _, kept = self.open()
-        self.assertTrue(os.path.exists(kept))
-        for tail in ('-wal', '-shm'):
-            self.assertFalse(os.path.exists(self.path + tail))
+    def damaged_with_log(self):
+        """A damaged database whose latest records are only in its -wal. Returns the bytes of both."""
+        source = os.path.join(self.folder, 'source.db')
+        history = History(source)
+        history.conn.execute('PRAGMA journal_mode=wal')
+        self.add(history, '只在日志里')
+        raw = {}
+        for tail in ('', '-wal'):
+            with open(source + tail, 'rb') as f:
+                raw[tail] = f.read()
+        history.conn.close()
+        os.remove(source)
+        raw[''] = b'\xff' * 100 + raw[''][100:]
+        for tail, data in raw.items():
+            with open(self.path + tail, 'wb') as f:
+                f.write(data)
+        return raw
+
+    def check_kept(self, raw):
+        """Every original is still there, unchanged, under some kept name."""
+        for tail, data in raw.items():
+            kept = []
+            for name in os.listdir(self.folder):
+                if '.broken-' in name and name.endswith(tail or name[-8:]):
+                    with open(os.path.join(self.folder, name), 'rb') as f:
+                        kept.append(f.read())
+            self.assertIn(data, kept, tail)
+
+    def test_unsaved_log_is_kept_unchanged(self):
+        raw = self.damaged_with_log()
+        history, kept = self.open()
+        self.assertTrue(kept)
+        self.assertEqual(history.recent(), [])
+        self.check_kept(raw)
+
+    def test_stop_between_renames(self):
+        rename = os.rename
+        for done in range(3):       # the log, the database, the new database
+            with self.subTest(done=done):
+                raw, calls = self.damaged_with_log(), []
+
+                def stop(a, b):
+                    if len(calls) == done:
+                        raise OSError('stopped')
+                    calls.append(a)
+                    rename(a, b)
+                with patch('app.history.os.rename', stop), self.assertRaises(OSError):
+                    History.open(self.path)
+                history, kept = self.open()
+                self.assertTrue(os.path.exists(kept))       # the next start still tells the user
+                self.assertEqual(history.recent(), [])
+                self.check_kept(raw)
+                self.assertFalse([n for n in os.listdir(self.folder) if '.new-' in n])
+                history.conn.close()
+                os.remove(self.path)
+
+    def test_no_room_for_a_new_database(self):
+        raw = self.damaged_with_log()
+        create = sqlite3.OperationalError('database or disk is full')
+        create.sqlite_errorcode = sqlite3.SQLITE_FULL
+        with patch.object(History, '_create', side_effect=create), self.assertRaises(sqlite3.OperationalError):
+            History.open(self.path)
+        for tail, data in raw.items():
+            with open(self.path + tail, 'rb') as f:
+                self.assertEqual(f.read(), data)
+        self.assertTrue(self.open()[1])
+        self.check_kept(raw)
+
+    def test_new_numbers_never_meet_old_ones(self):
+        """Cloud backup marks and upload groups are kept by record and batch number outside the database."""
+        def numbers(history):
+            self.add(history)
+            return [history.recent()[0]['id'], history.add_batch('quark', 's', 't', 'u', '/x', ['a']),
+                    history.create_section('分区')]
+        history, _ = self.open()
+        old = numbers(history)
+        history.conn.close()
+        with open(self.path, 'wb') as f:
+            f.write(b'garbage' * 1000)
+        history, _ = self.open()
+        new = numbers(history)
+        for a, b in zip(old, new):
+            self.assertGreater(b, a + (1 << 40) - 1000)
+        history.conn.close()
+        self.assertGreater(min(numbers(self.open()[0])), max(old))      # also after a restart
+
+    def test_numbers_without_a_history_differ_each_time(self):
+        from app.pan_ui import PanMixin
+        ids = []
+        for _ in range(2):
+            win = Mock(history=None, pan_batches={}, _pan_receipts={}, pan=Mock(tasks={}))
+            win.cloud_wanted.return_value = False
+            for receipt in 'ab':
+                ids.append(PanMixin.pan_new_batch(win, None, 'quark', {}, '', 't', '/x', [{'id': receipt, 'batchId': receipt}]).id)
+        self.assertEqual(len(set(ids)), 4)
+        self.assertLess(max(ids), -(1 << 40))
 
     def test_good_and_new_databases_stay(self):
         history, kept = self.open()
