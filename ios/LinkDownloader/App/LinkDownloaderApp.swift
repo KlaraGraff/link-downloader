@@ -103,7 +103,7 @@ struct LinkDownloaderApp: App {
                 .environment(environment)
                 .syncProxyLifecycle(environment: environment)
                 .alert(
-                    "无法读取下载任务列表",
+                    "下载任务列表有问题",
                     isPresented: Binding(
                         get: { environment.taskListProblem != nil },
                         set: { if !$0 { environment.dismissTaskListProblem() } }
@@ -114,7 +114,7 @@ struct LinkDownloaderApp: App {
                 } message: { problem in
                     switch problem {
                     case .damagedFileKept:
-                        Text("任务列表文件已损坏。原文件已保留，并新建了空列表。已保存的视频和下载记录不受影响。")
+                        Text("任务列表文件已损坏，部分或全部任务可能已丢失。原文件已保留。已保存的视频和下载记录不受影响。")
                     case .unavailable:
                         Text("暂时打不开任务列表，以前的任务没有显示。请检查存储空间，然后重新打开 App。")
                     }

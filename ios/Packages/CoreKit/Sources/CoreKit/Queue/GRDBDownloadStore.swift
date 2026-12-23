@@ -56,7 +56,7 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     }
 
     public enum OpenProblem: Sendable, Equatable {
-        /// The old file was damaged. It was renamed and a new, empty one is in use.
+        /// The old file was damaged and tasks may be missing. It was renamed, and a new one is in use.
         case damagedFileKept
         /// The file could not be opened this time.
         case unavailable
@@ -91,12 +91,7 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         URL(fileURLWithPath: databaseURL.path + ".new")
     }
 
-    /// Something else in the file is damaged, but every task could be read.
-    private struct DamagedButTasksReadable: Error {
-        let tasks: [DownloadTaskRow]
-    }
-
-    /// Opens the database. Only a file SQLite itself reports as damaged is replaced.
+    /// Opens the database. Only a damaged file is replaced; the tasks that can still be read move along.
     fileprivate static func openOrReplaceDamaged(databaseURL: URL) throws -> DatabasePool {
         let fm = FileManager.default
         if !fm.fileExists(atPath: databaseURL.path), fm.fileExists(atPath: replacementURL(databaseURL).path) {
@@ -104,20 +99,37 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         }
         do {
             return try openOnDisk(databaseURL: databaseURL)
-        } catch let error as DamagedButTasksReadable {
-            logger.error("Task database damaged; keeping its \(error.tasks.count) tasks")
-            try prepareReplacement(databaseURL: databaseURL, tasks: error.tasks)
         } catch let error as DatabaseError where isDamage(error) {
             logger.error("Task database damaged: \(error.localizedDescription, privacy: .public)")
-            try prepareReplacement(databaseURL: databaseURL, tasks: [])
-            try Data().write(to: noticeURL(databaseURL))
         }
+        try prepareReplacement(databaseURL: databaseURL, tasks: try readableTasks(databaseURL: databaseURL))
+        // A damaged file can hide rows without any error, so there is no proof that every task moved along.
+        try Data().write(to: noticeURL(databaseURL))
         try swapInReplacement(databaseURL: databaseURL)
         return try openOnDisk(databaseURL: databaseURL)
     }
 
     private static func isDamage(_ error: DatabaseError) -> Bool {
         error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB
+    }
+
+    /// Every task of a damaged file that can still be read. A task can appear twice.
+    private static func readableTasks(databaseURL: URL) throws -> [DownloadTaskRow] {
+        var tasks: [DownloadTaskRow] = []
+        // Reading stops at a damaged page, so read from the other end too.
+        for order in ["ASC", "DESC"] {
+            do {
+                try DatabaseQueue(path: databaseURL.path).read { db in
+                    let rows = try Row.fetchCursor(db, sql: "SELECT * FROM downloads ORDER BY rowid \(order)")
+                    while let row = try rows.next() {
+                        if let task = try? DownloadTaskRow(row: row) { tasks.append(task) }
+                    }
+                }
+            } catch let error as DatabaseError where isDamage(error) || error.resultCode == .SQLITE_ERROR {
+                // SQLITE_ERROR: the table itself is gone.
+            }
+        }
+        return tasks
     }
 
     private static func prepareReplacement(databaseURL: URL, tasks: [DownloadTaskRow]) throws {
@@ -128,7 +140,13 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         let queue = try DatabaseQueue(path: url.path)
         try migrator.migrate(queue)
         try queue.write { db in
-            for task in tasks { try task.insert(db) }
+            for task in tasks {
+                do {
+                    try task.insert(db)
+                } catch let error as DatabaseError where error.resultCode == .SQLITE_CONSTRAINT {
+                    // Already saved: a damaged file can return the same task twice.
+                }
+            }
             // iOS may still finish downloads that carry chunk ids of the old file, so never hand those out again.
             try db.execute(
                 sql: "INSERT INTO sqlite_sequence (name, seq) VALUES ('bg_chunks', ?)",
@@ -163,14 +181,17 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         config.qos = .utility
 
         let pool = try DatabasePool(path: databaseURL.path, configuration: config)
-        try Self.migrator.migrate(pool)
-        // The header can be fine while the rows, an index or the other table are damaged.
+        // The header can be fine while the rows, an index or another table are damaged. Check before migrating:
+        // a damaged list of migrations can make that fail with an error that does not look like damage.
         try pool.read { db in
-            let tasks = try DownloadTaskRow.fetchAll(db, sql: "SELECT * FROM downloads")
-            do {
-                guard try String.fetchOne(db, sql: "PRAGMA quick_check(1)") != "ok" else { return }
-            } catch let error as DatabaseError where isDamage(error) {}
-            throw DamagedButTasksReadable(tasks: tasks)
+            let result = try String.fetchOne(db, sql: "PRAGMA quick_check(1)")
+            guard result == "ok" else { throw DatabaseError(resultCode: .SQLITE_CORRUPT, message: result) }
+        }
+        try Self.migrator.migrate(pool)
+        // A sound file with rows this version can't read, such as one from a newer version, stays in place.
+        try pool.read { db in
+            let rows = try DownloadTaskRow.fetchCursor(db, sql: "SELECT * FROM downloads")
+            while try rows.next() != nil {}
         }
 
         var excludedURL = databaseURL

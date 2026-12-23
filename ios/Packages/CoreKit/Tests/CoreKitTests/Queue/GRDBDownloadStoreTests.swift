@@ -303,7 +303,7 @@ final class GRDBDownloadStoreTests: XCTestCase {
 
             let store = GRDBDownloadStore(lazyDatabaseURL: url)
             let problem = await store.openProblem()
-            XCTAssertNil(problem, name)
+            XCTAssertEqual(problem, .damagedFileKept, name)
             try await store.upsertTask(DownloadTaskRecord(
                 id: "b", title: "B", platform: "B站", optionLabel: "1080P", status: .paused))
             let ids = try await store.fetchAllTasks().map(\.id)
@@ -315,6 +315,93 @@ final class GRDBDownloadStoreTests: XCTestCase {
                 id: 0, taskID: "b", streamIndex: 0, partFilePath: "p", startOffset: 0, endOffset: 4, state: .pending)])
             XCTAssertGreaterThan(try XCTUnwrap(chunks.first).id, 1 << 40, name)
         }
+    }
+
+    /// One bad row must not block the others, and the user has to hear about it.
+    func testBadTaskRowsDoNotCostTheOthers() async throws {
+        for kind in ["value", "duplicate", "page", "hidden", "migrations", "empty migrations"] {
+            let (dir, url) = try await makeStoredTask()
+            do {
+                let store = GRDBDownloadStore(lazyDatabaseURL: url)
+                for index in 0..<60 {
+                    try await store.upsertTask(DownloadTaskRecord(
+                        id: "t\(index)", title: String(repeating: "T", count: 300), platform: "B站",
+                        optionLabel: "1080P", status: .paused))
+                }
+            }
+            _ = number("PRAGMA wal_checkpoint(TRUNCATE)", in: url)
+            if kind == "value" {
+                // An empty value where the table does not allow one.
+                let rule = "'media_key TEXT NOT NULL', 'media_key TEXT'"
+                execute("PRAGMA writable_schema = ON; UPDATE sqlite_master SET sql = replace(sql, \(rule))", in: url)
+                execute("UPDATE downloads SET media_key = NULL WHERE id = 't5'", in: url)
+                execute("""
+                    PRAGMA writable_schema = ON;
+                    UPDATE sqlite_master SET sql = replace(sql, 'media_key TEXT', 'media_key TEXT NOT NULL')
+                    """, in: url)
+            } else if kind == "migrations" {
+                try damage("grdb_migrations", in: url)
+            } else if kind == "empty migrations" {
+                // The end of the page, which holds the rows, is zero. They come back as empty values.
+                let size = number("PRAGMA page_size", in: url)
+                let page = number("SELECT rootpage FROM sqlite_master WHERE name = 'grdb_migrations'", in: url)
+                var data = try Data(contentsOf: url)
+                data.replaceSubrange((page * size - 512)..<(page * size), with: Data(count: 512))
+                try data.write(to: url)
+            } else if kind == "hidden" {
+                // An outdated root page: SQLite reads fewer rows and reports no error.
+                let size = number("PRAGMA page_size", in: url)
+                let root = (number("SELECT rootpage FROM sqlite_master WHERE name = 'downloads'", in: url) - 1) * size
+                var data = try Data(contentsOf: url)
+                XCTAssertEqual(data[root], 0x05)
+                let cells = Int(data[root + 3]) << 8 | Int(data[root + 4])
+                XCTAssertGreaterThan(cells, 1)
+                data[root + 4] = UInt8(cells - 1)
+                try data.write(to: url)
+            } else {
+                // Leaf pages of the task table hold the long titles. Overwrite one in the middle.
+                let size = number("PRAGMA page_size", in: url)
+                var data = try Data(contentsOf: url)
+                let title = Data(String(repeating: "T", count: 300).utf8)
+                let leaves = (1..<(data.count / size)).map { $0 * size }.filter {
+                    data[$0] == 0x0D && data.subdata(in: $0..<($0 + size)).range(of: title) != nil
+                }
+                XCTAssertGreaterThan(leaves.count, 2)
+                let (first, middle) = (leaves[0], leaves[leaves.count / 2])
+                data.replaceSubrange(middle..<(middle + size), with: kind == "duplicate"
+                    ? data.subdata(in: first..<(first + size)) : Data(repeating: 0xFF, count: size))
+                try data.write(to: url)
+            }
+
+            let store = GRDBDownloadStore(lazyDatabaseURL: url)
+            let problem = await store.openProblem()
+            XCTAssertEqual(problem, .damagedFileKept, kind)
+            let ids = Set(try await store.fetchAllTasks().map(\.id))
+            XCTAssertGreaterThan(ids.count, 40, kind)
+            XCTAssertEqual(ids.count == 61, kind.hasSuffix("migrations"), kind)
+            XCTAssertTrue(ids.isSuperset(of: ["a", "t59"]), "the oldest and the newest task, \(kind)")
+            XCTAssertEqual(try keptFiles(dir).count, 1, kind)
+        }
+    }
+
+    func testSoundFileFromANewerVersionIsNeverReplaced() async throws {
+        let (dir, url) = try await makeStoredTask()
+        execute("""
+            ALTER TABLE downloads ADD COLUMN later TEXT;
+            UPDATE downloads SET status = 'later_status', flags_json = '{"later":1}', option_label = 'later'
+            """, in: url)
+        let readable = GRDBDownloadStore(lazyDatabaseURL: url)
+        let none = await readable.openProblem()
+        XCTAssertNil(none)
+        let ids = try await readable.fetchAllTasks().map(\.id)
+        XCTAssertEqual(ids, ["a"])
+
+        // A column this version needs is gone: an error, but the file stays.
+        execute("ALTER TABLE downloads RENAME COLUMN media_key TO later_key", in: url)
+        let problem = await GRDBDownloadStore(lazyDatabaseURL: url).openProblem()
+        XCTAssertEqual(problem, .unavailable)
+        XCTAssertTrue(try keptFiles(dir).isEmpty)
+        XCTAssertEqual(number("SELECT count(*) FROM downloads", in: url), 1)
     }
 
     private func makeStoredTask() async throws -> (dir: URL, url: URL) {
@@ -339,6 +426,13 @@ final class GRDBDownloadStoreTests: XCTestCase {
         sqlite3_open(url.path, &db)
         sqlite3_prepare_v2(db, sql, -1, &statement, nil)
         return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
+    }
+
+    private func execute(_ sql: String, in url: URL) {
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        sqlite3_open(url.path, &db)
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
     }
 
     private func damage(_ name: String, in url: URL) throws {
