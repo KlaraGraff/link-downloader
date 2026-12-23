@@ -64,7 +64,7 @@
       },
       "conflict_risk": "low",
       "verified_by": [
-        "cd tools && /Users/OA/Creation/link/.venv/bin/python test_core_offline.py"
+        "cd tools && python test_core_offline.py"
       ],
       "removal_condition": "Merged upstream"
     },
@@ -135,7 +135,7 @@
       },
       "conflict_risk": "medium",
       "verified_by": [
-        "cd tools && /Users/OA/Creation/link/.venv/bin/python test_core_offline.py"
+        "cd tools && python test_core_offline.py"
       ],
       "removal_condition": "Hooks merged upstream"
     },
@@ -157,7 +157,7 @@
       },
       "conflict_risk": "medium",
       "verified_by": [
-        "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_upstream_contracts.py"
+        "python apple/macos/tests/test_upstream_contracts.py"
       ],
       "removal_condition": "Hook merged upstream"
     },
@@ -204,9 +204,9 @@
       },
       "conflict_risk": "high",
       "verified_by": [
-        "/Users/OA/Creation/link/.venv/bin/python -B -m unittest apple.macos.tests.test_player_actions",
-        "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_upstream_contracts.py",
-        "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_mac_port_contracts.py"
+        "python -B -m unittest apple.macos.tests.test_player_actions",
+        "python apple/macos/tests/test_upstream_contracts.py",
+        "python apple/macos/tests/test_mac_port_contracts.py"
       ],
       "removal_condition": "Removed only if macOS moves to native SwiftUI (Stage 2)"
     },
@@ -228,7 +228,7 @@
       },
       "conflict_risk": "low",
       "verified_by": [
-        "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_upstream_contracts.py"
+        "python apple/macos/tests/test_upstream_contracts.py"
       ],
       "removal_condition": "Removed only if macOS moves to native SwiftUI (Stage 2)"
     },
@@ -250,7 +250,7 @@
       },
       "conflict_risk": "medium",
       "verified_by": [
-        "/Users/OA/Creation/link/.venv/bin/python apple/macos/tests/test_upstream_contracts.py"
+        "python apple/macos/tests/test_upstream_contracts.py"
       ],
       "removal_condition": "Removed only if macOS moves to native SwiftUI (Stage 2)"
     },
@@ -275,8 +275,8 @@
       },
       "conflict_risk": "low",
       "verified_by": [
-        "/Users/OA/Creation/link/.venv/bin/python tools/test_app_update.py",
-        "cd tools && /Users/OA/Creation/link/.venv/bin/python test_core_offline.py"
+        "python tools/test_app_update.py",
+        "cd tools && python test_core_offline.py"
       ],
       "removal_condition": "Removed if upstream adopts equivalent test isolation"
     },
@@ -354,7 +354,7 @@
       },
       "conflict_risk": "low",
       "verified_by": [
-        "cd tools && /Users/OA/Creation/link/.venv/bin/python test_core_offline.py DanmakuSegmentTest DanmakuAreaTest"
+        "cd tools && python test_core_offline.py DanmakuSegmentTest DanmakuAreaTest"
       ],
       "removal_condition": "Merged upstream"
     },
@@ -693,8 +693,8 @@
       },
       "conflict_risk": "medium",
       "verified_by": [
-        "/Users/OA/Creation/link/.venv/bin/python -B -m unittest apple.macos.tests.test_player_actions",
-        "env -u LD_HOST_BROWSER_TESTS QT_QPA_PLATFORM=offscreen /Users/OA/Creation/link/.venv/bin/python -B -m unittest tools.test_history_bounded"
+        "python -B -m unittest apple.macos.tests.test_player_actions",
+        "env -u LD_HOST_BROWSER_TESTS QT_QPA_PLATFORM=offscreen python -B -m unittest tools.test_history_bounded"
       ],
       "removal_condition": "Native macOS history list or equivalent upstream support"
     },

@@ -332,7 +332,6 @@ if [[ ! -f "$STAMP_FILE" ]] || [[ "$(cat "$STAMP_FILE")" != "$PACKAGES_STAMP" ]]
     LOCAL_PKG_CANDIDATES+=("$PYIOS_APP_PACKAGES_CACHE")
   fi
   LOCAL_PKG_CANDIDATES+=(
-    "/Users/OA/orca/workspaces/link/ios/build/pyios/app_packages_stage"
     "$IOS_DIR/build/pyios/app_packages_stage"
   )
 

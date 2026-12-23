@@ -67,7 +67,6 @@ else
       LOCAL_CANDIDATES+=("$PYIOS_SUPPORT_TGZ")
     fi
     LOCAL_CANDIDATES+=(
-      "/Users/OA/orca/workspaces/link/ios/build/pyios/support.tgz"
       "$IOS_DIR/build/pyios/support.tgz"
     )
 
