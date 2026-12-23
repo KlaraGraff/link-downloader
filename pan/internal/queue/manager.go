@@ -912,17 +912,22 @@ func (m *Manager) download(ctx context.Context, t *Task, j *job) error {
 		if err := m.prepareTorrent(ctx, t, src.RelativeFiles, src.AllFiles); err != nil {
 			return err
 		}
-		ids := make(map[string]string, len(t.Outputs))
-		guard := &engine.OutputGuard{}
+		guard := &engine.OutputGuard{Written: func(rel string, h *os.File) { m.followFile(t, rel, h) }}
 		for _, f := range t.Outputs {
-			ids[f.Relative] = f.ID
 			if t.Crashes == 0 {
 				guard.Reserve(f.Relative, f.Size, f.Modified)
 			}
 		}
 		guard.Accept = func(rel string, h *os.File) bool {
 			st, err := h.Stat()
-			return err == nil && ids[rel] != "" && fileID(h, st) == ids[rel] && guard.Unchanged(rel, st.Size(), st.ModTime().UnixNano())
+			m.mu.Lock()
+			i := slices.IndexFunc(t.Outputs, func(f OutputFile) bool { return f.Relative == rel })
+			id := ""
+			if i >= 0 {
+				id = t.Outputs[i].ID
+			}
+			m.mu.Unlock()
+			return err == nil && id != "" && fileID(h, st) == id && guard.Unchanged(rel, st.Size(), st.ModTime().UnixNano())
 		}
 		ctx = engine.WithFetchGuard(ctx, guard)
 	}
@@ -965,6 +970,7 @@ func (m *Manager) download(ctx context.Context, t *Task, j *job) error {
 				j.writing.Store(true)
 				return nil
 			},
+			Synced:  func(h *os.File) { m.followFile(t, "", h) },
 			Conns:   conns,
 			Client:  m.client,
 			Limiter: m.limiter,
@@ -990,7 +996,7 @@ func (m *Manager) download(ctx context.Context, t *Task, j *job) error {
 		m.mu.Unlock()
 		// 只更新实际写入的原件。即使出错，也不能把路径下的新文件登记为任务所有。
 		now, ok := identify(partial, "", false)
-		if !ok || now.ID != original.ID || runErr == nil && dl.Size() >= 0 && now.Size != dl.Size() {
+		if !ok || now.ID != t.Outputs[0].ID || runErr == nil && dl.Size() >= 0 && now.Size != dl.Size() {
 			return singleChanged()
 		}
 		m.mu.Lock()
@@ -1266,6 +1272,9 @@ func (m *Manager) preparePath(t *Task, src *engine.Source) error {
 	m.filesMu.Lock()
 	defer m.filesMu.Unlock()
 	m.rebind(t, t.workingPath())
+	if t.unclearFiles() {
+		m.startOver(t)
+	}
 	if src.Fetch == nil && t.Provider != share.Torrent {
 		m.checkSingleResume(t, src.Verify != nil)
 	}

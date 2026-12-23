@@ -79,7 +79,8 @@ type fetchGuardKey struct{}
 type OutputGuard struct {
 	Published os.FileInfo // verified single torrent copy, set after writes finish
 	Accept    func(string, *os.File) bool
-	sealed    sync.Map // 相对路径 -> [大小, 修改时间]，nil 表示落盘失败
+	Written   func(string, *os.File) // 刚打开的句柄第一次写入之后调用，见 queue.followFile
+	sealed    sync.Map               // 相对路径 -> [大小, 修改时间]，nil 表示落盘失败
 }
 
 // FinishSingle carries the verified identity across a non-atomic .part move.

@@ -5,6 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"pandl/internal/engine"
+	"pandl/internal/share"
 )
 
 // OutputFile 的相对路径为空表示单文件任务。只记录下载器报告的路径，不扫描目录。
@@ -91,6 +94,53 @@ func (m *Manager) rebind(t *Task, path string) {
 	}
 	m.mu.Lock()
 	t.Outputs, t.Parents = outputs, parents
+	m.mu.Unlock()
+}
+
+// macOS 上 ExFAT、FAT 的空文件只有临时编号，写进第一批数据后才换成固定的，之后重新接上硬盘也不变。
+// h 是核对过归属、一直开着的句柄，它现在的编号就是这个文件的。
+func (m *Manager) followFile(t *Task, rel string, h *os.File) {
+	st, err := h.Stat()
+	if err != nil {
+		return
+	}
+	id := fileID(h, st)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := slices.IndexFunc(t.Outputs, func(f OutputFile) bool { return f.Relative == rel })
+	if id == "" || i < 0 || t.Outputs[i].ID == id {
+		return
+	}
+	t.Outputs = slices.Clone(t.Outputs)
+	t.Outputs[i].ID = id
+	m.saveLocked()
+}
+
+// 路径上有文件，但认不出是不是原件，多半是硬盘重新接过。在 rebind 之后调用。
+func (t *Task) unclearFiles() bool {
+	path := t.workingPath()
+	return slices.ContainsFunc(t.Outputs, func(f OutputFile) bool {
+		now, ok := identify(path, f.Relative, false)
+		if !ok || now == f {
+			return false
+		}
+		// 种子下载中途拔掉硬盘：编号没变，登记的却还是开始时的大小和时间。异常退出另有分块重验。
+		if t.Provider == share.Torrent && now.ID == f.ID {
+			return t.Crashes == 0
+		}
+		return remounted(filepath.Join(path, f.Relative), f.ID, now.ID)
+	})
+}
+
+// 旧文件留在原处不碰，任务换一个新文件从头下载。
+func (m *Manager) startOver(t *Task) {
+	m.mu.Lock()
+	t.FilePath = ""
+	t.Parents, t.Outputs = nil, nil
+	t.BTPart, t.LegacyBT = false, false
+	t.State = engine.State{Size: -1}
+	t.Downloaded = 0
+	t.Notice = "无法核实原来的下载进度，已保留旧临时文件，改用新文件重新下载。"
 	m.mu.Unlock()
 }
 
