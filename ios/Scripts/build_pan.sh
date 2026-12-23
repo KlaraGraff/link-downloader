@@ -12,13 +12,23 @@ XCFRAMEWORK_OUT="$BUILD_DIR/Pan.xcframework"
 # ---------------------------------------------------------------------------
 # Toolchain discovery (reuse local toolchain & modcache when available)
 # ---------------------------------------------------------------------------
+# .toolchain/ sits in the main checkout and .goproxy/ beside it. A linked worktree
+# shares both, so find the main checkout through Git's common directory.
+MAIN_CHECKOUT="$REPO_ROOT"
+if GIT_COMMON_DIR="$(cd "$REPO_ROOT" && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd)" &&
+  [[ "$(basename "$GIT_COMMON_DIR")" == ".git" ]]; then
+  MAIN_CHECKOUT="$(dirname "$GIT_COMMON_DIR")"
+fi
+TOOLCHAIN_DIR="$MAIN_CHECKOUT/.toolchain"
+LOCAL_GOPROXY="$(dirname "$MAIN_CHECKOUT")/.goproxy"
+
 if [[ -z "${GO_BIN:-}" ]]; then
-  if [[ -x "/Users/OA/Creation/link/.toolchain/go/bin/go" ]]; then
-    GO_BIN="/Users/OA/Creation/link/.toolchain/go/bin/go"
+  if [[ -x "$TOOLCHAIN_DIR/go/bin/go" ]]; then
+    GO_BIN="$TOOLCHAIN_DIR/go/bin/go"
   elif command -v go >/dev/null 2>&1; then
     GO_BIN="$(command -v go)"
   else
-    echo "Error: go toolchain not found in PATH or /Users/OA/Creation/link/.toolchain/go/bin" >&2
+    echo "Error: go toolchain not found in $TOOLCHAIN_DIR/go/bin or PATH; install Go or set GO_BIN" >&2
     exit 1
   fi
 fi
@@ -26,8 +36,8 @@ fi
 GO_DIR="$(cd "$(dirname "$GO_BIN")" && pwd)"
 export PATH="$GO_DIR:$PATH"
 
-if [[ -z "${GOMODCACHE:-}" && -d "/Users/OA/Creation/link/.toolchain/gopath/pkg/mod" ]]; then
-  export GOMODCACHE="/Users/OA/Creation/link/.toolchain/gopath/pkg/mod"
+if [[ -z "${GOMODCACHE:-}" && -d "$TOOLCHAIN_DIR/gopath/pkg/mod" ]]; then
+  export GOMODCACHE="$TOOLCHAIN_DIR/gopath/pkg/mod"
 fi
 
 if [[ -z "${GOPATH:-}" ]]; then
@@ -35,20 +45,24 @@ if [[ -z "${GOPATH:-}" ]]; then
 fi
 
 if [[ -z "${GOPROXY:-}" ]]; then
-  if [[ -d "/Users/OA/Creation/.goproxy" ]]; then
-    export GOPROXY="file:///Users/OA/Creation/.goproxy,https://proxy.golang.org|https://goproxy.cn|direct"
+  if [[ -d "$LOCAL_GOPROXY" ]]; then
+    export GOPROXY="file://$LOCAL_GOPROXY,https://proxy.golang.org|https://goproxy.cn|direct"
   else
+    echo "No local Go proxy at $LOCAL_GOPROXY; using the network."
     export GOPROXY="https://proxy.golang.org|https://goproxy.cn|direct"
   fi
 fi
 export GOFLAGS="${GOFLAGS:-"-modcacherw"}"
 
+echo "Using go:       $GO_BIN ($("$GO_BIN" version))"
+echo "Using modcache: $(go env GOMODCACHE)"
+echo "Using proxy:    $GOPROXY"
+
 find_gomobile_bin_dir() {
   local candidates=(
     "$GOPATH/bin"
     "$REPO_ROOT/build/gopath/bin"
-    "/Users/OA/orca/workspaces/link/ios/build/gopath/bin"
-    "/Users/OA/Creation/link/.toolchain/gopath/bin"
+    "$TOOLCHAIN_DIR/gopath/bin"
   )
   for dir in "${candidates[@]}"; do
     if [[ -x "$dir/gomobile" && -x "$dir/gobind" ]]; then
@@ -66,17 +80,15 @@ find_gomobile_bin_dir() {
 if GOMOBILE_BIN_DIR="$(find_gomobile_bin_dir)"; then
   export PATH="$GOMOBILE_BIN_DIR:$PATH"
 else
-  echo "Installing gomobile and gobind into $GOPATH/bin..."
+  echo "gomobile and gobind not found; installing them into $GOPATH/bin..."
   mkdir -p "$GOPATH/bin"
   go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261210021432-8278c22f72ca
   go install golang.org/x/mobile/cmd/gobind@v0.0.0-20261210021432-8278c22f72ca
   export PATH="$GOPATH/bin:$PATH"
 fi
 
-echo "Using go:       $GO_BIN ($("$GO_BIN" version))"
 echo "Using gomobile: $(command -v gomobile)"
 echo "Using gobind:   $(command -v gobind)"
-echo "Using modcache: $(go env GOMODCACHE)"
 
 # ---------------------------------------------------------------------------
 # 1. Copy upstream pan/ -> ios/Build/pan/ (upstream pan/ stays untouched)

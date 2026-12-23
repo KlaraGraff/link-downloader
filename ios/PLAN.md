@@ -379,7 +379,7 @@ macOS 15+、Apple Silicon。PySide6 保留「播放」入口，随包的 Swift �
 
 **2026-12-15 本机实测结果（全部通过）**：
 
-- **产物与用时**：复用 `/Users/OA/Creation/link/.toolchain/go`（Go 1.27.5）、`build/gopath/bin/{gomobile,gobind}` 与本地文件代理 `/Users/OA/Creation/.goproxy`，经 `ios/Scripts/build_pan.sh`（`-target ios,iossimulator -iosversion 17.0 -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w"`）耗时 **1m06s** 离线编出 `ios/Build/Pan.xcframework`（总计 **109 MB**：`ios-arm64` **37 MB**、`ios-arm64_x86_64-simulator` **72 MB**），导出 `Panmobile*` 与 `Remux*` Objective-C / Swift 符号。
+- **产物与用时**：复用主仓库的 `.toolchain/go`（Go 1.27.5）、`build/gopath/bin/{gomobile,gobind}` 与本地文件代理 `.goproxy`（在主仓库旁边），经 `ios/Scripts/build_pan.sh`（`-target ios,iossimulator -iosversion 17.0 -tags nowebtorrent,purego_utp -trimpath -ldflags "-s -w"`）耗时 **1m06s** 离线编出 `ios/Build/Pan.xcframework`（总计 **109 MB**：`ios-arm64` **37 MB**、`ios-arm64_x86_64-simulator` **72 MB**），导出 `Panmobile*` 与 `Remux*` Objective-C / Swift 符号。
 - **构建脚手架修正**：
   1. `golang.org/x/mobile` 的 `gomobile bind` 会将 `go list -m all` 全部传递依赖写入临时 `gobind/go.mod` 并跑 `go mod tidy`（缺少 `go.sum` 且扫描全部依赖的 `*.test`）。`ios/Scripts/build_pan.sh` 已内置临时 `go` shim，仅保留裁剪后 `go.mod` 中的模块、复用 `go.sum` 并用 `go list -mod=mod` 解析实际导入，使 `gomobile bind` 可在 1 分钟内纯离线完成。
   2. `gomobile` 生成的静态 `Pan.framework/Info.plist` 将 `MinimumOSVersion` 设为 `100.0`；`ios/project.yml` 中 `Build/Pan.xcframework` 已启用并设置为 `embed: false`（仅静态链接到主二进制，不嵌入 `.app/Frameworks/`），避免 TestFlight / 侧载校验失败。
@@ -393,10 +393,7 @@ macOS 15+、Apple Silicon。PySide6 保留「播放」入口，随包的 Swift �
 **后续重编命令**（如需重建 `Pan.xcframework`）：
 
 ```sh
-export PATH="/Users/OA/Creation/link/.toolchain/go/bin:$PATH"
-export GOPATH="/Users/OA/Creation/link/.toolchain/gopath"
-export GOFLAGS="-modcacherw"
-export GOPROXY="file:///Users/OA/Creation/.goproxy,https://proxy.golang.org,https://goproxy.cn"
+# 自动使用主仓库的 .toolchain/ 和主仓库旁边的 .goproxy/（在 worktree 里也能找到），没有时用 PATH 里的 go 和网络代理
 ios/Scripts/build_pan.sh
 ```
 
@@ -407,7 +404,7 @@ ios/Scripts/build_pan.sh
 - 状态：**等网络：需下载 `Python-3.13-iOS-support.b19.tar.gz`（34.5 MB），已下 21 MB**（断点保留在 `build/pyios/support.tgz.part`，约 21.2 MB）。
 - 已完成：
   1. CPython 3.13 `iOS/testbed` 已稀疏克隆到 `build/pyios/cpy/`；
-  2. 纯 Python 依赖已用 `/Users/OA/.local/bin/python3.13` 装到 `build/pyios/app_packages_stage/`（29 MB：`yt-dlp==2026.12.12`、`yt-dlp-ejs==0.9.0`、`requests==2.34.2`、`segno==1.6.6`、`certifi==2026.11.20`、`charset_normalizer==3.5.3`、`idna==3.22`、`urllib3==2.8.0`）。
+  2. 纯 Python 依赖已用 `python3.13` 装到 `build/pyios/app_packages_stage/`（29 MB：`yt-dlp==2026.12.12`、`yt-dlp-ejs==0.9.0`、`requests==2.34.2`、`segno==1.6.6`、`certifi==2026.11.20`、`charset_normalizer==3.5.3`、`idna==3.22`、`urllib3==2.8.0`）。
 - 未完成：本机部分受限 worker 的 `curl` 命中 deny 规则，由协调者代下至 21 MB 后暂停大下载；待断点续传完 `support.tgz` 后即可直接克隆 testbed 并在模拟器里跑验证。
 
 **网络恢复后的接续命令**（在仓库根目录执行，复用已有断点与依赖）：
@@ -420,11 +417,11 @@ curl -fL -C - -o support.tgz.part \
 mkdir -p support && tar -xzf support.tgz -C support
 ls support support/Python.xcframework
 # 若 support/testbed 存在可用 support/testbed，否则直接用已克隆的 cpy/iOS/testbed
-/Users/OA/.local/bin/python3.13 cpy/iOS/testbed clone --framework support/Python.xcframework \
+python3.13 cpy/iOS/testbed clone --framework support/Python.xcframework \
   --app ../../ios/spikes/python/spike --app ../../app tb
 mkdir -p tb/iOSTestbed/app_packages
 cp -R app_packages_stage/. tb/iOSTestbed/app_packages/
-/Users/OA/.local/bin/python3.13 tb run --simulator 'iPhone 17e' -- spike 2>&1 | tee run.log | grep SPIKE
+python3.13 tb run --simulator 'iPhone 17e' -- spike 2>&1 | tee run.log | grep SPIKE
 cd ../..    # 确认结果并写回 PLAN.md 后再清理 build/
 ```
 
