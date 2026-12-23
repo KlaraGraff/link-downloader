@@ -415,7 +415,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         if current.status == .backgroundDownloading {
             pausingIDs.insert(taskID)
             backgroundHandingOffIDs.remove(taskID)
-            _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
+            await stopBackgroundDownload(taskID)
             pausingIDs.remove(taskID)
             guard let latest = tasksByID[taskID],
                   DownloadStateMachine.canTransition(from: latest.status, to: .paused),
@@ -442,6 +442,22 @@ public actor LiveDownloadQueue: DownloadQueue {
             await persistCurrent(updated)
         }
         await stopWorker(taskID)
+    }
+
+    /// Stops the system download for a pause. A finished one without a live selection keeps its rows and plan:
+    /// they are all that is left to merge and save it.
+    private func stopBackgroundDownload(_ taskID: String) async {
+        if liveHandles[taskID] == nil {
+            _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
+            if await isFinishedWithoutSelection(taskID) { return }
+        }
+        _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
+    }
+
+    private func isFinishedWithoutSelection(_ taskID: String) async -> Bool {
+        guard liveHandles[taskID] == nil,
+              let chunks = try? await store.fetchChunks(taskID: taskID, states: nil) else { return false }
+        return LiveBackgroundTransfer.isReconciled(taskID: taskID, chunks: chunks, paths: paths)
     }
 
     /// The signal to Python only names the task, so no new worker of this task may start before it has arrived.
@@ -608,6 +624,8 @@ public actor LiveDownloadQueue: DownloadQueue {
     /// or `false` if already `.backgroundDownloading`, paused, being stopped, or in a post-processing/non-pausable stage
     /// (`.merging`, `.converting`, `.burning`, `.saving`, `.finishing`, `.done`, `.cancelled`, `.failed`).
     public func suspendForBackgroundHandoff(taskID: String) async -> Bool {
+        // Nothing left to download: it only waits to be merged and saved.
+        if await isFinishedWithoutSelection(taskID) { return false }
         guard let current = tasksByID[taskID] else { return true }
         if current.status == .backgroundDownloading {
             return false
@@ -707,7 +725,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
             if current.heldByNetwork, await netGuard.isBlocked {
                 if current.status == .backgroundDownloading {
-                    _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
+                    await stopBackgroundDownload(taskID)
                     await persistTransition(taskID: taskID, to: .paused, heldByNetwork: true)
                     await progressStore.remove(taskID: taskID)
                 }
@@ -830,13 +848,23 @@ public actor LiveDownloadQueue: DownloadQueue {
     }
 
     public func recoverAfterLaunch() async {
+        // A background wake may already be finishing downloads in this process. Their records here are the current
+        // ones; the recovery below marks them as interrupted.
+        func working() -> Set<String> {
+            Set(tasksByID.values.filter { workerSlots[$0.id] != nil || $0.status == .queued }.map(\.id))
+        }
+        let before = working()
         let persisted = await recoveredTasks()
-        tasksByID.removeAll(keepingCapacity: true)
-        orderedIDs = []
-        for record in persisted {
-            tasksByID[record.id] = record
+        let kept = tasksByID.filter { before.union(working()).contains($0.key) }
+        let removed = before.subtracting(kept.keys)
+        let known = Set(persisted.map(\.id))
+        orderedIDs = orderedIDs.filter { kept[$0] != nil && !known.contains($0) }
+        tasksByID = kept
+        for record in persisted where !removed.contains(record.id) {
+            if kept[record.id] == nil { tasksByID[record.id] = record }
             orderedIDs.append(record.id)
         }
+        for record in kept.values { await persistCurrent(tasksByID[record.id] ?? record) }
         wireBackgroundTransferIfNeeded()
         ensureNetGuardObserverStarted()
 
@@ -1067,7 +1095,9 @@ public actor LiveDownloadQueue: DownloadQueue {
             let handle = selection?.key
             let needsBoth = finished.map { ($0.files?.count ?? 0) >= 2 } ?? ((selection?.option?.streamCount ?? 1) >= 2)
             let wantsAudio = finished.map { $0.audioOnly == true } ?? (selection?.option?.kind == .audio)
-            let wantsM4A = wantsAudio && selection?.option?.container.lowercased() == "m4a"
+            let container = selection?.option?.container
+                ?? PythonParseService.inferContainer(label: activeRecord.optionLabel, kind: .audio)
+            let wantsM4A = wantsAudio && container.lowercased() == "m4a"
 
             // Reconcile only after establishing that this task can resume.
             if finished == nil {

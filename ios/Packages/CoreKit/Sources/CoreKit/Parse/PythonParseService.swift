@@ -414,7 +414,7 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
         return out
     }
 
-    private static func inferContainer(label: String, kind: MediaOptionKind) -> String {
+    static func inferContainer(label: String, kind: MediaOptionKind) -> String {
         let lower = label.lowercased()
         if lower.contains("webm") { return "webm" }
         if lower.contains("gif") { return "gif" }
