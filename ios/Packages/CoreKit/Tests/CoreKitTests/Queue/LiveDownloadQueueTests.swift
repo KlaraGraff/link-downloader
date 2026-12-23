@@ -649,6 +649,43 @@ final class LiveDownloadQueueTests: XCTestCase {
     }
 
     /// iOS can move the container on an update: rows and manifests keep the old absolute paths.
+    func testRemovingTaskKeepsFoldersThatAreNotItsOwn() async throws {
+        let fm = FileManager.default
+        for (id, folder) in [("A", "work/B"), ("A", "work"), ("A", "outside"), ("..", "work/.."), ("A", "work/A")] {
+            let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? fm.removeItem(at: root) }
+            let paths = StoragePaths.temporary(root: root)
+            let own = paths.workDirectory(forTaskID: "A")
+            let other = paths.workDirectory(forTaskID: "B")
+            let support = paths.workRootDir.deletingLastPathComponent()
+            let outside = support.appendingPathComponent("outside", isDirectory: true)
+            for directory in [own, other, outside] {
+                try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+                try Data("x".utf8).write(to: directory.appendingPathComponent("keep"))
+            }
+            let store = FakeDownloadStore(initialTasks: [DownloadTaskRecord(
+                id: id, title: "A", platform: "Fixture", optionLabel: "360P", status: .failed,
+                workDirectory: support.path + "/" + folder
+            )])
+            let queue = LiveDownloadQueue(
+                store: store, progressStore: LiveProgressStore(), pythonRuntime: FakePythonRuntime(),
+                mediaSaver: FakeMediaSaver(), library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                preferencesStore: FakePreferencesStore(), paths: paths, notifier: NoopNotifier()
+            )
+            await queue.recoverAfterLaunch()
+            await queue.remove(taskID: id)
+
+            let left = await queue.tasks()
+            XCTAssertTrue(left.isEmpty, folder)
+            for directory in [other, outside] {
+                XCTAssertTrue(fm.fileExists(atPath: directory.appendingPathComponent("keep").path), "\(id) \(folder)")
+            }
+            // The last case is the normal one: the task's own folder still goes.
+            XCTAssertEqual(fm.fileExists(atPath: own.path), folder != "work/A", "\(id) \(folder)")
+        }
+    }
+
     func testReadyTasksSurviveContainerMove() async throws {
         let fm = FileManager.default
         for gallery in [false, true] {

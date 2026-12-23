@@ -1192,9 +1192,20 @@ public struct StoragePaths: Sendable, Equatable {
         return path == url.path ? uri : URL(fileURLWithPath: path, isDirectory: false).absoluteString
     }
 
+    static func isFolderName(_ id: String) -> Bool {
+        !id.isEmpty && id != "." && id != ".." && !id.contains("/")
+    }
+
+    /// The task's work folder, only when it is certain that it belongs to this task alone. A damaged row can
+    /// name another task's folder or one outside `work`; such a folder must not be deleted.
+    func ownedWorkDirectory(for record: DownloadTaskRecord) -> URL? {
+        let expected = workDirectory(forTaskID: record.id)
+        return Self.isFolderName(record.id) && record.workDirectory == expected.path ? expected : nil
+    }
+
     func relocated(_ record: DownloadTaskRecord) -> DownloadTaskRecord {
         let current = workDirectory(forTaskID: record.id).path
-        let isWorkDirectory = !record.id.isEmpty && record.workDirectory.hasSuffix("/work/\(record.id)")
+        let isWorkDirectory = Self.isFolderName(record.id) && record.workDirectory.hasSuffix("/work/\(record.id)")
         return record.updating(
             savedURI: record.savedURI.map(relocatedSavedURI),
             workDirectory: isWorkDirectory ? current : record.workDirectory,

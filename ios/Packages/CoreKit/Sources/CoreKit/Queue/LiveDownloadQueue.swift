@@ -2118,7 +2118,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         if !workPath.isEmpty {
             await Task.detached(priority: .utility) { [paths] in
                 NativeMediaSaver.clearReceipts(paths: paths, taskID: record.id)
-                let url = URL(fileURLWithPath: workPath, isDirectory: true)
+                guard let url = paths.ownedWorkDirectory(for: record) else { return }
                 if FileManager.default.fileExists(atPath: url.path) {
                     try? FileManager.default.removeItem(at: url)
                 }
