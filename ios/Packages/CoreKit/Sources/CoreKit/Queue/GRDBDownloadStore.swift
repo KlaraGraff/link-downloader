@@ -23,19 +23,15 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
     /// Creates a store without performing any disk or SQLite I/O on the calling thread.
     /// The underlying WAL `DatabasePool` is opened and migrated lazily off the main thread
     /// on the first async query or `warmUp()` call.
-    public init(lazyDatabaseURL: URL, fallbackToInMemoryOnFailure: Bool = true) {
-        self.writerProvider = LazyDatabaseWriterProvider(
-            lazyDatabaseURL: lazyDatabaseURL,
-            fallbackToInMemoryOnFailure: fallbackToInMemoryOnFailure
-        )
+    /// A damaged file is renamed and kept, and a new one is started. Any other failure is thrown to the
+    /// caller and the next call tries again, so a task that can't be saved never looks saved.
+    public init(lazyDatabaseURL: URL) {
+        self.writerProvider = LazyDatabaseWriterProvider(lazyDatabaseURL: lazyDatabaseURL)
     }
 
     /// Convenience lazy initializer using `StoragePaths.iosDatabaseURL` (zero main-thread I/O).
-    public convenience init(lazyPaths: StoragePaths, fallbackToInMemoryOnFailure: Bool = true) {
-        self.init(
-            lazyDatabaseURL: lazyPaths.iosDatabaseURL,
-            fallbackToInMemoryOnFailure: fallbackToInMemoryOnFailure
-        )
+    public convenience init(lazyPaths: StoragePaths) {
+        self.init(lazyDatabaseURL: lazyPaths.iosDatabaseURL)
     }
 
     /// Creates an isolated in-memory database (ideal for fast unit tests).
@@ -59,6 +55,140 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         }
     }
 
+    public enum OpenProblem: Sendable, Equatable {
+        /// The old file was damaged and tasks may be missing. It was renamed, and a new one is in use.
+        case damagedFileKept
+        /// The file could not be opened this time.
+        case unavailable
+    }
+
+    /// What went wrong with the file, if anything. Opens it when needed.
+    /// `.damagedFileKept` is remembered on disk and comes back at every launch until `acknowledgeDamagedFile()`.
+    public func openProblem() async -> OpenProblem? {
+        do {
+            _ = try await writerProvider.resolve()
+        } catch {
+            Self.logger.error("Task database unavailable: \(error.localizedDescription, privacy: .public)")
+            return .unavailable
+        }
+        guard let url = writerProvider.databaseURL else { return nil }
+        return FileManager.default.fileExists(atPath: Self.noticeURL(url).path) ? .damagedFileKept : nil
+    }
+
+    /// The user has seen the message about the damaged file.
+    public func acknowledgeDamagedFile() async {
+        guard let url = writerProvider.databaseURL else { return }
+        try? FileManager.default.removeItem(at: Self.noticeURL(url))
+    }
+
+    /// Exists while the user still has to be told that the task list was lost.
+    private static func noticeURL(_ databaseURL: URL) -> URL {
+        URL(fileURLWithPath: databaseURL.path + ".lost-notice")
+    }
+
+    /// The new database while it is prepared. It is complete before the damaged one is touched.
+    private static func replacementURL(_ databaseURL: URL) -> URL {
+        URL(fileURLWithPath: databaseURL.path + ".new")
+    }
+
+    /// Opens the database. Only a damaged file is replaced; the tasks that can still be read move along.
+    fileprivate static func openOrReplaceDamaged(databaseURL: URL) throws -> DatabasePool {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: databaseURL.path), fm.fileExists(atPath: replacementURL(databaseURL).path) {
+            try swapInReplacement(databaseURL: databaseURL) // the app stopped halfway through it
+        }
+        // SQLite can also call a file damaged when one read failed for a moment, so look twice.
+        for _ in 1...2 {
+            do {
+                return try openOnDisk(databaseURL: databaseURL)
+            } catch let error as DatabaseError where isDamage(error) {
+                logger.error("Task database damaged: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        try prepareReplacement(databaseURL: databaseURL, tasks: try readableTasks(databaseURL: databaseURL))
+        // A damaged file can hide rows without any error, so there is no proof that every task moved along.
+        try Data().write(to: noticeURL(databaseURL))
+        try swapInReplacement(databaseURL: databaseURL)
+        return try openOnDisk(databaseURL: databaseURL)
+    }
+
+    /// `SQLITE_IOERR_CORRUPTFS` (8458): the storage itself can't return a page. SQLite turns it into
+    /// `SQLITE_CORRUPT` everywhere except in the text of `quick_check`.
+    static func isDamage(_ error: DatabaseError) -> Bool {
+        error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB
+            || error.extendedResultCode == .SQLITE_IOERR_CORRUPTFS
+    }
+
+    /// `quick_check` reports a page it could not read as text too, for example "unable to get the page. error code=266".
+    /// Such a read can work the next time, so it keeps its own code and `isDamage` decides.
+    static func quickCheckError(_ result: String?) -> DatabaseError? {
+        guard result != "ok" else { return nil }
+        var code = ResultCode.SQLITE_CORRUPT
+        if let result, let label = result.range(of: "error code="),
+           let number = Int32(result[label.upperBound...].prefix(while: \.isNumber)) {
+            code = ResultCode(rawValue: number)
+        }
+        return DatabaseError(resultCode: code, message: result)
+    }
+
+    /// Every task of a damaged file that can still be read. A task can appear twice.
+    private static func readableTasks(databaseURL: URL) throws -> [DownloadTaskRow] {
+        var tasks: [DownloadTaskRow] = []
+        // Reading stops at a damaged page, so read from the other end too.
+        for order in ["ASC", "DESC"] {
+            do {
+                try DatabaseQueue(path: databaseURL.path).read { db in
+                    let rows = try Row.fetchCursor(db, sql: "SELECT * FROM downloads ORDER BY rowid \(order)")
+                    while let row = try rows.next() {
+                        if let task = try? DownloadTaskRow(row: row) { tasks.append(task) }
+                    }
+                }
+            } catch let error as DatabaseError where isDamage(error) || error.resultCode == .SQLITE_ERROR {
+                // SQLITE_ERROR: the table itself is gone.
+            }
+        }
+        return tasks
+    }
+
+    private static func prepareReplacement(databaseURL: URL, tasks: [DownloadTaskRow]) throws {
+        let url = replacementURL(databaseURL)
+        for suffix in ["", "-wal", "-shm", "-journal"] where FileManager.default.fileExists(atPath: url.path + suffix) {
+            try FileManager.default.removeItem(atPath: url.path + suffix) // an unfinished earlier attempt
+        }
+        let queue = try DatabaseQueue(path: url.path)
+        try migrator.migrate(queue)
+        try queue.write { db in
+            for task in tasks {
+                do {
+                    try task.insert(db)
+                } catch let error as DatabaseError where error.resultCode == .SQLITE_CONSTRAINT {
+                    // Already saved: a damaged file can return the same task twice.
+                }
+            }
+            // iOS may still finish downloads that carry chunk ids of the old file, so never hand those out again.
+            try db.execute(
+                sql: "INSERT INTO sqlite_sequence (name, seq) VALUES ('bg_chunks', ?)",
+                arguments: [Int64.random(in: (1 << 40)..<(1 << 52))]
+            )
+        }
+        try queue.close()
+    }
+
+    /// The database is renamed before its side files. If the app stops in between, the next launch finds no
+    /// database and finishes the job, instead of opening the old one without its newest changes.
+    private static func swapInReplacement(databaseURL: URL) throws {
+        let fm = FileManager.default
+        let kept = databaseURL.path + ".broken-\(UUID().uuidString)"
+        for suffix in ["", "-wal", "-shm", "-journal"] where fm.fileExists(atPath: databaseURL.path + suffix) {
+            try fm.moveItem(atPath: databaseURL.path + suffix, toPath: kept + suffix)
+        }
+        var url = URL(fileURLWithPath: kept)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? url.setResourceValues(values)
+        try fm.moveItem(at: replacementURL(databaseURL), to: databaseURL)
+    }
+
     fileprivate static func openOnDisk(databaseURL: URL) throws -> DatabasePool {
         let directory = databaseURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -69,7 +199,17 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         config.qos = .utility
 
         let pool = try DatabasePool(path: databaseURL.path, configuration: config)
+        // The header can be fine while the rows, an index or another table are damaged. Check before migrating:
+        // a damaged list of migrations can make that fail with an error that does not look like damage.
+        try pool.read { db in
+            if let error = quickCheckError(try String.fetchOne(db, sql: "PRAGMA quick_check(1)")) { throw error }
+        }
         try Self.migrator.migrate(pool)
+        // A sound file with rows this version can't read, such as one from a newer version, stays in place.
+        try pool.read { db in
+            let rows = try DownloadTaskRow.fetchCursor(db, sql: "SELECT * FROM downloads")
+            while try rows.next() != nil {}
+        }
 
         var excludedURL = databaseURL
         var values = URLResourceValues()
@@ -431,20 +571,17 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
 
 private actor LazyDatabaseWriterProvider {
     private var writer: (any DatabaseWriter)?
-    private let databaseURL: URL?
-    private let fallbackToInMemoryOnFailure: Bool
-    private var openingTask: Task<any DatabaseWriter, Error>?
+    nonisolated let databaseURL: URL?
+    private var openingTask: Task<DatabasePool, Error>?
 
     init(eagerWriter: any DatabaseWriter) {
         self.writer = eagerWriter
         self.databaseURL = nil
-        self.fallbackToInMemoryOnFailure = false
     }
 
-    init(lazyDatabaseURL: URL, fallbackToInMemoryOnFailure: Bool) {
+    init(lazyDatabaseURL: URL) {
         self.writer = nil
         self.databaseURL = lazyDatabaseURL
-        self.fallbackToInMemoryOnFailure = fallbackToInMemoryOnFailure
     }
 
     var isOpened: Bool {
@@ -463,17 +600,8 @@ private actor LazyDatabaseWriterProvider {
             self.writer = mem
             return mem
         }
-        let allowFallback = fallbackToInMemoryOnFailure
-        let task = Task.detached(priority: .utility) { () throws -> any DatabaseWriter in
-            do {
-                return try GRDBDownloadStore.openOnDisk(databaseURL: databaseURL)
-            } catch {
-                guard allowFallback else { throw error }
-                GRDBDownloadStore.logger.error(
-                    "Failed to open GRDB database on disk (\(error.localizedDescription, privacy: .public)); falling back to in-memory store"
-                )
-                return try GRDBDownloadStore.openInMemory()
-            }
+        let task = Task.detached(priority: .utility) {
+            try GRDBDownloadStore.openOrReplaceDamaged(databaseURL: databaseURL)
         }
         openingTask = task
         do {

@@ -460,6 +460,8 @@ struct HomeView: View {
                     if count > 0 {
                         await refreshActiveTaskBadge()
                         router.showToast("已将 \(count) 个视频加入下载队列")
+                    } else if viewModel.readyVideoCount > 0 {
+                        router.showToast("加入下载失败，请重试")
                     }
                 }
             } label: {
