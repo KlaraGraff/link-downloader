@@ -64,7 +64,7 @@ final class AppEnvironment {
     private var didBootstrap = false
     private let isStillInBackgroundFlag = AtomicBoolFlag(false)
     private var currentBackgroundCycleFlag: AtomicBoolFlag?
-    private var foregroundReturn: Task<Void, Never>?
+    private var foregroundReturnInProgress: AtomicBoolFlag?
     private var didBeginBackgroundHandoffThisCycle = false
     private var backgroundCycleEpoch: Int = 0
     private var isInBackground: Bool {
@@ -558,11 +558,15 @@ final class AppEnvironment {
         let coreServices = core
         let pan = panEngine
         let notifier = self.notifier
-        let lastReturn = foregroundReturn
+        let lastReturn = foregroundReturnInProgress
         Task { [weak self] in
             defer { handoffAssertion.end() }
-            // Coming back may still be restarting downloads. Hand those over too instead of missing them.
-            await lastReturn?.value
+            // Coming back may still be restarting downloads. Hand those over too instead of missing them,
+            // but keep most of the background time for the handoff and the cloud-drive tasks.
+            let limit = ContinuousClock.now + .seconds(3)
+            while lastReturn?.current == true, !isExpired(), ContinuousClock.now < limit {
+                try? await Task.sleep(for: .milliseconds(20))
+            }
             let (hasPostProcessing, pausedIDs) = await Task.detached(priority: .utility) {
                 let videoTasks = await coreServices.downloadQueue.tasks()
                 let hasPostProcessing = videoTasks.contains {
@@ -642,14 +646,13 @@ final class AppEnvironment {
         pausedPanForBackground = false
         let coreServices = core
 
-        let reclaim = Task.detached(priority: .utility) {
-            let reclaimedIDs = await coreServices.backgroundTransfer.reclaimAllToForeground()
-            await coreServices.downloadQueue.reclaimFromBackground(taskIDs: reclaimedIDs)
-        }
-        foregroundReturn = reclaim
+        let inProgress = AtomicBoolFlag(true)
+        foregroundReturnInProgress = inProgress
         Task { [weak self] in
-            await reclaim.value
             await Task.detached(priority: .utility) {
+                let reclaimedIDs = await coreServices.backgroundTransfer.reclaimAllToForeground()
+                await coreServices.downloadQueue.reclaimFromBackground(taskIDs: reclaimedIDs)
+                inProgress.set(false)
                 _ = try? await coreServices.backgroundTransfer.reconcilePendingChunks()
             }.value
             await self?.resumePanIfAllowed()

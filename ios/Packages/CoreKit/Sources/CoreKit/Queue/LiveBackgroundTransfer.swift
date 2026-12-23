@@ -83,6 +83,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private var onSuspendForHandoff: (@Sendable (String) async -> Bool)?
     private var isHandoffWanted: (@Sendable (String) async -> Bool)?
     private var onHandoffDropped: (@Sendable (String) async -> Void)?
+    private var waitForStops: (@Sendable () async -> Void)?
 
     /// Asked again right before the system download starts: the user may have stopped the task meanwhile.
     func setHandoffCheck(_ check: @escaping @Sendable (String) async -> Bool) {
@@ -92,6 +93,10 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     /// Called when a suspended task gets no system download, so the queue can take it back.
     func setHandoffDroppedHandler(_ handler: @escaping @Sendable (String) async -> Void) {
         stateLock.withLock { onHandoffDropped = handler }
+    }
+
+    func setStopWaiter(_ waiter: @escaping @Sendable () async -> Void) {
+        stateLock.withLock { waitForStops = waiter }
     }
 
     private var onChunksReconciled: (@Sendable (_ taskIDs: [String], _ waitForCompletion: Bool) async -> Void)?
@@ -366,22 +371,16 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         }
 
         // Escalate from Tier 1 -> Tier 2 (URLSession background chunks).
-        let eligible: Bool
-        let handedOff: Bool
-        do {
-            let outcome = try await prepareHandoffDetailed(taskID: taskID)
-            eligible = outcome.eligible
-            handedOff = !outcome.ranges.isEmpty
-        } catch {
-            eligible = true
-            handedOff = false
-        }
-
-        // If Tier 2 cannot handle this stream (e.g. HLS/DASH), escalate to Tier 3.
-        if eligible && !handedOff {
+        switch (try? await prepareHandoffDetailed(taskID: taskID)) ?? .unsupported {
+        case .handedOff:
+            break
+        case .dropped:
+            await stateLock.withLock { waitForStops }?()
+        case .unsupported:
+            // Tier 2 cannot handle this stream (e.g. HLS/DASH): escalate to Tier 3.
             await pauseHandler?(taskID)
             await notifier.notifyBackgroundPaused(pausedCount: 1)
-        } else if !eligible {
+        case .refused:
             // Post-processing stages (`.merging`/`.converting`/`.burning`) are ineligible for
             // Tier 2 URLSession handoff; gracefully pause on Tier 1 expiration to preserve `work/`.
             // Non-pausable stages (`.saving`/`.finishing`) safely ignore `pause`.
@@ -427,8 +426,18 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
 
     public func prepareHandoff(taskID: String) async throws -> [BackgroundChunkRange] {
-        let (_, ranges) = try await prepareHandoffDetailed(taskID: taskID)
+        guard case let .handedOff(ranges) = try await prepareHandoffDetailed(taskID: taskID) else { return [] }
         return ranges
+    }
+
+    private enum HandoffOutcome {
+        case handedOff([BackgroundChunkRange])
+        /// This download has no system download, so the caller pauses it.
+        case unsupported
+        /// The queue did not give the task away.
+        case refused
+        /// The user stopped the task or came back meanwhile, or it is handed over already. The caller must leave it alone.
+        case dropped
     }
 
     /// One handoff per task at a time. A newer trip to the background takes over the one under way.
@@ -436,54 +445,52 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private func prepareHandoffDetailed(
         taskID: String,
         isExpired: (@Sendable () -> Bool)? = nil
-    ) async throws -> (eligible: Bool, ranges: [BackgroundChunkRange]) {
+    ) async throws -> HandoffOutcome {
         let trip = UUID()
         if let isExpired { stateLock.withLock { latestTrips[taskID] = (trip, isExpired) } }
         defer { stateLock.withLock { if latestTrips[taskID]?.id == trip { latestTrips.removeValue(forKey: taskID) } } }
+        let isLatestExpired: @Sendable () -> Bool = { [weak self] in
+            guard let self else { return true }
+            return self.stateLock.withLock { self.latestTrips[taskID] }?.isExpired() ?? false
+        }
         return try await handoffGate.withLock(for: taskID) {
-            try await suspendAndHandOff(taskID: taskID) { [weak self] in
-                guard let self else { return true }
-                return self.stateLock.withLock { self.latestTrips[taskID] }?.isExpired() ?? false
-            }
-        }
-    }
+            guard !isReclaiming(taskID), !isLatestExpired() else { return .dropped }
 
-    private func suspendAndHandOff(
-        taskID: String,
-        isExpired: @Sendable () -> Bool
-    ) async throws -> (eligible: Bool, ranges: [BackgroundChunkRange]) {
-        guard !isReclaiming(taskID), !isExpired() else {
-            return (false, [])
-        }
-
-        // 1. Suspend the queue worker for background handoff BEFORE cancelling Python so the queue
-        //    never misclassifies the interruption as a user cancellation or deletes `work/<taskID>/`.
-        let suspendHandler = stateLock.withLock { onSuspendForHandoff }
-        if let suspendHandler {
-            let eligible = await suspendHandler(taskID)
-            guard eligible else {
-                return (false, [])
+            // 1. Suspend the queue worker for background handoff BEFORE cancelling Python so the queue
+            //    never misclassifies the interruption as a user cancellation or deletes `work/<taskID>/`.
+            let (suspend, check) = stateLock.withLock { (onSuspendForHandoff, isHandoffWanted) }
+            if let suspend, !(await suspend(taskID)) {
+                // While this one waited, an earlier handoff may have started the system download, or found that
+                // there is none and left the pause to this newer trip.
+                guard await check?(taskID) == true else { return .refused }
+                let chunks = try? await store.fetchChunks(taskID: taskID, states: nil)
+                return chunks?.isEmpty == true ? .unsupported : .dropped
             }
-        }
-        let outcome = try await startHandoff(taskID: taskID, isExpired: isExpired)
-        if !outcome.eligible {
+
+            let result: Result<HandoffOutcome, any Error>
+            do {
+                result = .success(try await startHandoff(taskID: taskID, isExpired: isLatestExpired))
+            } catch {
+                result = .failure(error)
+            }
+            if case .success(.handedOff) = result { return try result.get() }
+            // Nothing was started. If the task is no longer ours, what we found out about it is out of date.
+            var isDropped = isReclaiming(taskID) || isLatestExpired()
+            if !isDropped, let check { isDropped = !(await check(taskID)) }
+            if case .success(.dropped) = result { isDropped = true }
+            guard isDropped else { return try result.get() }
             await stateLock.withLock { onHandoffDropped }?(taskID)
+            return .dropped
         }
-        return outcome
     }
 
-    private func startHandoff(
-        taskID: String,
-        isExpired: @Sendable () -> Bool
-    ) async throws -> (eligible: Bool, ranges: [BackgroundChunkRange]) {
-        guard !isReclaiming(taskID), !isExpired() else {
-            return (false, [])
-        }
+    private func startHandoff(taskID: String, isExpired: @Sendable () -> Bool) async throws -> HandoffOutcome {
+        guard !isReclaiming(taskID), !isExpired() else { return .dropped }
 
         // 2. Signal Python to stop writing to `.part` / `.vdstate` (idempotent if already cancelled by suspendHandler).
         await pythonRuntime.cancelTask(taskID: taskID)
         guard !isReclaiming(taskID), !isExpired() else {
-            return (false, [])
+            return .dropped
         }
 
         // Cancel any stray in-flight session tasks for this taskID and reconcile already-completed chunks
@@ -491,7 +498,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         _ = await cancelSessionTasks(forTaskID: taskID)
         _ = try? await reconcilePendingChunks(forTaskID: taskID)
         guard !isReclaiming(taskID), !isExpired() else {
-            return (false, [])
+            return .dropped
         }
 
         // 3. Export remaining direct-URL stream plans from Python `ios_bridge.handoff_export`.
@@ -499,7 +506,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         let provider = stateLock.withLock { selectionProvider }
         var arguments: [String: Any] = ["task_id": taskID]
         if let provider {
-            guard let selection = await provider(taskID) else { return (true, []) }
+            guard let selection = await provider(taskID) else { return .unsupported }
             arguments["key"] = selection.key
             arguments["index"] = selection.index
             arguments["work_dir"] = selection.workDirectory
@@ -508,10 +515,10 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         let raw = try await pythonRuntime.call(function: PythonBridgeFunction.handoffExport, argsJSON: argsJSON)
         let payload = try Self.decodeHandoffExport(from: raw)
         guard payload.supportsBackgroundHandoff, !payload.streams.isEmpty else {
-            return (true, [])
+            return .unsupported
         }
         guard !isReclaiming(taskID), !isExpired() else {
-            return (false, [])
+            return .dropped
         }
 
         // 4. Slice remaining ranges via 64 MB macro-chunks (or stream `maxChunkBytes`), build sidecar plan,
@@ -524,13 +531,13 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
         for stream in payload.streams {
             // A missing URL must not turn an outstanding stream into pre-handoff bytes.
-            guard stream.remainingRanges.isEmpty || !stream.urlCandidates.isEmpty else { return (true, []) }
+            guard stream.remainingRanges.isEmpty || !stream.urlCandidates.isEmpty else { return .unsupported }
             let sliced = Self.sliceRanges(stream.remainingRanges, maxChunkBytes: stream.maxChunkBytes)
             let isWholeFileStream = sliced.contains { $0.isWholeFile }
             if !isWholeFileStream && !sliced.isEmpty {
                 guard stream.totalBytes > 0, sliced.allSatisfy({
                     $0.startOffset >= 0 && $0.endOffset <= stream.totalBytes
-                }) else { return (true, []) }
+                }) else { return .unsupported }
             }
             let streamRemainingBytes = isWholeFileStream
                 ? max(0, stream.totalBytes)
@@ -567,7 +574,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             }
         }
 
-        guard !chunkRecordsToInsert.isEmpty else { return (true, []) }
+        guard !chunkRecordsToInsert.isEmpty else { return .unsupported }
 
         let preHandoffDownloadedBytes = max(0, totalPlanBytes - totalRemainingBytes)
         let plan = BackgroundHandoffPlan(
@@ -581,7 +588,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         return try await pumpGate.withLock(for: taskID) {
             let check = stateLock.withLock { isHandoffWanted }
             let wanted = await check?(taskID) ?? true
-            guard wanted, !isReclaiming(taskID), !isExpired() else { return (false, []) }
+            guard wanted, !isReclaiming(taskID), !isExpired() else { return .dropped }
 
             try BackgroundHandoffPlanStore.save(plan, paths: paths)
             stateLock.withLock { handoffPlansByTaskID[taskID] = plan }
@@ -593,7 +600,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                 initialPendingChunks: insertedChunks,
                 fallbackMeta: nil
             )
-            return (true, ranges)
+            return .handedOff(ranges)
         }
     }
 
@@ -949,9 +956,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         isExpired: (@Sendable () -> Bool)? = nil,
         onPauseTask: @escaping @Sendable (String) async -> Void
     ) async {
-        // A handoff left over from the last trip may be giving its task back right now. This trip needs it too.
-        let leftOver = stateLock.withLock { Array(latestTrips.keys) }.filter { !activeTaskIDs.contains($0) }
-        guard !activeTaskIDs.isEmpty || !leftOver.isEmpty else { return }
+        guard !activeTaskIDs.isEmpty || stateLock.withLock({ !latestTrips.isEmpty }) else { return }
 
         let effectiveIsExpired: @Sendable () -> Bool
         #if canImport(UIKit) && os(iOS)
@@ -1021,25 +1026,16 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         effectiveIsExpired = isExpired ?? { false }
         #endif
 
+        // A handoff left over from the last trip may be giving its task back right now. This trip needs it too.
+        let leftOver = stateLock.withLock { Array(latestTrips.keys) }.filter { !activeTaskIDs.contains($0) }
         var pausedCount = 0
         for taskID in activeTaskIDs + leftOver {
             if effectiveIsExpired() { break }
             if await isContinuedProcessingActive(for: taskID) { continue }
             if effectiveIsExpired() { break }
-            let eligible: Bool
-            let handedOff: Bool
-            do {
-                let outcome = try await prepareHandoffDetailed(taskID: taskID, isExpired: effectiveIsExpired)
-                eligible = outcome.eligible
-                handedOff = !outcome.ranges.isEmpty
-            } catch {
-                eligible = true
-                handedOff = false
-            }
+            let outcome = (try? await prepareHandoffDetailed(taskID: taskID, isExpired: effectiveIsExpired)) ?? .unsupported
             if effectiveIsExpired() { break }
-            if !eligible { continue }
-            if !handedOff {
-                if effectiveIsExpired() { break }
+            if case .unsupported = outcome {
                 await onPauseTask(taskID)
                 pausedCount += 1
             }

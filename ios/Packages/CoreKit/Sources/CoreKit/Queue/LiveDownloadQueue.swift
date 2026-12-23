@@ -274,6 +274,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             liveTransfer.setTier3PauseHandler { [weak self] taskID in
                 await self?.pauseAndWait(taskID: taskID)
             }
+            liveTransfer.setStopWaiter { [weak self] in await self?.waitAWhileForStops() }
             liveTransfer.setHandoffCheck { [weak self] in await self?.isHandoffWanted($0) ?? false }
             liveTransfer.setHandoffDroppedHandler { [weak self] in await self?.takeBackDroppedHandoff($0) }
             liveTransfer.setHandoffSelectionProvider { [weak self] id in
@@ -439,8 +440,9 @@ public actor LiveDownloadQueue: DownloadQueue {
             tasksByID[taskID] = updated
             await persistCurrent(updated)
         }
+        let handle = runningHandles[taskID] // after the wait below, a newer worker may be there
         await pythonRuntime.cancelTask(taskID: taskID)
-        runningHandles[taskID]?.cancel()
+        handle?.cancel()
     }
 
     public func resume(taskID: String, bypassMeteredGuard: Bool) async {
@@ -479,8 +481,8 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
 
         if let handle = runningHandles[taskID] {
-            if latest.status == .paused {
-                // Worker already transitioned to `.paused` and is finishing teardown;
+            if latest.status == .paused || latest.status == .queued {
+                // Worker already stopped (the user may even have resumed the task) and is finishing teardown;
                 // drain its slot so we finalize `.cancelled` and clean up work artifacts below.
                 await handle.value
             } else {
@@ -616,8 +618,8 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         backgroundHandingOffIDs.insert(taskID)
 
+        let handle = runningHandles[taskID] // after the wait below, a newer worker may be there
         await pythonRuntime.cancelTask(taskID: taskID)
-        let handle = runningHandles[taskID]
         handle?.cancel()
         if let handle {
             await handle.value
@@ -650,9 +652,13 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
     }
 
-    /// The system may suspend the app right after this returns, so give the worker a moment to record the stop.
     private func pauseAndWait(taskID: String) async {
         await pause(taskID: taskID, reason: .backgroundSuspended)
+        await waitAWhileForStops()
+    }
+
+    /// The system may suspend the app right after this returns, so give the worker a moment to record the stop.
+    private func waitAWhileForStops() async {
         let deadline = ContinuousClock.now + .seconds(5)
         await waitForStops { ContinuousClock.now >= deadline }
     }
@@ -900,7 +906,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         while workerSlots.count < limit {
             // FIFO scheduling among queued tasks (orderedIDs is newest-first, so scan reversed).
             guard let nextID = orderedIDs.reversed().first(where: { id in
-                tasksByID[id]?.status == .queued && workerSlots[id] == nil && !hasStopRequest(id)
+                tasksByID[id]?.status == .queued && workerSlots[id] == nil && !hasStopRequest(id) && userStops[id] == nil
             }) else {
                 break
             }
@@ -1776,6 +1782,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         liveTransfer.setTier3PauseHandler { [weak self] taskID in
             await self?.pauseAndWait(taskID: taskID)
         }
+        liveTransfer.setStopWaiter { [weak self] in await self?.waitAWhileForStops() }
         liveTransfer.setHandoffCheck { [weak self] in await self?.isHandoffWanted($0) ?? false }
         liveTransfer.setHandoffDroppedHandler { [weak self] in await self?.takeBackDroppedHandoff($0) }
         liveTransfer.setHandoffSelectionProvider { [weak self] id in
