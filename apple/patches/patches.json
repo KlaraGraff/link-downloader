@@ -56,8 +56,8 @@
         "tools/offline/media.py",
         "tools/offline/updates.py"
       ],
-      "max_changed_lines": 147,
-      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks. Shared isolation replaces the standalone testkit APPDATA setup. Each download start refreshes saved file identities, and each stop flushes the partial files (P26).",
+      "max_changed_lines": 162,
+      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks. Shared isolation replaces the standalone testkit APPDATA setup. Each download start refreshes saved file identities, and each stop flushes the partial files (P26) before the task is shown as paused or failed, so cancel, retry and quit never see a stopped task whose worker still holds a slot.",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Pure stdlib '.exe' if os.name == 'nt' else '' and module-level DANMAKU_FONT constant; also fixes upstream ubuntu-latest CI skipping ffmpeg tests."
@@ -640,7 +640,7 @@
       },
       "conflict_risk": "low",
       "verified_by": [
-        "python -m unittest apple.macos.tests.test_staged_publish apple.macos.tests.test_volume_renumber",
+        "python -m unittest apple.macos.tests.test_staged_publish apple.macos.tests.test_volume_renumber apple.macos.tests.test_stop_flush",
         "cd pan && go test ./internal/fsutil ./internal/queue"
       ],
       "removal_condition": "Merged upstream"
