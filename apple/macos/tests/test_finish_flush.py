@@ -101,6 +101,11 @@ class FinishFlushTest(unittest.TestCase):
         source.write_bytes(b'x')
         core.DownloadManager._publish_audio(str(source), str(self.root / 'a.m4a'))
         self.assertEqual(self.seen, [('a.m4a', []), ('folder', ['a.m4a'])])
+        os.rename(self.root / 'a.m4a', source)
+        self.errors = {'folder': errno.EIO}
+        with self.assertRaises(OSError):
+            core.DownloadManager._publish_audio(str(source), str(self.root / 'a.m4a'))
+        self.assertEqual((source.exists(), (self.root / 'a.m4a').exists()), (True, False))
 
     def test_pictures(self):
         info = {'id': 'g', 'title': 'post', 'webpage_url': 'https://example.invalid/g'}
@@ -122,6 +127,15 @@ class FinishFlushTest(unittest.TestCase):
                 self.manager._download_gallery(task)
             self.assertEqual(task.status, status, task.error_raw)
             self.assertEqual(self.seen[2][0], os.path.basename(task._expected_name))     # after both pictures
+        files = sorted(p.name for p in Path(task._expected_name).iterdir())
+        self.errors, task.status = {}, core.RUNNING         # the retry keeps both and only repeats the last step
+        self.seen.clear()
+        with patch.object(core, 'gallery_files', return_value=jobs), patch.object(core, 'site_cookies_fresh'), \
+                patch.object(core, 'fetch_file', side_effect=AssertionError('downloaded again')):
+            self.manager._download_gallery(task)
+        self.assertEqual((task.status, len(task.outputs), [name for name, _ in self.seen]),
+                         (core.EXISTS, 2, [os.path.basename(task._expected_name)]))
+        self.assertEqual(sorted(p.name for p in Path(task._expected_name).iterdir()), files)
 
     def test_recording(self):
         for code, status in ((0, core.DONE), (errno.EIO, core.FAILED)):

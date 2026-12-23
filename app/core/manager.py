@@ -1,4 +1,5 @@
 """电脑版下载队列、进度与收尾。"""
+import contextlib
 import copy
 import glob
 import os
@@ -743,7 +744,8 @@ class DownloadManager:
             hint = f'{len(errors)} 个文件下载失败：{msg}（点重试会接着下没下好的）' if got['done'] else msg
             self._fail_task(task, error=hint, error_raw=raw)
             return
-        if got['new'] and not self._flushed(task, os.path.dirname(completed[0])):
+        # 上次只差这一步时，重试没有新文件，也要再写一次
+        if not self._flushed(task, os.path.dirname(completed[0])):
             return
         task.outputs = [outputs[k] for k in sorted(outputs) if outputs[k]]
         task.filepath = task._expected_name
@@ -1110,10 +1112,15 @@ class DownloadManager:
             path = target if i == 1 else f'{base} ({i}).m4a'
             try:
                 _move_new(source, path)
-                flush(os.path.dirname(path))
-                return path
             except FileExistsError:
                 continue
+            try:
+                flush(os.path.dirname(path))
+            except OSError:
+                with contextlib.suppress(OSError):
+                    _move_new(path, source)     # 放回临时目录，随任务清理，重试不会多出一份
+                raise
+            return path
         raise OSError('同名音频太多，请更换下载目录')
 
     def _extract_audio(self, task, source):
