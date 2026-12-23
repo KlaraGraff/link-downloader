@@ -1,4 +1,5 @@
 """macOS 的 ExFAT、FAT 盘：空文件只有临时编号，写进数据、清空重写后会换。转 GIF、压制弹幕和复制成品都不能因此认不出自己的文件。"""
+import contextlib
 import errno
 import os
 import stat
@@ -18,12 +19,16 @@ FIELDS = ('st_mode', 'st_ino', 'st_dev', 'st_nlink', 'st_uid', 'st_gid', 'st_siz
           'st_mtime_ns', 'st_atime_ns')
 
 
+rewritten = {}      # 清空重写过几次：每次换一个新编号
+
+
 def placeholder(real):
     def call(*args, **kwargs):
         s = real(*args, **kwargs)
-        if not stat.S_ISREG(s.st_mode) or s.st_size:
+        if not stat.S_ISREG(s.st_mode):
             return s
-        return SimpleNamespace(**dict({k: getattr(s, k) for k in FIELDS}, st_ino=2 ** 64 - 3))
+        number = s.st_ino + rewritten.get(s.st_ino, 0) * 2 ** 40 if s.st_size else 2 ** 64 - 3
+        return SimpleNamespace(**dict({k: getattr(s, k) for k in FIELDS}, st_ino=number))
     return call
 
 
@@ -32,6 +37,7 @@ class ExfatNumbersTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        self.addCleanup(rewritten.clear)
         self.dir = os.path.realpath(tmp.name)
         for name in ('fstat', 'lstat'):
             patch = mock.patch.object(os, name, placeholder(getattr(os, name)))
@@ -41,6 +47,19 @@ class ExfatNumbersTest(unittest.TestCase):
     def write(self, path, data):
         with open(path, 'wb') as f:
             f.write(data)
+        number = os.stat(path).st_ino
+        rewritten[number] = rewritten.get(number, 0) + 1
+
+    @contextlib.contextmanager
+    def full_disk(self):
+        """文件只能写到 100 字节。数据先留在缓冲里，写盘和关闭时都会报错，和盘满一样。"""
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (100, hard))
+        try:
+            yield
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
 
     def render(self):
         dst = os.path.join(self.dir, 'out.gif')
@@ -100,6 +119,36 @@ class ExfatNumbersTest(unittest.TestCase):
         with mock.patch.object(task_files.shutil, 'copyfileobj', full), self.assertRaises(OSError):
             task_files._copy_new(src, os.path.join(self.dir, 'dst'))
         self.assertEqual(os.listdir(self.dir), ['src'])
+
+    def test_full_disk_on_close_leaves_nothing(self):
+        src = os.path.join(self.dir, 'src')
+        self.write(src, b'x' * 3000)
+        with self.full_disk(), self.assertRaises(OSError) as raised:
+            task_files._copy_new(src, os.path.join(self.dir, 'dst'))
+        self.assertEqual(raised.exception.errno, errno.EFBIG)
+        self.assertEqual(os.listdir(self.dir), ['src'])
+        os.remove(src)
+        with tempfile.TemporaryDirectory(prefix='vd_fallback_') as work:
+            files = render_files.RenderFiles(work, os.path.join(self.dir, 'out.gif'))
+            path = files.reserve('a')
+            self.write(path, b'x' * 3000)
+            with self.full_disk(), self.assertRaises(OSError) as raised:
+                files.publish(path)
+            files.close()
+        self.assertEqual(raised.exception.errno, errno.EFBIG)
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_failed_close_keeps_the_result(self):
+        """硬盘已经拔掉时关不上文件，不能把已经放好的成品说成失败。"""
+        dst, work, files = self.render()
+        path = files.reserve('out.gif')
+        self.write(path, b'data')
+        files.publish(path)
+        real = files.handles[path]
+        files.handles[path] = mock.Mock(fileno=real.fileno, close=mock.Mock(side_effect=OSError(errno.EIO, 'gone')))
+        files.close()
+        real.close()
+        self.assertEqual(os.listdir(self.dir), ['out.gif'])
 
 
 if __name__ == '__main__':

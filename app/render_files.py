@@ -56,7 +56,8 @@ class RenderFiles:
                 self.check(path)
                 os.remove(path)
         for f in self.handles.values():
-            f.close()
+            with contextlib.suppress(OSError):  # 硬盘可能已经拔掉，不能盖住原来的错误
+                f.close()
         if self.directory and self.directory == signature(self.folder, True):
             with contextlib.suppress(OSError):
                 os.rmdir(self.folder)  # 有其他文件就保留
@@ -87,6 +88,8 @@ class RenderFiles:
                         shutil.copyfileobj(incoming, output)
                     output.flush()
                 finally:            # 有数据之后编号才固定，见 check
+                    with contextlib.suppress(OSError):
+                        output.flush()
                     info = os.fstat(output.fileno())
                     identity = [info.st_dev, info.st_ino]
                 output.close()
@@ -94,7 +97,8 @@ class RenderFiles:
                     raise OSError('临时文件已变动')
                 self._move(tmp)
             finally:
-                output.close()
+                with contextlib.suppress(OSError):  # 盘满时会再报一次，下面还要删掉半个文件
+                    output.close()
                 if (signature(tmp) or [])[:2] == identity:
                     with contextlib.suppress(OSError):
                         os.remove(tmp)
