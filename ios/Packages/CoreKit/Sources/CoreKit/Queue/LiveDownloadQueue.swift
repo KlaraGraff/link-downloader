@@ -396,6 +396,9 @@ public actor LiveDownloadQueue: DownloadQueue {
             current = latest
         }
 
+        // No worker is left to finish this pause, so nothing may wait for one.
+        if current.status == .paused { return }
+
         let heldByNet = (reason == .meteredNetwork) ? true : current.heldByNetwork
 
         if current.status == .queued || (current.status == .running && runningHandles[taskID] == nil) {
@@ -2114,9 +2117,10 @@ public actor LiveDownloadQueue: DownloadQueue {
     private func persistCurrent(_ record: DownloadTaskRecord) async {
         var snapshot = record
         while true {
-            try? await store.upsertTask(snapshot)
+            // A stopped worker saves its own stop. GRDB refuses to write from a cancelled task, so use a new one.
+            await Task { [store, snapshot] in try? await store.upsertTask(snapshot) }.value
             guard let current = tasksByID[record.id] else {
-                try? await store.deleteTask(id: record.id)
+                await Task { [store] in try? await store.deleteTask(id: record.id) }.value
                 return
             }
             if current == snapshot {

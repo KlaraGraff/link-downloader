@@ -354,10 +354,6 @@ final class AppEnvironment {
             notifier: notifier
         )
 
-        backgroundTransfer.setTier3PauseHandler { taskID in
-            await downloadQueue.pause(taskID: taskID, reason: .backgroundSuspended)
-        }
-
         let coreServices = CoreServices(
             paths: paths,
             pythonRuntime: pythonRuntime,

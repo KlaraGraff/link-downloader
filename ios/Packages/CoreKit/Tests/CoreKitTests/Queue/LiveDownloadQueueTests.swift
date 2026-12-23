@@ -3443,6 +3443,31 @@ extension LiveDownloadQueueTests {
         try await waitUntil(timeout: 5) { await app.runtime.isWorking(next) }
         await app.runtime.finishStopping(next)
     }
+
+    func testPausingTwiceLeavesNothingToWaitFor() async throws {
+        let app = try makeStopOrder()
+        let id = try await app.add()
+        await app.queue.pause(taskID: id, reason: .user)
+        await app.runtime.finishStopping(id)
+        await app.queue.waitForStops { false }
+        await app.queue.pause(taskID: id, reason: .user)
+        let limit = ContinuousClock.now + .seconds(1)
+        await app.queue.waitForStops { ContinuousClock.now >= limit }
+        XCTAssertLessThan(ContinuousClock.now, limit)
+    }
+
+    /// `setTaskCompleted` follows at once, so the stop has to be saved before this returns.
+    func testExpiredContinuedTaskWaitsForTheStop() async throws {
+        let app = try makeStopOrder()
+        let id = try await app.add()
+        await app.queue.cancel(taskID: id)
+        let expiration = Task { await app.transfer.handleContinuedTaskExpiration(taskID: id) }
+        try await Task.sleep(for: .milliseconds(200))
+        await app.runtime.finishStopping(id)
+        await expiration.value
+        let saved = try await app.store.fetchTask(id: id)
+        XCTAssertEqual(saved?.status, .cancelled)
+    }
 }
 
 private final class ReturnFlag: @unchecked Sendable {

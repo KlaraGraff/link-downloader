@@ -137,7 +137,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
 
     /// Optional hook wired by `LiveDownloadQueue` so Tier 1 expiration -> Tier 3 fallback can pause tasks cleanly.
-    public func setTier3PauseHandler(_ handler: @escaping @Sendable (String) async -> Void) {
+    /// Not public: a handler set by the app would replace the queue's, which waits for the stop to be saved.
+    func setTier3PauseHandler(_ handler: @escaping @Sendable (String) async -> Void) {
         stateLock.lock()
         onTier3PauseTask = handler
         stateLock.unlock()
