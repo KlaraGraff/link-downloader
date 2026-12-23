@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"pandl/internal/engine"
 )
 
 // OutputFile 的相对路径为空表示单文件任务。只记录下载器报告的路径，不扫描目录。
@@ -91,6 +93,27 @@ func (m *Manager) rebind(t *Task, path string) {
 	}
 	m.mu.Lock()
 	t.Outputs, t.Parents = outputs, parents
+	m.mu.Unlock()
+}
+
+// 硬盘重新接过，路径上有文件，但认不出是不是原件。在 rebind 之后调用。
+func (t *Task) unclearAfterRemount() bool {
+	path := t.workingPath()
+	return slices.ContainsFunc(t.Outputs, func(f OutputFile) bool {
+		now, ok := identify(path, f.Relative, false)
+		return ok && now != f && remounted(filepath.Join(path, f.Relative), f.ID, now.ID)
+	})
+}
+
+// 旧文件留在原处不碰，任务换一个新文件从头下载。
+func (m *Manager) startOver(t *Task) {
+	m.mu.Lock()
+	t.FilePath = ""
+	t.Parents, t.Outputs = nil, nil
+	t.BTPart, t.LegacyBT = false, false
+	t.State = engine.State{Size: -1}
+	t.Downloaded = 0
+	t.Notice = "无法核实原来的下载进度，已保留旧临时文件，改用新文件重新下载。"
 	m.mu.Unlock()
 }
 

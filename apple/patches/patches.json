@@ -560,7 +560,7 @@
         "pan/internal/queue/types.go",
         "pan/internal/queue/system_pause_test.go"
       ],
-      "max_changed_lines": 325,
+      "max_changed_lines": 330,
       "reason": "Only the queue can atomically distinguish user pauses from running transfers still cancelling and preserve failed jobs. The shared manager budget also covers A18 publication collision retries.",
       "upstream_pr": {
         "status": "none",
@@ -918,10 +918,12 @@
         "pan/internal/queue/files_windows.go",
         "pan/internal/queue/removal.go",
         "pan/internal/queue/single_file.go",
+        "pan/internal/queue/volume_darwin.go",
+        "pan/internal/queue/volume_other.go",
         "pan/internal/queue/volume_test.go"
       ],
-      "max_changed_lines": 300,
-      "reason": "Saved file IDs include the device number, which can change for the same volume after a restart or reconnect. Unfinished tasks then failed for good. A drive pulled out during a download left a newer file without saved progress, which also failed for good; it now starts over in a new file. The call in manager.go is counted under P23.",
+      "max_changed_lines": 430,
+      "reason": "Saved file IDs include the device number, which can change for the same volume after a restart or reconnect. Unfinished tasks then failed for good. A drive pulled out during a download left a newer file without saved progress, which also failed for good; it now starts over in a new file. The same goes for any file that can't be recognized after a reconnect, as on ExFAT, where file numbers change too. The calls in manager.go are counted under P23.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Keep unfinished downloads on external drives and after a restart on Unix systems."

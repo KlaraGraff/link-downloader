@@ -83,6 +83,7 @@ func TestResumeOnRenumberedVolume(t *testing.T) {
 	sameFile(t, path, data)
 }
 
+// 设备号变了，文件也对不上：旧文件不碰，另起新文件，不能一直失败。
 func TestRenumberedVolumeKeepsUnclearFiles(t *testing.T) {
 	for name, edit := range map[string]func(*Task){
 		"编号不同":   func(v *Task) { v.Outputs[0].ID += "0" },
@@ -90,14 +91,16 @@ func TestRenumberedVolumeKeepsUnclearFiles(t *testing.T) {
 		"修改时间不同": func(v *Task) { v.Outputs[0].Modified-- },
 	} {
 		t.Run(name, func(t *testing.T) {
-			m, id, path, _ := reopenHalfway(t, edit)
+			m, id, path, data := reopenHalfway(t, edit)
 			before, err := os.ReadFile(path + partialExt)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := singleResult(t, m, id); got.Status != StatusFailed {
-				t.Fatalf("分不清的文件不能接着写：%s", got.Status)
+			got := singleResult(t, m, id)
+			if got.Status != StatusCompleted || got.FilePath == path || got.Notice == "" {
+				t.Fatalf("应另起新文件下完：%s %s %s", got.Status, got.Error, got.FilePath)
 			}
+			sameFile(t, got.FilePath, data)
 			if err := m.Remove(id, true); err != nil {
 				t.Fatal(err)
 			}
@@ -211,7 +214,10 @@ func TestCrashWithChecksumNeedsTheSameNumber(t *testing.T) {
 		if moved {
 			otherDevice(v.Outputs)
 		}
-		m.checkSingleResume(v, true)
+		v.SaveDir, v.Name = filepath.Dir(path), "a.bin"
+		if err := m.preparePath(v, &engine.Source{Verify: func(context.Context, string) error { return nil }}); err != nil {
+			t.Fatal(err)
+		}
 		if kept := v.FilePath == path && v.Downloaded == 2; kept == moved {
 			t.Fatalf("设备号变了=%v，接着用=%v", moved, kept)
 		}
@@ -239,5 +245,67 @@ func TestTorrentOnRenumberedVolume(t *testing.T) {
 		if err := m.prepareTorrent(context.Background(), v, files, nil); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// ExFAT 重新装载后文件编号全变，设备号可能碰巧没变。
+func TestVolumeWithDriftingNumbers(t *testing.T) {
+	drift := func(v *Task) {
+		now, _ := identify(v.FilePath+partialExt, "", false)
+		v.Outputs[0].ID = now.ID + "0"
+	}
+	for _, exfat := range []bool{false, true} {
+		m, id, path, data := reopenHalfway(t, func(v *Task) { drift(v); v.Status = StatusPaused })
+		old := idsDrift
+		idsDrift = func(string) bool { return exfat }
+		t.Cleanup(func() { idsDrift = old })
+		before, err := os.ReadFile(path + partialExt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Resume(id); err != nil {
+			t.Fatal(err)
+		}
+		got := singleResult(t, m, id)
+		if !exfat && got.Status != StatusFailed {
+			t.Fatalf("编号固定的盘上，换进来的文件仍要报错：%s", got.Status)
+		}
+		if exfat {
+			if got.Status != StatusCompleted || got.FilePath == path || got.Notice == "" {
+				t.Fatalf("应另起新文件下完：%s %s %s", got.Status, got.Error, got.FilePath)
+			}
+			sameFile(t, got.FilePath, data)
+		}
+		if err := m.Remove(id, true); err != nil {
+			t.Fatal(err)
+		}
+		sameFile(t, path+partialExt, before)
+	}
+}
+
+func TestTorrentStartsOverWhenUnclear(t *testing.T) {
+	m := newManager(t, t.TempDir(), t.TempDir(), nil, nil)
+	defer m.Close()
+	for _, files := range [][]string{nil, {"a", filepath.Join("b", "c")}} {
+		dir := t.TempDir()
+		v := &Task{ID: "x", Name: "out", SaveDir: dir, FilePath: filepath.Join(dir, "out"), Provider: share.Torrent, Tracking: true, LegacyBT: files != nil}
+		if err := m.prepareTorrent(context.Background(), v, files, nil); err != nil {
+			t.Fatal(err)
+		}
+		old := filepath.Join(v.workingPath(), v.Outputs[0].Relative)
+		if err := os.WriteFile(old, []byte("newer"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		otherDevice(v.Outputs)
+		if err := m.preparePath(v, &engine.Source{RelativeFiles: files}); err != nil {
+			t.Fatalf("应另起新文件：%v", err)
+		}
+		if err := m.prepareTorrent(context.Background(), v, files, nil); err != nil {
+			t.Fatal(err)
+		}
+		if v.FilePath == filepath.Join(dir, "out") || v.Notice == "" || v.LegacyBT || len(v.Outputs) != max(1, len(files)) {
+			t.Fatalf("没有换新文件：%+v", v)
+		}
+		sameFile(t, old, []byte("newer"))
 	}
 }

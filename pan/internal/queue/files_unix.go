@@ -23,3 +23,10 @@ func renumbered(saved, now string) bool {
 	_, b, _ := strings.Cut(now, ":")
 	return ok && saved != now && a == b
 }
+
+// remounted 判断编号对不上是不是因为硬盘重新接过：设备号变了，或者这种盘每次装载都重新编号。
+func remounted(path, saved, now string) bool {
+	a, _, ok := strings.Cut(saved, ":")
+	b, _, _ := strings.Cut(now, ":")
+	return ok && saved != now && (a != b || idsDrift(path))
+}

@@ -40,14 +40,12 @@ func (m *Manager) checkSingleResume(t *Task, verifiable bool) {
 		}
 		before := t.Outputs[0]
 		now, ok := identify(t.workingPath(), "", false)
-		// 断电后设备号可能也变了，文件又比登记的新：分不清是不是原件，不碰它，另起新文件。
-		same := now.ID == before.ID
-		if !ok || !same && !renumbered(before.ID, now.ID) || now == before {
+		if !ok || now.ID != before.ID || now == before {
 			return
 		}
 		// 进度是刷盘之后才保存的（engine.Download.Checkpoint），存下的字节一定已在磁盘上；
 		// 之后多写的部分续传时从断点重新下载覆盖。文件变短不是下载器自己写成的，照旧另起新文件。
-		if same && verifiable && now.Size >= before.Size {
+		if verifiable && now.Size >= before.Size {
 			m.mu.Lock()
 			t.Outputs[0] = now
 			m.mu.Unlock()
@@ -56,13 +54,7 @@ func (m *Manager) checkSingleResume(t *Task, verifiable bool) {
 	} else if _, err := os.Lstat(t.workingPath()); os.IsNotExist(err) {
 		return
 	}
-	m.mu.Lock()
-	t.FilePath = ""
-	t.Parents, t.Outputs = nil, nil
-	t.State = engine.State{Size: -1}
-	t.Downloaded = 0
-	t.Notice = "无法核实原来的下载进度，已保留旧临时文件，改用新文件重新下载。"
-	m.mu.Unlock()
+	m.startOver(t)
 }
 
 // 在公布下载进度前独占创建并登记原件。不使用先判断不存在、随后截断打开的流程。
