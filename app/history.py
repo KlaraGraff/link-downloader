@@ -414,7 +414,7 @@ class History:
     def add_parse(self, kind, pkey, title, platform, uploader, url, info='', count=0, size=0):
         """记一条解析记录，返回 ID。同一个视频 / 分享只留一条：再解析时更新时间和信息，改过的名字和所在分区保留。
         网盘分享第一次解析时按平台放进内置的网盘分区。"""
-        with self._lock:
+        with self._lock, self.conn:
             row = self.conn.execute('SELECT id FROM parses WHERE pkey=?', (pkey,)).fetchone()
             if row:
                 self.conn.execute('UPDATE parses SET kind=?, title=?, platform=?, uploader=?, url=?, info=?, count=?, size=?, '

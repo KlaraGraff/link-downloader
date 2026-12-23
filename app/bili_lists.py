@@ -22,6 +22,7 @@ import time
 import urllib.parse
 
 from . import bilibili
+from .fsutil import clean_text
 
 API = 'https://api.bilibili.com'
 MAX_ENTRIES = 1000          # 一个列表最多取多少个（和其它选集一样）
@@ -117,7 +118,7 @@ def _get(s, path, params, sign=False, tries=3, *, posts=False):
             continue
         code = j.get('code', 0)
         if code == 0:
-            return j.get('data') or {}
+            return clean_text(j.get('data') or {})
         if code == -412 and attempt < tries - 1:
             time.sleep(2 + 3 * attempt)
             continue

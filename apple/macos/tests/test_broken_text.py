@@ -3,12 +3,13 @@ import json
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation
 
 install_test_isolation()
-from app import config, core, history, task_store
+from app import bili_lists, collection, config, core, history, task_store
 from app.core.parser import Parser
 from app.fsutil import clean_text
 
@@ -46,6 +47,21 @@ class BrokenTextTest(unittest.TestCase):
         with open(os.path.join(self.folder, video.title), 'x'):
             pass
 
+    def test_lists(self):
+        entry = {'_type': 'url', 'url': 'https://www.douyin.com/video/7', 'id': '7', 'title': BROKEN, 'episode_number': 1}
+        info = {'_type': 'playlist', 'vd_kind': '短剧', 'title': BROKEN, 'uploader': 'u\ude00', 'entries': [entry]}
+        lists = []
+        with patch.object(core, 'extract', return_value=info):
+            Parser(config.Settings, lambda *_: None)._run('https://example.invalid/list', None, lambda *a: self.fail(a),
+                                                          lambda url, col: lists.append(col))
+        self.assertEqual((lists[0]['title'], lists[0]['uploader']), ('猫 视频 😀', 'u'))
+        video = {'id': '7', 'title': '新的'}
+        self.assertTrue(collection.apply_playlet(video, lists[0]['entries'][0]['playlet']))
+        self.assertEqual(video['title'], '第01集 猫 视频 😀')
+        reply = SimpleNamespace(status_code=200, json=lambda: {'code': 0, 'data': {'title': BROKEN}})
+        session = SimpleNamespace(get=lambda *a, **k: reply)
+        self.assertEqual(bili_lists._get(session, '/x', {}), {'title': '猫 视频 😀'})
+
     def test_whole_list_is_saved(self):
         self.enterContext(patch.object(task_store, 'PATH', os.path.join(self.folder, 'tasks.json')))
         titles = ['好的', BROKEN, *map(str, range(200))]
@@ -62,6 +78,9 @@ class BrokenTextTest(unittest.TestCase):
         add('same', '旧的')
         with self.assertRaises(UnicodeEncodeError):
             add('same', BROKEN)
+        with self.assertRaises(UnicodeEncodeError):
+            store.add_parse('video', 'k', BROKEN, '', '', 'u')
+        self.assertFalse(store.conn.in_transaction)
         add('other', '别的')
         store.conn.close()
         store = history.History(path)

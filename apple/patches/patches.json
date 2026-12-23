@@ -945,10 +945,12 @@
         "macos"
       ],
       "files": [
+        "app/bili_lists.py",
+        "app/collection.py",
         "app/core/parser.py",
         "app/fsutil.py"
       ],
-      "max_changed_lines": 30,
+      "max_changed_lines": 40,
       "reason": "Some sites cut titles in the middle of an emoji. The half character can't be written to files or the database, so the whole task list stopped being saved. The call in manager.py is counted under P01, the fallback in history.py under P28.",
       "upstream_pr": {
         "status": "none",
