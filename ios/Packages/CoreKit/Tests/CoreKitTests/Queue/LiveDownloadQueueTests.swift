@@ -3145,3 +3145,370 @@ extension LiveDownloadQueueTests {
         await fulfillment(of: [first, second], timeout: 2)
     }
 }
+
+// MARK: - A stop request must survive every change between foreground and background
+
+/// A worker that stops only when told to, and a handoff export that can be held open.
+private actor StopOrderRuntime: PythonRuntime {
+    private let url: URL
+    private var workers: [String: CheckedContinuation<Void, Never>] = [:]
+    private var export: CheckedContinuation<Void, Never>?
+    private var workDirs: [String: URL] = [:]
+    private var holdsExport = false
+    private(set) var starts = 0
+    private(set) var stopRequests: Set<String> = []
+
+    init(url: URL) { self.url = url }
+
+    var exporting: Bool { export != nil }
+    func isWorking(_ id: String) -> Bool { workers[id] != nil }
+    func holdExport() { holdsExport = true }
+    func finishStopping(_ id: String) { workers.removeValue(forKey: id)?.resume() }
+    func finishExport() { export?.resume(); export = nil }
+
+    func start() async throws {}
+    func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
+    func diagnostics() async -> RuntimeDiagnostics {
+        RuntimeDiagnostics(pythonVersion: "3.13", ytdlpVersion: "test", extractorCount: 1, preloadDurationMs: 1, isReady: true)
+    }
+    func cancelTask(taskID: String) async { stopRequests.insert(taskID) }
+
+    func call(function: String, argsJSON: String) async throws -> String {
+        let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
+        let id = (args["task_id"] as? String) ?? ""
+        switch function {
+        case PythonBridgeFunction.download:
+            starts += 1
+            let dir = URL(fileURLWithPath: args["out_dir"] as? String ?? "")
+            workDirs[id] = dir
+            let part = dir.appendingPathComponent("v.mp4.part")
+            try Data(count: 4_000).write(to: part)
+            try VDStateFile.write(.init(total: 4_000, segments: [.init(start: 0, end: 4_000, done: 0)]),
+                                  to: part.appendingPathExtension("vdstate"))
+            await withCheckedContinuation { workers[id] = $0 }
+            return "{\"ok\":true,\"data\":{\"error\":\"已取消\",\"cancelled\":true}}"
+        case PythonBridgeFunction.handoffExport:
+            if holdsExport { await withCheckedContinuation { export = $0 } }
+            guard let part = workDirs[id]?.appendingPathComponent("v.mp4.part") else { return "{\"ok\":true,\"data\":{}}" }
+            let payload = HandoffExportPayload(taskID: id, supportsBackgroundHandoff: true, streams: [HandoffStreamPlan(
+                streamIndex: 0, urlCandidates: [url.absoluteString], headers: [:], partFilePath: part.path,
+                stateFilePath: part.path + ".vdstate", totalBytes: 4_000, maxChunkBytes: 4_000,
+                remainingRanges: [BackgroundChunkRange(streamIndex: 0, startOffset: 0, endOffset: 4_000)]
+            )])
+            return "{\"ok\":true,\"data\":\(String(decoding: try JSONEncoder().encode(payload), as: UTF8.self))}"
+        default:
+            return "{\"ok\":true,\"data\":{}}"
+        }
+    }
+}
+
+extension LiveDownloadQueueTests {
+    private struct StopOrder {
+        let queue: LiveDownloadQueue
+        let transfer: LiveBackgroundTransfer
+        let runtime: StopOrderRuntime
+        let store: GRDBDownloadStore
+        let paths: StoragePaths
+
+        func add() async throws -> String {
+            let id = try await queue.enqueue(
+                media: ParsedMedia(id: "A", key: "parse:1", title: "A", platform: "test", sourceURL: "https://example.invalid/A",
+                                   options: [MediaOption(id: 0, label: "1080P", container: "mp4", tag: "1080P")]),
+                optionIndex: 0, flags: DownloadFlags()
+            ).id
+            for _ in 0..<500 {
+                if await runtime.isWorking(id) { return id }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw CocoaError(.featureUnsupported)
+        }
+
+        func status(_ id: String) async -> DownloadStatus? { await queue.tasks().first { $0.id == id }?.status }
+
+        func toBackground(_ ids: [String], isExpired: @escaping @Sendable () -> Bool = { false }) async {
+            await transfer.handleAppDidEnterBackground(activeTaskIDs: ids, isExpired: isExpired) {
+                await queue.pause(taskID: $0, reason: .backgroundSuspended)
+            }
+        }
+
+        func toForeground() async {
+            await queue.reclaimFromBackground(taskIDs: await transfer.reclaimAllToForeground())
+        }
+    }
+
+    private func makeStopOrder(progress: any ProgressStore = LiveProgressStore()) throws -> StopOrder {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let store = try GRDBDownloadStore(paths: paths)
+        let url = try XCTUnwrap(URL(string: "https://cdn.example.test/\(UUID().uuidString).mp4"))
+        QueueRangeMockURLProtocol.register(url: url, data: Data(count: 4_000), holdFromRequestIndex: 0)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [QueueRangeMockURLProtocol.self]
+        let runtime = StopOrderRuntime(url: url)
+        let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let transfer = LiveBackgroundTransfer(
+            store: store, pythonRuntime: runtime, progressStore: progress, netGuard: netGuard,
+            notifier: NoopNotifier(), paths: paths, sessionConfiguration: configuration)
+        let queue = LiveDownloadQueue(
+            store: store, progressStore: progress, pythonRuntime: runtime, mediaSaver: FakeMediaSaver(),
+            library: FakeLibrary(), backgroundTransfer: transfer, netGuard: netGuard,
+            preferencesStore: FakePreferencesStore(), paths: paths, notifier: NoopNotifier(), maxConcurrentDownloads: 2)
+        return StopOrder(queue: queue, transfer: transfer, runtime: runtime, store: store, paths: paths)
+    }
+
+    /// Python needs time to stop. A cancel or pause made meanwhile must win over the background handoff.
+    func testStopRequestSurvivesBackgroundHandoffWhileWorkerStops() async throws {
+        enum Step { case cancel, pause, meteredPause, handoff }
+        let cases: [(steps: [Step], expected: DownloadStatus)] = [
+            ([.cancel, .handoff], .cancelled),
+            ([.pause, .handoff], .paused),
+            ([.cancel, .meteredPause], .cancelled),
+            ([.handoff, .pause], .paused),
+            ([.handoff, .cancel], .cancelled)
+        ]
+        for (steps, expected) in cases {
+            let app = try makeStopOrder()
+            let queue = app.queue
+            let id = try await app.add()
+
+            var handoff: Task<Bool, Never>?
+            for step in steps {
+                switch step {
+                case .cancel: await queue.cancel(taskID: id)
+                case .pause: await queue.pause(taskID: id, reason: .user)
+                case .meteredPause: await queue.pauseAll(reason: .meteredNetwork)
+                case .handoff:
+                    handoff = Task { await queue.suspendForBackgroundHandoff(taskID: id) }
+                    try await Task.sleep(for: .milliseconds(100)) // the handoff now waits for the worker
+                }
+            }
+            await app.runtime.finishStopping(id)
+            if let handoff {
+                let handedOff = await handoff.value
+                XCTAssertFalse(handedOff, "\(steps)")
+            }
+            try await waitUntil(timeout: 5) { await queue.tasks().first?.status != .running }
+            let status = await queue.tasks().first?.status
+            XCTAssertEqual(status, expected, "\(steps)")
+            // A task that is already paused or cancelled is not handed off either.
+            let again = await queue.suspendForBackgroundHandoff(taskID: id)
+            XCTAssertFalse(again, "\(steps)")
+        }
+    }
+
+    func testNetworkNeverRestartsWhatTheUserStopped() async throws {
+        for (first, second) in [(PauseReason.user, PauseReason.meteredNetwork), (.meteredNetwork, .user)] {
+            let app = try makeStopOrder()
+            let id = try await app.add()
+            await app.queue.pause(taskID: id, reason: first)
+            await app.queue.pause(taskID: id, reason: second)
+            await app.runtime.finishStopping(id)
+            try await waitUntil(timeout: 5) { await app.status(id) == .paused }
+            await app.queue.waitForStops { false }
+            await app.queue.resumeHeldByNetwork()
+            try await Task.sleep(for: .milliseconds(100))
+            var starts = await app.runtime.starts
+            XCTAssertEqual(starts, 1, "\(first) then \(second)")
+            let saved = try await app.store.fetchTask(id: id)
+            XCTAssertEqual(saved?.heldByNetwork, false)
+
+            await app.queue.resume(taskID: id)
+            try await waitUntil(timeout: 5) { await app.runtime.isWorking(id) }
+            starts = await app.runtime.starts
+            XCTAssertEqual(starts, 2, "the user can still resume it")
+            await app.runtime.finishStopping(id)
+        }
+    }
+
+    func testStopDuringExportStartsNoSystemDownload() async throws {
+        for cancels in [true, false] {
+            let app = try makeStopOrder()
+            let id = try await app.add()
+            await app.runtime.holdExport()
+            let handoff = Task { try await app.transfer.prepareHandoff(taskID: id) }
+            try await Task.sleep(for: .milliseconds(100)) // the handoff waits for the worker
+            await app.runtime.finishStopping(id)
+            try await waitUntil(timeout: 5) { await app.runtime.exporting }
+            if cancels { await app.queue.cancel(taskID: id) } else { await app.queue.pause(taskID: id, reason: .user) }
+            await app.runtime.finishExport()
+            let ranges = try await handoff.value
+            XCTAssertTrue(ranges.isEmpty)
+            let chunks = try await app.store.fetchChunks(taskID: id, states: nil)
+            XCTAssertTrue(chunks.isEmpty)
+            await app.toForeground()
+            try await Task.sleep(for: .milliseconds(100))
+            let status = await app.status(id)
+            XCTAssertEqual(status, cancels ? .cancelled : .paused)
+            let starts = await app.runtime.starts
+            XCTAssertEqual(starts, 1)
+            let folderExists = FileManager.default.fileExists(atPath: app.paths.workDirectory(forTaskID: id).path)
+            XCTAssertEqual(folderExists, !cancels)
+        }
+    }
+
+    func testPauseWhileReturningToForegroundIsKept() async throws {
+        for delay in 0..<10 {
+            let app = try makeStopOrder()
+            let id = try await app.add()
+            let handoff = Task { await app.toBackground([id]) }
+            try await Task.sleep(for: .milliseconds(30))
+            await app.runtime.finishStopping(id)
+            await handoff.value
+            let returning = Task { await app.toForeground() }
+            try await Task.sleep(for: .milliseconds(delay))
+            await app.queue.pause(taskID: id, reason: .user)
+            await returning.value
+            try await Task.sleep(for: .milliseconds(50))
+            await app.runtime.finishStopping(id) // if the download had already restarted, this pause stops it
+            await app.queue.waitForStops { false }
+            try await Task.sleep(for: .milliseconds(50))
+            let status = await app.status(id)
+            XCTAssertEqual(status, .paused, "after \(delay) ms")
+            let working = await app.runtime.isWorking(id)
+            XCTAssertFalse(working, "after \(delay) ms")
+        }
+    }
+
+    func testQuickReturnRestartsTheDownload() async throws {
+        let app = try makeStopOrder()
+        let id = try await app.add()
+        let returned = ReturnFlag()
+        let handoff = Task { await app.toBackground([id], isExpired: { returned.isSet }) }
+        try await Task.sleep(for: .milliseconds(100)) // the handoff waits for the worker
+        returned.set()
+        await app.toForeground()
+        await app.runtime.finishStopping(id)
+        await handoff.value
+        try await waitUntil(timeout: 5) { await app.runtime.isWorking(id) }
+        let status = await app.status(id)
+        XCTAssertEqual(status, .running)
+        await app.runtime.finishStopping(id)
+    }
+
+    func testSlowStopDoesNotDelayTheNextHandoff() async throws {
+        let app = try makeStopOrder()
+        let slow = try await app.add()
+        let next = try await app.add()
+        await app.queue.cancel(taskID: slow)
+        let handoff = Task { await app.toBackground([slow, next]) }
+        try await waitUntil(timeout: 5) { await app.runtime.stopRequests.contains(next) }
+        await app.runtime.finishStopping(next)
+        await handoff.value
+        let nextStatus = await app.status(next)
+        XCTAssertEqual(nextStatus, .backgroundDownloading)
+        let stillStopping = await app.runtime.isWorking(slow)
+        XCTAssertTrue(stillStopping)
+
+        let limit = ContinuousClock.now + .milliseconds(200)
+        await app.queue.waitForStops { ContinuousClock.now >= limit } // gives up when the time is over
+        await app.runtime.finishStopping(slow)
+        await app.queue.waitForStops { false }
+        let slowStatus = await app.status(slow)
+        XCTAssertEqual(slowStatus, .cancelled)
+        await app.toForeground()
+        try await waitUntil(timeout: 5) { await app.runtime.isWorking(next) }
+        await app.runtime.finishStopping(next)
+    }
+
+    /// Away, back and away again: only the last trip counts, whether the worker stops before or after it.
+    func testLeavingTwiceHandsTheDownloadOver() async throws {
+        for delay in [0, 1, 2, 4, 8, 80] {
+            let app = try makeStopOrder()
+            let id = try await app.add()
+            let returned = ReturnFlag()
+            let first = Task { await app.toBackground([id], isExpired: { returned.isSet }) }
+            try await Task.sleep(for: .milliseconds(30))
+            returned.set()
+            if delay < 80 { await app.runtime.finishStopping(id) }
+            await app.toForeground()
+            try await Task.sleep(for: .milliseconds(delay))
+            let second = Task { await app.toBackground([id]) }
+            for _ in 0..<20 { // stops every worker, also one that was started in between
+                try await Task.sleep(for: .milliseconds(10))
+                if await app.runtime.stopRequests.contains(id) { await app.runtime.finishStopping(id) }
+            }
+            await first.value
+            await second.value
+            let end = await app.status(id)
+            XCTAssertEqual(end, .backgroundDownloading, "after \(delay) ms")
+            let chunks = try await app.store.fetchChunks(taskID: id, states: nil)
+            XCTAssertEqual(chunks.count, 1, "after \(delay) ms")
+        }
+    }
+
+    /// The app does not list a task that the last trip is just giving back, because it still looks handed over.
+    func testLeavingWhileTheLastHandoffIsUndoneHandsOver() async throws {
+        let progress = HeldProgressStore()
+        let app = try makeStopOrder(progress: progress)
+        let id = try await app.add()
+        let returned = ReturnFlag()
+        let first = Task { await app.toBackground([id], isExpired: { returned.isSet }) }
+        try await waitUntil(timeout: 5) { await app.runtime.stopRequests.contains(id) }
+        returned.set()
+        await app.runtime.finishStopping(id)
+        try await waitUntil(timeout: 5) { await progress.isHeld } // the queue is taking the task back
+        let second = Task { await app.toBackground([]) }
+        try await Task.sleep(for: .milliseconds(30))
+        await progress.release()
+        for _ in 0..<20 { // a new worker may or may not have started before the second trip took over
+            try await Task.sleep(for: .milliseconds(10))
+            await app.runtime.finishStopping(id)
+        }
+        await first.value
+        await second.value
+        let status = await app.status(id)
+        XCTAssertEqual(status, .backgroundDownloading)
+    }
+
+    func testPausingTwiceLeavesNothingToWaitFor() async throws {
+        let app = try makeStopOrder()
+        let id = try await app.add()
+        await app.queue.pause(taskID: id, reason: .user)
+        await app.runtime.finishStopping(id)
+        await app.queue.waitForStops { false }
+        await app.queue.pause(taskID: id, reason: .user)
+        let limit = ContinuousClock.now + .seconds(1)
+        await app.queue.waitForStops { ContinuousClock.now >= limit }
+        XCTAssertLessThan(ContinuousClock.now, limit)
+    }
+
+    /// `setTaskCompleted` follows at once, so the stop has to be saved before this returns.
+    func testExpiredContinuedTaskWaitsForTheStop() async throws {
+        let app = try makeStopOrder()
+        let id = try await app.add()
+        await app.queue.cancel(taskID: id)
+        let expiration = Task { await app.transfer.handleContinuedTaskExpiration(taskID: id) }
+        try await Task.sleep(for: .milliseconds(200))
+        await app.runtime.finishStopping(id)
+        await expiration.value
+        let saved = try await app.store.fetchTask(id: id)
+        XCTAssertEqual(saved?.status, .cancelled)
+    }
+}
+
+private final class ReturnFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.withLock { value } }
+    func set() { lock.withLock { value = true } }
+}
+
+/// Holds the first `snapshot`.
+private actor HeldProgressStore: ProgressStore {
+    private var held: CheckedContinuation<Void, Never>?
+    private var didHold = false
+    var isHeld: Bool { held != nil }
+    func release() { held?.resume(); held = nil }
+    func snapshot() async -> [String: TaskProgress] {
+        if !didHold {
+            didHold = true
+            await withCheckedContinuation { held = $0 }
+        }
+        return [:]
+    }
+    func update(_ progress: TaskProgress) async {}
+    func updateBatch(_ items: [TaskProgress]) async {}
+    func consumeDirtySnapshot() async -> [String: TaskProgress] { [:] }
+    func remove(taskID: String) async {}
+}

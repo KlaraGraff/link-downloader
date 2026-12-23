@@ -64,6 +64,7 @@ final class AppEnvironment {
     private var didBootstrap = false
     private let isStillInBackgroundFlag = AtomicBoolFlag(false)
     private var currentBackgroundCycleFlag: AtomicBoolFlag?
+    private var foregroundReturn: Task<Void, Never>?
     private var didBeginBackgroundHandoffThisCycle = false
     private var backgroundCycleEpoch: Int = 0
     private var isInBackground: Bool {
@@ -354,10 +355,6 @@ final class AppEnvironment {
             notifier: notifier
         )
 
-        backgroundTransfer.setTier3PauseHandler { taskID in
-            await downloadQueue.pause(taskID: taskID, reason: .backgroundSuspended)
-        }
-
         let coreServices = CoreServices(
             paths: paths,
             pythonRuntime: pythonRuntime,
@@ -561,8 +558,11 @@ final class AppEnvironment {
         let coreServices = core
         let pan = panEngine
         let notifier = self.notifier
+        let lastReturn = foregroundReturn
         Task { [weak self] in
             defer { handoffAssertion.end() }
+            // Coming back may still be restarting downloads. Hand those over too instead of missing them.
+            await lastReturn?.value
             let (hasPostProcessing, pausedIDs) = await Task.detached(priority: .utility) {
                 let videoTasks = await coreServices.downloadQueue.tasks()
                 let hasPostProcessing = videoTasks.contains {
@@ -578,7 +578,8 @@ final class AppEnvironment {
                             && $0.status != .finishing
                     }
                     .map(\.id)
-                if !handoffCandidateIDs.isEmpty && !isExpired() {
+                // Also with no candidates: a handoff from the last trip may be giving its task back right now.
+                if !isExpired() {
                     await coreServices.backgroundTransfer.handleAppDidEnterBackground(
                         activeTaskIDs: handoffCandidateIDs,
                         isExpired: isExpired
@@ -625,6 +626,8 @@ final class AppEnvironment {
             }
             self.systemPausedPanIDs.formUnion(pausedIDs)
             await self.resumePanIfAllowed()
+            // Last, so that a slow worker does not take the time of the other tasks.
+            await coreServices.downloadQueue.waitForStops(until: isExpired)
         }
     }
 
@@ -639,10 +642,14 @@ final class AppEnvironment {
         pausedPanForBackground = false
         let coreServices = core
 
+        let reclaim = Task.detached(priority: .utility) {
+            let reclaimedIDs = await coreServices.backgroundTransfer.reclaimAllToForeground()
+            await coreServices.downloadQueue.reclaimFromBackground(taskIDs: reclaimedIDs)
+        }
+        foregroundReturn = reclaim
         Task { [weak self] in
+            await reclaim.value
             await Task.detached(priority: .utility) {
-                let reclaimedIDs = await coreServices.backgroundTransfer.reclaimAllToForeground()
-                await coreServices.downloadQueue.reclaimFromBackground(taskIDs: reclaimedIDs)
                 _ = try? await coreServices.backgroundTransfer.reconcilePendingChunks()
             }.value
             await self?.resumePanIfAllowed()

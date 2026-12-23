@@ -221,6 +221,10 @@ public actor LiveDownloadQueue: DownloadQueue {
     private var pausingIDs: Set<String> = []
     private var cancellingIDs: Set<String> = []
     private var backgroundHandingOffIDs: Set<String> = []
+    /// The user's last stop request for each task. Every automatic step checks it again after waiting, and only
+    /// a new action by the user clears it. `pausingIDs` and `cancellingIDs` only track the worker's progress.
+    private enum UserStop { case pause, cancel }
+    private var userStops: [String: UserStop] = [:]
     private var didWireBackgroundTransfer = false
     private var didRequestNotificationAuthorization = false
     private var lastContinuedProgressReportAt: [String: CFAbsoluteTime] = [:]
@@ -268,8 +272,10 @@ public actor LiveDownloadQueue: DownloadQueue {
                 await self?.liveHandles[taskID] != nil
             }
             liveTransfer.setTier3PauseHandler { [weak self] taskID in
-                await self?.pause(taskID: taskID, reason: .backgroundSuspended)
+                await self?.pauseAndWait(taskID: taskID)
             }
+            liveTransfer.setHandoffCheck { [weak self] in await self?.isHandoffWanted($0) ?? false }
+            liveTransfer.setHandoffDroppedHandler { [weak self] in await self?.takeBackDroppedHandoff($0) }
             liveTransfer.setHandoffSelectionProvider { [weak self] id in
                 await self?.handoffSelection(id)
             }
@@ -362,15 +368,36 @@ public actor LiveDownloadQueue: DownloadQueue {
         return tasksByID[record.id] ?? record
     }
 
+    /// Writes down what the user asked for. The network must not restart a task the user stopped.
+    private func recordUserStop(_ stop: UserStop, taskID: String) async {
+        userStops[taskID] = stop
+        if let record = tasksByID[taskID], record.heldByNetwork {
+            let updated = record.updating(heldByNetwork: false)
+            tasksByID[taskID] = updated
+            await persistCurrent(updated)
+        }
+    }
+
     public func pause(taskID: String, reason: PauseReason) async {
-        guard let current = tasksByID[taskID] else { return }
+        guard var current = tasksByID[taskID] else { return }
         if reason == .meteredNetwork && current.exemptFromNetworkGuard {
             return
         }
+        // A pause never replaces a cancel, and an automatic pause never replaces the user's.
+        guard userStops[taskID] != .cancel, reason == .user || userStops[taskID] == nil else { return }
         // Only pause queued or active cancellable stages (never `.finishing`).
         guard DownloadStateMachine.canTransition(from: current.status, to: .paused) else {
             return
         }
+        if reason == .user {
+            await recordUserStop(.pause, taskID: taskID)
+            guard userStops[taskID] == .pause, let latest = tasksByID[taskID],
+                  DownloadStateMachine.canTransition(from: latest.status, to: .paused) else { return }
+            current = latest
+        }
+
+        // No worker is left to finish this pause, so nothing may wait for one.
+        if current.status == .paused { return }
 
         let heldByNet = (reason == .meteredNetwork) ? true : current.heldByNetwork
 
@@ -385,7 +412,6 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         if current.status == .backgroundDownloading {
             pausingIDs.insert(taskID)
-            cancellingIDs.remove(taskID)
             backgroundHandingOffIDs.remove(taskID)
             _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
             pausingIDs.remove(taskID)
@@ -398,7 +424,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             await persistTransition(
                 taskID: taskID,
                 to: .paused,
-                heldByNetwork: (reason == .meteredNetwork) ? true : latest.heldByNetwork,
+                heldByNetwork: userStops[taskID] == nil && (reason == .meteredNetwork || latest.heldByNetwork),
                 downloadedBytes: downloadedFromProgress
             )
             await progressStore.remove(taskID: taskID)
@@ -407,7 +433,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         // Currently running / post-processing: mark pausing, stop Python, and cancel the worker task.
         pausingIDs.insert(taskID)
-        cancellingIDs.remove(taskID)
+        backgroundHandingOffIDs.remove(taskID)
         if heldByNet != current.heldByNetwork {
             let updated = current.updating(heldByNetwork: heldByNet)
             tasksByID[taskID] = updated
@@ -423,6 +449,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         _ = await transitionToQueuedForForeground(
             taskID: taskID,
             allowBackgroundDownloading: false,
+            byUser: true,
             bypassMeteredGuard: bypassMeteredGuard,
             scheduleImmediately: true
         )
@@ -438,6 +465,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         pausingIDs.remove(taskID)
         backgroundHandingOffIDs.remove(taskID)
         cancellingIDs.insert(taskID)
+        await recordUserStop(.cancel, taskID: taskID)
 
         // Cancel any active or residual background `URLSession` tasks before cleaning `workDir`
         // so in-flight background delegates cannot recreate files after `rm -rf`.
@@ -446,6 +474,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         guard let latest = tasksByID[taskID],
               DownloadStateMachine.canTransition(from: latest.status, to: .cancelled) else {
             cancellingIDs.remove(taskID)
+            userStops.removeValue(forKey: taskID)
             return
         }
 
@@ -480,6 +509,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         pausingIDs.remove(taskID)
         cancellingIDs.remove(taskID)
+        userStops.removeValue(forKey: taskID)
 
         let cleared = DownloadTaskRecord(
             id: current.id,
@@ -562,16 +592,13 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     /// Suspends an active/queued task for Tier 2 `URLSession` background handoff without
     /// cancelling it or deleting `work/<taskID>/` or `bg_chunks`.
-    /// Returns `true` if the task is eligible and transitioned to `.backgroundDownloading` (or already `.paused`),
-    /// or `false` if already `.backgroundDownloading` or in a post-processing/non-pausable stage
+    /// Returns `true` if the task is eligible and transitioned to `.backgroundDownloading`,
+    /// or `false` if already `.backgroundDownloading`, paused, being stopped, or in a post-processing/non-pausable stage
     /// (`.merging`, `.converting`, `.burning`, `.saving`, `.finishing`, `.done`, `.cancelled`, `.failed`).
     public func suspendForBackgroundHandoff(taskID: String) async -> Bool {
         guard let current = tasksByID[taskID] else { return true }
         if current.status == .backgroundDownloading {
             return false
-        }
-        if current.status == .paused {
-            return true
         }
         if current.status.isPostProcessing {
             return false
@@ -579,6 +606,8 @@ public actor LiveDownloadQueue: DownloadQueue {
         guard DownloadStateMachine.canTransition(from: current.status, to: .backgroundDownloading) else {
             return false
         }
+        // Nothing to hand over. `waitForStops` lets the worker record the stop after the other tasks had their turn.
+        guard !isBeingStopped(taskID) else { return false }
 
         if current.status == .queued {
             await persistTransition(taskID: taskID, to: .backgroundDownloading)
@@ -586,8 +615,6 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
 
         backgroundHandingOffIDs.insert(taskID)
-        pausingIDs.remove(taskID)
-        cancellingIDs.remove(taskID)
 
         await pythonRuntime.cancelTask(taskID: taskID)
         let handle = runningHandles[taskID]
@@ -598,7 +625,36 @@ public actor LiveDownloadQueue: DownloadQueue {
             await persistTransition(taskID: taskID, to: .backgroundDownloading)
             backgroundHandingOffIDs.remove(taskID)
         }
-        return true
+        // The user may have paused or cancelled while the worker was stopping.
+        return isHandoffWanted(taskID)
+    }
+
+    private func isBeingStopped(_ taskID: String) -> Bool {
+        userStops[taskID] != nil || pausingIDs.contains(taskID) || cancellingIDs.contains(taskID)
+    }
+
+    private func isHandoffWanted(_ taskID: String) -> Bool {
+        tasksByID[taskID]?.status == .backgroundDownloading && !isBeingStopped(taskID)
+    }
+
+    /// The handoff ended without a system download, for example because the user came back at once.
+    private func takeBackDroppedHandoff(_ taskID: String) async {
+        await transitionToQueuedForForeground(
+            taskID: taskID, allowBackgroundDownloading: true, allowPaused: false,
+            bypassMeteredGuard: false, scheduleImmediately: true)
+    }
+
+    public func waitForStops(until isExpired: @escaping @Sendable () -> Bool) async {
+        while !isExpired(), !pausingIDs.isEmpty || !cancellingIDs.isEmpty {
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+        }
+    }
+
+    /// The system may suspend the app right after this returns, so give the worker a moment to record the stop.
+    private func pauseAndWait(taskID: String) async {
+        await pause(taskID: taskID, reason: .backgroundSuspended)
+        let deadline = ContinuousClock.now + .seconds(5)
+        await waitForStops { ContinuousClock.now >= deadline }
     }
 
     /// Reclaims background-transferred tasks back to foreground multi-connection Python downloads.
@@ -812,7 +868,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                   record.heldByNetwork else {
                 continue
             }
-            await resume(taskID: id, bypassMeteredGuard: false)
+            await transitionToQueuedForForeground(
+                taskID: id, allowBackgroundDownloading: false, bypassMeteredGuard: false, scheduleImmediately: true)
         }
     }
 
@@ -1717,8 +1774,10 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
         didWireBackgroundTransfer = true
         liveTransfer.setTier3PauseHandler { [weak self] taskID in
-            await self?.pause(taskID: taskID, reason: .backgroundSuspended)
+            await self?.pauseAndWait(taskID: taskID)
         }
+        liveTransfer.setHandoffCheck { [weak self] in await self?.isHandoffWanted($0) ?? false }
+        liveTransfer.setHandoffDroppedHandler { [weak self] in await self?.takeBackDroppedHandoff($0) }
         liveTransfer.setHandoffSelectionProvider { [weak self] id in
             await self?.handoffSelection(id)
         }
@@ -1765,6 +1824,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         taskID: String,
         allowBackgroundDownloading: Bool,
         allowPaused: Bool = true,
+        byUser: Bool = false,
         bypassMeteredGuard: Bool,
         scheduleImmediately: Bool
     ) async -> Bool {
@@ -1777,9 +1837,12 @@ public actor LiveDownloadQueue: DownloadQueue {
               DownloadStateMachine.canTransition(from: current.status, to: .queued) else {
             return false
         }
-
-        pausingIDs.remove(taskID)
-        cancellingIDs.remove(taskID)
+        guard !cancellingIDs.contains(taskID) else { return false }
+        if byUser { userStops.removeValue(forKey: taskID) }
+        if current.status == .paused, userStops[taskID] == nil {
+            pausingIDs.remove(taskID) // the pause is recorded, its worker is only tidying up
+        }
+        guard !isBeingStopped(taskID) else { return false }
         backgroundHandingOffIDs.remove(taskID)
 
         // Reclaim removes chunk records. Only do it when a live foreground transfer can take over.
@@ -1787,14 +1850,17 @@ public actor LiveDownloadQueue: DownloadQueue {
             _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
         }
 
+        let progressBytes = await latestProgressDownloadedBytes(for: taskID, baseline: current.downloadedBytes)
+
+        // No waiting between this check and the new status.
         guard let latest = tasksByID[taskID],
               isEligible(latest.status),
               DownloadStateMachine.canTransition(from: latest.status, to: .queued),
-              !cancellingIDs.contains(taskID) else {
+              !isBeingStopped(taskID) else {
             return false
         }
 
-        let downloadedBytes = await latestProgressDownloadedBytes(for: taskID, baseline: latest.downloadedBytes) ?? latest.downloadedBytes
+        let downloadedBytes = max(progressBytes ?? 0, latest.downloadedBytes)
         let exempt = bypassMeteredGuard ? true : latest.exemptFromNetworkGuard
         let updated: DownloadTaskRecord
         if latest.note == Self.backgroundReadyToMergeNote || latest.errorMessage != nil {
@@ -2051,9 +2117,10 @@ public actor LiveDownloadQueue: DownloadQueue {
     private func persistCurrent(_ record: DownloadTaskRecord) async {
         var snapshot = record
         while true {
-            try? await store.upsertTask(snapshot)
+            // A stopped worker saves its own stop. GRDB refuses to write from a cancelled task, so use a new one.
+            await Task { [store, snapshot] in try? await store.upsertTask(snapshot) }.value
             guard let current = tasksByID[record.id] else {
-                try? await store.deleteTask(id: record.id)
+                await Task { [store] in try? await store.deleteTask(id: record.id) }.value
                 return
             }
             if current == snapshot {
@@ -2109,6 +2176,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     private func cleanupWorkArtifacts(for record: DownloadTaskRecord) async {
         approvedPhotoRetries.remove(record.id)
+        userStops.removeValue(forKey: record.id)
         pendingCheckpoints.removeValue(forKey: record.id)
         let workPath = record.workDirectory
         if liveHandles.removeValue(forKey: record.id) != nil,

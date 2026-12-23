@@ -167,6 +167,8 @@ public protocol DownloadQueue: Sendable {
     func pauseAll(reason: PauseReason) async
     func resumeHeldByNetwork() async
     func reclaimFromBackground(taskIDs: [String]) async
+    /// Waits until every pause and cancel in progress is recorded, or `isExpired` becomes true.
+    func waitForStops(until isExpired: @escaping @Sendable () -> Bool) async
     func events() async -> AsyncStream<DownloadQueueEvent>
 }
 
@@ -187,6 +189,7 @@ public extension DownloadQueue {
     }
 
     func reclaimFromBackground(taskIDs: [String]) async {}
+    func waitForStops(until isExpired: @escaping @Sendable () -> Bool) async {}
 }
 
 /// Lock-protected, throttled progress store (PLAN.md §6: UI reads dirty snapshots at <= 4 Hz).
