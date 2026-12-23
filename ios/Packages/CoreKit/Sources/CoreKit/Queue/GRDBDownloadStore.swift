@@ -97,10 +97,13 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         if !fm.fileExists(atPath: databaseURL.path), fm.fileExists(atPath: replacementURL(databaseURL).path) {
             try swapInReplacement(databaseURL: databaseURL) // the app stopped halfway through it
         }
-        do {
-            return try openOnDisk(databaseURL: databaseURL)
-        } catch let error as DatabaseError where isDamage(error) {
-            logger.error("Task database damaged: \(error.localizedDescription, privacy: .public)")
+        // SQLite can also call a file damaged when one read failed for a moment, so look twice.
+        for _ in 1...2 {
+            do {
+                return try openOnDisk(databaseURL: databaseURL)
+            } catch let error as DatabaseError where isDamage(error) {
+                logger.error("Task database damaged: \(error.localizedDescription, privacy: .public)")
+            }
         }
         try prepareReplacement(databaseURL: databaseURL, tasks: try readableTasks(databaseURL: databaseURL))
         // A damaged file can hide rows without any error, so there is no proof that every task moved along.
@@ -111,6 +114,18 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
 
     private static func isDamage(_ error: DatabaseError) -> Bool {
         error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB
+    }
+
+    /// `quick_check` reports a page it could not read as text too, for example "unable to get the page. error code=266".
+    /// Such a read can work the next time, so it keeps its own code and does not count as damage.
+    static func quickCheckError(_ result: String?) -> DatabaseError? {
+        guard result != "ok" else { return nil }
+        var code = ResultCode.SQLITE_CORRUPT
+        if let result, let label = result.range(of: "error code="),
+           let number = Int32(result[label.upperBound...].prefix(while: \.isNumber)) {
+            code = ResultCode(rawValue: number)
+        }
+        return DatabaseError(resultCode: code, message: result)
     }
 
     /// Every task of a damaged file that can still be read. A task can appear twice.
@@ -184,8 +199,7 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         // The header can be fine while the rows, an index or another table are damaged. Check before migrating:
         // a damaged list of migrations can make that fail with an error that does not look like damage.
         try pool.read { db in
-            let result = try String.fetchOne(db, sql: "PRAGMA quick_check(1)")
-            guard result == "ok" else { throw DatabaseError(resultCode: .SQLITE_CORRUPT, message: result) }
+            if let error = quickCheckError(try String.fetchOne(db, sql: "PRAGMA quick_check(1)")) { throw error }
         }
         try Self.migrator.migrate(pool)
         // A sound file with rows this version can't read, such as one from a newer version, stays in place.

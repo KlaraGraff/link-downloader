@@ -251,12 +251,7 @@ final class GRDBDownloadStoreTests: XCTestCase {
         XCTAssertNil(none)
         let ids = try await reopened.fetchAllTasks().map(\.id)
         XCTAssertEqual(ids, ["new"])
-        let kept = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-            .filter {
-                let name = $0.lastPathComponent
-                return name.hasPrefix("ios.sqlite.broken-") && !name.hasSuffix("-wal") && !name.hasSuffix("-shm")
-            }
-        XCTAssertEqual(try kept.map { try Data(contentsOf: $0) }, [damaged])
+        XCTAssertEqual(try keptDatabases(dir).map { try Data(contentsOf: $0) }, [damaged])
     }
 
     func testUnavailableDatabaseReportsErrorAndRecovers() async throws {
@@ -287,12 +282,13 @@ final class GRDBDownloadStoreTests: XCTestCase {
         let (dir, url) = try await makeStoredTask()
         // The app stopped after the damaged database was renamed: the new one is ready, side files are left over.
         try FileManager.default.moveItem(atPath: url.path, toPath: url.path + ".new")
-        for suffix in ["-wal", "-journal"] {
+        for suffix in ["-wal", "-shm", "-journal"] {
             try Data(suffix.utf8).write(to: URL(fileURLWithPath: url.path + suffix))
         }
         let ids = try await GRDBDownloadStore(lazyDatabaseURL: url).fetchAllTasks().map(\.id)
         XCTAssertEqual(ids, ["a"])
-        XCTAssertEqual(try keptFiles(dir).map { try String(contentsOf: $0, encoding: .utf8) }.sorted(), ["-journal", "-wal"])
+        let sideFiles = try keptFiles(dir).map { try String(contentsOf: $0, encoding: .utf8) }
+        XCTAssertEqual(sideFiles.sorted(), ["-journal", "-shm", "-wal"])
     }
 
     /// The task rows are fine, so damage elsewhere must not cost the list, nor block new tasks.
@@ -308,7 +304,7 @@ final class GRDBDownloadStoreTests: XCTestCase {
                 id: "b", title: "B", platform: "B站", optionLabel: "1080P", status: .paused))
             let ids = try await store.fetchAllTasks().map(\.id)
             XCTAssertEqual(Set(ids), ["a", "b"], name)
-            XCTAssertEqual(try keptFiles(dir).count, 1, name)
+            XCTAssertEqual(try keptDatabases(dir).count, 1, name)
 
             // iOS may still finish downloads that carry ids from the old file.
             let chunks = try await store.replaceChunks(taskID: "b", with: [BackgroundChunkRecord(
@@ -331,14 +327,18 @@ final class GRDBDownloadStoreTests: XCTestCase {
             }
             _ = number("PRAGMA wal_checkpoint(TRUNCATE)", in: url)
             if kind == "value" {
-                // An empty value where the table does not allow one.
-                let rule = "'media_key TEXT NOT NULL', 'media_key TEXT'"
-                execute("PRAGMA writable_schema = ON; UPDATE sqlite_master SET sql = replace(sql, \(rule))", in: url)
-                execute("UPDATE downloads SET media_key = NULL WHERE id = 't5'", in: url)
-                execute("""
-                    PRAGMA writable_schema = ON;
-                    UPDATE sqlite_master SET sql = replace(sql, 'media_key TEXT', 'media_key TEXT NOT NULL')
-                    """, in: url)
+                // An empty value where the table does not allow one. In the record of t5, the type of the empty
+                // `media_key` changes from "text, 0 bytes" (13) to NULL (0). Before it: header size, type of the id.
+                var data = try Data(contentsOf: url)
+                let id = Data("t5".utf8)
+                let records = (0..<(data.count - 256)).filter {
+                    guard data[$0 + 1] == 17, data[$0 + 2] == 13 else { return false }
+                    let values = $0 + Int(data[$0])
+                    return data[values] == id[0] && data[values + 1] == id[1]
+                }
+                XCTAssertEqual(records.count, 1)
+                data[try XCTUnwrap(records.first) + 2] = 0
+                try data.write(to: url)
             } else if kind == "migrations" {
                 try damage("grdb_migrations", in: url)
             } else if kind == "empty migrations" {
@@ -380,7 +380,7 @@ final class GRDBDownloadStoreTests: XCTestCase {
             XCTAssertGreaterThan(ids.count, 40, kind)
             XCTAssertEqual(ids.count == 61, kind.hasSuffix("migrations"), kind)
             XCTAssertTrue(ids.isSuperset(of: ["a", "t59"]), "the oldest and the newest task, \(kind)")
-            XCTAssertEqual(try keptFiles(dir).count, 1, kind)
+            XCTAssertEqual(try keptDatabases(dir).count, 1, kind)
         }
     }
 
@@ -404,6 +404,15 @@ final class GRDBDownloadStoreTests: XCTestCase {
         XCTAssertEqual(number("SELECT count(*) FROM downloads", in: url), 1)
     }
 
+    func testUnreadablePageDuringTheCheckIsNotDamage() {
+        let check = GRDBDownloadStore.quickCheckError
+        XCTAssertNil(check("ok"))
+        XCTAssertEqual(check("Tree 4 page 9: unable to get the page. error code=266")?.resultCode, .SQLITE_IOERR)
+        XCTAssertEqual(check("Tree 4 page 9: unable to get the page. error code=11")?.resultCode, .SQLITE_CORRUPT)
+        XCTAssertEqual(check("Page 15: never used")?.resultCode, .SQLITE_CORRUPT)
+        XCTAssertEqual(check(nil)?.resultCode, .SQLITE_CORRUPT)
+    }
+
     private func makeStoredTask() async throws -> (dir: URL, url: URL) {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
@@ -417,6 +426,13 @@ final class GRDBDownloadStoreTests: XCTestCase {
     private func keptFiles(_ dir: URL) throws -> [URL] {
         try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
             .filter { $0.lastPathComponent.hasPrefix("ios.sqlite.broken-") }
+    }
+
+    /// Without the side files: Apple's SQLite leaves `-wal` and `-shm` behind when a database is closed.
+    private func keptDatabases(_ dir: URL) throws -> [URL] {
+        try keptFiles(dir).filter { file in
+            !["-wal", "-shm", "-journal"].contains { file.lastPathComponent.hasSuffix($0) }
+        }
     }
 
     private func number(_ sql: String, in url: URL) -> Int {
