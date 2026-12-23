@@ -163,6 +163,20 @@ def signature(path, directory=False):
         return None
 
 
+def _sync(path):
+    """等内容真正写到盘上。macOS 的 fsync 只送到硬盘的缓存，突然拔掉还是会丢。"""
+    with open(path, 'rb') as f:
+        if sys.platform == 'darwin':
+            import fcntl
+            try:
+                fcntl.fcntl(f.fileno(), fcntl.F_FULLFSYNC)
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY):
+                    raise
+        os.fsync(f.fileno())
+
+
 def renumbered(saved, now):
     """macOS 重启、重新接上移动硬盘后，同一个卷的设备号会变。路径和文件编号都没变时，返回换上现在设备号的记录。
     大小和修改时间不动，仍由调用方逐项核对。Windows 的卷序列号不会变，不放宽。"""
@@ -219,6 +233,7 @@ class TaskFiles:
         self._dirs = {}
         self._files = {}
         self._subdirs = {}
+        self._synced = {}       # 停下来时确认写到盘上的文件和当时的签名
         self._sealed = set()
         self._streams = set()
         self._live = set()
@@ -259,14 +274,31 @@ class TaskFiles:
             return path
 
     def rebind(self):
-        """每次开始、取消和重开软件时调用：卷的设备号变了就更新登记，别的内容对不上照旧不认。"""
+        """卷的设备号变了就更新登记，别的内容对不上照旧不认。硬盘可能是没弹出就拔掉的：大小、时间都对，
+        内容却没写完。没确认写到盘上的文件保留旧登记，不能续传，只能清理。"""
         with self._lock:
             for folder, entry in self._dirs.items():
                 entry[1] = renumbered(entry[1], signature(folder, True))
             for path, stamp in self._files.items():
-                self._files[path] = renumbered(stamp, signature(path))
+                if self._synced.get(path) == stamp:
+                    self._files[path] = self._synced[path] = renumbered(stamp, signature(path))
             for folder, stamp in self._subdirs.items():
                 self._subdirs[folder] = renumbered(stamp, signature(folder, True))
+
+    def sync(self):
+        """暂停或失败后、存任务列表之前，在下载线程里调用。"""
+        with self._lock:
+            files = self._files.copy()
+        synced = {}
+        for path, stamp in files.items():
+            with contextlib.suppress(OSError):
+                if signature(path) == stamp:
+                    if self._synced.get(path) != stamp:
+                        _sync(path)
+                    if signature(path) == stamp:
+                        synced[path] = stamp
+        with self._lock:
+            self._synced = synced
 
     def stream(self, path):
         with self._lock:
@@ -456,7 +488,8 @@ class TaskFiles:
                 folder = os.path.dirname(path)
                 if old and self._dirs.get(folder, [None])[0] != old:
                     continue
-                if not stamp or not self._inside(path) or signature(path) != stamp:
+                now = signature(path)
+                if not stamp or not now or not self._inside(path) or renumbered(stamp, now) != now:
                     continue
                 try:
                     os.remove(path)
@@ -480,7 +513,8 @@ class TaskFiles:
 
     def dump(self):
         with self._lock:
-            return {'dirs': self._dirs.copy(), 'files': self._files.copy(), 'subdirs': self._subdirs.copy()}
+            return {'dirs': self._dirs.copy(), 'files': self._files.copy(), 'subdirs': self._subdirs.copy(),
+                    'synced': self._synced.copy()}
 
     def restore(self, data):
         if not isinstance(data, dict):
@@ -510,4 +544,7 @@ class TaskFiles:
                         self._subdirs[path] = value
                 elif len(value) == 4 and same(path, value):
                     self._files[path] = value
+        synced = data.get('synced')
+        if isinstance(synced, dict):
+            self._synced = {p: s for p, s in synced.items() if p in self._files and s == self._files[p]}
         self.rebind()

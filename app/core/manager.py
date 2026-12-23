@@ -250,6 +250,8 @@ class DownloadManager:
             hint, raw = core.friendly_error(exc, task.video.url)
             self._fail_task(task, error=hint, error_raw=raw, speed=0, eta=None, retry='', trace=traceback.format_exc())
         finally:
+            if task.status in (core.PAUSED, core.FAILED):
+                task.files.sync()
             with self._lock:
                 self._running -= task._slot
                 task._slot = False

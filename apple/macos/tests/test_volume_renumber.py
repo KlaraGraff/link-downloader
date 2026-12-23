@@ -30,6 +30,7 @@ class VolumeRenumberTest(unittest.TestCase):
         self.part = self.folder / 'a.mp4.part'
         self.part.write_bytes(b'x' * 1000)
         self.task.files.collect()
+        self.task.files.sync()
 
     def make(self):
         info = {'id': 'v', 'title': 'a', 'webpage_url': 'https://example.invalid/v'}
@@ -56,6 +57,52 @@ class VolumeRenumberTest(unittest.TestCase):
         self.renumber()
         files = task_store.load()[0].files
         self.assertEqual(files.temp(self.target), str(self.folder / 'a.mp4'))
+
+    def test_unflushed_files_start_over_but_are_cleaned(self):
+        # Unplugged without ejecting: size and time can be right while the content never reached the disk.
+        with patch.object(task_files, '_sync', side_effect=OSError(5, 'gone')):
+            self.task.files._synced = {}
+            self.task.files.sync()
+        task_store.save([self.task])
+        self.renumber()
+        files = task_store.load()[0].files
+        fresh = Path(files.temp(self.target)).parent
+        self.assertNotEqual(fresh, self.folder)
+        self.task.files = files         # still refused after one more restart
+        files = self.reopen().files
+        self.assertNotEqual(Path(files.temp(self.target)).parent, self.folder)
+        files.cleanup()
+        self.assertFalse(self.folder.exists())
+
+    def test_tasks_from_older_versions(self):
+        old = self.task.files.dump()
+        del old['synced']
+        files = task_files.TaskFiles(str(self.disk))
+        files.restore(old)
+        self.assertEqual(Path(files.temp(self.target)).parent, self.folder)
+        self.renumber()
+        files = task_files.TaskFiles(str(self.disk))
+        files.restore(old)
+        self.assertNotEqual(Path(files.temp(self.target)).parent, self.folder)
+        files.cleanup()
+        self.assertFalse(self.folder.exists())
+
+    def test_only_a_stopped_task_is_flushed(self):
+        calls = []
+        self.enterContext(patch.object(task_files, '_sync', calls.append))
+        manager = core.DownloadManager(lambda: None, lambda *_: None, lambda *_: None)
+        self.enterContext(patch.object(manager, '_schedule'))
+        for status, count in ((core.PAUSED, 1), (core.FAILED, 1), (core.CANCELED, 0), (core.DONE, 0)):
+            calls.clear()
+            self.task.files._synced = {}
+            self.task._slot = False
+            self.task._settled.clear()
+
+            def finish(task, to=status):
+                task.status = to
+            with patch.object(manager, '_download', finish):
+                manager._worker(self.task)
+            self.assertEqual((len(calls), self.task._settled.is_set()), (count, True), status)
 
     def test_cancel_after_restart_removes_own_files(self):
         task_store.save([self.task])

@@ -211,7 +211,8 @@ def _drain():
 def save(tasks):
     """立即保存（退出软件时用）。返回保存了几个任务。"""
     # 退出刚发出暂停时，分段下载还会换一次进度文件。等它交回最终清单，所有任务共用一个时限。
-    deadline = time.monotonic() + 1
+    # 移动硬盘上的内容也要写完，才能记成可以续传。
+    deadline = time.monotonic() + 4
     for t in tasks:
         if t._stop == 'pause':
             t._settled.wait(max(0, deadline - time.monotonic()))
