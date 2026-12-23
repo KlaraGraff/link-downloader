@@ -218,6 +218,7 @@ public actor LiveDownloadQueue: DownloadQueue {
     // A slot covers both launch preflight and the worker, including all actor suspensions.
     private var workerSlots: [String: UUID] = [:]
     private var runningHandles: [String: Task<Void, Never>] = [:]
+    private var stopSignals: [String: Int] = [:] // on their way to Python
     private var pausingIDs: Set<String> = []
     private var cancellingIDs: Set<String> = []
     private var backgroundHandingOffIDs: Set<String> = []
@@ -274,6 +275,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             liveTransfer.setTier3PauseHandler { [weak self] taskID in
                 await self?.pauseAndWait(taskID: taskID)
             }
+            liveTransfer.setRefusalHandler { [weak self] in await self?.settleRefusedHandoff($0) }
             liveTransfer.setHandoffCheck { [weak self] in await self?.isHandoffWanted($0) ?? false }
             liveTransfer.setHandoffDroppedHandler { [weak self] in await self?.takeBackDroppedHandoff($0) }
             liveTransfer.setHandoffSelectionProvider { [weak self] id in
@@ -439,8 +441,19 @@ public actor LiveDownloadQueue: DownloadQueue {
             tasksByID[taskID] = updated
             await persistCurrent(updated)
         }
+        await stopWorker(taskID)
+    }
+
+    /// The signal to Python only names the task, so no new worker of this task may start before it has arrived.
+    @discardableResult
+    private func stopWorker(_ taskID: String) async -> Task<Void, Never>? {
+        let handle = runningHandles[taskID]
+        stopSignals[taskID, default: 0] += 1
         await pythonRuntime.cancelTask(taskID: taskID)
-        runningHandles[taskID]?.cancel()
+        handle?.cancel()
+        stopSignals[taskID] = stopSignals[taskID].flatMap { $0 > 1 ? $0 - 1 : nil }
+        if tasksByID[taskID]?.status == .queued { await scheduleNextIfNeeded() }
+        return handle
     }
 
     public func resume(taskID: String, bypassMeteredGuard: Bool) async {
@@ -479,13 +492,12 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
 
         if let handle = runningHandles[taskID] {
-            if latest.status == .paused {
-                // Worker already transitioned to `.paused` and is finishing teardown;
+            if latest.status == .paused || latest.status == .queued {
+                // Worker already stopped (the user may even have resumed the task) and is finishing teardown;
                 // drain its slot so we finalize `.cancelled` and clean up work artifacts below.
                 await handle.value
             } else {
-                await pythonRuntime.cancelTask(taskID: taskID)
-                handle.cancel()
+                await stopWorker(taskID)
                 // Worker will observe `cancellingIDs` and finalize `.cancelled` + cleanup.
                 return
             }
@@ -616,10 +628,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         backgroundHandingOffIDs.insert(taskID)
 
-        await pythonRuntime.cancelTask(taskID: taskID)
-        let handle = runningHandles[taskID]
-        handle?.cancel()
-        if let handle {
+        if let handle = await stopWorker(taskID) {
             await handle.value
         } else if tasksByID[taskID]?.status == .running {
             await persistTransition(taskID: taskID, to: .backgroundDownloading)
@@ -650,9 +659,20 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
     }
 
-    /// The system may suspend the app right after this returns, so give the worker a moment to record the stop.
     private func pauseAndWait(taskID: String) async {
         await pause(taskID: taskID, reason: .backgroundSuspended)
+        await waitAWhileForStops()
+    }
+
+    /// Continued processing expired, but there is nothing to hand over. Post-processing has to pause. Any other task
+    /// is being stopped, handed over already, or running again because the user came back.
+    private func settleRefusedHandoff(_ taskID: String) async {
+        if tasksByID[taskID]?.status.isPostProcessing == true { await pauseAndWait(taskID: taskID) }
+        await waitAWhileForStops()
+    }
+
+    /// The system may suspend the app right after this returns, so give the worker a moment to record the stop.
+    private func waitAWhileForStops() async {
         let deadline = ContinuousClock.now + .seconds(5)
         await waitForStops { ContinuousClock.now >= deadline }
     }
@@ -900,7 +920,8 @@ public actor LiveDownloadQueue: DownloadQueue {
         while workerSlots.count < limit {
             // FIFO scheduling among queued tasks (orderedIDs is newest-first, so scan reversed).
             guard let nextID = orderedIDs.reversed().first(where: { id in
-                tasksByID[id]?.status == .queued && workerSlots[id] == nil && !hasStopRequest(id)
+                tasksByID[id]?.status == .queued && workerSlots[id] == nil && stopSignals[id] == nil
+                    && !hasStopRequest(id) && userStops[id] == nil
             }) else {
                 break
             }
@@ -1776,6 +1797,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         liveTransfer.setTier3PauseHandler { [weak self] taskID in
             await self?.pauseAndWait(taskID: taskID)
         }
+        liveTransfer.setRefusalHandler { [weak self] in await self?.settleRefusedHandoff($0) }
         liveTransfer.setHandoffCheck { [weak self] in await self?.isHandoffWanted($0) ?? false }
         liveTransfer.setHandoffDroppedHandler { [weak self] in await self?.takeBackDroppedHandoff($0) }
         liveTransfer.setHandoffSelectionProvider { [weak self] id in
@@ -1806,7 +1828,8 @@ public actor LiveDownloadQueue: DownloadQueue {
             wasBackgroundHandoff = true
             finalStatus = .backgroundDownloading
             await persistTransition(taskID: taskID, to: .backgroundDownloading)
-        } else if pausingIDs.contains(taskID) {
+        } else if !cancellingIDs.contains(taskID) {
+            // Also when nobody asked for a stop: only a cancel may delete files.
             wasBackgroundHandoff = false
             finalStatus = .paused
             await persistTransition(taskID: taskID, to: .paused)

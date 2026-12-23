@@ -190,6 +190,20 @@ public extension DownloadQueue {
 
     func reclaimFromBackground(taskIDs: [String]) async {}
     func waitForStops(until isExpired: @escaping @Sendable () -> Bool) async {}
+
+    /// Hands every running download over to the system.
+    func handOver(to transfer: any BackgroundTransfer, isExpired: @escaping @Sendable () -> Bool) async {
+        // Do not hand off post-processing/saving tasks (which would cancel them) or tasks
+        // already transferring in background URLSession (`.backgroundDownloading`).
+        let ids = await tasks().filter {
+            $0.status.isActive && $0.status != .backgroundDownloading && !$0.status.isPostProcessing && $0.status != .finishing
+        }.map(\.id)
+        guard !isExpired() else { return }
+        // Also with no candidates: a handoff from the last trip may be giving its task back right now.
+        await transfer.handleAppDidEnterBackground(activeTaskIDs: ids, isExpired: isExpired) {
+            await pause(taskID: $0, reason: .backgroundSuspended)
+        }
+    }
 }
 
 /// Lock-protected, throttled progress store (PLAN.md §6: UI reads dirty snapshots at <= 4 Hz).
