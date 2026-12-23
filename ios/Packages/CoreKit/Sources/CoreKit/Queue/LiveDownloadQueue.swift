@@ -367,6 +367,8 @@ public actor LiveDownloadQueue: DownloadQueue {
         if reason == .meteredNetwork && current.exemptFromNetworkGuard {
             return
         }
+        // A cancel that is still waiting for its worker must not turn into a pause.
+        guard !cancellingIDs.contains(taskID) else { return }
         // Only pause queued or active cancellable stages (never `.finishing`).
         guard DownloadStateMachine.canTransition(from: current.status, to: .paused) else {
             return
@@ -385,7 +387,6 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         if current.status == .backgroundDownloading {
             pausingIDs.insert(taskID)
-            cancellingIDs.remove(taskID)
             backgroundHandingOffIDs.remove(taskID)
             _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
             pausingIDs.remove(taskID)
@@ -407,7 +408,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         // Currently running / post-processing: mark pausing, stop Python, and cancel the worker task.
         pausingIDs.insert(taskID)
-        cancellingIDs.remove(taskID)
+        backgroundHandingOffIDs.remove(taskID)
         if heldByNet != current.heldByNetwork {
             let updated = current.updating(heldByNetwork: heldByNet)
             tasksByID[taskID] = updated
@@ -562,21 +563,23 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     /// Suspends an active/queued task for Tier 2 `URLSession` background handoff without
     /// cancelling it or deleting `work/<taskID>/` or `bg_chunks`.
-    /// Returns `true` if the task is eligible and transitioned to `.backgroundDownloading` (or already `.paused`),
-    /// or `false` if already `.backgroundDownloading` or in a post-processing/non-pausable stage
+    /// Returns `true` if the task is eligible and transitioned to `.backgroundDownloading`,
+    /// or `false` if already `.backgroundDownloading`, paused, being paused or cancelled, or in a post-processing/non-pausable stage
     /// (`.merging`, `.converting`, `.burning`, `.saving`, `.finishing`, `.done`, `.cancelled`, `.failed`).
     public func suspendForBackgroundHandoff(taskID: String) async -> Bool {
         guard let current = tasksByID[taskID] else { return true }
         if current.status == .backgroundDownloading {
             return false
         }
-        if current.status == .paused {
-            return true
-        }
         if current.status.isPostProcessing {
             return false
         }
         guard DownloadStateMachine.canTransition(from: current.status, to: .backgroundDownloading) else {
+            return false
+        }
+        if pausingIDs.contains(taskID) || cancellingIDs.contains(taskID) {
+            // Let the worker record the stop before the app is suspended.
+            await runningHandles[taskID]?.value
             return false
         }
 
@@ -586,8 +589,6 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
 
         backgroundHandingOffIDs.insert(taskID)
-        pausingIDs.remove(taskID)
-        cancellingIDs.remove(taskID)
 
         await pythonRuntime.cancelTask(taskID: taskID)
         let handle = runningHandles[taskID]
@@ -598,7 +599,8 @@ public actor LiveDownloadQueue: DownloadQueue {
             await persistTransition(taskID: taskID, to: .backgroundDownloading)
             backgroundHandingOffIDs.remove(taskID)
         }
-        return true
+        // The user may have paused or cancelled while the worker was stopping.
+        return tasksByID[taskID]?.status == .backgroundDownloading
     }
 
     /// Reclaims background-transferred tasks back to foreground multi-connection Python downloads.
