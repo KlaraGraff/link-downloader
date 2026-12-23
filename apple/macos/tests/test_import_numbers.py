@@ -1,5 +1,6 @@
 """An imported history gets new numbers, so cloud backup marks of the replaced one never match its records and batches."""
 import os
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -7,7 +8,7 @@ from unittest.mock import patch
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation
 
 install_test_isolation()
-from app import config, history
+from app import config
 from app.history import History
 
 assert_runtime_isolated()
@@ -21,9 +22,7 @@ class ImportNumbersTest(unittest.TestCase):
         os.mkdir(self.data)
         os.mkdir(self.old)
         self.path = os.path.join(self.data, 'history.db')
-        for module, name, value in ((config, 'DATA', self.data), (history, 'DB_PATH', self.path),
-                                    (config, 'IMPORTED', self.path + '.imported'), (history, 'IMPORTED', self.path + '.imported')):
-            self.enterContext(patch.object(module, name, value))
+        self.enterContext(patch.object(config, 'DATA', self.data))
         self.fill(self.path, '现在的')
         self.fill(os.path.join(self.old, 'history.db'), '旧版的')
 
@@ -60,9 +59,58 @@ class ImportNumbersTest(unittest.TestCase):
 
     def test_stop_before_the_new_numbers_are_saved(self):
         config.import_legacy(self.old, dest=self.data)
-        with patch('app.history.os.remove', side_effect=OSError), self.assertRaises(OSError):
-            History.open(self.path)
+        db = History(self.path)
+        self.addCleanup(db.conn.close)
+        db.conn.set_authorizer(lambda action, arg, *_: sqlite3.SQLITE_DENY if arg == 'sqlite_sequence' else sqlite3.SQLITE_OK)
+        with self.assertRaises(sqlite3.DatabaseError):
+            db._renumber()
+        db.conn.close()
         self.check(self.open())
+
+    def test_a_failed_import_leaves_the_current_history_alone(self):
+        for call in ('shutil.copy2', 'os.replace', 'sqlite3.connect'):
+            with self.subTest(call=call), patch(call, side_effect=OSError('full')), self.assertRaises(OSError):
+                config.import_legacy(self.old, dest=self.data)
+            self.assertEqual(os.listdir(self.data), ['history.db'])
+            record = self.open().recent()[0]
+            self.assertEqual((record['title'], record['id']), ('现在的', 1))
+
+    def test_the_copy_is_marked_before_it_takes_the_place(self):
+        replace, seen = os.replace, []
+
+        def look(src, dest):
+            with open(src, 'rb') as f:
+                seen.append(int.from_bytes(f.read(72)[68:], 'big'))     # application_id in the SQLite header
+            replace(src, dest)
+        with patch('os.replace', look):
+            config.import_legacy(self.old, dest=self.data)
+        self.assertEqual(seen, [config.IMPORTED])
+
+    def test_a_read_only_copy_becomes_writable(self):
+        os.chmod(os.path.join(self.old, 'history.db'), 0o400)
+        config.import_legacy(self.old, dest=self.data)
+        self.assertTrue(os.stat(self.path).st_mode & 0o200)
+        self.check(self.open())
+
+    def test_records_in_the_old_log_are_imported(self):
+        db = History(os.path.join(self.old, 'history.db'))
+        self.addCleanup(db.conn.close)
+        db.conn.execute('PRAGMA journal_mode=wal')
+        db.add_record('log', '只在日志里', '网页', '', 'u', 'HD', '/x', 1)
+        self.assertTrue(os.path.getsize(os.path.join(self.old, 'history.db-wal')))
+        config.import_legacy(self.old, dest=self.data)
+        self.assertEqual(sorted(r['title'] for r in self.open().recent()), ['只在日志里', '旧版的'])
+        self.assertEqual(os.listdir(self.data), ['history.db'])
+
+    def test_a_damaged_import_is_set_aside_once(self):
+        with open(os.path.join(self.old, 'history.db'), 'wb') as f:
+            f.write(b'garbage' * 1000)
+        config.import_legacy(self.old, dest=self.data)
+        db, kept = History.open(self.path)
+        self.addCleanup(db.conn.close)
+        self.assertTrue(kept)
+        batch = db.add_batch('quark', 's', 'new', 'u', '/x', ['n'])
+        self.assertEqual(self.open().batches(('active',))[0]['id'], batch)
 
     def test_nothing_changes_without_an_import(self):
         self.assertLess(self.open().recent()[0]['id'], 100)

@@ -93,9 +93,8 @@ class History:
             self = cls.__new__(cls)
             try:
                 self.__init__(path)
-                if path == DB_PATH and os.path.exists(IMPORTED):
+                if self.conn.execute('PRAGMA application_id').fetchone()[0] == IMPORTED:
                     self._renumber()
-                    os.remove(IMPORTED)
                 return self, ''
             except sqlite3.DatabaseError as exc:
                 if hasattr(self, 'conn'):
@@ -130,6 +129,7 @@ class History:
             self.conn.execute('DELETE FROM sqlite_sequence')
             for table in ('downloads', 'parses', 'pan_batches', 'sections'):
                 self.conn.execute(f'INSERT INTO sqlite_sequence SELECT ?, MAX(?, COALESCE(MAX(id), 0)) FROM {table}', (table, start))
+            self.conn.execute('PRAGMA application_id=0')      # 和编号一起提交：要么都换了，要么下次重来
 
     def _migrate(self):
         ver = self.conn.execute('PRAGMA user_version').fetchone()[0]
