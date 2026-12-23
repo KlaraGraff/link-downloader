@@ -181,7 +181,7 @@ def _sync(path):
 
 
 def flush(path):
-    """成品用上最终的名字之前先写到盘上，改名后再写它所在的文件夹（名字记在那里）：显示完成后马上拔掉硬盘，也不会剩一个
+    """成品用上最终的名字之前先写到盘上，改名后再写文件夹（名字记在那里）：显示完成后马上拔掉硬盘，也不会剩一个
     坏文件。只在下载线程里调用。有的网络盘不支持，那就和以前一样；真的写不进去要报错，不能算下载完成。
     Windows 只读打开的文件不能这样写，保持原样。"""
     if os.name == 'nt':
@@ -192,6 +192,17 @@ def flush(path):
         if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY, errno.ENOSYS,
                              errno.EPERM, errno.EACCES, errno.EBADF):
             raise
+
+
+def flush_folders(folder, root):
+    """从成品所在的文件夹写到下载目录的上一层：中间的（平台、作者）和下载目录本身都可能是刚建的。不越过所在的卷。"""
+    top = os.path.dirname(os.path.realpath(root))
+    folder = os.path.realpath(folder)
+    while True:
+        flush(folder)
+        if folder == top or os.path.ismount(folder):
+            return
+        folder = os.path.dirname(folder)
 
 
 def renumbered(saved, now):
@@ -458,6 +469,8 @@ class TaskFiles:
             parts[p] = (os.path.join(dest, stem), leaf[len(stem):], self._files[p], _content_hash(p))
         if task.filepath not in parts:
             raise OSError('没有找到本次下载的成品')
+        for p in parts:         # 全部写完再开始改名，中途退出时整组都还在临时目录里，重试能接着做
+            flush(p)
         with _publish_lock:
             for i in range(1, 10001):
                 suffix = '' if i == 1 else f' ({i})'
@@ -467,12 +480,11 @@ class TaskFiles:
                 moved = []
                 try:
                     for p, target in targets.items():
-                        flush(p)
                         if signature(p) != parts[p][2] or _content_hash(p) != parts[p][3]:
                             raise OSError('下载文件已变化，请重新下载')
                         moved.append((p, _move_new(p, target, (parts[p][2], parts[p][3]))))
                     for parent in {os.path.dirname(t) for t in targets.values()}:
-                        flush(parent)
+                        flush_folders(parent, self.root)
                 except OSError as e:
                     for p, published in reversed(moved):
                         if published and signature(targets[p]) == published[0]:
@@ -496,6 +508,13 @@ class TaskFiles:
             stamp = signature(path)
             if stamp and self._inside(path):
                 self._files[path] = stamp
+
+    def release(self):
+        """录好的直播没法重录：不再登记，重试、取消都不能删它。"""
+        with self._lock:
+            for path in self._live:
+                self._files.pop(path, None)
+            self._live = set()
 
     def collect(self):
         """只在下载器交还文件时调用。取消、重开软件都不能重新认领。"""

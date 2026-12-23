@@ -20,7 +20,8 @@ class FinishFlushTest(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(os.path.realpath(temp.name))
+        self.root = Path(os.path.realpath(temp.name)) / 'save'
+        self.root.mkdir()
         self.final = self.root / 'a.mp4'
         self.manager = core.DownloadManager(config.Settings, lambda *_: None, lambda *_: None)
         self.seen, self.errors = [], {}
@@ -31,7 +32,7 @@ class FinishFlushTest(unittest.TestCase):
     def sync(self, path):
         """Note what is flushed and which visible files exist at that moment."""
         path = Path(path)
-        self.seen.append((path.name if path != self.root else 'folder',
+        self.seen.append(({self.root: 'folder', self.root.parent: 'above'}.get(path, path.name),
                           sorted(p.name for p in self.root.iterdir() if p.is_file())))
         if code := self.errors.get('folder' if path.is_dir() else 'file'):
             raise OSError(code, os.strerror(code))
@@ -58,7 +59,13 @@ class FinishFlushTest(unittest.TestCase):
     def test_video(self):
         task = self.staged()
         task.files.publish(task, task.filepath)
-        self.assertEqual(self.seen, [('a.mp4', []), ('a.srt', ['a.mp4']), ('folder', ['a.mp4', 'a.srt'])])
+        self.assertEqual(self.seen, [('a.mp4', []), ('a.srt', []), ('folder', ['a.mp4', 'a.srt']), ('above', ['a.mp4', 'a.srt'])])
+
+    def test_new_subfolders(self):
+        self.final = self.root / 'site' / 'author' / 'a.mp4'
+        task = self.staged()
+        task.files.publish(task, task.filepath)
+        self.assertEqual([name for name, _ in self.seen], ['a.mp4', 'a.srt', 'author', 'site', 'folder', 'above'])
 
     def test_a_failed_write_is_not_published(self):
         for kind in ('file', 'folder'):
@@ -82,12 +89,13 @@ class FinishFlushTest(unittest.TestCase):
         real = self.sync
 
         def sync(path):
-            if self.final.exists():
-                raise OSError(errno.EIO, 'bad disk')    # also while the video is moved back
+            if str(path) == subtitle:
+                raise OSError(errno.EIO, 'bad disk')
             real(path)
         with patch.object(task_files, '_sync', sync), self.assertRaises(OSError):
             task.files.publish(task, task.filepath)
         self.assertEqual([os.path.exists(p) for p in (self.final, task.filepath, subtitle)], [False, True, True])
+        self.assertEqual(self.seen, [('a.mp4', [])])
 
     def test_volumes_that_cannot_flush_work_as_before(self):
         self.errors = {'file': errno.ENOTSUP, 'folder': errno.EINVAL}
@@ -100,7 +108,7 @@ class FinishFlushTest(unittest.TestCase):
         source.parent.mkdir()
         source.write_bytes(b'x')
         core.DownloadManager._publish_audio(str(source), str(self.root / 'a.m4a'))
-        self.assertEqual(self.seen, [('a.m4a', []), ('folder', ['a.m4a'])])
+        self.assertEqual(self.seen, [('a.m4a', []), ('folder', ['a.m4a']), ('above', ['a.m4a'])])
         os.rename(self.root / 'a.m4a', source)
         self.errors = {'folder': errno.EIO}
         with self.assertRaises(OSError):
@@ -134,17 +142,21 @@ class FinishFlushTest(unittest.TestCase):
                 patch.object(core, 'fetch_file', side_effect=AssertionError('downloaded again')):
             self.manager._download_gallery(task)
         self.assertEqual((task.status, len(task.outputs), [name for name, _ in self.seen]),
-                         (core.EXISTS, 2, [os.path.basename(task._expected_name)]))
+                         (core.EXISTS, 2, [os.path.basename(task._expected_name), '0' if not code else str(code), 'folder']))
         self.assertEqual(sorted(p.name for p in Path(task._expected_name).iterdir()), files)
 
     def test_recording(self):
-        for code, status in ((0, core.DONE), (errno.EIO, core.FAILED)):
+        for errors, status, seen in (({}, core.DONE, ['a.mp4', 'folder', 'above']), ({'file': errno.EIO}, core.FAILED, ['a.mp4']),
+                                     ({'folder': errno.EIO}, core.FAILED, ['a.mp4', 'folder'])):
             self.seen.clear()
-            self.errors = {'file': code}
+            self.errors = errors
             task = self.make(live=True)
             self.final.write_bytes(b'live')
             task.filepath = str(self.final)
+            task.files._live = {str(self.final)}
+            task.files.collect()
             self.manager._finish(task)
-            self.assertEqual((task.status, self.seen[0][0]), (status, 'a.mp4'))
-            self.assertEqual(self.final.read_bytes(), b'live')      # a recording is never deleted for this
-        self.assertEqual(len(self.seen), 1)
+            self.assertEqual((task.status, [name for name, _ in self.seen][:len(seen)]), (status, seen))
+            if status == core.FAILED:       # neither cancel nor a cancelled second recording may delete it
+                self.manager.cancel(task)
+                self.assertEqual(self.final.read_bytes(), b'live')
