@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """将 pan/ 副本中的 cmd/pan-engine 改写为可被 gomobile bind 的 mobile 包（panmobile），
-并拷贝 ios/PanBridge/mobile.go 与 ios/PanBridge/remux/。
+并拷贝 ios/PanBridge/*.go 与 ios/PanBridge/remux/。
 
 严禁修改仓库根目录下的上游 pan/：只允许对副本目录（如 ios/Build/pan）执行。
 
@@ -89,10 +89,10 @@ def main() -> None:
             text = transform_main_go(text)
         (mobile_dir / name).write_text(text, encoding="utf-8")
 
-    mobile_go = bridge_dir / "mobile.go"
-    if not mobile_go.is_file():
-        fail(f"缺少桥接文件：{mobile_go}")
-    shutil.copy2(mobile_go, mobile_dir / "mobile.go")
+    if not (bridge_dir / "mobile.go").is_file():
+        fail(f"缺少桥接文件：{bridge_dir / 'mobile.go'}")
+    for bridge_file in sorted(bridge_dir.glob("*.go")):
+        shutil.copy2(bridge_file, mobile_dir / bridge_file.name)
 
     remux_src = bridge_dir / "remux"
     if not remux_src.is_dir():
