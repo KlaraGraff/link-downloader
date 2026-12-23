@@ -15,6 +15,7 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
 
 from . import details
 from .config import DATA
@@ -77,6 +78,26 @@ class History:
         self.conn.execute('CREATE INDEX IF NOT EXISTS idx_vkey ON downloads(vkey)')
         self._migrate()
         self.conn.commit()
+
+    @classmethod
+    def open(cls, path=DB_PATH):
+        """打开历史。库坏了就把原件连同它的日志改名留着，另建一份新的。返回 (历史, 原件现在的位置)。
+        只认 SQLite 明说的「不是数据库」「内容损坏」。被占用、没权限、磁盘出错照旧报错，不动文件。"""
+        self = cls.__new__(cls)
+        try:
+            self.__init__(path)
+            return self, ''
+        except sqlite3.DatabaseError as exc:
+            if hasattr(self, 'conn'):
+                self.conn.close()
+            if getattr(exc, 'sqlite_errorcode', 0) & 0xff not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                raise
+        kept = f'{path}.broken-{uuid.uuid4().hex[:8]}'
+        os.rename(path, kept)
+        for tail in ('-wal', '-shm'):
+            if os.path.exists(path + tail):
+                os.rename(path + tail, kept + tail)
+        return cls(path), kept
 
     def _migrate(self):
         ver = self.conn.execute('PRAGMA user_version').fetchone()[0]
