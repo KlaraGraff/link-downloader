@@ -244,6 +244,9 @@ final class GRDBDownloadStoreTests: XCTestCase {
         XCTAssertEqual(problem, .damagedFileKept)
 
         let reopened = GRDBDownloadStore(lazyDatabaseURL: url)
+        let reminder = await reopened.openProblem()
+        XCTAssertEqual(reminder, .damagedFileKept, "told again until the user has seen it")
+        await reopened.acknowledgeDamagedFile()
         let none = await reopened.openProblem()
         XCTAssertNil(none)
         let ids = try await reopened.fetchAllTasks().map(\.id)
@@ -278,6 +281,74 @@ final class GRDBDownloadStoreTests: XCTestCase {
         try await store.upsertTask(task)
         let ids = try await store.fetchAllTasks().map(\.id)
         XCTAssertEqual(ids, ["a"])
+    }
+
+    func testInterruptedReplacementIsFinished() async throws {
+        let (dir, url) = try await makeStoredTask()
+        // The app stopped after the damaged database was renamed: the new one is ready, side files are left over.
+        try FileManager.default.moveItem(atPath: url.path, toPath: url.path + ".new")
+        for suffix in ["-wal", "-journal"] {
+            try Data(suffix.utf8).write(to: URL(fileURLWithPath: url.path + suffix))
+        }
+        let ids = try await GRDBDownloadStore(lazyDatabaseURL: url).fetchAllTasks().map(\.id)
+        XCTAssertEqual(ids, ["a"])
+        XCTAssertEqual(try keptFiles(dir).map { try String(contentsOf: $0, encoding: .utf8) }.sorted(), ["-journal", "-wal"])
+    }
+
+    /// The task rows are fine, so damage elsewhere must not cost the list, nor block new tasks.
+    func testDamageOutsideTheTaskRowsKeepsTheTasks() async throws {
+        for name in ["bg_chunks", "idx_downloads_status_created", "sqlite_autoindex_downloads_1"] {
+            let (dir, url) = try await makeStoredTask()
+            try damage(name, in: url)
+
+            let store = GRDBDownloadStore(lazyDatabaseURL: url)
+            let problem = await store.openProblem()
+            XCTAssertNil(problem, name)
+            try await store.upsertTask(DownloadTaskRecord(
+                id: "b", title: "B", platform: "B站", optionLabel: "1080P", status: .paused))
+            let ids = try await store.fetchAllTasks().map(\.id)
+            XCTAssertEqual(Set(ids), ["a", "b"], name)
+            XCTAssertEqual(try keptFiles(dir).count, 1, name)
+
+            // iOS may still finish downloads that carry ids from the old file.
+            let chunks = try await store.replaceChunks(taskID: "b", with: [BackgroundChunkRecord(
+                id: 0, taskID: "b", streamIndex: 0, partFilePath: "p", startOffset: 0, endOffset: 4, state: .pending)])
+            XCTAssertGreaterThan(try XCTUnwrap(chunks.first).id, 1 << 40, name)
+        }
+    }
+
+    private func makeStoredTask() async throws -> (dir: URL, url: URL) {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("ios.sqlite")
+        try await GRDBDownloadStore(lazyDatabaseURL: url).upsertTask(DownloadTaskRecord(
+            id: "a", title: "A", platform: "B站", optionLabel: "1080P", status: .paused))
+        _ = number("PRAGMA wal_checkpoint(TRUNCATE)", in: url)
+        return (dir, url)
+    }
+
+    private func keptFiles(_ dir: URL) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("ios.sqlite.broken-") }
+    }
+
+    private func number(_ sql: String, in url: URL) -> Int {
+        var db: OpaquePointer?
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement); sqlite3_close(db) }
+        sqlite3_open(url.path, &db)
+        sqlite3_prepare_v2(db, sql, -1, &statement, nil)
+        return sqlite3_step(statement) == SQLITE_ROW ? Int(sqlite3_column_int64(statement, 0)) : 0
+    }
+
+    private func damage(_ name: String, in url: URL) throws {
+        let page = number("SELECT rootpage FROM sqlite_master WHERE name = '\(name)'", in: url)
+        let size = number("PRAGMA page_size", in: url)
+        XCTAssertGreaterThan(page, 1)
+        let file = try FileHandle(forWritingTo: url)
+        try file.seek(toOffset: UInt64((page - 1) * size))
+        try file.write(contentsOf: Data(repeating: 0xFF, count: size))
+        try file.close()
     }
 
     func testAtomicReplaceChunksBatchDownloadingFlushAndZeroNewMigrations() async throws {

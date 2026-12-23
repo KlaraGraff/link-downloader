@@ -662,9 +662,13 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         await pumpGate.withLock(for: taskID) {}
 
         let chunksBefore = (try? await store.fetchChunks(taskID: taskID, states: nil)) ?? []
+        // A replaced database has no chunk rows, but iOS may still be downloading: the saved plan shows that.
+        let hadDiskPlan = FileManager.default.fileExists(
+            atPath: BackgroundHandoffPlanStore.planURL(paths: paths, taskID: taskID).path
+        )
         let cancelledCount = await cancelSessionTasks(
             forTaskID: taskID,
-            reattachIfNeeded: chunksBefore.contains { $0.state == .downloading }
+            reattachIfNeeded: hadDiskPlan || chunksBefore.contains { $0.state == .downloading }
         )
 
         await drainDelegateQueue()
@@ -672,9 +676,6 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
         let existingChunks = (try? await store.fetchChunks(taskID: taskID, states: nil)) ?? chunksBefore
         let hadCachedPlan = stateLock.withLock { handoffPlansByTaskID[taskID] != nil }
-        let hadDiskPlan = FileManager.default.fileExists(
-            atPath: BackgroundHandoffPlanStore.planURL(paths: paths, taskID: taskID).path
-        )
         let hadBackgroundState = cancelledCount > 0
             || existingChunks.contains { $0.state != .reconciled }
             || hadCachedPlan

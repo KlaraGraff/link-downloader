@@ -35,7 +35,7 @@ final class AppEnvironment {
 
     var isEngineReady: Bool
     var startupErrorMessage: String?
-    /// Set when the saved task list could not be read; shown once as a system alert.
+    /// Set when the saved task list could not be read; shown as a system alert.
     var taskListProblem: GRDBDownloadStore.OpenProblem?
     var activeTaskCount: Int = 0
     var recentDownloads: [HistoryItem] = []
@@ -385,6 +385,15 @@ final class AppEnvironment {
             notifier: notifier,
             onboardingDefaults: onboardingDefaults
         )
+    }
+
+    /// The message about a lost task list comes back at every launch until the user closes it.
+    func dismissTaskListProblem() {
+        let store = core.downloadStore as? GRDBDownloadStore
+        if taskListProblem == .damagedFileKept {
+            Task.detached(priority: .utility) { await store?.acknowledgeDamagedFile() }
+        }
+        taskListProblem = nil
     }
 
     /// Runs off the main thread after the first frame is presented (PLAN.md §6 / WO-08).

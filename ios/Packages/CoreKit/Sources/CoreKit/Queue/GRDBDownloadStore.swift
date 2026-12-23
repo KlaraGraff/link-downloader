@@ -62,40 +62,95 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
         case unavailable
     }
 
-    /// What went wrong while opening the file, if anything. Opens it when needed.
+    /// What went wrong with the file, if anything. Opens it when needed.
+    /// `.damagedFileKept` is remembered on disk and comes back at every launch until `acknowledgeDamagedFile()`.
     public func openProblem() async -> OpenProblem? {
         do {
             _ = try await writerProvider.resolve()
-            return await writerProvider.keptDamagedFile ? .damagedFileKept : nil
         } catch {
             Self.logger.error("Task database unavailable: \(error.localizedDescription, privacy: .public)")
             return .unavailable
         }
+        guard let url = writerProvider.databaseURL else { return nil }
+        return FileManager.default.fileExists(atPath: Self.noticeURL(url).path) ? .damagedFileKept : nil
     }
 
-    /// Opens the database. Only a file SQLite itself reports as damaged is set aside.
-    fileprivate static func openOrReplaceDamaged(databaseURL: URL) throws -> (pool: DatabasePool, keptDamaged: Bool) {
-        do {
-            return (try openOnDisk(databaseURL: databaseURL), false)
-        } catch let error as DatabaseError
-            where error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB {
-            logger.error("Task database damaged: \(error.localizedDescription, privacy: .public)")
-            try setAside(databaseURL: databaseURL)
-            return (try openOnDisk(databaseURL: databaseURL), true)
+    /// The user has seen the message about the damaged file.
+    public func acknowledgeDamagedFile() async {
+        guard let url = writerProvider.databaseURL else { return }
+        try? FileManager.default.removeItem(at: Self.noticeURL(url))
+    }
+
+    /// Exists while the user still has to be told that the task list was lost.
+    private static func noticeURL(_ databaseURL: URL) -> URL {
+        URL(fileURLWithPath: databaseURL.path + ".lost-notice")
+    }
+
+    /// The new database while it is prepared. It is complete before the damaged one is touched.
+    private static func replacementURL(_ databaseURL: URL) -> URL {
+        URL(fileURLWithPath: databaseURL.path + ".new")
+    }
+
+    /// Something else in the file is damaged, but every task could be read.
+    private struct DamagedButTasksReadable: Error {
+        let tasks: [DownloadTaskRow]
+    }
+
+    /// Opens the database. Only a file SQLite itself reports as damaged is replaced.
+    fileprivate static func openOrReplaceDamaged(databaseURL: URL) throws -> DatabasePool {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: databaseURL.path), fm.fileExists(atPath: replacementURL(databaseURL).path) {
+            try swapInReplacement(databaseURL: databaseURL) // the app stopped halfway through it
         }
+        do {
+            return try openOnDisk(databaseURL: databaseURL)
+        } catch let error as DamagedButTasksReadable {
+            logger.error("Task database damaged; keeping its \(error.tasks.count) tasks")
+            try prepareReplacement(databaseURL: databaseURL, tasks: error.tasks)
+        } catch let error as DatabaseError where isDamage(error) {
+            logger.error("Task database damaged: \(error.localizedDescription, privacy: .public)")
+            try prepareReplacement(databaseURL: databaseURL, tasks: [])
+            try Data().write(to: noticeURL(databaseURL))
+        }
+        try swapInReplacement(databaseURL: databaseURL)
+        return try openOnDisk(databaseURL: databaseURL)
     }
 
-    /// Side files go first: a leftover `-wal` must never be replayed into the new database.
-    private static func setAside(databaseURL: URL) throws {
+    private static func isDamage(_ error: DatabaseError) -> Bool {
+        error.resultCode == .SQLITE_CORRUPT || error.resultCode == .SQLITE_NOTADB
+    }
+
+    private static func prepareReplacement(databaseURL: URL, tasks: [DownloadTaskRow]) throws {
+        let url = replacementURL(databaseURL)
+        for suffix in ["", "-wal", "-shm", "-journal"] where FileManager.default.fileExists(atPath: url.path + suffix) {
+            try FileManager.default.removeItem(atPath: url.path + suffix) // an unfinished earlier attempt
+        }
+        let queue = try DatabaseQueue(path: url.path)
+        try migrator.migrate(queue)
+        try queue.write { db in
+            for task in tasks { try task.insert(db) }
+            // iOS may still finish downloads that carry chunk ids of the old file, so never hand those out again.
+            try db.execute(
+                sql: "INSERT INTO sqlite_sequence (name, seq) VALUES ('bg_chunks', ?)",
+                arguments: [Int64.random(in: (1 << 40)..<(1 << 52))]
+            )
+        }
+        try queue.close()
+    }
+
+    /// The database is renamed before its side files. If the app stops in between, the next launch finds no
+    /// database and finishes the job, instead of opening the old one without its newest changes.
+    private static func swapInReplacement(databaseURL: URL) throws {
         let fm = FileManager.default
         let kept = databaseURL.path + ".broken-\(UUID().uuidString)"
-        for suffix in ["-wal", "-shm", ""] where fm.fileExists(atPath: databaseURL.path + suffix) {
+        for suffix in ["", "-wal", "-shm", "-journal"] where fm.fileExists(atPath: databaseURL.path + suffix) {
             try fm.moveItem(atPath: databaseURL.path + suffix, toPath: kept + suffix)
         }
         var url = URL(fileURLWithPath: kept)
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? url.setResourceValues(values)
+        try fm.moveItem(at: replacementURL(databaseURL), to: databaseURL)
     }
 
     fileprivate static func openOnDisk(databaseURL: URL) throws -> DatabasePool {
@@ -109,10 +164,13 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
 
         let pool = try DatabasePool(path: databaseURL.path, configuration: config)
         try Self.migrator.migrate(pool)
-        // Damage can sit in the task pages while the header is fine.
+        // The header can be fine while the rows, an index or the other table are damaged.
         try pool.read { db in
-            let rows = try Row.fetchCursor(db, sql: "SELECT * FROM downloads")
-            while try rows.next() != nil {}
+            let tasks = try DownloadTaskRow.fetchAll(db, sql: "SELECT * FROM downloads")
+            do {
+                guard try String.fetchOne(db, sql: "PRAGMA quick_check(1)") != "ok" else { return }
+            } catch let error as DatabaseError where isDamage(error) {}
+            throw DamagedButTasksReadable(tasks: tasks)
         }
 
         var excludedURL = databaseURL
@@ -475,9 +533,8 @@ public final class GRDBDownloadStore: DownloadStore, @unchecked Sendable {
 
 private actor LazyDatabaseWriterProvider {
     private var writer: (any DatabaseWriter)?
-    private let databaseURL: URL?
-    private(set) var keptDamagedFile = false
-    private var openingTask: Task<(pool: DatabasePool, keptDamaged: Bool), Error>?
+    nonisolated let databaseURL: URL?
+    private var openingTask: Task<DatabasePool, Error>?
 
     init(eagerWriter: any DatabaseWriter) {
         self.writer = eagerWriter
@@ -498,7 +555,7 @@ private actor LazyDatabaseWriterProvider {
             return writer
         }
         if let openingTask {
-            return try await openingTask.value.pool
+            return try await openingTask.value
         }
         guard let databaseURL else {
             let mem = try GRDBDownloadStore.openInMemory()
@@ -511,10 +568,9 @@ private actor LazyDatabaseWriterProvider {
         openingTask = task
         do {
             let resolved = try await task.value
-            self.writer = resolved.pool
-            self.keptDamagedFile = resolved.keptDamaged
+            self.writer = resolved
             self.openingTask = nil
-            return resolved.pool
+            return resolved
         } catch {
             self.openingTask = nil
             throw error

@@ -106,7 +106,7 @@ struct LinkDownloaderApp: App {
                     "无法读取下载任务列表",
                     isPresented: Binding(
                         get: { environment.taskListProblem != nil },
-                        set: { if !$0 { environment.taskListProblem = nil } }
+                        set: { if !$0 { environment.dismissTaskListProblem() } }
                     ),
                     presenting: environment.taskListProblem
                 ) { _ in
