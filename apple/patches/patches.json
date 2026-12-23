@@ -925,7 +925,7 @@
         "pan/internal/queue/volume_other.go",
         "pan/internal/queue/volume_test.go"
       ],
-      "max_changed_lines": 600,
+      "max_changed_lines": 640,
       "reason": "Saved file IDs include the device number, which can change for the same volume after a restart or reconnect. Unfinished tasks then failed for good. A drive pulled out during a download left a newer file without saved progress, which also failed for good; it now starts over in a new file. The same goes for any file that can't be recognized after a reconnect. On macOS an empty ExFAT or FAT file has a placeholder number, so the number is saved again once the file holds data, and the system's ._ files there don't block a torrent folder. The calls in manager.go are counted under P23.",
       "upstream_pr": {
         "status": "none",

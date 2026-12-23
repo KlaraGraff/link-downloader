@@ -229,7 +229,12 @@ func copyFileNew(src, dst, rel string, before os.FileInfo, accept func(string, *
 			_ = os.Remove(hiddenPath)
 		}
 	}()
-	if _, err = io.Copy(hidden, stage); err != nil {
+	_, err = io.Copy(hidden, stage)
+	// ExFAT、FAT 的空文件写进数据后会换编号，照开着的句柄更新，失败时才认得出该删的是它。
+	if now, statErr := hidden.Stat(); statErr == nil {
+		created = now
+	}
+	if err != nil {
 		return nil, err
 	}
 	if err = hidden.Sync(); err != nil {

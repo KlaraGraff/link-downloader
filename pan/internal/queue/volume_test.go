@@ -416,3 +416,37 @@ func TestTorrentTreeAllowsAppleDouble(t *testing.T) {
 		os.Remove(filepath.Join(root, name))
 	}
 }
+
+// 种子下载中途拔掉硬盘再接上，编号没变：登记的还是开始时的大小和时间，不能一直失败。
+func TestTorrentPulledOutStartsOver(t *testing.T) {
+	m := newManager(t, t.TempDir(), t.TempDir(), nil, nil)
+	defer m.Close()
+	for _, files := range [][]string{nil, {"a", filepath.Join("b", "c")}} {
+		dir := t.TempDir()
+		v := &Task{ID: "x", Name: "out", SaveDir: dir, FilePath: filepath.Join(dir, "out"), Provider: share.Torrent, Tracking: true}
+		if err := m.prepareTorrent(context.Background(), v, files, nil); err != nil {
+			t.Fatal(err)
+		}
+		root := v.workingPath()
+		old := filepath.Join(root, v.Outputs[0].Relative)
+		if err := os.WriteFile(old, []byte("newer"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(root, root+".away"); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.recordTorrent(v, false, &engine.OutputGuard{}); err == nil {
+			t.Fatal("硬盘不在，应当报错")
+		}
+		if err := os.Rename(root+".away", root); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.preparePath(v, &engine.Source{RelativeFiles: files}); err != nil || v.Notice == "" || v.workingPath() == root {
+			t.Fatalf("应另起新文件：%v %s", err, v.Notice)
+		}
+		if err := m.prepareTorrent(context.Background(), v, files, nil); err != nil {
+			t.Fatal(err)
+		}
+		sameFile(t, old, []byte("newer"))
+	}
+}

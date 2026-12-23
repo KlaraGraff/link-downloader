@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"pandl/internal/engine"
+	"pandl/internal/share"
 )
 
 // OutputFile 的相对路径为空表示单文件任务。只记录下载器报告的路径，不扫描目录。
@@ -115,12 +116,19 @@ func (m *Manager) followFile(t *Task, rel string, h *os.File) {
 	m.saveLocked()
 }
 
-// 硬盘重新接过，路径上有文件，但认不出是不是原件。在 rebind 之后调用。
-func (t *Task) unclearAfterRemount() bool {
+// 路径上有文件，但认不出是不是原件，多半是硬盘重新接过。在 rebind 之后调用。
+func (t *Task) unclearFiles() bool {
 	path := t.workingPath()
 	return slices.ContainsFunc(t.Outputs, func(f OutputFile) bool {
 		now, ok := identify(path, f.Relative, false)
-		return ok && now != f && remounted(filepath.Join(path, f.Relative), f.ID, now.ID)
+		if !ok || now == f {
+			return false
+		}
+		// 种子下载中途拔掉硬盘：编号没变，登记的却还是开始时的大小和时间。异常退出另有分块重验。
+		if t.Provider == share.Torrent && now.ID == f.ID {
+			return t.Crashes == 0
+		}
+		return remounted(filepath.Join(path, f.Relative), f.ID, now.ID)
 	})
 }
 
