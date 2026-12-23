@@ -39,12 +39,14 @@ func (m *Manager) checkSingleResume(t *Task, verifiable bool) {
 		}
 		before := t.Outputs[0]
 		now, ok := identify(t.workingPath(), "", false)
-		if !ok || now.ID != before.ID || now == before {
+		// 断电后设备号可能也变了，文件又比登记的新：分不清是不是原件，不碰它，另起新文件。
+		same := now.ID == before.ID
+		if !ok || !same && !renumbered(before.ID, now.ID) || now == before {
 			return
 		}
 		// 进度是刷盘之后才保存的（engine.Download.Checkpoint），存下的字节一定已在磁盘上；
 		// 之后多写的部分续传时从断点重新下载覆盖。文件变短不是下载器自己写成的，照旧另起新文件。
-		if verifiable && now.Size >= before.Size {
+		if same && verifiable && now.Size >= before.Size {
 			m.mu.Lock()
 			t.Outputs[0] = now
 			m.mu.Unlock()

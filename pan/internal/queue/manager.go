@@ -1265,6 +1265,7 @@ func (m *Manager) CleanupCounts() CleanupCounts {
 func (m *Manager) preparePath(t *Task, src *engine.Source) error {
 	m.filesMu.Lock()
 	defer m.filesMu.Unlock()
+	m.rebind(t, t.workingPath())
 	if src.Fetch == nil && t.Provider != share.Torrent {
 		m.checkSingleResume(t, src.Verify != nil)
 	}

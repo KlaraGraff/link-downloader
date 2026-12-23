@@ -1,0 +1,172 @@
+//go:build !windows
+
+package queue
+
+import (
+	"context"
+	"encoding/json"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"pandl/internal/config"
+	"pandl/internal/engine"
+	"pandl/internal/share"
+)
+
+// 同一个卷换了设备号，等于登记里的设备号和现在的不同。
+func otherDevice(files []OutputFile) {
+	for i, f := range files {
+		_, ino, _ := strings.Cut(f.ID, ":")
+		files[i].ID = "dead:" + ino
+	}
+}
+
+// 改写存盘的任务，模拟重启或重新接上移动硬盘。
+func editSaved(t *testing.T, dataDir string, edit func(*Task)) {
+	t.Helper()
+	path := filepath.Join(dataDir, "tasks.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]json.RawMessage
+	var tasks []*Task
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(obj["tasks"], &tasks); err != nil || len(tasks) != 1 || len(tasks[0].Outputs) != 1 {
+		t.Fatalf("存盘内容不对：%v %s", err, raw)
+	}
+	edit(tasks[0])
+	obj["tasks"], _ = json.Marshal(tasks)
+	if raw, err = json.Marshal(obj); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 下到一半时关掉软件，改写存盘内容后再打开。
+func reopenHalfway(t *testing.T, edit func(*Task)) (*Manager, string, string, []byte) {
+	t.Helper()
+	tail := make(chan struct{})
+	fs := &fileServer{data: randBytes(4 << 20), tail: tail}
+	srv := httptest.NewServer(fs)
+	t.Cleanup(srv.Close)
+	dataDir := t.TempDir()
+	m := newManager(t, dataDir, t.TempDir(), nil, nil)
+	defer m.Close()
+	id := addURL(t, m, srv.URL+"/a.bin").ID
+	waitFor(t, "开始有进度", func() bool { g, _ := m.Get(id); return g.Downloaded > 256<<10 })
+	g, _ := m.Get(id)
+	m.Close()
+	close(tail)
+	editSaved(t, dataDir, func(task *Task) {
+		otherDevice(task.Outputs)
+		edit(task)
+	})
+	m = newManager(t, dataDir, t.TempDir(), nil, func(s *config.Settings) { s.MaxAutoRetries = 0 })
+	t.Cleanup(m.Close)
+	return m, id, g.FilePath, fs.data
+}
+
+func TestResumeOnRenumberedVolume(t *testing.T) {
+	m, id, path, data := reopenHalfway(t, func(*Task) {})
+	got := singleResult(t, m, id)
+	if got.Status != StatusCompleted || got.FilePath != path || got.Notice != "" {
+		t.Fatalf("应接着原文件下完：%s %s %s %s", got.Status, got.Error, got.FilePath, got.Notice)
+	}
+	sameFile(t, path, data)
+}
+
+func TestRenumberedVolumeKeepsUnclearFiles(t *testing.T) {
+	for name, edit := range map[string]func(*Task){
+		"编号不同":   func(v *Task) { v.Outputs[0].ID += "0" },
+		"大小不同":   func(v *Task) { v.Outputs[0].Size-- },
+		"修改时间不同": func(v *Task) { v.Outputs[0].Modified-- },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, id, path, _ := reopenHalfway(t, edit)
+			before, err := os.ReadFile(path + partialExt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := singleResult(t, m, id); got.Status != StatusFailed {
+				t.Fatalf("分不清的文件不能接着写：%s", got.Status)
+			}
+			if err := m.Remove(id, true); err != nil {
+				t.Fatal(err)
+			}
+			sameFile(t, path+partialExt, before)
+		})
+	}
+}
+
+func TestCrashOnRenumberedVolumeStartsNewFile(t *testing.T) {
+	m, id, path, data := reopenHalfway(t, func(v *Task) {
+		v.Status = StatusRunning
+		v.Outputs[0].Modified--
+	})
+	before, err := os.ReadFile(path + partialExt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := singleResult(t, m, id)
+	if got.Status != StatusCompleted || got.FilePath == path || got.Notice == "" {
+		t.Fatalf("应另起新文件下完：%s %s %s", got.Status, got.Error, got.FilePath)
+	}
+	sameFile(t, got.FilePath, data)
+	sameFile(t, path+partialExt, before)
+}
+
+func TestRemoveOnRenumberedVolume(t *testing.T) {
+	m := newManager(t, t.TempDir(), t.TempDir(), nil, nil)
+	defer m.Close()
+	root := t.TempDir()
+	dir := filepath.Join(root, "share")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "a.bin")
+	if err := os.WriteFile(path+partialExt, []byte("part"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	v := &Task{ID: "x", FilePath: path, SaveDir: dir, Root: root, Tracking: true,
+		Outputs: recordOutputs(path+partialExt, nil, false), Parents: recordParents(root, []string{"share"})}
+	otherDevice(v.Outputs)
+	otherDevice(v.Parents)
+	if items := m.removeLocal(v, false, true); len(items) != 1 || items[0].Status != "deleted" {
+		t.Fatalf("自己的临时文件应删掉：%+v", items)
+	}
+	if _, err := os.Lstat(dir); !os.IsNotExist(err) {
+		t.Fatalf("自己建的空目录应收回：%v", err)
+	}
+}
+
+func TestTorrentOnRenumberedVolume(t *testing.T) {
+	m := newManager(t, t.TempDir(), t.TempDir(), nil, nil)
+	defer m.Close()
+	selected := []string{"a", filepath.Join("b", "c")}
+	for _, files := range [][]string{nil, selected} {
+		v := &Task{FilePath: filepath.Join(t.TempDir(), "out"), Provider: share.Torrent, Tracking: true}
+		if err := m.prepareTorrent(context.Background(), v, files, nil); err != nil {
+			t.Fatal(err)
+		}
+		view := v.Outputs
+		otherDevice(v.Outputs)
+		old := view[0].ID
+		if err := m.preparePath(v, &engine.Source{RelativeFiles: files}); err != nil {
+			t.Fatalf("同一个卷上的种子文件应能接着用：%v", err)
+		}
+		if view[0].ID != old {
+			t.Fatal("不能改动界面拿着的旧切片")
+		}
+		if err := m.prepareTorrent(context.Background(), v, files, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

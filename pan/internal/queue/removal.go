@@ -44,6 +44,7 @@ func (m *Manager) removeLocal(t *Task, completed, deleteFile bool) []RemovalItem
 	if !completed {
 		path, kind = t.workingPath(), "partial"
 	}
+	m.rebind(t, path)
 	var items []RemovalItem
 	switch {
 	case completed && !deleteFile:

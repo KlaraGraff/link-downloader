@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 )
 
 // OutputFile 的相对路径为空表示单文件任务。只记录下载器报告的路径，不扫描目录。
@@ -60,6 +61,30 @@ func inspectOutput(base, rel string, dir bool) (OutputFile, error) {
 		return OutputFile{}, errOutputChanged
 	}
 	return OutputFile{Relative: rel, ID: id, Size: st.Size(), Modified: st.ModTime().UnixNano()}, nil
+}
+
+// macOS 重启、重新接上移动硬盘后，同一个卷的设备号会变。路径、文件编号、大小和修改时间都没变，
+// 才换上现在的设备号；目录只登记过编号，而且只在空了以后才删。界面可能还拿着旧切片，所以另建一份。
+func rebindOutputs(base string, files []OutputFile, dir bool) []OutputFile {
+	files = slices.Clone(files)
+	for i, f := range files {
+		if now, ok := identify(base, f.Relative, dir); ok && renumbered(f.ID, now.ID) &&
+			(dir || now.Size == f.Size && now.Modified == f.Modified) {
+			files[i].ID = now.ID
+		}
+	}
+	return files
+}
+
+// 调用时拿着 filesMu，不拿 mu。
+func (m *Manager) rebind(t *Task, path string) {
+	if t.FilePath == "" {
+		return
+	}
+	outputs, parents := rebindOutputs(path, t.Outputs, false), rebindOutputs(t.Root, t.Parents, true)
+	m.mu.Lock()
+	t.Outputs, t.Parents = outputs, parents
+	m.mu.Unlock()
 }
 
 func (p OutputFile) remove(base string, dir bool) bool {
