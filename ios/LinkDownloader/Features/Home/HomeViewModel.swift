@@ -24,6 +24,7 @@ final class HomeResultCard: Identifiable {
     var state: HomeCardState
     var lastClipRange: TimeRangeSeconds?
     var enqueuedCount: Int = 0
+    var enqueuedTaskIDs: Set<String> = []
     var isSavingCover: Bool = false
 
     init(
@@ -61,6 +62,15 @@ final class HomeResultCard: Identifiable {
         }
         return media.options[selectedOptionIndex]
     }
+}
+
+/// What a tap on a result card's cover finds.
+enum DownloadedMediaLookup: Equatable, Sendable {
+    case found(ResolvedMediaAsset, HistoryItem?)
+    /// Nothing to open yet; `started` when a task for it is still queued, running, paused or failed.
+    case notReady(started: Bool)
+    /// It was downloaded, but the file is gone.
+    case missing
 }
 
 /// Classification of incoming text routed to video, pan, Telegram, or mixed flows.
@@ -678,6 +688,7 @@ final class HomeViewModel {
             pickedImageIndices: picked?.sorted()
         )
         card.enqueuedCount += 1
+        card.enqueuedTaskIDs.insert(record.id)
         return record
     }
 
@@ -741,6 +752,42 @@ final class HomeViewModel {
             }
         }
         return enqueuedCount
+    }
+
+    // MARK: - Open Downloaded File
+
+    /// Finds the newest file still present for this card: from the task list, then History, which also
+    /// knows downloads made before the link was parsed or already cleared from the task list.
+    func downloadedMedia(cardID: String) async -> DownloadedMediaLookup {
+        guard let card = cards.first(where: { $0.id == cardID }), let media = card.parsedMedia else {
+            return .notReady(started: false)
+        }
+        let videoKey = media.videoKey ?? ""
+        let tasks = await downloadQueue.tasks().filter {
+            card.enqueuedTaskIDs.contains($0.id) || (!videoKey.isEmpty && $0.mediaKey == videoKey)
+        }
+        // One page can hold several videos, so the link alone does not identify a History row.
+        let history = (await library?.searchHistory(query: media.title, sectionID: nil) ?? []).filter {
+            $0.kind == .video && $0.sourceURL == media.sourceURL && $0.originalTitle == media.title
+        }
+
+        var saved: [(uri: String, date: Date)] = tasks.compactMap { task in
+            task.savedURI.map { ($0, task.updatedAt) }
+        }
+        saved += history.map { ($0.savedURI, $0.createdAt) }
+        saved += media.historyHits.map { ($0.uri, Date(timeIntervalSince1970: $0.timestamp)) }
+
+        for entry in saved.sorted(by: { $0.date > $1.date }) where !entry.uri.isEmpty {
+            let asset = await mediaSaver?.resolveAsset(savedURI: entry.uri) ?? .missing
+            if asset != .missing {
+                return .found(asset, history.first { $0.savedURI == entry.uri })
+            }
+        }
+        if tasks.contains(where: { $0.status.isActive || $0.status == .paused || $0.status == .failed }) {
+            return .notReady(started: true)
+        }
+        let wasDownloaded = !saved.isEmpty || tasks.contains { $0.status == .done }
+        return wasDownloaded ? .missing : .notReady(started: false)
     }
 
     // MARK: - Cover Save

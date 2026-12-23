@@ -13,6 +13,7 @@ struct ResultCardView: View {
     let onOpenCollection: (String) -> Void
     let onOpenPlaylist: (PlaylistSheet) -> Void
     let onSaveCover: () -> Void
+    let onOpenDownloaded: () -> Void
     let onDownload: () -> Void
     let onRetry: () -> Void
     let onRemove: () -> Void
@@ -354,11 +355,7 @@ struct ResultCardView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(palette.border, lineWidth: 1)
         )
-        .onTapGesture {
-            if media.coverURL != nil && !media.isGallery {
-                onSaveCover()
-            }
-        }
+        .onTapGesture(perform: onOpenDownloaded)
     }
 
     private func galleryStrip(media: ParsedMedia, pickedImages: Set<Int>?) -> some View {

@@ -489,6 +489,106 @@ final class HomeAndTasksTests: XCTestCase {
         XCTAssertEqual(record?.pickedImageIndices, [1, 4])
     }
 
+    // MARK: 5. A tap on the cover opens the downloaded file
+
+    private struct FileSaver: MediaSaver {
+        var missing: Set<String> = []
+        private let base = FakeMediaSaver()
+
+        init(missing: Set<String> = []) { self.missing = missing }
+
+        func safeFilename(_ rawTitle: String, maxLength: Int) -> String {
+            base.safeFilename(rawTitle, maxLength: maxLength)
+        }
+        func saveVideo(fileURL: URL, suggestedFilename: String, destination: SaveDestination) async throws -> SavedMediaResult {
+            try await base.saveVideo(fileURL: fileURL, suggestedFilename: suggestedFilename, destination: destination)
+        }
+        func saveGallery(files: [URL], livePhotoPairs: [LivePhotoPairPath], albumTitle: String?) async throws -> SavedMediaResult {
+            try await base.saveGallery(files: files, livePhotoPairs: livePhotoPairs, albumTitle: albumTitle)
+        }
+        func saveExtra(fileURL: URL, category: ExtraFileCategory, filename: String) async throws -> URL { fileURL }
+        func resolveAsset(savedURI: String) async -> ResolvedMediaAsset {
+            missing.contains(savedURI) ? .missing : await base.resolveAsset(savedURI: savedURI)
+        }
+    }
+
+    private static let coverLink = "https://www.bilibili.com/video/BV1GJ411x7h7"
+
+    private func lookUpCover(
+        tasks: [DownloadTaskRecord] = [],
+        history: [HistoryItem] = [],
+        hits: [HistoryHit] = [],
+        missing: Set<String> = []
+    ) async throws -> DownloadedMediaLookup {
+        let parse = MockParseService()
+        let media = ParsedMedia(id: "m", key: "handle", videoKey: "BiliBili:1", title: "视频",
+                                platform: "B站", sourceURL: Self.coverLink, historyHits: hits)
+        await parse.setOutcome(.success(.video(media)), for: Self.coverLink)
+        let vm = HomeViewModel(parseService: parse, downloadQueue: FakeDownloadQueue(initialTasks: tasks),
+                               panEngine: FakePanEngine(), library: FakeLibrary(history: history),
+                               mediaSaver: FileSaver(missing: missing))
+        await vm.submitVideoURLs([Self.coverLink])
+        return await vm.downloadedMedia(cardID: try XCTUnwrap(vm.cards.first?.id))
+    }
+
+    private func coverTask(_ status: DownloadStatus, uri: String? = nil, at time: Double = 1,
+                           key: String = "BiliBili:1") -> DownloadTaskRecord {
+        DownloadTaskRecord(id: UUID().uuidString, title: "视频", platform: "B站", optionLabel: "1080P", status: status,
+                           createdAt: Date(timeIntervalSince1970: time), mediaKey: key,
+                           sourceURL: Self.coverLink, savedURI: uri)
+    }
+
+    private func coverHistory(title: String = "视频", uri: String, at time: Double = 1) -> HistoryItem {
+        HistoryItem(id: 7, title: "视频（改过名）", platform: "B站", sourceURL: Self.coverLink, savedURI: uri, sizeBytes: 1,
+                    createdAt: Date(timeIntervalSince1970: time), originalTitle: title)
+    }
+
+    func testCoverBeforeAndDuringDownloadOpensNothing() async throws {
+        var result = try await lookUpCover()
+        XCTAssertEqual(result, .notReady(started: false))
+        for status in [DownloadStatus.queued, .running, .merging, .saving, .paused, .failed] {
+            result = try await lookUpCover(tasks: [coverTask(status)])
+            XCTAssertEqual(result, .notReady(started: true), "\(status)")
+        }
+        result = try await lookUpCover(tasks: [coverTask(.cancelled), coverTask(.done, uri: "photos://x", key: "other")])
+        XCTAssertEqual(result, .notReady(started: false))
+    }
+
+    func testCoverOpensNewestFileThatStillExists() async throws {
+        let tasks = [coverTask(.done, uri: "photos://old", at: 1), coverTask(.done, uri: "file:///new.m4a", at: 2)]
+        var result = try await lookUpCover(tasks: tasks)
+        XCTAssertEqual(result, .found(.localFile(URL(fileURLWithPath: "/new.m4a")), nil))
+        result = try await lookUpCover(tasks: tasks, missing: ["file:///new.m4a"])
+        XCTAssertEqual(result, .found(.photoLibrary(localIdentifier: "old"), nil))
+        result = try await lookUpCover(tasks: tasks, missing: ["file:///new.m4a", "photos://old"])
+        XCTAssertEqual(result, .missing)
+        // Downloading again: the copy already there still plays.
+        result = try await lookUpCover(tasks: [coverTask(.running, at: 3)] + tasks)
+        XCTAssertEqual(result, .found(.localFile(URL(fileURLWithPath: "/new.m4a")), nil))
+    }
+
+    func testCoverUsesHistoryWhenTheTaskIsGone() async throws {
+        var result = try await lookUpCover(hits: [HistoryHit(quality: "1080P", uri: "photos://hit", timestamp: 1)])
+        XCTAssertEqual(result, .found(.photoLibrary(localIdentifier: "hit"), nil))
+        let item = coverHistory(uri: "photos://row")
+        result = try await lookUpCover(history: [item])
+        XCTAssertEqual(result, .found(.photoLibrary(localIdentifier: "row"), item))
+        // Another video from the same page.
+        result = try await lookUpCover(history: [coverHistory(title: "视频 2", uri: "photos://row")])
+        XCTAssertEqual(result, .notReady(started: false))
+    }
+
+    func testCoverFindsTaskEnqueuedFromCardWithoutVideoKey() async throws {
+        let queue = FakeDownloadQueue()
+        let vm = HomeViewModel(parseService: MockParseService(), downloadQueue: queue, panEngine: FakePanEngine(),
+                               mediaSaver: FileSaver())
+        await vm.submitVideoURLs([Self.coverLink])
+        let cardID = try XCTUnwrap(vm.cards.first?.id)
+        _ = try await vm.enqueueCard(cardID: cardID)
+        let result = await vm.downloadedMedia(cardID: cardID)
+        XCTAssertEqual(result, .notReady(started: true))
+    }
+
     func testClipRangeValidationAndEnqueueStoresClipRange() async throws {
         // Pure validator checks
         XCTAssertNotNil(ClipRangeValidator.validate(start: 30, end: 30, totalDuration: 120))
