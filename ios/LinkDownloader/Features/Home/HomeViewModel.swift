@@ -47,6 +47,11 @@ final class HomeResultCard: Identifiable {
         self.state = state
     }
 
+    /// Known without looking for the file, which may have been deleted since.
+    var wasDownloaded: Bool {
+        !savedFiles.isEmpty || parsedMedia?.historyHits.contains { !$0.uri.isEmpty } == true
+    }
+
     var parsedMedia: ParsedMedia? {
         if case .video(let media, _, _) = state { return media }
         return nil
