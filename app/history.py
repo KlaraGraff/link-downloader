@@ -96,11 +96,11 @@ class History:
                 if self.conn.execute('PRAGMA application_id').fetchone()[0] == IMPORTED:
                     self._renumber()
                 return self, ''
-            except sqlite3.DatabaseError as exc:
+            except (sqlite3.DatabaseError, UnicodeDecodeError) as exc:     # 后一种：表结构坏了，报错文字都读不出来
                 if hasattr(self, 'conn'):
                     self.conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)   # 关闭时不把日志写进坏库
                     self.conn.close()
-                if getattr(exc, 'sqlite_errorcode', 0) & 0xff not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                if isinstance(exc, sqlite3.DatabaseError) and getattr(exc, 'sqlite_errorcode', 0) & 0xff not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
                     raise
             fresh = [f'{path}.new-{uuid.uuid4().hex[:8]}']
             cls._create(fresh[0])       # 先建好新库再动原件：磁盘满了等于什么都没发生，下次再试

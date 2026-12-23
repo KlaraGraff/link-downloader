@@ -191,6 +191,9 @@ def _replace_history(src, dest):
     import sqlite3
     new = dest + '.importing'
     try:
+        for ext in ('', '-wal', '-shm', '-journal'):     # 上次导入中途停下时留下的
+            if os.path.exists(new + ext):
+                os.remove(new + ext)
         for ext in ('', '-wal'):
             if os.path.exists(src + ext):
                 shutil.copy2(src + ext, new + ext)
@@ -203,6 +206,8 @@ def _replace_history(src, dest):
             # 本来就是坏的：照样换上，打开历史时会另存并新建
             if getattr(exc, 'sqlite_errorcode', 0) & 0xff not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
                 raise OSError(f'导入历史失败：{exc}') from exc
+        except UnicodeDecodeError as exc:       # 表结构坏了，报错文字本身都读不出来
+            raise OSError('导入历史失败：文件已损坏') from exc
         finally:
             db.close()
         for ext in ('-wal', '-shm', '-journal'):        # 现在这份库的日志不能留给新库
