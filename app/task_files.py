@@ -262,6 +262,7 @@ class TaskFiles:
                         self._files.get(p) and self._files[p] == signature(p)
                         for p in (os.path.join(folder, x) for x in os.listdir(folder))
                         if not re.search(r'\.old-[0-9a-f]{32}$', p)):  # 留存的旧资源，既不复用也不删
+                    self._reuse(folder)
                     self._active.add(folder)
                     self.stream(os.path.join(folder, name))
                     return os.path.join(folder, name)
@@ -273,28 +274,36 @@ class TaskFiles:
             self.stream(path)
             return path
 
+    def _reuse(self, folder):
+        """马上要改这些文件，停下来时再重新写盘。有的卷时间只到秒，改过以后签名可能不变。"""
+        self._synced = {p: s for p, s in self._synced.items()
+                        if os.path.dirname(p) != folder and os.path.dirname(os.path.dirname(p)) != folder}
+
     def rebind(self):
         """卷的设备号变了就更新登记，别的内容对不上照旧不认。硬盘可能是没弹出就拔掉的：大小、时间都对，
-        内容却没写完。没确认写到盘上的文件保留旧登记，不能续传，只能清理。"""
+        内容却没写完。没确认写到盘上的文件保留旧登记，不能续传，只能清理。停下来时在的文件少了一个，整组也是：
+        没有进度文件，预分配的 .part 看起来就是下完的。"""
         with self._lock:
+            lost = {os.path.dirname(p) for p in self._synced if not signature(p)}
             for folder, entry in self._dirs.items():
                 entry[1] = renumbered(entry[1], signature(folder, True))
             for path, stamp in self._files.items():
-                if self._synced.get(path) == stamp:
+                if self._synced.get(path) == stamp and os.path.dirname(path) not in lost:
                     self._files[path] = self._synced[path] = renumbered(stamp, signature(path))
             for folder, stamp in self._subdirs.items():
                 self._subdirs[folder] = renumbered(stamp, signature(folder, True))
 
     def sync(self):
-        """暂停或失败后、存任务列表之前，在下载线程里调用。"""
+        """状态改成暂停或失败之前，在下载线程里调用。已经确认过、之后没再用过的不用看硬盘：硬盘可能正好没接上。"""
         with self._lock:
             files = self._files.copy()
-        synced = {}
+            synced = {p: s for p, s in self._synced.items() if files.get(p, s) == s}
         for path, stamp in files.items():
+            if path in synced:
+                continue
             with contextlib.suppress(OSError):
                 if signature(path) == stamp:
-                    if self._synced.get(path) != stamp:
-                        _sync(path)
+                    _sync(path)
                     if signature(path) == stamp:
                         synced[path] = stamp
         with self._lock:
@@ -366,6 +375,7 @@ class TaskFiles:
                     raise OSError('原文件已变动，已保留现有文件，请检查保存位置')
             self._active = {folder}
             self._sealed.update((path, *companions))
+            self._reuse(folder)
 
     def check(self, path):
         """核对并返回本任务登记的文件签名。被替换的文件不能移动、覆盖、删除或上传。"""
@@ -546,5 +556,5 @@ class TaskFiles:
                     self._files[path] = value
         synced = data.get('synced')
         if isinstance(synced, dict):
-            self._synced = {p: s for p, s in synced.items() if p in self._files and s == self._files[p]}
+            self._synced = synced.copy()        # 文件不在了也留着，rebind 要知道少了哪个
         self.rebind()

@@ -92,17 +92,78 @@ class VolumeRenumberTest(unittest.TestCase):
         self.enterContext(patch.object(task_files, '_sync', calls.append))
         manager = core.DownloadManager(lambda: None, lambda *_: None, lambda *_: None)
         self.enterContext(patch.object(manager, '_schedule'))
-        for status, count in ((core.PAUSED, 1), (core.FAILED, 1), (core.CANCELED, 0), (core.DONE, 0)):
+
+        def stop(task, how):
+            task._stop = how
+            manager._stopped(task)
+        for end, status, count in ((lambda t: stop(t, 'pause'), core.PAUSED, 1),
+                                   (lambda t: manager._fail_task(t, error='', error_raw=''), core.FAILED, 1),
+                                   (lambda t: stop(t, 'cancel'), core.CANCELED, 0),
+                                   (lambda t: manager._transition(t, core.DONE), core.DONE, 0)):
             calls.clear()
             self.task.files._synced = {}
-            self.task._slot = False
+            self.task.status, self.task._stop, self.task._slot = core.RUNNING, None, False
             self.task._settled.clear()
-
-            def finish(task, to=status):
-                task.status = to
-            with patch.object(manager, '_download', finish):
+            with patch.object(manager, '_download', end):
                 manager._worker(self.task)
-            self.assertEqual((len(calls), self.task._settled.is_set()), (count, True), status)
+            self.assertEqual((self.task.status, len(calls), self.task._settled.is_set()), (status, count, True))
+
+    def test_continue_while_the_drive_is_missing_keeps_progress(self):
+        task_store.save([self.task])
+        away = self.disk.with_name('away')
+        manager = core.DownloadManager(lambda: None, lambda *_: None, lambda *_: None)
+        self.enterContext(patch.object(manager, '_schedule'))
+
+        def fail(task):
+            task.files.rebind()
+            raise FileNotFoundError(2, 'gone')
+        self.enterContext(patch.object(manager, '_download', fail))
+        self.disk.rename(away)
+        reopened = task_store.load()[0]     # the app opened without the drive; the other one kept running
+        for task in (self.task, reopened):
+            for _ in range(2):
+                task.status, task._slot = core.RUNNING, False
+                manager._worker(task)
+                self.assertEqual(task.status, core.FAILED)
+        task_store.save([reopened])
+        reopened = task_store.load()[0]
+        away.rename(self.disk)
+        self.renumber()
+        for task in (self.task, reopened):
+            task.files.rebind()
+            self.assertEqual(task.files.temp(self.target), str(self.folder / 'a.mp4'))
+
+    def test_files_in_use_again_need_a_new_flush(self):
+        # Volumes with whole-second times can give the rewritten file the same size and time.
+        stamp = os.stat(self.part)
+        self.task.files.temp(self.target)
+        self.assertEqual(self.task.files.dump()['synced'], {})
+        self.part.write_bytes(b'y' * 1000)
+        os.utime(self.part, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        calls = []
+        with patch.object(task_files, '_sync', calls.append):
+            self.task.files.collect()
+            self.task.files.sync()
+        self.assertEqual(calls, [str(self.part)])
+        self.task.files.reopen(str(self.part), [])      # the same for a finished file that is processed again
+        self.assertEqual(self.task.files.dump()['synced'], {})
+
+    def test_lost_progress_file_starts_over(self):
+        # Without its .vdstate a preallocated .part looks complete, and would be reported as done.
+        state = Path(str(self.part) + '.vdstate')
+        state.write_text('{}')
+        self.task.files.stream(str(self.folder / 'a.mp4'))
+        self.task.files.collect()
+        self.task.files.sync()
+        task_store.save([self.task])
+        state.unlink()
+        self.renumber()
+        self.task = task_store.load()[0]
+        self.task.files.sync()          # stopped again before anything was read
+        for task in (self.task, self.reopen()):
+            self.assertNotEqual(Path(task.files.temp(self.target)).parent, self.folder)
+        self.task.files.cleanup()
+        self.assertFalse(self.folder.exists())
 
     def test_cancel_after_restart_removes_own_files(self):
         task_store.save([self.task])

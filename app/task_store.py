@@ -214,7 +214,7 @@ def save(tasks):
     # 移动硬盘上的内容也要写完，才能记成可以续传。
     deadline = time.monotonic() + 4
     for t in tasks:
-        if t._stop == 'pause':
+        if t._stop in ('pause', 'cancel'):
             t._settled.wait(max(0, deadline - time.monotonic()))
     job = _pending(tasks)
     _persist(job)
