@@ -397,6 +397,37 @@ final class NativeMediaSaverTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: bothResult.secondaryFileURL!.path))
     }
 
+    /// iOS can move the container on an update. History keeps the old absolute URI.
+    func testSavedFileIsFoundAfterContainerMoves() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = root.appendingPathComponent("old", isDirectory: true)
+        let new = root.appendingPathComponent("new", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("source.m4a")
+        try Data("audio".utf8).write(to: source)
+        let saved = try await NativeMediaSaver(paths: .temporary(root: old), photoLibrary: StubPhotoBackend())
+            .saveVideo(fileURL: source, suggestedFilename: "歌曲 #1 100%.m4a", destination: .files)
+        try FileManager.default.moveItem(at: old, to: new)
+
+        let paths = StoragePaths.temporary(root: new)
+        let saver = NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend())
+        let path = try XCTUnwrap(URL(string: saved.primaryURI)).path
+        for uri in [saved.primaryURI, path] {
+            guard case .localFile(let found) = await saver.resolveAsset(savedURI: uri) else {
+                XCTFail("Not found: \(uri)")
+                continue
+            }
+            XCTAssertTrue(found.path.hasPrefix(paths.documentsVisibleRoot.path + "/"))
+            XCTAssertEqual(try Data(contentsOf: found), Data("audio".utf8))
+        }
+        // Deleted files, and paths that try to leave the folder, are still missing.
+        for name in ["视频/deleted.m4a", "../../../source.m4a"] {
+            let gone = await saver.resolveAsset(savedURI: "\(old.path)/Documents/链接解析下载器/\(name)")
+            XCTAssertEqual(gone, .missing)
+        }
+    }
+
     func testSaveGallerySaveExtraAndResolveAsset() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreKit-Saver-Extra-\(UUID().uuidString)", isDirectory: true)

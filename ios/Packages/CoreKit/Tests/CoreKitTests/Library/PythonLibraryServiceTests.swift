@@ -89,6 +89,22 @@ final class PythonLibraryServiceTests: XCTestCase {
         XCTAssertTrue(calls.contains(PythonBridgeFunction.sectionDelete))
     }
 
+    func testHistoryFindsFilesAfterContainerMoves() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let old = StoragePaths.temporary(root: root.appendingPathComponent("old"))
+        let paths = StoragePaths.temporary(root: root.appendingPathComponent("new"))
+        let file = paths.documentsCategoryDir(.video).appendingPathComponent("歌曲 #1.m4a")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("audio".utf8).write(to: file)
+
+        let saved = old.documentsCategoryDir(.video).appendingPathComponent("歌曲 #1.m4a").absoluteString
+        let service = PythonLibraryService(runtime: LibraryMockPythonRuntime(filepath: saved), paths: paths)
+        let items = await service.searchHistory(query: "", sectionID: nil)
+        XCTAssertEqual(items.first?.exists, true)
+        XCTAssertEqual(items.first.flatMap { URL(string: $0.savedURI) }?.path, file.path)
+    }
+
     func testRemoteErrorEnvelopeThrowsPythonBridgeError() async {
         let errorRuntime = FailingLibraryRuntime()
         let service = PythonLibraryService(runtime: errorRuntime)
@@ -106,6 +122,9 @@ final class PythonLibraryServiceTests: XCTestCase {
 
 private actor LibraryMockPythonRuntime: PythonRuntime {
     private(set) var calledFunctions: [String] = []
+    private let filepath: String
+
+    init(filepath: String = "photos://local-1") { self.filepath = filepath }
 
     func start() async throws {}
     func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
@@ -121,7 +140,7 @@ private actor LibraryMockPythonRuntime: PythonRuntime {
         case PythonBridgeFunction.historyList:
             // Simulate double-encoded JSON string inside envelope (like `android_bridge.py`'s `json.dumps`).
             let inner = """
-            [{"id":101,"title":"自定义标题","orig_title":"原标题","platform":"B站","uploader":"UP主","url":"https://b23.tv/x","quality":"1080P","filepath":"photos://local-1","size":12345,"ts":1700000000,"section_id":1,"kind":"video","count":0}]
+            [{"id":101,"title":"自定义标题","orig_title":"原标题","platform":"B站","uploader":"UP主","url":"https://b23.tv/x","quality":"1080P","filepath":"\(filepath)","size":12345,"ts":1700000000,"section_id":1,"kind":"video","count":0}]
             """
             let escaped = try String(data: JSONEncoder().encode(inner), encoding: .utf8)!
             return "{\"ok\":true,\"data\":\(escaped)}"

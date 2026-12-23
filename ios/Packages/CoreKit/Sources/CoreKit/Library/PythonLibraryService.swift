@@ -4,9 +4,11 @@ import Foundation
 /// (`history_*`, `parse_*`, `section_*` in `android_bridge.py` / `ios_bridge.py`, PLAN.md §15.1 & §15.4).
 public actor PythonLibraryService: Library {
     private let runtime: any PythonRuntime
+    private let paths: StoragePaths
 
-    public init(runtime: any PythonRuntime) {
+    public init(runtime: any PythonRuntime, paths: StoragePaths = .live()) {
         self.runtime = runtime
+        self.paths = paths
     }
 
     // MARK: - Download History
@@ -26,7 +28,7 @@ public actor PythonLibraryService: Library {
               let list = try? BridgeJSONCodec.decodePayload([RawHistoryItem].self, from: raw) else {
             return []
         }
-        return list.map { $0.toDomain() }
+        return list.map { $0.toDomain(paths: paths) }
     }
 
     public func recordDownload(
@@ -388,8 +390,8 @@ private struct RawHistoryItem: Decodable {
     let count: Int?
     let exists: Bool?
 
-    func toDomain() -> HistoryItem {
-        let uri = filepath ?? ""
+    func toDomain(paths: StoragePaths) -> HistoryItem {
+        let uri = paths.relocatedSavedURI(filepath ?? "")
         let resolvedExists: Bool
         if let exists {
             resolvedExists = exists

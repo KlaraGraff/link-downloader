@@ -667,7 +667,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             let wakingSet = waitForCompletion ? Set(taskIDs) : []
             let persisted: [DownloadTaskRecord]
             if waitForCompletion {
-                persisted = (try? await store.fetchAllTasks()) ?? []
+                persisted = ((try? await store.fetchAllTasks()) ?? []).map(paths.relocated)
             } else {
                 persisted = await recoveredTasks()
             }
@@ -746,10 +746,10 @@ public actor LiveDownloadQueue: DownloadQueue {
 
     private func recoveredTasks() async -> [DownloadTaskRecord] {
         do {
-            return try await store.recoverTaskSnapshot()
+            return try await store.recoverTaskSnapshot().map(paths.relocated)
         } catch {
             // A failed reset can still leave a readable queue.
-            return (try? await store.fetchAllTasks()) ?? []
+            return ((try? await store.fetchAllTasks()) ?? []).map(paths.relocated)
         }
     }
 
@@ -942,8 +942,9 @@ public actor LiveDownloadQueue: DownloadQueue {
                 if let pending {
                     try commitCheckpoint(readyArtifact, inputs: pending.inputs, workDir: workDir)
                 }
-                let danmakuURL: URL? = readyArtifact.danmakuXMLPath.flatMap { path in
-                    FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
+                let danmakuURL: URL? = readyArtifact.danmakuXMLPath.flatMap { saved in
+                    let path = StoragePaths.relocated(saved, into: workDir)
+                    return FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
                 }
                 try await completeVideoPipeline(
                     taskID: taskID,
@@ -954,7 +955,9 @@ public actor LiveDownloadQueue: DownloadQueue {
                     tag: readyArtifact.tag,
                     usedIndex: readyArtifact.usedIndex,
                     fileExtension: readyExtension,
-                    subs: readyArtifact.subs,
+                    subs: readyArtifact.subs.map {
+                        RawSubtitleItem(path: StoragePaths.relocated($0.path, into: workDir), lang: $0.lang, ext: $0.ext)
+                    },
                     danmakuXML: danmakuURL,
                     burnedDanmaku: readyArtifact.burnedDanmaku,
                     notes: readyArtifact.notes
@@ -2115,7 +2118,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         if !workPath.isEmpty {
             await Task.detached(priority: .utility) { [paths] in
                 NativeMediaSaver.clearReceipts(paths: paths, taskID: record.id)
-                let url = URL(fileURLWithPath: workPath, isDirectory: true)
+                guard let url = paths.ownedWorkDirectory(for: record) else { return }
                 if FileManager.default.fileExists(atPath: url.path) {
                     try? FileManager.default.removeItem(at: url)
                 }
@@ -2195,7 +2198,7 @@ private struct GallerySave: Codable {
     static func load(for record: DownloadTaskRecord, in directory: URL) throws -> Self? {
         let url = directory.appendingPathComponent(".gallery-save.json")
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let saved = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        let saved = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url)).relocated(into: directory)
         let inputs = saved.files + saved.pairs.flatMap { [$0.photoURL, $0.videoURL] }
         let root = directory.resolvingSymlinksInPath().standardizedFileURL.path + "/"
         guard saved.taskID == record.id, saved.mediaKey == record.mediaKey, !saved.mediaKey.isEmpty,
@@ -2203,6 +2206,15 @@ private struct GallerySave: Codable {
               inputs.allSatisfy({ $0.isFileURL && $0.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(root) })
         else { throw QueueControlError.expiredSelection }
         return saved
+    }
+
+    private func relocated(into directory: URL) -> Self {
+        func move(_ url: URL) -> URL {
+            URL(fileURLWithPath: StoragePaths.relocated(url.path, into: directory), isDirectory: false)
+        }
+        return Self(taskID: taskID, mediaKey: mediaKey, source: source, title: title, tag: tag, index: index,
+                    count: count, files: files.map(move),
+                    pairs: pairs.map { LivePhotoPairPath(photoURL: move($0.photoURL), videoURL: move($0.videoURL)) })
     }
 }
 

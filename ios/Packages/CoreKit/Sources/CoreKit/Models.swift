@@ -902,6 +902,7 @@ public struct DownloadTaskRecord: Identifiable, Sendable, Equatable, Codable {
         savedWhere: String? = nil,
         note: String? = nil,
         errorMessage: String? = nil,
+        workDirectory: String? = nil,
         updatedAt: Date = Date()
     ) -> DownloadTaskRecord {
         DownloadTaskRecord(
@@ -921,7 +922,7 @@ public struct DownloadTaskRecord: Identifiable, Sendable, Equatable, Codable {
             pickedImageIndices: pickedImageIndices,
             heldByNetwork: heldByNetwork ?? self.heldByNetwork,
             exemptFromNetworkGuard: exemptFromNetworkGuard ?? self.exemptFromNetworkGuard,
-            workDirectory: workDirectory,
+            workDirectory: workDirectory ?? self.workDirectory,
             downloadedBytes: downloadedBytes ?? self.downloadedBytes,
             totalBytes: totalBytes ?? self.totalBytes,
             savedURI: savedURI ?? self.savedURI,
@@ -1170,6 +1171,46 @@ public struct StoragePaths: Sendable, Equatable {
 
     public func documentsCategoryDir(_ category: ExtraFileCategory) -> URL {
         documentsVisibleRoot.appendingPathComponent(category.rawValue, isDirectory: true)
+    }
+
+    /// iOS can move the app's container, for example on an update, so an absolute path saved earlier may
+    /// point into a folder that no longer exists. Finds the part below `directory` and puts it under the
+    /// current one. Anything that was not saved below `directory` comes back unchanged.
+    static func relocated(_ path: String, into directory: URL) -> String {
+        let marker = "/\(directory.deletingLastPathComponent().lastPathComponent)/\(directory.lastPathComponent)/"
+        guard !path.hasPrefix(directory.path + "/"), let match = path.range(of: marker) else { return path }
+        let rest = String(path[match.upperBound...])
+        guard !rest.isEmpty, !rest.split(separator: "/").contains("..") else { return path }
+        return directory.appendingPathComponent(rest, isDirectory: false).path
+    }
+
+    /// A saved `file://` URI or plain path of a file under `documentsVisibleRoot`; other URIs are unchanged.
+    func relocatedSavedURI(_ uri: String) -> String {
+        if uri.hasPrefix("/") { return Self.relocated(uri, into: documentsVisibleRoot) }
+        guard let url = URL(string: uri), url.isFileURL else { return uri }
+        let path = Self.relocated(url.path, into: documentsVisibleRoot)
+        return path == url.path ? uri : URL(fileURLWithPath: path, isDirectory: false).absoluteString
+    }
+
+    static func isFolderName(_ id: String) -> Bool {
+        !id.isEmpty && id != "." && id != ".." && !id.contains("/")
+    }
+
+    /// The task's work folder, only when it is certain that it belongs to this task alone. A damaged row can
+    /// name another task's folder or one outside `work`; such a folder must not be deleted.
+    func ownedWorkDirectory(for record: DownloadTaskRecord) -> URL? {
+        let expected = workDirectory(forTaskID: record.id)
+        return Self.isFolderName(record.id) && record.workDirectory == expected.path ? expected : nil
+    }
+
+    func relocated(_ record: DownloadTaskRecord) -> DownloadTaskRecord {
+        let current = workDirectory(forTaskID: record.id).path
+        let isWorkDirectory = Self.isFolderName(record.id) && record.workDirectory.hasSuffix("/work/\(record.id)")
+        return record.updating(
+            savedURI: record.savedURI.map(relocatedSavedURI),
+            workDirectory: isWorkDirectory ? current : record.workDirectory,
+            updatedAt: record.updatedAt
+        )
     }
 
     /// Keychain service and account names (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
