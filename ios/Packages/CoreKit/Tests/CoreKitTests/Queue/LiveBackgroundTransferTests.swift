@@ -708,6 +708,24 @@ final class LiveBackgroundTransferTests: XCTestCase {
         })
     }
 
+    /// The last part arrived while the task waited for its turn, and nothing has put the parts together yet.
+    func testLeavingTheAppPutsAFinishedBackgroundDownloadTogether() async throws {
+        let (waiting, release) = (AsyncStream<Void>.makeStream(), AsyncStream<Void>.makeStream())
+        try await exerciseRelaunchAfterBackgroundFinish(finish: Self.matchingFinish, saves: true, onLoadPreferences: {
+            waiting.continuation.yield()
+            for await _ in release.stream {}
+        }, launch: { queue, transfer in
+            await queue.resumeAfterBackgroundReconciliation(taskIDs: ["bg-launch-task"], waitForCompletion: true)
+            let start = Task { await queue.reclaimFromBackground(taskIDs: ["bg-launch-task"]) }
+            for await _ in waiting.stream { break }
+            await queue.handOver(to: transfer) { false }
+            let status = await queue.tasks().first?.status
+            XCTAssertEqual(status, .queued)
+            release.continuation.finish()
+            await start.value
+        })
+    }
+
     func testRelaunchCutsTheClipFromAFinishedBackgroundDownload() async throws {
         try await exerciseRelaunchAfterBackgroundFinish(
             finish: Self.matchingFinish, saves: true, clip: TimeRangeSeconds(start: 1, end: 3))
@@ -1374,7 +1392,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
         let initialNotifCount = await notifier.backgroundPausedCount
         XCTAssertEqual(initialNotifCount, 0)
 
-        // Case 2: Expires after first task -> loop breaks before second task.
+        // Case 2: time runs out after the first task, while the second one is still being asked.
         final class AtomicBool: @unchecked Sendable {
             private let lock = NSLock()
             private var flag = false
@@ -1391,12 +1409,15 @@ final class LiveBackgroundTransferTests: XCTestCase {
         }
         let expiredFlag = AtomicBool()
         let partialPaused = ActorBox<[String]>([])
+        let release = AsyncStream<Void>.makeStream()
+        await runtime.holdExport(of: "task-2", until: release.stream)
         await transfer.handleAppDidEnterBackground(
             activeTaskIDs: ["task-1", "task-2"],
             isExpired: { expiredFlag.value }
         ) { id in
             await partialPaused.mutate { $0.append(id) }
             expiredFlag.set(true)
+            release.continuation.finish()
         }
         let partialPausedIDs = await partialPaused.value
         XCTAssertEqual(partialPausedIDs, ["task-1"])
@@ -1881,6 +1902,9 @@ private actor HandoffMockPythonRuntime: PythonRuntime {
 }
 
 private actor UnsupportedHandoffRuntime: PythonRuntime {
+    private var held: (taskID: String, release: AsyncStream<Void>)?
+    func holdExport(of taskID: String, until release: AsyncStream<Void>) { held = (taskID, release) }
+
     func start() async throws {}
     func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
     func diagnostics() async -> RuntimeDiagnostics {
@@ -1889,6 +1913,7 @@ private actor UnsupportedHandoffRuntime: PythonRuntime {
 
     func call(function: String, argsJSON: String) async throws -> String {
         if function == PythonBridgeFunction.handoffExport {
+            if let held, argsJSON.contains(held.taskID) { for await _ in held.release {} }
             return "{\"ok\":true,\"data\":{\"task_id\":\"hls-task-1\",\"supports_background_handoff\":false,\"reason\":\"HLS\",\"streams\":[]}}"
         }
         if function == PythonBridgeFunction.handoffImport {

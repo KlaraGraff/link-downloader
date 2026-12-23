@@ -1029,17 +1029,19 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
         // A handoff left over from the last trip may be giving its task back right now. This trip needs it too.
         let leftOver = stateLock.withLock { Array(latestTrips.keys) }.filter { !activeTaskIDs.contains($0) }
-        var pausedCount = 0
-        for taskID in activeTaskIDs + leftOver {
-            if effectiveIsExpired() { break }
-            if await isContinuedProcessingActive(for: taskID) { continue }
-            if effectiveIsExpired() { break }
-            let outcome = (try? await prepareHandoffDetailed(taskID: taskID, isExpired: effectiveIsExpired)) ?? .unsupported
-            if effectiveIsExpired() { break }
-            if case .unsupported = outcome {
-                await onPauseTask(taskID)
-                pausedCount += 1
+        // All at once: every worker gets its stop signal now, so one that stops slowly does not hold up the others.
+        let pausedCount = await withTaskGroup(of: Int.self) { group in
+            for taskID in Set(activeTaskIDs + leftOver) {
+                group.addTask { [self] in
+                    if effectiveIsExpired() { return 0 }
+                    if await isContinuedProcessingActive(for: taskID) || effectiveIsExpired() { return 0 }
+                    let outcome = (try? await prepareHandoffDetailed(taskID: taskID, isExpired: effectiveIsExpired)) ?? .unsupported
+                    guard !effectiveIsExpired(), case .unsupported = outcome else { return 0 }
+                    await onPauseTask(taskID)
+                    return 1
+                }
             }
+            return await group.reduce(0, +)
         }
 
         if pausedCount > 0 && !effectiveIsExpired() {

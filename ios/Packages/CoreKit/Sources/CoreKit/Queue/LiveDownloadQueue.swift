@@ -624,6 +624,9 @@ public actor LiveDownloadQueue: DownloadQueue {
     /// or `false` if already `.backgroundDownloading`, paused, being stopped, or in a post-processing/non-pausable stage
     /// (`.merging`, `.converting`, `.burning`, `.saving`, `.finishing`, `.done`, `.cancelled`, `.failed`).
     public func suspendForBackgroundHandoff(taskID: String) async -> Bool {
+        if liveHandles[taskID] == nil, tasksByID[taskID]?.status == .queued {
+            _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
+        }
         // Nothing left to download: it only waits to be merged and saved.
         if await isFinishedWithoutSelection(taskID) { return false }
         guard let current = tasksByID[taskID] else { return true }
@@ -641,7 +644,9 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         if current.status == .queued {
             await persistTransition(taskID: taskID, to: .backgroundDownloading)
-            return true
+            // Without a selection there is nothing to hand over again, so a system download still under way goes on.
+            guard liveHandles[taskID] == nil else { return true }
+            return (try? await store.fetchChunks(taskID: taskID, states: nil))?.isEmpty == true
         }
 
         backgroundHandingOffIDs.insert(taskID)
@@ -712,9 +717,6 @@ public actor LiveDownloadQueue: DownloadQueue {
                 mergedIDs.append(id)
             }
         }
-        guard !mergedIDs.isEmpty else { return }
-
-        var shouldSchedule = false
         for taskID in mergedIDs {
             guard let current = tasksByID[taskID] else { continue }
             let isEligible = current.status == .backgroundDownloading
@@ -733,20 +735,15 @@ public actor LiveDownloadQueue: DownloadQueue {
             }
 
             let allowPaused = passedSet.contains(taskID)
-            if await transitionToQueuedForForeground(
+            await transitionToQueuedForForeground(
                 taskID: taskID,
                 allowBackgroundDownloading: true,
                 allowPaused: allowPaused,
                 bypassMeteredGuard: false,
                 scheduleImmediately: false
-            ) {
-                shouldSchedule = true
-            }
+            )
         }
-
-        if shouldSchedule {
-            await scheduleNextIfNeeded()
-        }
+        await scheduleNextIfNeeded() // also for a finished download that kept waiting for its turn
     }
 
     /// Automatically resumes tasks whose Tier 2 background `URLSession` chunks finished reconciling
@@ -881,6 +878,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         if !deferredReadyIDs.isEmpty {
             await resumeAfterBackgroundReconciliation(taskIDs: deferredReadyIDs, waitForCompletion: false)
         }
+        await scheduleNextIfNeeded() // a task kept from a background wake may still wait for its turn
 
         broadcast(.snapshot(orderedTasks()))
     }
