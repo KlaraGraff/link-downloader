@@ -112,6 +112,7 @@ def has_legacy_data(folder):
 
 
 PENDING = os.path.join(DATA, 'import_pending')
+IMPORTED = os.path.join(DATA, 'history.db.imported')     # 刚换上别处的历史库，打开时要重新编号
 _READY = '.ready.json'
 
 
@@ -194,6 +195,8 @@ def import_legacy(src, overwrite=True, dest=DATA):
         s, d = os.path.join(src, name), os.path.join(dest, name)
         if not os.path.exists(s) or (os.path.exists(d) and not overwrite):
             continue
+        if name == 'history.db' and dest == DATA:
+            open(IMPORTED, 'wb').close()        # 先留记号再换库：中途停下也不会漏掉重新编号
         if os.path.isdir(s):
             shutil.copytree(s, d, dirs_exist_ok=True)
         else:

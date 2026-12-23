@@ -21,7 +21,7 @@ import time
 import uuid
 
 from . import details
-from .config import DATA
+from .config import DATA, IMPORTED
 
 DB_PATH = os.path.join(DATA, 'history.db')
 SCHEMA = 10
@@ -93,6 +93,9 @@ class History:
             self = cls.__new__(cls)
             try:
                 self.__init__(path)
+                if path == DB_PATH and os.path.exists(IMPORTED):
+                    self._renumber()
+                    os.remove(IMPORTED)
                 return self, ''
             except sqlite3.DatabaseError as exc:
                 if hasattr(self, 'conn'):
@@ -114,11 +117,19 @@ class History:
         """建一份接替坏库的新库。编号从一个很大的随机数往后排：云盘备份的标记和队列在库外按编号记着，
         从 1 重来的话，旧标记会落到新下载头上，把它传上去、再把本地文件移进回收站。"""
         new = cls(path)
-        with contextlib.closing(new.conn), new.conn:
-            start = (1 << 40) + secrets.randbelow(1 << 50)
-            new.conn.execute('DELETE FROM sqlite_sequence')
-            new.conn.executemany('INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)',
-                                 [(t, start) for t in ('downloads', 'sections', 'pan_batches', 'parses')])
+        with contextlib.closing(new.conn):
+            new._renumber()
+
+    def _renumber(self):
+        """整库换一段新编号，和这台电脑上以前用过的都不重复。分区只在库里互相引用，已有的不用动。"""
+        start = (1 << 40) + secrets.randbelow(1 << 50)
+        with self.conn:
+            for table in ('downloads', 'parses', 'pan_batches'):
+                self.conn.execute(f'UPDATE {table} SET id=id+?', (start,))
+            self.conn.execute('UPDATE pan_batches SET record_id=record_id+? WHERE record_id IS NOT NULL', (start,))
+            self.conn.execute('DELETE FROM sqlite_sequence')
+            for table in ('downloads', 'parses', 'pan_batches', 'sections'):
+                self.conn.execute(f'INSERT INTO sqlite_sequence SELECT ?, MAX(?, COALESCE(MAX(id), 0)) FROM {table}', (table, start))
 
     def _migrate(self):
         ver = self.conn.execute('PRAGMA user_version').fetchone()[0]

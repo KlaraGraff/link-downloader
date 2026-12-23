@@ -91,7 +91,7 @@ class BrokenHistoryTest(unittest.TestCase):
 
     def test_stop_between_renames(self):
         rename = os.rename
-        for done in range(3):       # the log, the database, the new database
+        for done in range(4):       # the log, its index, the database, the new database
             with self.subTest(done=done):
                 raw, calls = self.damaged_with_log(), []
 
