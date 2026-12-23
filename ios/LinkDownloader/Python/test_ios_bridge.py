@@ -634,6 +634,33 @@ else:
             with real_lock:
                 parse_results._infos.pop(key, None)
 
+    def test_handoff_export_describes_the_result_for_a_later_launch(self) -> None:
+        """The app merges and saves from `finish` when it was closed before the background download ended."""
+        ios_bridge._ensure_bridge()
+        key = "TestFinish:1"
+        formats = [{"format_id": i, "url": "https://cdn.example/" + i, "protocol": "https", "ext": ext, "filesize": size}
+                   for i, ext, size in (("v", "mp4", 8), ("a", "m4a", 4))]
+        opt = SimpleNamespace(kind="video", tag="1080P", convert="", limit=0, streams=[("v", 8), ("a", 4)])
+        info = {"id": "1", "title": "T", "extractor_key": "BiliBili", "formats": formats}
+        try:
+            for extractor in ("BiliBili", "Twitter"):
+                with self.subTest(extractor=extractor), tempfile.TemporaryDirectory() as tmp:
+                    with parse_results._lock:
+                        parse_results._infos[key] = (dict(info, extractor_key=extractor), [opt])
+                    Path(tmp, "1.a.m4a").write_bytes(b"done")  # finished before the handoff
+                    res = ios_bridge.handoff_export("t-finish", work_dir=tmp, key=key, index=0)
+                    self.assertEqual([s["streamIndex"] for s in res["streams"]], [0])
+                    if extractor == "Twitter":  # its files still need a repair in Python
+                        self.assertIsNone(res["finish"])
+                        continue
+                    self.assertEqual(res["finish"], {
+                        "videoKey": "BiliBili:1", "title": "T", "tag": "1080P", "index": 0, "audioOnly": False,
+                        "extractAudio": False, "gifMaxBytes": None,
+                        "files": [{"name": "1.v.mp4", "size": 8}, {"name": "1.a.m4a", "size": 4}]})
+        finally:
+            with parse_results._lock:
+                parse_results._infos.pop(key, None)
+
     def test_handoff_export_and_import_partial_and_complete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             part_path = os.path.join(tmp, "BV1test.137.mp4.part")

@@ -580,7 +580,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             taskID: taskID,
             totalBytes: totalPlanBytes,
             preHandoffDownloadedBytes: preHandoffDownloadedBytes,
-            streams: streamMetas
+            streams: streamMetas,
+            finish: payload.finish
         )
         // `cancelAndReclaim` waits for this lock, so a stop either shows up in the check or cleans up what follows.
         let (records, ranges) = (chunkRecordsToInsert, allRanges)

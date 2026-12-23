@@ -78,6 +78,43 @@ public struct BackgroundHandoffStreamMeta: Codable, Equatable, Sendable {
     }
 }
 
+/// The download result Python would return for this selection, saved while it still knows the selection.
+/// Lets the queue merge and save a finished background download after the app was closed.
+public struct BackgroundFinishPlan: Codable, Equatable, Sendable {
+    public struct File: Codable, Equatable, Sendable {
+        /// Name inside the task's work folder. The folder itself can move with the app's container.
+        public let name: String
+        /// Exact size, or 0 when the site gave none.
+        public let size: Int64
+    }
+
+    public let videoKey: String
+    public let title: String
+    public let tag: String
+    public let index: Int
+    public let audioOnly: Bool
+    public let extractAudio: Bool
+    public let gifMaxBytes: Int?
+    public let files: [File]
+
+    /// The finished files, only if this plan is for `record` and every file is complete.
+    func verifiedFiles(for record: DownloadTaskRecord, in workDir: URL) -> [URL]? {
+        guard !videoKey.isEmpty, videoKey == record.mediaKey, title == record.title, index == record.optionIndex,
+              !files.isEmpty, Set(files.map(\.name)).count == files.count else { return nil }
+        var urls: [URL] = []
+        for file in files {
+            guard StoragePaths.isFolderName(file.name) else { return nil }
+            let url = workDir.appendingPathComponent(file.name, isDirectory: false)
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes?[.type] as? FileAttributeType == .typeRegular,
+                  let size = (attributes?[.size] as? NSNumber)?.int64Value,
+                  size > 0, file.size == 0 || size == file.size else { return nil }
+            urls.append(url)
+        }
+        return urls
+    }
+}
+
 /// Zero-migration sidecar plan stored at `work/<taskID>/bg/handoff_plan.json`.
 public struct BackgroundHandoffPlan: Codable, Equatable, Sendable {
     public static let currentVersion = 1
@@ -87,19 +124,23 @@ public struct BackgroundHandoffPlan: Codable, Equatable, Sendable {
     public let totalBytes: Int64
     public let preHandoffDownloadedBytes: Int64
     public let streams: [BackgroundHandoffStreamMeta]
+    /// Missing in plans written by older versions.
+    public let finish: BackgroundFinishPlan?
 
     public init(
         version: Int = BackgroundHandoffPlan.currentVersion,
         taskID: String,
         totalBytes: Int64,
         preHandoffDownloadedBytes: Int64 = 0,
-        streams: [BackgroundHandoffStreamMeta]
+        streams: [BackgroundHandoffStreamMeta],
+        finish: BackgroundFinishPlan? = nil
     ) {
         self.version = version
         self.taskID = taskID
         self.totalBytes = totalBytes
         self.preHandoffDownloadedBytes = preHandoffDownloadedBytes
         self.streams = streams
+        self.finish = finish
     }
 }
 
