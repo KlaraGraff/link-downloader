@@ -179,6 +179,7 @@ func Start(dataDir, downloadDir, appVersion, keyHex string, h LineHandler) error
 			}
 		}()
 
+		relocateSavedPaths(dataDir, downloadDir)
 		engineMain(dataDir, downloadDir, appVersion, inR, outW)
 		normalReturn = true
 	}()
