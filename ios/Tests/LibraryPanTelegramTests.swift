@@ -309,6 +309,26 @@ final class LibraryPanTelegramTests: XCTestCase {
 
     // MARK: - Library Tests
 
+    func testShareSendsTheSavedItemNotTheLink() {
+        func item(_ uri: String, count: Int = 0, exists: Bool = true) -> HistoryItem {
+            HistoryItem(id: 1, title: "t", platform: "B站", sourceURL: "https://example.com/v", savedURI: uri,
+                        sizeBytes: 1, exists: exists, itemCount: count)
+        }
+        XCTAssertEqual(LibraryViewModel.shareSource(for: item("photos://a")), .photos(count: 1))
+        XCTAssertEqual(LibraryViewModel.shareSource(for: item("photos://a", count: 4)), .photos(count: 4))
+        XCTAssertEqual(LibraryViewModel.shareSource(for: item("file:///a.m4a")), .file(URL(fileURLWithPath: "/a.m4a")))
+        XCTAssertNil(LibraryViewModel.shareSource(for: item("file:///a.m4a", exists: false)))
+        XCTAssertNil(LibraryViewModel.shareSource(for: item("")))
+    }
+
+    func testExportFilenameFitsTheFileSystem() {
+        XCTAssertEqual(PhotoExport.filename("标题", extension: "mp4"), "标题.mp4")
+        XCTAssertEqual(PhotoExport.filename("a.mp4", extension: "mp4"), "a.mp4")
+        let long = PhotoExport.filename(String(repeating: "👨‍👩‍👧‍👦", count: 80), extension: "mp4")
+        XCTAssertLessThanOrEqual(long.utf8.count, 255)
+        XCTAssertTrue(long.hasPrefix("👨‍👩‍👧‍👦") && long.hasSuffix(".mp4"))
+    }
+
     func testHistoryFileOpensInPlayerOnlyWhenItCanPlay() async throws {
         let root = try AppTestIsolationGuard.makeIsolatedTempRoot(prefix: "history-open")
         defer { try? FileManager.default.removeItem(at: root) }

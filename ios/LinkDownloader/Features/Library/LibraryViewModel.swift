@@ -2,7 +2,6 @@ import CoreKit
 import Foundation
 import MediaKit
 import Observation
-import Photos
 import UniformTypeIdentifiers
 
 enum LibraryDisplayMode: String, CaseIterable, Identifiable, Sendable {
@@ -19,6 +18,13 @@ struct PreparedMediaExport: Identifiable, Sendable {
     let suggestedFilename: String
     let contentType: UTType
     let shouldDeleteTempFileOnCompletion: Bool
+
+    /// A temporary copy lives alone in its own folder.
+    func removeTemporaryCopy() {
+        guard shouldDeleteTempFileOnCompletion else { return }
+        let folder = fileURL.deletingLastPathComponent()
+        Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: folder) }
+    }
 }
 
 /// ViewModel contract for `LibraryView` (owned and completed by WO-06).
@@ -165,12 +171,20 @@ final class LibraryViewModel {
     }
 
     /// Prepares a file URL suitable for `.fileExporter` without blocking the main thread.
-    func prepareExport(for item: HistoryItem) async throws -> PreparedMediaExport {
+    func prepareExport(
+        for item: HistoryItem,
+        onProgress: @escaping @Sendable (Double) -> Void = { _ in }
+    ) async throws -> PreparedMediaExport {
         isPreparingExport = true
         defer { isPreparingExport = false }
 
-        let asset = await mediaSaver.resolveAsset(savedURI: item.savedURI)
         let safeBase = mediaSaver.safeFilename(item.title, maxLength: 80)
+        // Asked directly, so a missing item can be told apart from missing access.
+        if item.savedURI.hasPrefix("photos://") {
+            return try await PhotoExport.run(localIdentifier: String(item.savedURI.dropFirst("photos://".count)),
+                                             baseName: safeBase, onProgress: onProgress)
+        }
+        let asset = await mediaSaver.resolveAsset(savedURI: item.savedURI)
 
         switch asset {
         case .localFile(let url):
@@ -185,8 +199,7 @@ final class LibraryViewModel {
             )
 
         case .photoLibrary(let localIdentifier):
-            let exported = try await exportPhotoLibraryAsset(localIdentifier: localIdentifier, fallbackBaseName: safeBase)
-            return exported
+            return try await PhotoExport.run(localIdentifier: localIdentifier, baseName: safeBase, onProgress: onProgress)
 
         case .missing:
             throw CocoaError(.fileNoSuchFile)
@@ -285,6 +298,20 @@ final class LibraryViewModel {
         }
     }
 
+    enum ShareSource: Equatable {
+        case file(URL)
+        /// Only the first item of a post with several is known; `count` tells how many there were.
+        case photos(count: Int)
+    }
+
+    /// What "分享" sends. Nil when the record has no saved file; the link is offered on its own.
+    static func shareSource(for item: HistoryItem) -> ShareSource? {
+        guard item.exists else { return nil }
+        if item.savedURI.hasPrefix("photos://") { return .photos(count: max(1, item.itemCount)) }
+        if let url = URL(string: item.savedURI), url.isFileURL { return .file(url) }
+        return nil
+    }
+
     static func formatBytes(_ bytes: Int64) -> String {
         guard bytes > 0 else { return "" }
         return bytes.formatted(.byteCount(style: .file))
@@ -314,48 +341,5 @@ final class LibraryViewModel {
         let trimmed = sourceURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         return HomeFormatting.supportsComments(platform: platform, url: trimmed)
-    }
-
-    private func exportPhotoLibraryAsset(localIdentifier: String, fallbackBaseName: String) async throws -> PreparedMediaExport {
-        try await Task.detached(priority: .utility) {
-            let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
-            guard let asset = fetched.firstObject else {
-                throw CocoaError(.fileNoSuchFile)
-            }
-            let resources = PHAssetResource.assetResources(for: asset)
-            let preferred = resources.first { $0.type == .video || $0.type == .fullSizeVideo }
-                ?? resources.first { $0.type == .photo || $0.type == .fullSizePhoto }
-                ?? resources.first
-            guard let resource = preferred else {
-                throw CocoaError(.fileReadUnknown)
-            }
-
-            let utType = UTType(resource.uniformTypeIdentifier) ?? .data
-            let ext = utType.preferredFilenameExtension ?? (asset.mediaType == .video ? "mp4" : "jpg")
-            let filename = fallbackBaseName.hasSuffix(".\(ext)") ? fallbackBaseName : "\(fallbackBaseName).\(ext)"
-            let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("export-\(UUID().uuidString)")
-                .appendingPathExtension(ext)
-
-            let options = PHAssetResourceRequestOptions()
-            options.isNetworkAccessAllowed = true
-
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                PHAssetResourceManager.default().writeData(for: resource, toFile: tempURL, options: options) { error in
-                    if let error {
-                        continuation.resume(throwing: error)
-                    } else {
-                        continuation.resume()
-                    }
-                }
-            }
-
-            return PreparedMediaExport(
-                fileURL: tempURL,
-                suggestedFilename: filename,
-                contentType: utType,
-                shouldDeleteTempFileOnCompletion: true
-            )
-        }.value
     }
 }

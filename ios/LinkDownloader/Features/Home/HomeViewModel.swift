@@ -70,6 +70,15 @@ final class HomeResultCard: Identifiable {
     }
 }
 
+struct SavedNotice: Equatable, Sendable {
+    /// As long as a toast stays on screen.
+    static let lifetime: TimeInterval = 2.4
+
+    let text: String
+    let count: Int
+    let date: Date
+}
+
 /// What a tap on a result card's cover finds.
 enum DownloadedMediaLookup: Equatable, Sendable {
     case found(ResolvedMediaAsset)
@@ -321,6 +330,7 @@ final class HomeViewModel {
     private var batchCounter: Int = 0
     private var activeParseBatches: Int = 0
     private var isEnqueuingAll = false
+    private(set) var savedNotice: SavedNotice?
 
     /// Maximum number of concurrent video parse tasks per batch (PLAN.md §6).
     nonisolated static let maxConcurrentVideoParses = 3
@@ -357,6 +367,7 @@ final class HomeViewModel {
         Task { [weak self, queue = core.downloadQueue] in
             for await event in await queue.events() {
                 self?.rememberSavedFile(event)
+                self?.announceSaved(event)
             }
         }
     }
@@ -827,6 +838,14 @@ final class HomeViewModel {
         }
         let wasDownloaded = !saved.isEmpty || card.isSaveConfirmed || tasks.contains { $0.status == .done }
         return wasDownloaded ? .missing : .notReady(started: false)
+    }
+
+    /// Finishes that follow each other within the time a toast stays become one count, not a row of toasts.
+    func announceSaved(_ event: DownloadQueueEvent, now: Date = Date()) {
+        guard case .taskCompleted(_, let message) = event, !message.isEmpty else { return }
+        let isFollowUp = savedNotice.map { now.timeIntervalSince($0.date) < SavedNotice.lifetime } ?? false
+        let count = isFollowUp ? (savedNotice?.count ?? 0) + 1 : 1
+        savedNotice = SavedNotice(text: count == 1 ? message : "✓ \(count) 个下载都已保存", count: count, date: now)
     }
 
     /// A finished task may be cleared from the list before its card is used again.

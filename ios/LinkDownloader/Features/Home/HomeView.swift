@@ -138,6 +138,13 @@ struct HomeView: View {
                 deferredAutoSubmitText = nil
                 submitText(pending)
             }
+            .onChange(of: viewModel.savedNotice) { _, notice in
+                // Other pages are on top while the path is not empty; the download list has its own message.
+                // An old notice can arrive late, when this page comes back.
+                guard let notice, router.path.isEmpty, !router.isSettingsSheetPresented,
+                      Date().timeIntervalSince(notice.date) < SavedNotice.lifetime else { return }
+                router.showToast(notice.text)
+            }
             .onChange(of: env.nickname) { _, newName in
                 greeting = Greetings.pick(nickname: newName, avoiding: greeting)
             }

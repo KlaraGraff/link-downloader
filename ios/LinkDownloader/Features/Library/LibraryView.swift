@@ -51,6 +51,8 @@ struct LibraryView: View {
     @State private var playerTarget: MediaPlayerTarget?
     @State private var openTask: Task<Void, Never>?
     @State private var detailItem: HistoryItem?
+    @State private var shareTarget: HistoryItem?
+    @State private var sharedCopy: PreparedMediaExport?
     @State private var commentsTarget: LibraryCommentsTarget?
     @State private var isSectionEditorPresented: Bool = false
 
@@ -137,6 +139,18 @@ struct LibraryView: View {
                 )
             }
         }
+        .sheet(item: $shareTarget, onDismiss: {
+            sharedCopy?.removeTemporaryCopy()
+            sharedCopy = nil
+        }) { item in
+            if let vm = viewModel {
+                MediaShareSheet(title: item.title, export: $sharedCopy) { onProgress in
+                    try await vm.prepareExport(for: item, onProgress: onProgress)
+                } onFailure: { message in
+                    router.showToast("无法分享：\(message)")
+                }
+            }
+        }
         .sheet(item: $commentsTarget) { target in
             CommentsExportSheet(
                 media: target.media,
@@ -161,12 +175,7 @@ struct LibraryView: View {
         ) { result in
             let current = preparedExport
             preparedExport = nil
-            if let current, current.shouldDeleteTempFileOnCompletion {
-                let tempURL = current.fileURL
-                Task.detached(priority: .utility) {
-                    try? FileManager.default.removeItem(at: tempURL)
-                }
-            }
+            current?.removeTemporaryCopy()
             switch result {
             case .success:
                 router.showToast("已导出文件")
@@ -506,13 +515,24 @@ struct LibraryView: View {
             }
         }
 
-        if let shareURL = shareableURL(for: item) {
-            ShareLink(item: shareURL, subject: Text(item.title)) {
+        switch LibraryViewModel.shareSource(for: item) {
+        case .file(let url):
+            ShareLink(item: url, subject: Text(item.title)) {
                 Label("分享", systemImage: "square.and.arrow.up")
             }
-        } else {
-            ShareLink(item: item.sourceURL.isEmpty ? item.title : item.sourceURL) {
-                Label("分享链接", systemImage: "square.and.arrow.up")
+        case .photos(let count):
+            Button {
+                shareTarget = item
+            } label: {
+                Label(count > 1 ? "分享第一张" : "分享", systemImage: "square.and.arrow.up")
+            }
+        case nil:
+            EmptyView()
+        }
+
+        if let link = URL(string: item.sourceURL), !item.sourceURL.isEmpty {
+            ShareLink(item: link) {
+                Label("分享链接", systemImage: "link")
             }
         }
 
@@ -756,16 +776,6 @@ struct LibraryView: View {
         if item.kind == .pan { return "externaldrive" }
         if item.savedURI.hasPrefix("photos://") { return "play.rectangle.fill" }
         return "doc.fill"
-    }
-
-    private func shareableURL(for item: HistoryItem) -> URL? {
-        if let url = URL(string: item.savedURI), url.isFileURL {
-            return url
-        }
-        if let url = URL(string: item.sourceURL), !item.sourceURL.isEmpty {
-            return url
-        }
-        return nil
     }
 
     private func openHistoryItem(_ item: HistoryItem, vm: LibraryViewModel) {
