@@ -158,6 +158,12 @@ final class LibraryViewModel {
         return asset
     }
 
+    /// Everything the app's player can't show, including a video this device can't decode, stays in Quick Look.
+    static func opensInPlayer(_ url: URL) async -> Bool {
+        guard RootMediaPresenter.playableExtensions.contains(url.pathExtension.lowercased()) else { return false }
+        return await NativeMediaSaver.defaultPlayabilityCheck(for: url)
+    }
+
     /// Prepares a file URL suitable for `.fileExporter` without blocking the main thread.
     func prepareExport(for item: HistoryItem) async throws -> PreparedMediaExport {
         isPreparingExport = true

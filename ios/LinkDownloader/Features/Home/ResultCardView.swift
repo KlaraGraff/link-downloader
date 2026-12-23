@@ -356,6 +356,10 @@ struct ResultCardView: View {
                 .stroke(palette.border, lineWidth: 1)
         )
         .onTapGesture(perform: onOpenDownloaded)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("封面")
+        .accessibilityAddTraits(.isButton)
+        .accessibilityIdentifier("resultCard.cover")
     }
 
     private func galleryStrip(media: ParsedMedia, pickedImages: Set<Int>?) -> some View {

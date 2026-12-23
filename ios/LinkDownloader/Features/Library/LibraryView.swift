@@ -49,6 +49,7 @@ struct LibraryView: View {
 
     @State private var quickLookURL: URL?
     @State private var playerTarget: MediaPlayerTarget?
+    @State private var openTask: Task<Void, Never>?
     @State private var detailItem: HistoryItem?
     @State private var commentsTarget: LibraryCommentsTarget?
     @State private var isSectionEditorPresented: Bool = false
@@ -394,7 +395,7 @@ struct LibraryView: View {
                         Button(role: .destructive) {
                             deleteHistoryItem(item, vm: vm)
                         } label: {
-                            Label("删除", systemImage: "trash")
+                            Label("删除记录", systemImage: "trash")
                         }
                     }
                     .swipeActions(edge: .leading, allowsFullSwipe: false) {
@@ -769,8 +770,12 @@ struct LibraryView: View {
 
     private func openHistoryItem(_ item: HistoryItem, vm: LibraryViewModel) {
         feedbackTrigger += 1
-        Task {
+        openTask?.cancel() // only the last tap opens something
+        openTask = Task {
             let asset = await vm.resolveOpenAsset(for: item)
+            var inPlayer = true
+            if case .localFile(let url) = asset { inPlayer = await LibraryViewModel.opensInPlayer(url) }
+            guard !Task.isCancelled, playerTarget == nil, quickLookURL == nil else { return }
             switch asset {
             case .photoLibrary(let localIdentifier):
                 playerTarget = MediaPlayerTarget(
@@ -779,7 +784,11 @@ struct LibraryView: View {
                     history: item
                 )
             case .localFile(let url):
-                quickLookURL = url
+                if inPlayer {
+                    playerTarget = MediaPlayerTarget(title: item.title, source: .localFile(url), history: item)
+                } else {
+                    quickLookURL = url
+                }
             case .missing:
                 router.showToast("原文件不存在或已被移动")
             }

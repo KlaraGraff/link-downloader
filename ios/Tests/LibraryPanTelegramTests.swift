@@ -309,6 +309,22 @@ final class LibraryPanTelegramTests: XCTestCase {
 
     // MARK: - Library Tests
 
+    func testHistoryFileOpensInPlayerOnlyWhenItCanPlay() async throws {
+        let root = try AppTestIsolationGuard.makeIsolatedTempRoot(prefix: "history-open")
+        defer { try? FileManager.default.removeItem(at: root) }
+        // One second of silence: 8 kHz, mono, 8-bit PCM.
+        func le(_ value: UInt32, _ bytes: Int) -> Data { Data((0..<bytes).map { UInt8(truncatingIfNeeded: value >> ($0 * 8)) }) }
+        var wav = Data("RIFF".utf8) + le(8036, 4) + Data("WAVEfmt ".utf8) + le(16, 4)
+        wav += le(1, 2) + le(1, 2) + le(8000, 4) + le(8000, 4) + le(1, 2) + le(8, 2)
+        wav += Data("data".utf8) + le(8000, 4) + Data(repeating: 128, count: 8000)
+        for (name, data, expected) in [("a.wav", wav, true), ("broken.mp4", Data("x".utf8), false), ("a.pdf", wav, false)] {
+            let url = root.appendingPathComponent(name)
+            try data.write(to: url)
+            let opens = await LibraryViewModel.opensInPlayer(url)
+            XCTAssertEqual(opens, expected, name)
+        }
+    }
+
     func testLibraryHistoryDetailsInspectsMediaAndLoadsRows() async throws {
         let localItem = HistoryItem(
             id: 10,
