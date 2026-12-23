@@ -466,12 +466,16 @@ struct HomeView: View {
 
             Button {
                 Task {
-                    let count = await viewModel.enqueueAllReady()
-                    if count > 0 {
+                    guard let result = await viewModel.enqueueAllReady() else { return }
+                    if result.enqueued > 0 {
                         await refreshActiveTaskBadge()
-                        router.showToast("已将 \(count) 个视频加入下载队列")
-                    } else if viewModel.readyVideoCount > 0 {
-                        router.showToast("加入下载失败，请重试")
+                    }
+                    if result.failed > 0 {
+                        router.showToast("\(result.failed) 个视频加入下载失败，请重试")
+                    } else if result.enqueued > 0 {
+                        router.showToast("已将 \(result.enqueued) 个视频加入下载队列")
+                    } else if result.skipped > 0 {
+                        router.showToast("这些视频都已经在下载或下载好了")
                     }
                 }
             } label: {
@@ -520,6 +524,7 @@ struct HomeView: View {
             .foregroundStyle(palette.text)
             .lineLimit(1...5)
             .focused($isInputFocused)
+            .accessibilityIdentifier("home.linkInput")
             .submitLabel(.go)
             .onSubmit {
                 submitText(viewModel.inputText)

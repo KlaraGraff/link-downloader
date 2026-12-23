@@ -538,6 +538,102 @@ final class HomeAndTasksTests: XCTestCase {
                            sourceURL: Self.coverLink, savedURI: uri)
     }
 
+    /// Holds every `enqueue` until released, like a slow database write.
+    private actor SlowQueue: DownloadQueue {
+        let base = FakeDownloadQueue()
+        private var waiting: [CheckedContinuation<Void, Never>] = []
+        var waitingCount: Int { waiting.count }
+
+        func release() {
+            waiting.forEach { $0.resume() }
+            waiting = []
+        }
+        func tasks() async -> [DownloadTaskRecord] { await base.tasks() }
+        func enqueue(media: ParsedMedia, optionIndex: Int, flags: DownloadFlags, clipRange: TimeRangeSeconds?,
+                     pickedImageIndices: [Int]?) async throws -> DownloadTaskRecord {
+            await withCheckedContinuation { waiting.append($0) }
+            return try await base.enqueue(media: media, optionIndex: optionIndex, flags: flags, clipRange: clipRange,
+                                          pickedImageIndices: pickedImageIndices)
+        }
+        func pause(taskID: String, reason: PauseReason) async {}
+        func resume(taskID: String, bypassMeteredGuard: Bool) async {}
+        func cancel(taskID: String) async {}
+        func retry(taskID: String) async {}
+        func remove(taskID: String) async {}
+        func clearFinished() async {}
+        func recoverAfterLaunch() async {}
+        func pauseAll(reason: PauseReason) async {}
+        func resumeHeldByNetwork() async {}
+        func reclaimFromBackground(taskIDs: [String]) async {}
+        func waitForStops(until isExpired: @escaping @Sendable () -> Bool) async {}
+        func events() async -> AsyncStream<DownloadQueueEvent> { await base.events() }
+    }
+
+    func testDownloadAllAndSingleDownloadTogetherAddOneTask() async throws {
+        let queue = SlowQueue()
+        let vm = HomeViewModel(parseService: MockParseService(), downloadQueue: queue, panEngine: FakePanEngine(),
+                               mediaSaver: FileSaver())
+        await vm.submitVideoURLs([Self.coverLink])
+        let cardID = try XCTUnwrap(vm.cards.first?.id)
+
+        let single = Task { try await vm.enqueueCard(cardID: cardID) }
+        while await queue.waitingCount == 0 { await Task.yield() }
+        var result = await vm.enqueueAllReady()
+        XCTAssertEqual(result, .init(skipped: 1))
+        await queue.release()
+        _ = try await single.value
+
+        vm.cards.first?.enqueuedTaskIDs = []
+        let all = Task { await vm.enqueueAllReady() }
+        while await queue.waitingCount == 0 { await Task.yield() }
+        let second = try await vm.enqueueCard(cardID: cardID)
+        XCTAssertNil(second)
+        result = await vm.enqueueAllReady()
+        XCTAssertNil(result)
+        await queue.release()
+        result = await all.value
+        XCTAssertEqual(result, .init(enqueued: 1))
+        let count = await queue.tasks().count
+        XCTAssertEqual(count, 2)
+    }
+
+    func testDownloadAllSkipsCardsWithTheirOwnDownload() async throws {
+        let queue = FakeDownloadQueue()
+        let vm = HomeViewModel(parseService: MockParseService(), downloadQueue: queue, panEngine: FakePanEngine(),
+                               mediaSaver: FileSaver(missing: ["photos://gone"]))
+        await vm.submitVideoURLs([Self.coverLink, "https://www.bilibili.com/video/BV2"])
+        let first = try XCTUnwrap(vm.cards.first)
+        let started = try await vm.enqueueCard(cardID: first.id)
+        let task = try XCTUnwrap(started)
+
+        var result = await vm.enqueueAllReady()
+        XCTAssertEqual(result, .init(enqueued: 1, skipped: 1))
+        result = await vm.enqueueAllReady()
+        XCTAssertEqual(result, .init(skipped: 2))
+
+        // Cancelled: may be downloaded again.
+        await queue.cancel(taskID: task.id)
+        result = await vm.enqueueAllReady()
+        XCTAssertEqual(result, .init(enqueued: 1, skipped: 1))
+
+        // Finished and cleared from the list: only a file that still exists counts.
+        for id in first.enqueuedTaskIDs { await queue.cancel(taskID: id) }
+        await queue.clearFinished()
+        vm.rememberSavedFile(.taskCompleted(task.updating(status: .done, savedURI: "photos://here"), toastMessage: ""))
+        result = await vm.enqueueAllReady()
+        XCTAssertEqual(result, .init(skipped: 2))
+        first.savedFiles = ["photos://gone": Date()]
+        result = await vm.enqueueAllReady()
+        XCTAssertEqual(result, .init(enqueued: 1, skipped: 1))
+
+        // "Already in Photos" has no address, but must not lead to a second copy.
+        for id in first.enqueuedTaskIDs { await queue.cancel(taskID: id) }
+        await queue.clearFinished()
+        vm.rememberSavedFile(.taskUpdated(task.updating(status: .done)))
+        result = await vm.enqueueAllReady()
+        XCTAssertEqual(result, .init(skipped: 2))
+    }
+
     func testCoverBeforeAndDuringDownloadOpensNothing() async throws {
         var result = try await lookUpCover()
         XCTAssertEqual(result, .notReady(started: false))

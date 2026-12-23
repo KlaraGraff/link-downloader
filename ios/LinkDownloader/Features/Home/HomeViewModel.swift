@@ -27,6 +27,10 @@ final class HomeResultCard: Identifiable {
     var enqueuedTaskIDs: Set<String> = []
     /// Files saved by this card's tasks, kept after the task list is cleared.
     var savedFiles: [String: Date] = [:]
+    /// The user confirmed that an uncertain save is in Photos; it has no address to check.
+    var isSaveConfirmed = false
+    /// Set while a download is being added, so another tap can't add it twice.
+    var isEnqueuing = false
     var isSavingCover: Bool = false
 
     init(
@@ -316,6 +320,7 @@ final class HomeViewModel {
 
     private var batchCounter: Int = 0
     private var activeParseBatches: Int = 0
+    private var isEnqueuingAll = false
 
     /// Maximum number of concurrent video parse tasks per batch (PLAN.md §6).
     nonisolated static let maxConcurrentVideoParses = 3
@@ -684,6 +689,9 @@ final class HomeViewModel {
     ) async throws -> DownloadTaskRecord? {
         guard let card = cards.first(where: { $0.id == cardID }),
               case .video(let media, let selectedIndex, let picked) = card.state else { return nil }
+        guard !card.isEnqueuing else { return nil }
+        card.isEnqueuing = true
+        defer { card.isEnqueuing = false }
         let idx = optionIndex ?? selectedIndex
         let resolvedFlags = flags ?? downloadDefaults
         if let clipRange { card.lastClipRange = clipRange }
@@ -699,18 +707,50 @@ final class HomeViewModel {
         return record
     }
 
-    func enqueueAllReady() async -> Int {
-        let readyIDs = cards.compactMap { card -> String? in
-            if case .video = card.state { return card.id }
-            return nil
-        }
+    struct EnqueueAllResult: Equatable {
         var enqueued = 0
-        for id in readyIDs {
-            if (try? await enqueueCard(cardID: id)) != nil {
-                enqueued += 1
+        var skipped = 0
+        var failed = 0
+    }
+
+    /// Adds every ready card that has no download of its own yet. Nil when an earlier tap is still being handled.
+    func enqueueAllReady() async -> EnqueueAllResult? {
+        guard !isEnqueuingAll else { return nil }
+        isEnqueuingAll = true
+        defer { isEnqueuingAll = false }
+        var result = EnqueueAllResult()
+        for card in cards where card.parsedMedia != nil {
+            if await hasOwnDownload(card) {
+                result.skipped += 1
+                continue
+            }
+            do {
+                if try await enqueueCard(cardID: card.id) != nil {
+                    result.enqueued += 1
+                } else {
+                    result.skipped += 1 // just added by its own button, or removed
+                }
+            } catch {
+                result.failed += 1
             }
         }
-        return enqueued
+        return result
+    }
+
+    /// False again once the card's downloads failed, were cancelled, or their files are gone.
+    private func hasOwnDownload(_ card: HomeResultCard) async -> Bool {
+        let known = card.enqueuedTaskIDs
+        let tasks = await downloadQueue.tasks().filter { known.contains($0.id) }
+        // Added by its own button while the list was read.
+        if card.isEnqueuing || card.enqueuedTaskIDs != known || card.isSaveConfirmed { return true }
+        // A save that Photos could not confirm waits for the user's answer; another copy could be a duplicate.
+        if tasks.contains(where: { $0.status.isActive || $0.status == .paused || $0.needsPhotoConfirmation }) {
+            return true
+        }
+        for uri in Set(card.savedFiles.keys).union(tasks.compactMap(\.savedURI)) {
+            if let asset = await mediaSaver?.resolveAsset(savedURI: uri), asset != .missing { return true }
+        }
+        return card.isEnqueuing || card.enqueuedTaskIDs != known
     }
 
     // MARK: - Episodes / Collections / Bilibili Favorites
@@ -785,15 +825,24 @@ final class HomeViewModel {
         if tasks.contains(where: { $0.status.isActive || $0.status == .paused || $0.status == .failed }) {
             return .notReady(started: true)
         }
-        let wasDownloaded = !saved.isEmpty || tasks.contains { $0.status == .done }
+        let wasDownloaded = !saved.isEmpty || card.isSaveConfirmed || tasks.contains { $0.status == .done }
         return wasDownloaded ? .missing : .notReady(started: false)
     }
 
-    /// A finished task may be cleared from the list before its cover is tapped.
+    /// A finished task may be cleared from the list before its card is used again.
     func rememberSavedFile(_ event: DownloadQueueEvent) {
-        guard case .taskCompleted(let record, _) = event, let uri = record.savedURI else { return }
+        let record: DownloadTaskRecord
+        switch event {
+        case .taskCompleted(let done, _), .taskUpdated(let done): record = done
+        default: return
+        }
+        guard record.status == .done else { return }
         for card in cards where card.enqueuedTaskIDs.contains(record.id) {
-            card.savedFiles[uri] = record.updatedAt
+            if let uri = record.savedURI {
+                card.savedFiles[uri] = record.updatedAt
+            } else {
+                card.isSaveConfirmed = true
+            }
         }
     }
 

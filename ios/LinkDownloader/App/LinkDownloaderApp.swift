@@ -60,9 +60,15 @@ struct LinkDownloaderApp: App {
             tasks = [DownloadTaskRecord(id: "pending", title: "相册测试", platform: "B站", optionLabel: "720P",
                                         status: .failed, errorMessage: MediaSaverError.photoCommitUncertain.localizedDescription)]
         }
+        // `-LD_UITEST_DOWNLOADED_VIDEO <path>`: every parsed link was downloaded before, as this local file.
+        let args = ProcessInfo.processInfo.arguments
+        var hits: [HistoryHit] = []
+        if let flag = args.firstIndex(of: "-LD_UITEST_DOWNLOADED_VIDEO"), flag + 1 < args.count {
+            hits = [HistoryHit(quality: "1080P", uri: URL(fileURLWithPath: args[flag + 1]).absoluteString, timestamp: 1)]
+        }
         let p = CoreServices.populatedPreview
         let core = CoreServices(
-            paths: .temporary(root: dataDir), pythonRuntime: p.pythonRuntime, parseService: p.parseService,
+            paths: .temporary(root: dataDir), pythonRuntime: p.pythonRuntime, parseService: FakeParseService(historyHits: hits),
             downloadStore: FakeDownloadStore(initialTasks: tasks), downloadQueue: FakeDownloadQueue(initialTasks: tasks),
             progressStore: p.progressStore, backgroundTransfer: p.backgroundTransfer, netGuard: p.netGuard,
             mediaSaver: p.mediaSaver, library: p.library, hostServices: p.hostServices, authService: p.authService,

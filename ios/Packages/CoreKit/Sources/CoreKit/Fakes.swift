@@ -94,8 +94,12 @@ public actor FakePythonRuntime: PythonRuntime {
 public actor FakeParseService: ParseService {
     private var cancelledIDs: Set<String> = []
     private var cancelledCommentJobs: Set<String> = []
+    private let historyHits: [HistoryHit]
 
-    public init() {}
+    /// `historyHits` makes every parsed video look downloaded before.
+    public init(historyHits: [HistoryHit] = []) {
+        self.historyHits = historyHits
+    }
 
     public func unwrapLinks(in text: String) async -> String {
         text
@@ -131,7 +135,8 @@ public actor FakeParseService: ParseService {
             ],
             uploader: "示例 UP 主",
             hasDanmaku: true,
-            commentCount: 128
+            commentCount: 128,
+            historyHits: historyHits
         )
     }
 
