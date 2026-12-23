@@ -167,13 +167,14 @@ class GalleryReservation:
                 return {'owner': None}  # 其它进程仍在登记，或上次写入被中断
 
     def existing(self, job, path, task):
-        from ..task_files import signature
+        from ..task_files import renumbered, signature
         entry = self.files.get(f'{job[0]}:{job[4]}')
         if entry:
             suffix, stamp = entry
             if re.fullmatch(r'(?: \(\d+\))?\.[a-zA-Z0-9]+', suffix):
                 candidate = os.path.splitext(path)[0] + suffix
-                if stamp and signature(candidate) == stamp:
+                now = signature(candidate)
+                if stamp and now and now == renumbered(stamp, now):
                     return candidate
         # 旧版或上次被中断的任务仍可凭任务清单认领，不能只看文件名。
         candidate = existing_variant(path, video=job[4])

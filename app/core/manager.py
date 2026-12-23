@@ -418,6 +418,7 @@ class DownloadManager:
 
     def _download(self, task):
         task.outputs, task.attachments = None, {}
+        task.files.rebind()
         task.stage, task.error, task._stream_progress = '', '', {}
         task.speed, task.eta = 0, None
         task.recorded, task.ended, task.began = 0.0, False, core._now_name()       # 中途重新解析、重试时名字不变，不会留下两份封面

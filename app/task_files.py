@@ -163,13 +163,23 @@ def signature(path, directory=False):
         return None
 
 
+def renumbered(saved, now):
+    """macOS 重启、重新接上移动硬盘后，同一个卷的设备号会变。路径和文件编号都没变时，返回换上现在设备号的记录。
+    大小和修改时间不动，仍由调用方逐项核对。Windows 的卷序列号不会变，不放宽。"""
+    if (os.name != 'nt' and now and isinstance(saved, list) and len(saved) == len(now)
+            and saved[0] != now[0] and saved[1] == now[1]):
+        return [now[0], *saved[1:]]
+    return saved
+
+
 def output_paths(outputs, fallback):
     """旧记录只认明确的单文件，新记录按清单核对。目录不能当成文件清单。"""
     if outputs is None:
         stamp = signature(fallback) if fallback else None
         return [(fallback, stamp)] if stamp else []
-    return [(f['path'], f['stamp']) for f in outputs if isinstance(f, dict) and f.get('stamp')
-            and isinstance(f.get('path'), str) and signature(f['path']) == f['stamp']]
+    return [(f['path'], now) for f in outputs if isinstance(f, dict) and f.get('stamp')
+            and isinstance(f.get('path'), str) and (now := signature(f['path']))
+            and now == renumbered(f['stamp'], now)]
 
 
 def batch_file_count(tasks):
@@ -196,8 +206,9 @@ def batch_paths(tasks):
             if not stamp:
                 continue
             # GetFileInformationByHandle 返回 32 位卷序列号，Python 的 st_dev 可能是 64 位。
-            volume = stamp[0] & 0xffffffff if os.name == 'nt' else stamp[0]
-            if f.get('id') == f'{volume:x}:{stamp[1]:x}' and stamp[2:] == [f.get('size'), f.get('modified')]:
+            volume, saved = stamp[0] & 0xffffffff, str(f.get('id'))
+            same = saved == f'{volume:x}:{stamp[1]:x}' if os.name == 'nt' else saved.endswith(f':{stamp[1]:x}')
+            if same and stamp[2:] == [f.get('size'), f.get('modified')]:
                 yield path, stamp
 
 
@@ -246,6 +257,16 @@ class TaskFiles:
             path = os.path.join(folder, name)
             self.stream(path)
             return path
+
+    def rebind(self):
+        """每次开始、取消和重开软件时调用：卷的设备号变了就更新登记，别的内容对不上照旧不认。"""
+        with self._lock:
+            for folder, entry in self._dirs.items():
+                entry[1] = renumbered(entry[1], signature(folder, True))
+            for path, stamp in self._files.items():
+                self._files[path] = renumbered(stamp, signature(path))
+            for folder, stamp in self._subdirs.items():
+                self._subdirs[folder] = renumbered(stamp, signature(folder, True))
 
     def stream(self, path):
         with self._lock:
@@ -429,6 +450,7 @@ class TaskFiles:
 
     def cleanup(self, old=None):
         with self._lock:
+            self.rebind()
             removed = 0
             for path, stamp in list(self._files.items()):
                 folder = os.path.dirname(path)
@@ -463,6 +485,13 @@ class TaskFiles:
     def restore(self, data):
         if not isinstance(data, dict):
             return
+        # 移动硬盘还没接上时先留着登记，不然下次存盘就把进度忘了。用之前仍会逐项核对。
+        away = not os.path.lexists(self.root)
+
+        def same(path, saved, directory=False):
+            now = signature(path, directory)
+            return away or bool(now) and now == renumbered(saved, now)
+
         for key in ('dirs', 'files', 'subdirs'):
             entries = data.get(key)
             if not isinstance(entries, dict):
@@ -473,11 +502,12 @@ class TaskFiles:
                 if key == 'dirs':
                     if (len(value) == 2 and isinstance(value[0], str) and value[1]
                             and re.fullmatch(r'\.vd-[a-f0-9]{16}', os.path.basename(path))
-                            and signature(path, True) == value[1]):
+                            and isinstance(value[1], list) and len(value[1]) == 2 and same(path, value[1], True)):
                         self._dirs[path] = value
                 elif key == 'subdirs':
                     if (os.path.dirname(path) in self._dirs and os.path.basename(path) == '弹幕数据'
-                            and signature(path, True) == value):
+                            and len(value) == 2 and same(path, value, True)):
                         self._subdirs[path] = value
-                elif len(value) == 4 and signature(path) == value:
+                elif len(value) == 4 and same(path, value):
                     self._files[path] = value
+        self.rebind()
