@@ -34,7 +34,8 @@ func (m *Manager) checkSingleResume(t *Task, verifiable bool) {
 				return
 			}
 		}
-		if !t.Recheck {
+		// 下载中途拔掉硬盘：刷盘失败，进度已清零，文件却可能比登记的新。没有进度要保，和异常退出一样处理。
+		if !t.Recheck && (t.State.Started || t.Downloaded > 0) {
 			return
 		}
 		before := t.Outputs[0]

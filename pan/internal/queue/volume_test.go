@@ -147,6 +147,77 @@ func TestRemoveOnRenumberedVolume(t *testing.T) {
 	}
 }
 
+// 两块新格式化的盘，先后建的目录编号一样。只有空目录、没有这个任务的文件时，不是我们的盘。
+func TestRemoveKeepsFoldersOfAnotherDisk(t *testing.T) {
+	m := newManager(t, t.TempDir(), t.TempDir(), nil, nil)
+	defer m.Close()
+	root := t.TempDir()
+	dir := filepath.Join(root, "share")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	v := &Task{ID: "x", FilePath: filepath.Join(dir, "a.bin"), SaveDir: dir, Root: root, Tracking: true,
+		Outputs: []OutputFile{{ID: "dead:1", Size: 4}}, Parents: recordParents(root, []string{"share"})}
+	otherDevice(v.Parents)
+	m.removeLocal(v, false, true)
+	if _, err := os.Lstat(dir); err != nil {
+		t.Fatalf("别的盘上的空目录不能删：%v", err)
+	}
+}
+
+// 下载中途拔掉硬盘：进度已清零，盘上的文件比登记的新。
+func TestPulledOutDuringDownloadStartsOver(t *testing.T) {
+	for name, edit := range map[string]func(*Task){
+		"设备号没变": func(v *Task) { v.Outputs[0].Modified-- },
+		"设备号变了": func(v *Task) { v.Outputs[0].Modified--; otherDevice(v.Outputs) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, id, path, data := reopenHalfway(t, func(v *Task) {
+				_, ino, _ := strings.Cut(v.Outputs[0].ID, ":")
+				now, _ := identify(v.FilePath+partialExt, "", false)
+				if !strings.HasSuffix(now.ID, ":"+ino) {
+					t.Fatalf("不是同一个文件：%s %s", now.ID, ino)
+				}
+				v.Outputs[0].ID = now.ID
+				edit(v)
+				v.State, v.Downloaded = engine.State{Size: v.Size}, 0
+			})
+			before, err := os.ReadFile(path + partialExt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := singleResult(t, m, id)
+			if got.Status != StatusCompleted || got.FilePath == path || got.Notice == "" {
+				t.Fatalf("应另起新文件下完：%s %s %s", got.Status, got.Error, got.FilePath)
+			}
+			sameFile(t, got.FilePath, data)
+			sameFile(t, path+partialExt, before)
+		})
+	}
+}
+
+// 有整文件校验值时，异常退出后同一个文件可以接着用；设备号也变了就分不清，不能接。
+func TestCrashWithChecksumNeedsTheSameNumber(t *testing.T) {
+	m := newManager(t, t.TempDir(), t.TempDir(), nil, nil)
+	defer m.Close()
+	path := filepath.Join(t.TempDir(), "a.bin")
+	if err := os.WriteFile(path+partialExt, []byte("part"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, moved := range []bool{false, true} {
+		v := &Task{ID: "x", FilePath: path, Tracking: true, Recheck: true, Downloaded: 2,
+			State: engine.State{Size: 9, Started: true}, Outputs: recordOutputs(path+partialExt, nil, false)}
+		v.Outputs[0].Modified--
+		if moved {
+			otherDevice(v.Outputs)
+		}
+		m.checkSingleResume(v, true)
+		if kept := v.FilePath == path && v.Downloaded == 2; kept == moved {
+			t.Fatalf("设备号变了=%v，接着用=%v", moved, kept)
+		}
+	}
+}
+
 func TestTorrentOnRenumberedVolume(t *testing.T) {
 	m := newManager(t, t.TempDir(), t.TempDir(), nil, nil)
 	defer m.Close()

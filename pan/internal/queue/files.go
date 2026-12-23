@@ -64,7 +64,7 @@ func inspectOutput(base, rel string, dir bool) (OutputFile, error) {
 }
 
 // macOS 重启、重新接上移动硬盘后，同一个卷的设备号会变。路径、文件编号、大小和修改时间都没变，
-// 才换上现在的设备号；目录只登记过编号，而且只在空了以后才删。界面可能还拿着旧切片，所以另建一份。
+// 才换上现在的设备号。界面可能还拿着旧切片，所以另建一份。
 func rebindOutputs(base string, files []OutputFile, dir bool) []OutputFile {
 	files = slices.Clone(files)
 	for i, f := range files {
@@ -81,7 +81,14 @@ func (m *Manager) rebind(t *Task, path string) {
 	if t.FilePath == "" {
 		return
 	}
-	outputs, parents := rebindOutputs(path, t.Outputs, false), rebindOutputs(t.Root, t.Parents, true)
+	outputs, parents := rebindOutputs(path, t.Outputs, false), t.Parents
+	// 目录只登记过编号，两块新格式化的盘会一样。盘上认出了这个任务的文件，才认目录。
+	if slices.ContainsFunc(outputs, func(f OutputFile) bool {
+		now, ok := identify(path, f.Relative, false)
+		return ok && now == f
+	}) {
+		parents = rebindOutputs(t.Root, t.Parents, true)
+	}
 	m.mu.Lock()
 	t.Outputs, t.Parents = outputs, parents
 	m.mu.Unlock()

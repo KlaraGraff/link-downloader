@@ -920,8 +920,8 @@
         "pan/internal/queue/single_file.go",
         "pan/internal/queue/volume_test.go"
       ],
-      "max_changed_lines": 240,
-      "reason": "Saved file IDs include the device number, which can change for the same volume after a restart or reconnect. Unfinished tasks then failed for good. The call in manager.go is counted under P23.",
+      "max_changed_lines": 300,
+      "reason": "Saved file IDs include the device number, which can change for the same volume after a restart or reconnect. Unfinished tasks then failed for good. A drive pulled out during a download left a newer file without saved progress, which also failed for good; it now starts over in a new file. The call in manager.go is counted under P23.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Keep unfinished downloads on external drives and after a restart on Unix systems."
