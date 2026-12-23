@@ -201,7 +201,8 @@ class GalleryReservation:
 
 def _publish_new(tmp, dest):
     """重新下载也只用空闲名称，检查签名后再替换仍可能覆盖刚换入的文件。"""
-    from ..task_files import _move_new
+    from ..task_files import _move_new, flush
+    flush(tmp)
     stem, ext = os.path.splitext(dest)
     for candidate in _numbered(stem):
         try:

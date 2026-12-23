@@ -1,4 +1,5 @@
 """电脑版下载队列、进度与收尾。"""
+import contextlib
 import copy
 import glob
 import os
@@ -743,6 +744,9 @@ class DownloadManager:
             hint = f'{len(errors)} 个文件下载失败：{msg}（点重试会接着下没下好的）' if got['done'] else msg
             self._fail_task(task, error=hint, error_raw=raw)
             return
+        # 上次只差这一步时，重试没有新文件，也要再写一次
+        if not self._flushed(task, os.path.dirname(completed[0])):
+            return
         task.outputs = [outputs[k] for k in sorted(outputs) if outputs[k]]
         task.filepath = task._expected_name
         if len(jobs) == 1:      # 只有一个文件：扩展名可能按真实格式改过
@@ -824,7 +828,24 @@ class DownloadManager:
             time.sleep(0.2)
         return bool(task._stop)
 
+    def _flushed(self, task, folder, file=''):
+        """写到盘上才能算完成。写不进去就算失败，文件都留着。"""
+        from ..task_files import flush, flush_folders
+        try:
+            if file:
+                flush(file)
+            flush_folders(folder, task.out_dir)
+            return True
+        except OSError as e:
+            hint, raw = core.friendly_error(e, task.video.url)
+            self._fail_task(task, error=hint, error_raw=raw)
+            return False
+
     def _finish(self, task, exists=False):
+        # 直播边录边写在最终的位置，没有移出这一步
+        if task.live and task.filepath and not self._flushed(task, os.path.dirname(task.filepath), task.filepath):
+            task.files.release()
+            return
         task.progress, task.speed, task.eta, task.stage = 1.0, 0, None, ''
         size = _file_size(task.filepath)
         if size:
@@ -1085,16 +1106,23 @@ class DownloadManager:
         self.log('info', f'[任务{task.id}] 字幕已放进视频文件：{"、".join(core.sub_name(x, x in autos) for x, _ in files)}')
 
     @staticmethod
-    def _publish_audio(source, target):
-        from ..task_files import _move_new
+    def _publish_audio(source, target, root=None):
+        from ..task_files import _move_new, flush, flush_folders
+        flush(source)
         base = os.path.splitext(target)[0]
         for i in range(1, 10001):
             path = target if i == 1 else f'{base} ({i}).m4a'
             try:
                 _move_new(source, path)
-                return path
             except FileExistsError:
                 continue
+            try:
+                flush_folders(os.path.dirname(path), root or os.path.dirname(path))
+            except OSError:
+                with contextlib.suppress(OSError):
+                    _move_new(path, source)     # 放回临时目录，随任务清理，重试不会多出一份
+                raise
+            return path
         raise OSError('同名音频太多，请更换下载目录')
 
     def _extract_audio(self, task, source):
@@ -1119,7 +1147,7 @@ class DownloadManager:
             task.files.remember(temp)
         if task._stop:
             raise InterruptedError()
-        return self._publish_audio(temp, task._expected_name)
+        return self._publish_audio(temp, task._expected_name, task.out_dir)
 
     def _make_gif(self, task):
         """X 的动图：把下载下来的 MP4 转成 GIF，转好后删掉 MP4（想要 MP4 的可以选「MP4 视频」）"""
