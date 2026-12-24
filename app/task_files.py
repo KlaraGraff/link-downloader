@@ -460,13 +460,21 @@ class TaskFiles:
                     f.write(b'\n' + json.dumps([name, *entry]).encode() + b'\n')
                 booked[name] = entry
 
+    def _claim_rest(self):
+        """停下来或清理时，认回 collect 不知道的文件，比如转换到一半的 MP3。下载中不能认：还在改名、改写。"""
+        for folder in self._open & self._dirs.keys():
+            if signature(folder, True) == self._dirs[folder][1]:
+                with contextlib.suppress(OSError):
+                    self._read_book(folder)
+
     def _read_book(self, folder):
-        """软件被强制关掉后，按清单认回隐藏目录里的文件。名字、编号、创建时间都对得上才认。只能清理，不能续传：没确认写完。"""
+        """按清单认回隐藏目录里的文件。名字、编号、创建时间都对得上才认。只能清理，不能续传：没确认写完。"""
         book = os.path.join(folder, _BOOK)
-        if not _still(book, self._books[folder]):
+        if folder not in self._books or not _still(book, self._books[folder]):
             return
         with open(book, 'rb') as f:
             lines = f.read().splitlines()
+        there = set(map(same_name, os.listdir(folder)))
 
         def known(path):
             stamp, now = self._files.get(path), signature(path)
@@ -483,8 +491,9 @@ class TaskFiles:
             except (ValueError, TypeError):
                 continue
             # 下载、合并完会去掉 .part、.temp，还是同一个文件
-            for path in {os.path.join(folder, n) for n in (name, name.removesuffix('.part'), re.sub(r'\.temp(\.\w+)$', r'\1', name))}:
-                if path not in self._made and not known(path) and signature(path) and _still(path, born):
+            for path in {os.path.join(folder, n) for n in (name, name.removesuffix('.part'), re.sub(r'\.temp(\.\w+)$', r'\1', name))
+                         if same_name(n) in there}:
+                if path not in self._made and path not in self._sealed and not known(path) and signature(path) and _still(path, born):
                     claim(path)
                 if not known(path):
                     continue
@@ -572,9 +581,10 @@ class TaskFiles:
     def sync(self):
         """状态改成暂停或失败之前，在下载线程里调用。已经确认过、之后没再用过的不用看硬盘：硬盘可能正好没接上。"""
         with self._lock:
+            self._claim_rest()
             for path, stamp in list(self._files.items()):       # 还没收到数据的空文件不用留，ExFAT 上它的编号也不固定
                 if (os.path.dirname(path) in self._open and stamp[2] == 0 and path not in self._sealed
-                        and signature(path) in (stamp, [self._dirs[os.path.dirname(path)][1][0], *stamp[1:]])):
+                        and (signature(path) or [0])[1:] == stamp[1:]):
                     with contextlib.suppress(OSError):
                         os.remove(path)
                         del self._files[path]
@@ -685,8 +695,7 @@ class TaskFiles:
             stamp = signature(path)
             if not stamp or not identity or signature(folder, True) != identity or not self._inside(path):
                 raise OSError('下载文件位置已变化，请重新下载')
-            saved = self._files.get(path, stamp)
-            if not changed and saved != stamp and saved != [None, *stamp[1:]]:      # None：collect 刚认出来的转换结果
+            if not changed and path in self._files and self._files[path] != stamp:
                 raise OSError('下载文件已变化，请重新下载')
             self._files[path] = stamp
             self._sealed.add(path)
@@ -814,7 +823,6 @@ class TaskFiles:
                         exact.update(name + x for x in ('', '.part', '.part.vdstate', '.part.vdstate.tmp', '.ytdl', '.ytdl.tmp'))
                 ours = {same_name(x): x for x in exact}
                 with contextlib.suppress(OSError):
-                    booked = {same_name(n): (os.path.join(folder, n), born) for n, born in self._booked.get(folder, {}).items()}
                     for listed in map(same_name, os.listdir(folder)):
                         whole = ours.get(listed)
                         name = whole or ours.get(re.sub(r'-Frag\d+(?:\.part)?$', '', listed))
@@ -823,12 +831,6 @@ class TaskFiles:
                             path = os.path.join(folder, name if whole else name + re.search(r'-Frag\d+(?:\.part)?$', listed)[0])
                             if path not in self._sealed and (path not in self._made or self._ours(path)):
                                 self.remember(path)
-                        elif listed in booked:      # ffmpeg 转换出来的。可能只有一半，还没交回就只能清理，不能当成做好的接着用
-                            path, born = booked[listed]
-                            now = signature(path)
-                            if now and path not in self._sealed and path not in self._made and self._files.get(path) != now \
-                                    and _still(path, born):
-                                self._files[path] = [None, *now[1:]]
 
     def cleanup(self, old=None, keep=None, active=False):
         """old：只清理这个成品名的。keep：留下这个临时目录，其余的都清理。active：只清理这一次下载用的目录。"""
@@ -838,6 +840,7 @@ class TaskFiles:
 
         with self._lock:
             self.rebind()
+            self._claim_rest()
             if not old:
                 self._forget_moves()
             removed = 0
@@ -893,6 +896,7 @@ class TaskFiles:
                         del self._dirs[folder]
                         self._books.pop(folder, None)
                         self._unread.discard(folder)
+                        self._open.discard(folder)
             return removed
 
     def dump(self):

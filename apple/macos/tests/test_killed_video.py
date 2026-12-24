@@ -350,11 +350,39 @@ class KilledVideoTest(unittest.TestCase):
                 self.assertEqual(list(self.root.iterdir()), [])
 
     def test_converted_file_is_handed_over(self):
+        """The list is saved during the conversion; then the cover is put in, which replaces the file."""
         files, video = self.start()
-        self.write(files, video.with_suffix('.mp3'), b'whole')
+        audio = self.write(files, video.with_suffix('.mp3'))
         files.collect()
-        files.finished(str(video.with_suffix('.mp3')))
-        self.assertTrue(files.check(str(video.with_suffix('.mp3'))))
+        audio.write_bytes(b'whole')
+        files.collect()
+        self.write(files, video.with_name('a.temp.mp3'), b'with cover').replace(audio)
+        files.collect()
+        files.finished(str(audio))
+        files.sync()
+        self.assertTrue(files.check(str(audio)))
+        audio.write_bytes(b'edited by the user')
+        files.sync()
+        files.cleanup()
+        self.assertEqual(self.names(), ['a.mp3'])
+
+    def test_failure_after_the_folder_is_gone(self):
+        files, video = self.start()
+        part = self.write(files, video.with_name('a.mp4.part'), b'')
+        files.collect()         # saved while the file was still empty
+        part.write_bytes(b'x')
+        part.rename(video)
+        files.collect()
+        files.cleanup(active=True)
+        self.assertEqual(list(self.root.iterdir()), [])
+        files.sync()
+        files.cleanup()
+
+    def test_cancel_while_converting(self):
+        files, video = self.start()
+        self.write(files, video.with_name('a.flac'))
+        files.cleanup()         # cancelled while running: no stop before it
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_emptied_folder(self):
         saved, video = self.download()
