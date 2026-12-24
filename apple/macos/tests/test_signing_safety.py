@@ -56,6 +56,8 @@ case "$tool" in
                 echo '    [Key] com.apple.security.cs.allow-jit'
                 echo '    [Value] [Bool] true'
             fi
+        elif [[ $1 == --verify && ${!#} == */.release.* && -n ${BAD_COPY:-} ]]; then
+            exit 18
         elif [[ $1 == --force && ${!#} == */Helpers/LinkPlayer.app && ${BAD_PLAYER:-} == failure ]]; then
             exit 17
         elif [[ $2 == --timestamp && ! -e retried ]]; then
@@ -77,7 +79,28 @@ case "$tool" in
     hdiutil)
         case $1 in
             create) touch "${!#}" ;;
-            attach) image=${!#}; cp -R "${image%/*}/dmg/链接解析下载器.app" "$6/" ;;
+            attach)
+                image=${!#}
+                cp -R "${image%/*}/dmg/链接解析下载器.app" "$6/"
+                echo "$6" > disk
+                printf '/dev/disk5\tGUID_partition_scheme\t\n/dev/disk5s1\tApple_HFS\t%s\n' "$6" ;;
+            detach)
+                # As on macOS: a busy eject still unmounts, so the mount path stops working.
+                [[ -e disk ]] || exit 1
+                if [[ $2 != /dev/disk5 && ( $2 != "$(cat disk)" || -e busy ) ]]; then
+                    echo 'hdiutil: detach failed - No such file or directory' >&2
+                    exit 1
+                fi
+                echo x >> busy
+                if [[ $(grep -c x busy) -le ${BUSY:-0} ]]; then
+                    if [[ -n ${CLOSES_LATE:-} ]]; then rm disk; fi
+                    echo "hdiutil: couldn't eject \"disk5\" - Resource busy" >&2
+                    exit 16
+                fi
+                rm disk ;;
+            info)
+                [[ -z ${BAD_INFO:-} ]] || exit 1
+                if [[ -e disk ]]; then echo '/dev/disk5 GUID_partition_scheme'; fi ;;
         esac ;;
     ditto) if [[ $1 == *.app ]]; then cp -R "$1" "$2"; fi ;;
     swift)
@@ -216,3 +239,40 @@ class SigningSafetyTests(unittest.TestCase):
         self.assertIn("--keychain-profile link-123-1 --keychain", calls)
         self.assertIn(f"security list-keychains -d user -s {self.root}/login\nsecurity delete-keychain", calls)
         self.assertFalse(directory.exists())
+
+    def detaches(self):
+        calls = self.log.read_text().splitlines()
+        return [line for line in calls if line.startswith("hdiutil detach")]
+
+    def test_busy_image_is_closed_by_device_and_copy_is_checked(self):
+        self.invoke("sign_and_notarize", extra={"BUSY": "3"})
+        self.assertEqual(self.detaches(), ["hdiutil detach /dev/disk5"] * 4)
+        calls = self.log.read_text().splitlines()
+        self.assertEqual([line for line in calls if line.startswith("sleep")][-3:],
+                         ["sleep 2", "sleep 4", "sleep 6"])
+        last_detach = len(calls) - 1 - calls[::-1].index("hdiutil detach /dev/disk5")
+        self.assertTrue(any(line.startswith("codesign --verify") and "/.release." in line
+                            for line in calls[last_detach:]))
+        self.assertTrue((self.root / DMG).is_file())
+        self.assertFalse(list((self.root / "dist").glob(".release.*")))
+
+    def test_always_busy_image_fails_without_output(self):
+        for extra in ({}, {"BAD_INFO": "1"}):
+            with self.subTest(extra=extra):
+                for name in ("argv", "busy", "disk"):
+                    (self.root / name).unlink(missing_ok=True)
+                result = self.invoke("sign_and_notarize", extra={"BUSY": "99", **extra}, success=False)
+                self.assertIn(b"Could not close the disk image: /dev/disk5", result.stderr)
+                self.assertEqual(len(self.detaches()), 12)  # Main path, then cleanup.
+                self.assertFalse((self.root / DMG).exists())
+
+    def test_image_that_closes_after_an_error_is_accepted(self):
+        self.invoke("sign_and_notarize", extra={"BUSY": "1", "CLOSES_LATE": "1"})
+        self.assertEqual(len(self.detaches()), 1)
+        self.assertTrue((self.root / DMG).is_file())
+
+    def test_bad_copy_still_fails_after_busy_image(self):
+        result = self.invoke("sign_and_notarize", extra={"BUSY": "2", "BAD_COPY": "1"}, success=False)
+        self.assertEqual(result.returncode, 18)
+        self.assertEqual(len(self.detaches()), 3)
+        self.assertFalse((self.root / DMG).exists())

@@ -103,9 +103,33 @@ PYTHON
 TMP_DIR=$(mktemp -d "$ROOT_DIR/dist/.release.XXXXXXXX")
 mount="$TMP_DIR/mounted"
 mounted=0
+device=""
+
+# Another process can hold the image for a moment. The first attempt may unmount
+# the volume but fail to eject the disk; the mount path is gone by then, so use
+# the device. A failed attempt counts as closed only if hdiutil no longer lists it.
+detach_image() {
+    local attempt rc info
+    for attempt in 1 2 3 4 5 6; do
+        if hdiutil detach "$device"; then
+            return 0
+        else
+            rc=$?
+        fi
+        if [[ $device == /dev/* ]] && info=$(hdiutil info) && [[ $info != *"$device"* ]]; then
+            echo "Disk image is already closed: $device" >&2
+            return 0
+        fi
+        echo "Disk image still open ($rc) after attempt $attempt of 6: $device" >&2
+        if [[ $attempt != 6 ]]; then sleep "$((attempt * 2))"; fi
+    done
+    echo "Could not close the disk image: $device" >&2
+    return "$rc"
+}
+
 cleanup() {
     if [[ $mounted == 1 ]]; then
-        hdiutil detach "$mount" || exit 1
+        detach_image || exit 1
     fi
     rm -rf "$TMP_DIR"
 }
@@ -288,10 +312,14 @@ checked "spctl assessment" "$DMG" spctl -a -t open --context context:primary-sig
 
 # Check an installed copy, independently of the source used to build the image.
 mkdir "$mount"
-hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$DMG"
+attached=$(hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$DMG")
 mounted=1
+echo "$attached"
+# The whole disk, such as /dev/disk5, is listed before its partitions.
+device=$(awk '$1 ~ /^\/dev\/disk[0-9]+$/ { print $1; exit }' <<< "$attached")
+device=${device:-$mount}
 ditto "$mount/$APP_NAME" "$TMP_DIR/$APP_NAME"
-hdiutil detach "$mount"
+detach_image
 mounted=0
 verify_app "$TMP_DIR/$APP_NAME"
 
