@@ -51,6 +51,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private let customContinuedTaskSubmitter: ContinuedTaskSubmitter?
     private let chunkWriter = BackgroundChunkStreamWriter()
     private let pumpGate = TaskSerialGate()
+    private let reconcileGate = TaskSerialGate()
     private let handoffGate = TaskSerialGate()
 
     private let stateLock = NSLock()
@@ -825,7 +826,13 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         try await reconcileTask(taskID).count
     }
 
+    /// One at a time for each task: while one call has renamed the file but not yet updated the chunk rows,
+    /// a second one would find neither the part nor a finished download.
     private func reconcileTask(_ taskID: String) async throws -> (count: Int, ready: Bool) {
+        try await reconcileGate.withLock(for: taskID) { try await reconcileTaskLocked(taskID) }
+    }
+
+    private func reconcileTaskLocked(_ taskID: String) async throws -> (count: Int, ready: Bool) {
         await waitForPendingDelegateWrites()
 
         let completedChunks = try await store.fetchChunks(taskID: taskID, states: [.completed])
