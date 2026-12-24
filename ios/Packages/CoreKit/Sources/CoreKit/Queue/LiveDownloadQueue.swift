@@ -1931,6 +1931,9 @@ public actor LiveDownloadQueue: DownloadQueue {
         // Reclaim removes chunk records. Only do it when a live foreground transfer can take over.
         if liveHandles[taskID] != nil {
             _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
+        } else {
+            // Only a download whose parts are together can be merged without a selection. The last one may just have arrived.
+            _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
         }
 
         let progressBytes = await latestProgressDownloadedBytes(for: taskID, baseline: current.downloadedBytes)

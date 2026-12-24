@@ -652,6 +652,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
         }
     }
 
+    private var deliverLastPart: (() async throws -> Void)?
+
     private static let matchingFinish = BackgroundFinishPlan(
         videoKey: "BiliBili:BVLaunch", title: "重启后自动收尾任务", tag: "1080P", index: 0, audioOnly: false,
         extractAudio: false, gifMaxBytes: nil,
@@ -731,9 +733,168 @@ final class LiveBackgroundTransferTests: XCTestCase {
             finish: Self.matchingFinish, saves: true, clip: TimeRangeSeconds(start: 1, end: 3))
     }
 
+    /// After a restart the user resumed the task and left again before its turn came. The system went on with it, and
+    /// the last part arrives just before the user opens the app, so nothing has put the parts together yet.
+    private func exerciseLastPartJustBeforeOpening(
+        finish: BackgroundFinishPlan? = LiveBackgroundTransferTests.matchingFinish, saves: Bool = true,
+        freeSpace: @escaping LiveDownloadQueue.AvailableDiskSpaceProvider = { _ in nil },
+        onImport: @escaping @Sendable () async -> Void = {},
+        onMerge: @escaping @Sendable () async -> Void = {},
+        open: (LiveDownloadQueue, LiveBackgroundTransfer) async throws -> Void = { await LiveBackgroundTransferTests.openApp($0, $1) }
+    ) async throws {
+        let (waiting, release) = (AsyncStream<Void>.makeStream(), AsyncStream<Void>.makeStream())
+        let holds = ActorBox(false)
+        try await exerciseRelaunchAfterBackgroundFinish(
+            finish: finish, saves: saves, lastPartIsLate: true, freeSpace: freeSpace, onImport: onImport, onMerge: onMerge,
+            onLoadPreferences: {
+                guard await holds.value else { return }
+                waiting.continuation.yield()
+                for await _ in release.stream {}
+            }, launch: { queue, transfer in
+                await queue.recoverAfterLaunch()
+                await holds.mutate { $0 = true }
+                let resume = Task { await queue.resume(taskID: "bg-launch-task") }
+                for await _ in waiting.stream { break }
+                await queue.handOver(to: transfer) { false }
+                let status = await queue.tasks().first?.status
+                XCTAssertEqual(status, .backgroundDownloading)
+                await holds.mutate { $0 = false }
+                release.continuation.finish()
+                await resume.value
+                try await XCTUnwrap(deliverLastPart)()
+                try await open(queue, transfer)
+            })
+    }
+
+    /// What the app does each time it becomes active.
+    private static func openApp(_ queue: LiveDownloadQueue, _ transfer: LiveBackgroundTransfer) async {
+        await queue.reclaimFromBackground(taskIDs: await transfer.reclaimAllToForeground())
+        _ = try? await transfer.reconcilePendingChunks()
+    }
+
+    private struct Ended: Error {}
+
+    func testOpeningTheAppSavesADownloadWhoseLastPartJustArrived() async throws {
+        try await exerciseLastPartJustBeforeOpening()
+        try await exerciseLastPartJustBeforeOpening(finish: nil, saves: false) // saved by an older version
+        let wrong = BackgroundFinishPlan(
+            videoKey: "BiliBili:BVLaunch", title: "重启后自动收尾任务", tag: "1080P", index: 0, audioOnly: false,
+            extractAudio: false, gifMaxBytes: nil, files: [.init(name: "video.mp4", size: 31_999)])
+        try await exerciseLastPartJustBeforeOpening(finish: wrong, saves: false)
+    }
+
+    /// The system reports the finished download while the opened app is already putting it together, and the reverse.
+    func testOpeningTheAppAndTheSystemEventFinishTheDownloadOnce() async throws {
+        for eventFirst in [true, false] {
+            let (importing, release) = (AsyncStream<Void>.makeStream(), AsyncStream<Void>.makeStream())
+            let merges = ActorBox(0)
+            try await exerciseLastPartJustBeforeOpening(onImport: {
+                importing.continuation.yield()
+                for await _ in release.stream {}
+            }, onMerge: { await merges.mutate { $0 += 1 } }, open: { queue, transfer in
+                let event: @Sendable () async -> Void = { _ = try? await transfer.reconcilePendingChunks() }
+                let open: @Sendable () async -> Void = { await Self.openApp(queue, transfer) }
+                let first = Task { await (eventFirst ? event : open)() }
+                for await _ in importing.stream { break }
+                let second = Task { await (eventFirst ? open : event)() }
+                try await Task.sleep(for: .milliseconds(200))
+                release.continuation.finish()
+                await first.value
+                await second.value
+            })
+            let count = await merges.value
+            XCTAssertEqual(count, 1)
+        }
+    }
+
+    func testPauseOfAFinishedBackgroundDownloadSurvivesARestart() async throws {
+        try await exerciseLastPartJustBeforeOpening(open: { queue, transfer in
+            await queue.pause(taskID: "bg-launch-task", reason: .user)
+            for isRestart in [false, true] {
+                if isRestart { await queue.recoverAfterLaunch() }
+                await Self.openApp(queue, transfer)
+                try await Task.sleep(for: .milliseconds(100))
+                let status = await queue.tasks().first?.status
+                XCTAssertEqual(status, .paused)
+            }
+            await queue.resume(taskID: "bg-launch-task") // nothing is lost
+        })
+    }
+
+    func testStoppingWhileTheOpenedAppPutsThePartsTogetherWins() async throws {
+        for cancels in [true, false] {
+            let (importing, release) = (AsyncStream<Void>.makeStream(), AsyncStream<Void>.makeStream())
+            let merges = ActorBox(0)
+            do {
+                try await exerciseLastPartJustBeforeOpening(onImport: {
+                    importing.continuation.yield()
+                    for await _ in release.stream {}
+                }, onMerge: { await merges.mutate { $0 += 1 } }, open: { queue, transfer in
+                    let opening = Task { await Self.openApp(queue, transfer) }
+                    for await _ in importing.stream { break }
+                    let stop = Task {
+                        if cancels { await queue.cancel(taskID: "bg-launch-task") }
+                        else { await queue.pause(taskID: "bg-launch-task", reason: .user) }
+                    }
+                    try await Task.sleep(for: .milliseconds(100))
+                    release.continuation.finish()
+                    await opening.value
+                    await stop.value
+                    await Self.openApp(queue, transfer)
+                    try await Task.sleep(for: .milliseconds(100))
+                    let status = await queue.tasks().first?.status
+                    XCTAssertEqual(status, cancels ? .cancelled : .paused)
+                    throw Ended()
+                })
+            } catch is Ended {}
+            let count = await merges.value
+            XCTAssertEqual(count, 0)
+        }
+    }
+
+    func testLeavingTheAppDuringTheMergeKeepsTheResult() async throws {
+        let (merging, release) = (AsyncStream<Void>.makeStream(), AsyncStream<Void>.makeStream())
+        try await exerciseLastPartJustBeforeOpening(onMerge: {
+            merging.continuation.yield()
+            for await _ in release.stream {}
+        }, open: { queue, transfer in
+            await Self.openApp(queue, transfer)
+            for await _ in merging.stream { break }
+            await queue.handOver(to: transfer) { false }
+            await Self.openApp(queue, transfer)
+            let status = await queue.tasks().first?.status
+            XCTAssertEqual(status, .merging)
+            release.continuation.finish()
+        })
+    }
+
+    func testFullDiskKeepsTheFinishedPartsForARetry() async throws {
+        let isFull = NSLock() // locked while the disk is full
+        isFull.lock()
+        try await exerciseLastPartJustBeforeOpening(freeSpace: { _ in
+            guard isFull.try() else { return 0 }
+            isFull.unlock()
+            return nil
+        }, open: { queue, transfer in
+            await Self.openApp(queue, transfer)
+            for _ in 0..<200 {
+                if await queue.tasks().first?.status == .failed { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            let record = await queue.tasks().first
+            XCTAssertEqual(record?.status, .failed)
+            XCTAssertEqual(record?.errorMessage?.contains("重新解析"), false, record?.errorMessage ?? "")
+            isFull.unlock()
+            await queue.retry(taskID: "bg-launch-task")
+        })
+    }
+
     private func exerciseRelaunchAfterBackgroundFinish(
         finish: BackgroundFinishPlan?, saves: Bool, clip: TimeRangeSeconds? = nil,
         inlineLimit: Int64 = LiveDownloadQueue.maxInlineBackgroundFinishBytes,
+        lastPartIsLate: Bool = false,
+        freeSpace: @escaping LiveDownloadQueue.AvailableDiskSpaceProvider = { _ in nil },
+        onImport: @escaping @Sendable () async -> Void = {},
         onMerge: @escaping @Sendable () async -> Void = {},
         onLoadPreferences: @escaping @Sendable () async -> Void = {},
         launch: (LiveDownloadQueue, LiveBackgroundTransfer) async throws -> Void = { queue, _ in await queue.recoverAfterLaunch() }
@@ -801,10 +962,16 @@ final class LiveBackgroundTransferTests: XCTestCase {
                 partFilePath: partURL.path,
                 startOffset: 16_000,
                 endOffset: Int64(totalSize),
-                state: .completed,
-                localFilePath: chunkURL.path
+                state: lastPartIsLate ? .downloading : .completed,
+                localFilePath: lastPartIsLate ? nil : chunkURL.path
             )
         ])
+        deliverLastPart = {
+            for chunk in try await store.fetchChunks(taskID: taskID, states: nil) {
+                try await store.markChunkCompleted(chunkID: chunk.id, localFilePath: chunkURL.path)
+            }
+        }
+        defer { deliverLastPart = nil }
 
         try Data("audio".utf8).write(to: workDir.appendingPathComponent("audio.m4a"))
         try saveTestPlan(id: taskID, part: partURL, total: Int64(totalSize), pre: 16_000, finish: finish, paths: paths)
@@ -812,7 +979,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
             fullPayload: fullPayload,
             initialDownloadedBytes: 16_000,
             streamURL: URL(string: "https://cdn.example.test/unused.mp4")!,
-            maxChunkBytes: 16_000
+            maxChunkBytes: 16_000,
+            onImport: onImport
         )
 
         let transfer = LiveBackgroundTransfer(
@@ -844,6 +1012,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
                 return .init(range: range, duration: range?.duration ?? 0, video: true, audio: true)
             }, verifyExport: { _, _ in }),
             notifier: notifier,
+            availableDiskSpace: freeSpace,
             maxInlineBackgroundFinishBytes: inlineLimit
         )
 
@@ -1961,6 +2130,7 @@ private actor Tier2EndToEndMockRuntime: PythonRuntime {
     let initialDownloadedBytes: Int
     let streamURL: URL
     let maxChunkBytes: Int64
+    let onImport: @Sendable () async -> Void
     private(set) var downloadCalls: Int = 0
     private var cancelledIDs: Set<String> = []
     private var workDirByTask: [String: URL] = [:]
@@ -1969,12 +2139,14 @@ private actor Tier2EndToEndMockRuntime: PythonRuntime {
         fullPayload: Data,
         initialDownloadedBytes: Int,
         streamURL: URL,
-        maxChunkBytes: Int64
+        maxChunkBytes: Int64,
+        onImport: @escaping @Sendable () async -> Void = {}
     ) {
         self.fullPayload = fullPayload
         self.initialDownloadedBytes = initialDownloadedBytes
         self.streamURL = streamURL
         self.maxChunkBytes = maxChunkBytes
+        self.onImport = onImport
     }
 
     func start() async throws {}
@@ -2101,6 +2273,7 @@ private actor Tier2EndToEndMockRuntime: PythonRuntime {
                     }
                 }
             }
+            await onImport() // the file has its final name, the chunk rows do not say so yet
             let payload: [String: Any] = ["ok": true, "data": ["updatedFiles": grouped.count, "completedFiles": completedFiles, "remainingBytes": 0]]
             let data = try JSONSerialization.data(withJSONObject: payload)
             return String(data: data, encoding: .utf8)!
