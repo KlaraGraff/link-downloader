@@ -3385,6 +3385,29 @@ extension LiveDownloadQueueTests {
         }
     }
 
+    func testAResumedDownloadIsHandedOverAgain() async throws {
+        let app = try makeStopOrder()
+        let id = try await app.add()
+        await app.queue.pause(taskID: id, reason: .user)
+        await app.runtime.finishStopping(id)
+        try await waitUntil(timeout: 5) { await app.status(id) == .paused }
+        await app.queue.waitForStops { false }
+        var saved = try await app.store.fetchTask(id: id)
+        XCTAssertEqual(saved?.flags.pausedByUser, true)
+        await app.queue.resume(taskID: id)
+        try await waitUntil(timeout: 5) { await app.runtime.isWorking(id) }
+        saved = try await app.store.fetchTask(id: id)
+        XCTAssertNil(saved?.flags.pausedByUser)
+        let handoff = Task { await app.toBackground([id]) }
+        try await Task.sleep(for: .milliseconds(100)) // the handoff waits for the worker
+        await app.runtime.finishStopping(id)
+        await handoff.value
+        let status = await app.status(id)
+        XCTAssertEqual(status, .backgroundDownloading)
+        let chunks = try await app.store.fetchChunks(taskID: id, states: nil)
+        XCTAssertEqual(chunks.count, 1)
+    }
+
     func testQuickReturnRestartsTheDownload() async throws {
         let app = try makeStopOrder()
         let id = try await app.add()

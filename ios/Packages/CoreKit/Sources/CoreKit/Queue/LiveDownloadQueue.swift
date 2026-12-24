@@ -278,6 +278,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             liveTransfer.setRefusalHandler { [weak self] in await self?.settleRefusedHandoff($0) }
             liveTransfer.setHandoffCheck { [weak self] in await self?.isHandoffWanted($0) ?? false }
             liveTransfer.setHandoffDroppedHandler { [weak self] in await self?.takeBackDroppedHandoff($0) }
+            liveTransfer.setFollowedDownloadEndHandler { [weak self] in await self?.finishFollowedDownload($0) }
             liveTransfer.setHandoffSelectionProvider { [weak self] id in
                 await self?.handoffSelection(id)
             }
@@ -682,6 +683,14 @@ public actor LiveDownloadQueue: DownloadQueue {
             bypassMeteredGuard: false, scheduleImmediately: true)
     }
 
+    /// Saves a system download that ended while the app is open, or lets it fail if parts are missing.
+    private func finishFollowedDownload(_ taskID: String) async {
+        guard liveHandles[taskID] == nil else { return }
+        await transitionToQueuedForForeground(
+            taskID: taskID, allowBackgroundDownloading: true, allowPaused: false,
+            bypassMeteredGuard: false, scheduleImmediately: true)
+    }
+
     public func waitForStops(until isExpired: @escaping @Sendable () -> Bool) async {
         while !isExpired(), !pausingIDs.isEmpty || !cancellingIDs.isEmpty {
             do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
@@ -723,7 +732,10 @@ public actor LiveDownloadQueue: DownloadQueue {
                 mergedIDs.append(id)
             }
         }
-        for taskID in mergedIDs {
+        // The others may have to wait for the system.
+        let withSelection = mergedIDs.filter { liveHandles[$0] != nil }
+        for (index, taskID) in (withSelection + mergedIDs.filter { liveHandles[$0] == nil }).enumerated() {
+            if index > 0, index == withSelection.count { await scheduleNextIfNeeded() }
             guard let current = tasksByID[taskID] else { continue }
             let isEligible = current.status == .backgroundDownloading
                 || (passedSet.contains(taskID) && current.status == .paused)
@@ -1866,6 +1878,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         liveTransfer.setRefusalHandler { [weak self] in await self?.settleRefusedHandoff($0) }
         liveTransfer.setHandoffCheck { [weak self] in await self?.isHandoffWanted($0) ?? false }
         liveTransfer.setHandoffDroppedHandler { [weak self] in await self?.takeBackDroppedHandoff($0) }
+        liveTransfer.setFollowedDownloadEndHandler { [weak self] in await self?.finishFollowedDownload($0) }
         liveTransfer.setHandoffSelectionProvider { [weak self] id in
             await self?.handoffSelection(id)
         }
@@ -1937,12 +1950,19 @@ public actor LiveDownloadQueue: DownloadQueue {
         guard !isBeingStopped(taskID) else { return false }
         backgroundHandingOffIDs.remove(taskID)
 
+        var (systemGoesOn, systemIsDone) = (false, false)
         // Reclaim removes chunk records. Only do it when a live foreground transfer can take over.
         if liveHandles[taskID] != nil {
             _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
         } else {
             // Only a download whose parts are together can be merged without a selection. The last one may just have arrived.
             _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
+            if await !isFinishedWithoutSelection(taskID) {
+                systemGoesOn = await backgroundTransfer.continueSystemDownload(taskID: taskID)
+                systemIsDone = !systemGoesOn
+                // It may have ended in between.
+                if !systemGoesOn { _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID) }
+            }
         }
 
         let progressBytes = await latestProgressDownloadedBytes(for: taskID, baseline: current.downloadedBytes)
@@ -1952,12 +1972,14 @@ public actor LiveDownloadQueue: DownloadQueue {
               isEligible(latest.status),
               DownloadStateMachine.canTransition(from: latest.status, to: .queued),
               !isBeingStopped(taskID) else {
+            // Another call may have left it to the system meanwhile, so don't lose what this one found out.
+            if systemIsDone { await backgroundTransfer.finishSystemDownloadIfOver(taskID: taskID) }
             return false
         }
 
         let downloadedBytes = max(progressBytes ?? 0, latest.downloadedBytes)
         let exempt = bypassMeteredGuard ? true : latest.exemptFromNetworkGuard
-        let updated: DownloadTaskRecord
+        var updated: DownloadTaskRecord
         if latest.note == Self.backgroundReadyToMergeNote || latest.errorMessage != nil {
             updated = DownloadTaskRecord(
                 id: latest.id,
@@ -1993,6 +2015,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                 downloadedBytes: downloadedBytes
             )
         }
+        if systemGoesOn { updated = updated.updating(status: .backgroundDownloading) } // no worker could do anything
         tasksByID[taskID] = updated
         await persistCurrent(updated)
 
@@ -2003,7 +2026,9 @@ public actor LiveDownloadQueue: DownloadQueue {
         if scheduleImmediately {
             await scheduleNextIfNeeded()
         }
-        return true
+        // Its end was ignored until the new status was set.
+        if systemGoesOn { await backgroundTransfer.finishSystemDownloadIfOver(taskID: taskID) }
+        return !systemGoesOn
     }
 
     private func markBackgroundReadyToMerge(
