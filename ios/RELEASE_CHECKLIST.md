@@ -43,7 +43,7 @@ TESTFLIGHT_SHARE_PROFILE = linkdownloader.ShareExtension AppStore 1220
 
 ### 2. 本机手动签名并导出
 
-干净工作区先运行 `ios/Scripts/build_pan.sh`，再运行 `ios/Scripts/archive_testflight.sh`。脚本预检描述文件和证书，用同一身份归档并导出 `ReleaseTestFlight`，不申请证书或更新描述文件。
+干净工作区先运行 `ios/Scripts/build_pan.sh`，再运行 `LD_RELEASE_BUILD=1 ios/Scripts/archive_testflight.sh`（没设这个变量会停下）。脚本预检描述文件和证书，用同一身份归档并导出 `ReleaseTestFlight`，不申请证书或更新描述文件。
 
 ### 3. 单独上传（维护者同意后由代理执行）
 
@@ -91,10 +91,11 @@ xcodebuild -exportArchive \
 在仓库根目录执行：
 
 ```bash
-ios/Scripts/package_sideload.sh
+LD_RELEASE_BUILD=1 ios/Scripts/package_sideload.sh
 ```
 
 脚本会以 `LD_DISTRIBUTION=sideload` 归档未签名 Release 包，产出：
+- 没设 `LD_RELEASE_BUILD=1` 时生成测试版：桌面名字是「链接测试版」，Bundle ID 以 `.test` 结尾，文件名带 `-test`，不改 AltStore 源，也不接收磁力、迅雷链接和种子文件。
 - 未签名侧载包：`ios/Build/LinkDownloader-<版本>-ios.<N>-unsigned.ipa`
 - 自动按实际构建的 `Info.plist` 版本号与 IPA 字节数，将新合并发布条目置顶写入本地 `ios/altstore-source.json`（保留历史 `ios-v2.8.1` 条目，仅修改本地文件，不推送、不发 Release）。
 

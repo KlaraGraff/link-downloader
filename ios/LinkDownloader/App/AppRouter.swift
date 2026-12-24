@@ -450,7 +450,7 @@ final class AppRouter {
         case "thunder":
             deliverPendingInput(url.absoluteString, autoSubmit: true, toast: "已接收迅雷链接，开始解析")
             return
-        case "linkdl":
+        case "linkdl", "linkdl-test":
             break
         default:
             return

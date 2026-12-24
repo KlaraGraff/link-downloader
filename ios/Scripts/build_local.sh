@@ -28,7 +28,8 @@ PY
 APP_VER="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '1p')"
 APPLE_REL="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '2p')"
 IOS_BUILD="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '3p')"
-IPA_PATH="$BUILD_DIR/LinkDownloader-${APP_VER}-ios.${APPLE_REL}-unsigned.ipa"
+source "$SCRIPT_DIR/test_build.sh"
+IPA_PATH="$BUILD_DIR/LinkDownloader-${APP_VER}-ios.${APPLE_REL}${TEST_SUFFIX}-unsigned.ipa"
 
 SKIP_TESTS="${SKIP_TESTS:-0}"
 SKIP_ARCHIVE="${SKIP_ARCHIVE:-0}"
@@ -81,7 +82,7 @@ case "$DISTRIBUTION" in
     DEBUG_CONFIG="DebugTestFlight"
     RELEASE_CONFIG="ReleaseTestFlight"
     ARCHIVE_PATH="$BUILD_DIR/LinkDownloader-TestFlight-unsigned.xcarchive"
-    IPA_PATH="$BUILD_DIR/LinkDownloader-TestFlight-unsigned.ipa"
+    IPA_PATH="$BUILD_DIR/LinkDownloader-TestFlight${TEST_SUFFIX}-unsigned.ipa"
     ;;
   *)
     echo "Error: unsupported distribution '$DISTRIBUTION' (expected: sideload | testflight)" >&2
@@ -306,6 +307,8 @@ if [[ "$SKIP_ARCHIVE" != "1" ]]; then
     echo "Error: expected archived app bundle at $APP_BUNDLE" >&2
     exit 1
   fi
+
+  mark_test_build "$APP_BUNDLE"
 
   TMP_PAYLOAD="$BUILD_DIR/ipa-payload"
   rm -rf "$TMP_PAYLOAD"

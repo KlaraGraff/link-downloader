@@ -32,6 +32,10 @@ final class LinkDownloaderTests: XCTestCase {
         XCTAssertEqual(router.destination, .home)
         XCTAssertEqual(router.pendingInputText, "https://www.bilibili.com/video/BV1GJ411x7h7")
         XCTAssertFalse(router.isSidebarOpen)
+
+        // The scheme of a test build (ios/Scripts/name_test_build.py).
+        router.handleIncomingURL(URL(string: "linkdl-test://parse?url=https%3A%2F%2Fexample.com%2Fv")!)
+        XCTAssertEqual(router.pendingInputText, "https://example.com/v")
     }
 
     func testPaletteResolvesLightDarkAndOled() {

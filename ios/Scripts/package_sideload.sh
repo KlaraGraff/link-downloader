@@ -5,6 +5,7 @@ set -euo pipefail
 # combined Apple release filename (LinkDownloader-<ver>-ios.<N>-unsigned.ipa)
 # and updates ios/altstore-source.json via apple/release/update_altstore_source.py
 # while preserving older release entries.
+# A local run makes a test build, which never touches altstore-source.json (see test_build.sh).
 # Local only: never publishes a GitHub Release or uploads anything.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,7 +46,8 @@ APP_VER="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '1p')"
 APPLE_REL="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '2p')"
 IOS_BUILD="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '4p')"
 FORK_REPO="$(printf '%s\n' "$APPLE_META_OUT" | sed -n '3p')"
-IPA_NAME="LinkDownloader-${APP_VER}-ios.${APPLE_REL}-unsigned.ipa"
+source "$SCRIPT_DIR/test_build.sh"
+IPA_NAME="LinkDownloader-${APP_VER}-ios.${APPLE_REL}${TEST_SUFFIX}-unsigned.ipa"
 IPA_PATH="$BUILD_DIR/$IPA_NAME"
 
 UPDATE_SOURCE=1
@@ -62,6 +64,8 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "$TEST_SUFFIX" ]]; then UPDATE_SOURCE=0; fi
 
 read_xcconfig_value() {
   local key="$1"
@@ -91,6 +95,7 @@ CFG_DISPLAY_NAME="$(read_xcconfig_value APP_DISPLAY_NAME)"
 
 BUNDLE_ID="${BUNDLE_ID:-${APP_BUNDLE_IDENTIFIER:-$CFG_BUNDLE_ID}}"
 DISPLAY_NAME="${DISPLAY_NAME:-${APP_DISPLAY_NAME:-$CFG_DISPLAY_NAME}}"
+require_release_identity
 if [[ -n "${APP_GROUP:-}" ]]; then
   RESOLVED_APP_GROUP="$APP_GROUP"
 elif [[ -n "${APP_GROUP_IDENTIFIER:-}" ]]; then
@@ -188,6 +193,8 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
   echo "Error: expected archived app bundle at $APP_BUNDLE" >&2
   exit 1
 fi
+
+mark_test_build "$APP_BUNDLE"
 
 echo "==> [4/4] Packaging unsigned IPA"
 TMP_PAYLOAD="$BUILD_DIR/ipa-payload"
