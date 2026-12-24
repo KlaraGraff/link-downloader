@@ -318,26 +318,52 @@ class KilledVideoTest(unittest.TestCase):
     def test_converted_file(self):
         """ffmpeg writes a.mp3 without a temporary name. Killed, or failed and then cancelled."""
         from yt_dlp import YoutubeDL
-        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor, FFmpegPostProcessorError
         from app import ffprog
         ffprog.install()
-        for killed in (True, False):
-            with self.subTest(killed=killed):
+        def run(command, **_):
+            Path(command[-1].removeprefix('file:')).write_bytes(content)
+            return '', 'bad', 1
+        for killed, content in ((True, b'half'), (False, b'half'), (False, b'')):
+            with self.subTest(killed=killed, content=content):
                 files, video = self.start()
                 source = self.write(files, video)
                 saved = files.dump()
                 pp = FFmpegPostProcessor(YoutubeDL({'vd_made': files.mine, 'quiet': True}))
                 with patch.object(FFmpegPostProcessor, 'check_version'), \
-                        patch('yt_dlp.postprocessor.ffmpeg.Popen.run', return_value=('', 'bad', 1)), \
-                        patch.object(FFmpegPostProcessor, 'executable', 'ffmpeg'), self.assertRaises(Exception):
+                        patch('yt_dlp.postprocessor.ffmpeg.Popen.run', side_effect=run), \
+                        patch.object(FFmpegPostProcessor, 'basename', 'ffmpeg'), \
+                        patch.object(FFmpegPostProcessor, 'executable', 'ffmpeg'), self.assertRaises(FFmpegPostProcessorError):
                     pp.real_run_ffmpeg([(str(source), [])], [(str(video.with_suffix('.mp3')), [])])
                 self.assertIn('a.mp3', self.names())
                 if killed:
                     files = self.killed(saved)
                 else:
                     files.collect()
+                    files.sync()
+                    self.assertEqual('a.mp3' in self.names(), bool(content))
+                    files = self.killed(files.dump())
+                    files.watch(Mock(), Mock(live=False))
+                    # yt-dlp would take a half a.mp3 for a finished one. Without it, the source is used again.
+                    self.assertEqual(files.temp(self.target) == str(video), not content)
                 files.cleanup()
                 self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_converted_file_is_handed_over(self):
+        files, video = self.start()
+        self.write(files, video.with_suffix('.mp3'), b'whole')
+        files.collect()
+        files.finished(str(video.with_suffix('.mp3')))
+        self.assertTrue(files.check(str(video.with_suffix('.mp3'))))
+
+    def test_emptied_folder(self):
+        saved, video = self.download()
+        for path in video.parent.iterdir():
+            path.unlink()
+        files = self.killed(saved)
+        files.cleanup()
+        files.cleanup()
+        self.assertEqual((list(self.root.iterdir()), files.dump()['open'], files.dump()['books']), ([], [], {}))
 
 
 if __name__ == '__main__':
