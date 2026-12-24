@@ -735,7 +735,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         // The others may have to wait for the system.
         let withSelection = mergedIDs.filter { liveHandles[$0] != nil }
         for (index, taskID) in (withSelection + mergedIDs.filter { liveHandles[$0] == nil }).enumerated() {
-            if index == withSelection.count { await scheduleNextIfNeeded() }
+            if index > 0, index == withSelection.count { await scheduleNextIfNeeded() }
             guard let current = tasksByID[taskID] else { continue }
             let isEligible = current.status == .backgroundDownloading
                 || (passedSet.contains(taskID) && current.status == .paused)
