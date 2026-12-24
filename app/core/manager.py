@@ -1,5 +1,4 @@
 """电脑版下载队列、进度与收尾。"""
-import contextlib
 import copy
 import os
 import re
@@ -412,11 +411,33 @@ class DownloadManager:
         task.recovery = {}
 
     def _retry_local(self, task, logger):
+        """返回 True：留下的文件不能用了，要重新下载。"""
         rec = task.recovery
         try:
             if rec['source'] != self._source(task):
                 raise OSError('来源或选择已变化，已保留原文件，请重新解析')
-            task.files.reopen(rec['path'], [p for p in (rec['burned'], rec['xml'], *rec['attachments']) if p])
+            files = [p for p in (rec['path'], rec['burned'], rec['xml'], *rec['attachments']) if p]
+            try:
+                task.files.reopen(files[0], files[1:])
+            except OSError as exc:
+                if exc.errno is not None:       # 硬盘还在出错，留着下次再试
+                    raise
+                unsure = task.files.unsure(files)
+                if files[0] in unsure or task.option.convert == 'm4a':      # 音频一直是有问题就重新下载
+                    self.log('warning', f'[任务{task.id}] 留下的文件不完整或不在了，重新下载：{exc}')
+                    task.files.retire(files[0])
+                    task.recovery = {}
+                    return True
+                if not unsure:
+                    raise
+                # 视频是好的，只是附件没写完：不要这些附件，视频照样移出去
+                task.files.reopen(files[0], [p for p in files[1:] if p not in unsure])
+                for p in unsure:
+                    task.files.discard(p)
+                rec = task.recovery = {
+                    **rec, 'burned': '' if rec['burned'] in unsure else rec['burned'], 'xml': '' if rec['xml'] in unsure else rec['xml'],
+                    'attachments': {p: k for p, k in rec['attachments'].items() if p not in unsure},
+                    'note': '；'.join(filter(None, (rec['note'], '硬盘断开过，没写完的附件（字幕、弹幕或封面）没有保留')))}
             task.filepath, task.burned_path, task.danmaku_xml = rec['path'], rec['burned'], rec['xml']
             task.attachments, task.note = rec['attachments'].copy(), rec['note']
             if task._stop:
@@ -441,8 +462,8 @@ class DownloadManager:
         if not task.live:
             task.stage = '正在连接'         # 选下载节点、连服务器要一两秒到十几秒：别只显示一个 0%
         logger = core._Logger(self.log, f'[任务{task.id}] ', _stream_ids(task.option))
-        if task.recovery:
-            return self._retry_local(task, logger)
+        if task.recovery and not self._retry_local(task, logger):
+            return
         info = task.video.info
         y = core.yt()
         core.site_cookies_fresh(info.get('webpage_url') or task.video.url, self.log)
@@ -509,8 +530,8 @@ class DownloadManager:
                     except InterruptedError:
                         raise y.DownloadCancelled() from None
                     finally:
-                        if task._stop != 'pause':
-                            task.files.cleanup()
+                        if not task.filepath and task._stop != 'pause':
+                            task.files.cleanup(active=True)
                 elif path:
                     task.filepath = path
                     if staged:
@@ -531,10 +552,12 @@ class DownloadManager:
                     self.log('warning', f'[任务{task.id}] {task.note}（跳过的分片：'
                                         f'{"、".join(str(n) for _s, n in sorted(task._frag.missing))}）')
                 self._drop_old_partials(task, first_name)
-                if staged:
-                    self._checkpoint(task, 'fix')
+                if staged or extract:       # 音频只差移出这一步。出错后重试从这里接着做，不用重新下载
+                    self._checkpoint(task, 'publish' if extract else 'fix')
+                    if extract:
+                        task.files.cleanup(keep=os.path.dirname(task.filepath))     # 原视频用完了
                     self._complete_local(task, logger)
-                elif not extract:
+                else:
                     self._download_extras(task, logger)
                 self._finish(task, task.live and logger.already_downloaded and not (resumed or locked or reparsed))
                 return
@@ -556,7 +579,7 @@ class DownloadManager:
                 if task._stop:
                     break
                 # 只是封面嵌入失败时视频本身已经下好了，不算失败
-                if 'Thumbnail' in str(e) and task.filepath and os.path.exists(task.filepath):
+                if not task.recovery and 'Thumbnail' in str(e) and task.filepath and os.path.exists(task.filepath):
                     self.log('warning', f'[任务{task.id}] 封面嵌入失败（视频已下载）：{e}')
                     if staged:
                         task.files.publish(task, task.filepath)
@@ -1105,29 +1128,6 @@ class DownloadManager:
         task.subs_embedded = True
         self.log('info', f'[任务{task.id}] 字幕已放进视频文件：{"、".join(core.sub_name(x, x in autos) for x, _ in files)}')
 
-    @staticmethod
-    def _publish_audio(source, target, root=None, files=None):
-        from ..task_files import _move_new, flush, flush_folders, signature
-        flush(source)
-        base = os.path.splitext(target)[0]
-        for i in range(1, 10001):
-            path = target if i == 1 else f'{base} ({i}).m4a'
-            try:
-                moved = _move_new(source, path)
-            except FileExistsError:
-                continue
-            try:
-                flush_folders(os.path.dirname(path), root or os.path.dirname(path))
-            except OSError:
-                if signature(path) == moved[0]:     # 还是我们的才动
-                    with contextlib.suppress(OSError):
-                        _move_new(path, source, moved)      # 放回临时目录，随任务清理，重试不会多出一份
-                        if files:
-                            files.remember(source)          # 靠复制放回的换了编号，不重新登记就清理不掉
-                raise
-            return path
-        raise OSError('同名音频太多，请更换下载目录')
-
     def _extract_audio(self, task, source):
         from ..ffmpeg_runner import run_ffmpeg
         if not task.files.output(source, 'video', existing=True):
@@ -1153,7 +1153,7 @@ class DownloadManager:
             task.files.remember(temp)
         if task._stop:
             raise InterruptedError()
-        return self._publish_audio(temp, task._expected_name, task.out_dir, task.files)
+        return temp
 
     def _make_gif(self, task):
         """X 的动图：把下载下来的 MP4 转成 GIF，转好后删掉 MP4（想要 MP4 的可以选「MP4 视频」）"""

@@ -349,7 +349,7 @@ def load():
                 t.recovery = rec
                 if rec['path'] in t.files.dump()['files']:
                     t.filepath = rec['path']
-                else:
+                elif rec['path'] not in t.files.dump()['placed']:       # 移出到一半的，重试时会放回
                     t.error = '原文件已变动或不在原处，请检查保存位置'
             tasks.append(t)
         except (KeyError, TypeError, AttributeError, ValueError, OverflowError, OSError):
