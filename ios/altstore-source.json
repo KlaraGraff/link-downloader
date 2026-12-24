@@ -22,6 +22,15 @@
       "versions": [
         {
           "version": "2.9.3",
+          "buildVersion": "10",
+          "date": "2026-12-24",
+          "localizedDescription": "Apple 合并发布 v2.9.3-apple.3（与 macOS 同步发布，未签名侧载 IPA）。",
+          "downloadURL": "https://github.com/KlaraGraff/link-downloader/releases/download/v2.9.3-apple.3/LinkDownloader-2.9.3-ios.3-unsigned.ipa",
+          "size": 46810043,
+          "minOSVersion": "17.0"
+        },
+        {
+          "version": "2.9.3",
           "buildVersion": "7",
           "date": "2026-12-20",
           "localizedDescription": "Apple 合并发布 v2.9.3-apple.1（与 macOS 同步发布，未签名侧载 IPA）。",
