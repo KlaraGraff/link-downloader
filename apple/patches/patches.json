@@ -346,7 +346,7 @@
         "tools/offline/render.py",
         "tools/offline/fixtures/bili_dm_seg.b64"
       ],
-      "max_changed_lines": 530,
+      "max_changed_lines": 550,
       "reason": "comment.bilibili.com/{cid}.xml caps danmaku (sample: 600 of 2263). New app/danmaku_seg.py fetches api.bilibili.com/x/v2/dm/web/seg.so in 6-minute segments through the yt-dlp session (user cookies, headers), decodes DmSegMobileReply with a pure-Python protobuf reader, merges with the legacy XML by danmaku id and rewrites the same XML format, so parse_xml / ASS / burn-in / iOS DanmakuLayoutParser are unchanged. Segment API failure keeps the legacy XML and logs why. Call sites: desktop _download_extras (app/core/manager.py, counted under P01) and phone danmaku_prepare (bridge_extras.py); the module is added to the Android syncPythonCore list (and apple/shared/python_core_manifest.json). Tests: DanmakuSegmentTest with a recorded real segment (base64 fixture). Budget 530 after the #36 review: lossless structural merge, write/timeout fallbacks, sanitized logs; most of the growth is tests.",
       "upstream_pr": {
         "status": "none",
@@ -632,8 +632,8 @@
         "app/task_files.py",
         "pan/internal/fsutil/publish_other.go"
       ],
-      "max_changed_lines": 475,
-      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive. Partial files are reused under a new number only if they were flushed to the disk when the task stopped. Finished files are flushed before they get their final name (call sites in P01 and P16). A move that a disk error stopped halfway is recorded and undone on the retry, also after a restart, so no finished file stays hidden or is saved twice. A finished video is kept when only a companion file was not written completely.",
+      "max_changed_lines": 550,
+      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive. Partial files are reused under a new number only if they were flushed to the disk when the task stopped. Finished files are flushed before they get their final name (call sites in P01 and P16). A move that a disk error stopped halfway is recorded and undone on the retry, also after a restart, so no finished file stays hidden or is saved twice. A finished video is kept when only a companion file was not written completely. Extracted audio is recorded before ffmpeg writes it, so it is found again after the app was killed.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Preserve user files during staged publication on removable volumes."

@@ -511,6 +511,8 @@ class DownloadManager:
                     task._expected_name = ydl.prepare_filename({**info, 'ext': 'm4a'} if extract else info)
                     first_name = first_name or task._expected_name
                     staged = task.files.watch(ydl, task) and not extract
+                    if extract:     # 下载前就登记，存下的任务列表里才有它
+                        task.files.prepare(task._expected_name)
                     if task.live:
                         remux = os.path.splitext(task._expected_name)[0] + '.mp4'
                         if os.path.lexists(remux):
@@ -1136,13 +1138,10 @@ class DownloadManager:
         self.on_update(task)
         if task._stop:
             raise InterruptedError()
-        temp = task.files.temp(task._expected_name)
-        if os.path.lexists(temp):       # 上次暂停剩下的半个文件：ffmpeg -n 会当成已经做完
-            task.files.check(temp)
-            os.remove(temp)
+        temp = task.files.prepare(task._expected_name)
         try:
             # 不允许自动转码。过滤器同时拒绝实际为 MP3 等非 AAC 的音轨。
-            run_ffmpeg([os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE), '-v', 'error', '-n', '-xerror',
+            run_ffmpeg([os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE), '-v', 'error', '-y', '-xerror',
                         '-abort_on', 'empty_output', '-i', source, '-map', '0:a:0', '-vn', '-c:a', 'copy',
                         '-bsf:a', 'aac_adtstoasc', temp], should_stop=lambda: bool(task._stop))
         except RuntimeError as e:
@@ -1150,7 +1149,7 @@ class DownloadManager:
                 raise RuntimeError('这个视频没有音轨') from None
             raise RuntimeError('提取失败，请检查视频是否完整、音轨是否为 AAC 和可用空间') from None
         finally:
-            task.files.remember(temp)
+            task.files.written(temp)
         if task._stop:
             raise InterruptedError()
         return temp

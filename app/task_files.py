@@ -190,6 +190,13 @@ def signature(path, directory=False):
         return None
 
 
+def _born(path):
+    """[文件编号, 创建时间]。程序往里写的时候，大小和修改时间会变，这两个不会。"""
+    s = os.lstat(path)
+    born = getattr(s, 'st_birthtime', 0)
+    return [s.st_ino, born if born > 0 else None]
+
+
 def _shadow(path):
     """exFAT 存不了扩展属性，macOS 会在旁边另放一个「._原名」。是它的才返回路径，内容不像的当成别人的文件。"""
     folder, name = os.path.split(path)
@@ -309,6 +316,7 @@ class TaskFiles:
         self._files = {}
         self._subdirs = {}
         self._synced = {}       # 停下来时确认写到盘上的文件和当时的签名
+        self._made = {}         # 正在往里写的音频：位置 -> _born()，写完就去掉
         self._placed = {}       # 移出到一半的成品：临时位置 -> [最终位置, 签名, 内容]，整组移完才清空
         self._sealed = set()
         self._streams = set()
@@ -353,6 +361,34 @@ class TaskFiles:
             self.stream(path)
             return path
 
+    def prepare(self, target):
+        """先建好要写的文件并登记，再交给 ffmpeg 覆盖。中途被强制关掉，下次也认得出来，不会一直藏着。"""
+        path = self.temp(target)
+        with self._lock:
+            if path not in self._made or not self._ours(path):
+                if os.path.lexists(path):       # 上次暂停剩下的
+                    self.check(path)
+                    os.remove(path)
+                with open(path, 'xb', buffering=0) as f:        # 有缓冲的话，关文件时会再写一次、再报一次错
+                    try:
+                        empty = os.fstat(f.fileno()).st_ino
+                        f.write(b'\0')
+                    except OSError:             # 硬盘满了：还没登记，不收回就会一直藏着
+                        f.close()
+                        os.remove(path)
+                        raise
+                number, born = _born(path)
+                # ExFAT、FAT 的空文件没有固定编号，ffmpeg 清空再写又会换一个，那里只能看创建时间
+                self._made[path] = [number if number == empty else None, born]
+                self.remember(path)
+        return path
+
+    def written(self, path):
+        with self._lock:
+            if path in self._made and self._ours(path):     # 硬盘没接上时先留着，接回来还认得出。被换掉的不认领
+                self.remember(path)
+                self._made.pop(path, None)
+
     def _reuse(self, folder):
         """马上要改这些文件，停下来时再重新写盘。有的卷时间只到秒，改过以后签名可能不变。"""
         self._synced = {p: s for p, s in self._synced.items()
@@ -380,6 +416,19 @@ class TaskFiles:
                     self._files[path] = [None, *stamp[1:]]
             for folder, stamp in self._subdirs.items():
                 self._subdirs[folder] = renumbered(stamp, signature(folder, True))
+            for path in self._made:     # 软件被强制关掉时还在写：大小和存下的对不上，但确实是当时建的那个
+                if self._ours(path):
+                    self._files[path] = signature(path)
+
+    def _ours(self, path):
+        """_made 里的文件是不是当时建的那个。编号和创建时间都要对，不知道的那一项不比。"""
+        folder, saved = os.path.dirname(path), self._made[path]
+        try:
+            now = _born(path)
+        except (OSError, ValueError):
+            return False
+        return (folder in self._dirs and signature(folder, True) == self._dirs[folder][1] and any(saved)
+                and all(old is None or old == new for old, new in zip(saved, now)))
 
     def unsure(self, paths):
         """哪些可能没写完（硬盘中途断开过），或者没写到盘上就不见了。确认写到盘上以后才变的，是别人动的，不算。
@@ -654,7 +703,7 @@ class TaskFiles:
                         if name:
                             # 登记我们自己的写法，不用硬盘列出来的
                             path = os.path.join(folder, name if whole else name + re.search(r'-Frag\d+(?:\.part)?$', listed)[0])
-                            if path not in self._sealed:
+                            if path not in self._sealed and (path not in self._made or self._ours(path)):
                                 self.remember(path)
 
     def cleanup(self, old=None, keep=None, active=False):
@@ -684,6 +733,7 @@ class TaskFiles:
                     with contextlib.suppress(OSError):
                         os.remove(shadow)       # 系统多半已经一起删了
                 del self._files[path]
+                self._made.pop(path, None)
                 removed += 1
             for folder, identity in [*self._subdirs.items(), *((f, x[1]) for f, x in self._dirs.items())]:
                 if not skip(folder) and identity and self._inside(folder) and signature(folder, True) == identity:
@@ -708,7 +758,8 @@ class TaskFiles:
     def dump(self):
         with self._lock:
             return {'dirs': self._dirs.copy(), 'files': self._files.copy(), 'subdirs': self._subdirs.copy(),
-                    'synced': self._synced.copy(), 'placed': self._placed.copy()}
+                    'synced': self._synced.copy(), 'placed': self._placed.copy(),
+                    'made': self._made.copy()}
 
     def restore(self, data):
         if not isinstance(data, dict):
@@ -738,6 +789,10 @@ class TaskFiles:
                         self._subdirs[path] = value
                 elif len(value) == 4 and same(path, value):
                     self._files[path] = value
+        made = data.get('made')
+        for path, born in made.items() if isinstance(made, dict) else ():
+            if os.path.dirname(path) in self._dirs and isinstance(born, list) and len(born) == 2:
+                self._made[path] = born
         placed = data.get('placed')
         for path, value in placed.items() if isinstance(placed, dict) else ():
             if (isinstance(value, list) and len(value) == 3 and isinstance(value[0], str) and self._inside(value[0])
