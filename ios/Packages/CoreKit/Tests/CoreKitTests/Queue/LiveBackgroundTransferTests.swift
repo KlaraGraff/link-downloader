@@ -877,6 +877,22 @@ final class LiveBackgroundTransferTests: XCTestCase {
         } catch is Ended {}
     }
 
+    #if canImport(Darwin)
+    /// The only relaunch test with a real background session, under its own name. Another process answers for it, which
+    /// can take minutes on a busy Mac, so this says nothing about speed.
+    func testARealBackgroundSessionWithoutTasksHasNothingToGoOnWith() async throws {
+        let session = URLSessionConfiguration.background(withIdentifier: "linkdownloader.tests.\(UUID().uuidString)")
+        do {
+            try await exerciseRelaunchAfterBackgroundFinish(
+                finish: Self.matchingFinish, saves: true, lastPartIsLate: true, session: session, launch: { _, transfer in
+                    let goesOn = await transfer.continueSystemDownload(taskID: "bg-launch-task")
+                    XCTAssertFalse(goesOn)
+                    throw Ended()
+                })
+        } catch is Ended {}
+    }
+    #endif
+
     func testStoppingAContinuedSystemDownloadWins() async throws {
         for cancels in [true, false] {
             do {
@@ -1045,6 +1061,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
         lastPartIsLate: Bool = false,
         lastPartURLs: [URL] = [],
         lastPartCount: Int = 1,
+        session: URLSessionConfiguration? = nil,
         freeSpace: @escaping LiveDownloadQueue.AvailableDiskSpaceProvider = { _ in nil },
         onImport: @escaping @Sendable () async -> Void = {},
         onMerge: @escaping @Sendable () async -> Void = {},
@@ -1149,7 +1166,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
                 netGuard: netGuard,
                 notifier: notifier,
                 paths: paths,
-                sessionConfiguration: lastPartURLs.isEmpty ? nil : Self.mockSession()
+                sessionConfiguration: session ?? Self.mockSession()
             )
             let queue = LiveDownloadQueue(
                 store: store,
