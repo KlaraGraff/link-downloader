@@ -749,11 +749,13 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private func checkFollowedDownload(_ taskID: String) {
         guard stateLock.withLock({ followedTaskIDs.contains(taskID) }) else { return }
         // Separate, because this waits for the delegate writes, and one of them may be the caller.
-        Task.detached(priority: .utility) { [weak self] in
-            guard let self, await !self.continueSystemDownload(taskID: taskID),
-                  let handler = self.stateLock.withLock({ self.mayFollow ? self.onFollowedDownloadEnded : nil }) else { return }
-            await handler(taskID)
-        }
+        Task.detached(priority: .utility) { [weak self] in await self?.finishSystemDownloadIfOver(taskID: taskID) }
+    }
+
+    public func finishSystemDownloadIfOver(taskID: String) async {
+        guard stateLock.withLock({ mayFollow }), await !continueSystemDownload(taskID: taskID),
+              let handler = stateLock.withLock({ mayFollow ? onFollowedDownloadEnded : nil }) else { return }
+        await handler(taskID)
     }
 
     public func cancelAndReclaim(taskID: String, flushCompleted: Bool) async -> Bool {
@@ -1023,9 +1025,11 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         onPauseTask: @escaping @Sendable (String) async -> Void
     ) async {
         // From here on the system wakes the app when a download is over, and the app has little time then.
-        stateLock.withLock {
-            mayFollow = false
-            followedTaskIDs.removeAll()
+        if isExpired?() != true {
+            stateLock.withLock {
+                mayFollow = false
+                followedTaskIDs.removeAll()
+            }
         }
         guard !activeTaskIDs.isEmpty || stateLock.withLock({ !latestTrips.isEmpty }) else { return }
 

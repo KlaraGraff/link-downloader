@@ -788,7 +788,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
 
     /// After a restart the system still has to download the last part, which takes `delayMs`.
     private func exerciseUnfinishedDownloadAfterRestart(
-        delayMs: Int = 300, answers: [String] = ["works"], parts: Int = 1, open: (LiveDownloadQueue, LiveBackgroundTransfer) async throws -> Void = { _, _ in }
+        delayMs: Int = 300, answers: [String] = ["works"], parts: Int = 1, taps: Int = 1,
+        open: (LiveDownloadQueue, LiveBackgroundTransfer) async throws -> Void = { _, _ in }
     ) async throws {
         let payload = Data((0..<32_000).map { UInt8(($0 * 17 + 3) & 0xFF) })
         let urls = try answers.map { answer in
@@ -802,7 +803,9 @@ final class LiveBackgroundTransferTests: XCTestCase {
         try await exerciseRelaunchAfterBackgroundFinish(
             finish: Self.matchingFinish, saves: true, lastPartURLs: urls, lastPartCount: parts, launch: { queue, transfer in
                 await queue.recoverAfterLaunch()
-                await queue.resume(taskID: "bg-launch-task")
+                await withTaskGroup(of: Void.self) { group in
+                    for _ in 0..<taps { group.addTask { await queue.resume(taskID: "bg-launch-task") } }
+                }
                 try await open(queue, transfer)
             })
     }
@@ -825,6 +828,10 @@ final class LiveBackgroundTransferTests: XCTestCase {
         for _ in 0..<5 {
             try await exerciseUnfinishedDownloadAfterRestart(delayMs: 0)
             try await exerciseUnfinishedDownloadAfterRestart(delayMs: 0, parts: 16)
+        }
+        // The user taps several times.
+        for delay in stride(from: 0, through: 50, by: 10) {
+            try await exerciseUnfinishedDownloadAfterRestart(delayMs: delay, parts: 2, taps: 3)
         }
         // Parts end one by one while the user opens the app several times.
         try await exerciseUnfinishedDownloadAfterRestart(delayMs: 40, parts: 16, open: { queue, transfer in
