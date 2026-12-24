@@ -759,6 +759,8 @@ public struct DownloadFlags: Sendable, Equatable, Codable {
     public var uploadToCloud: Bool
     // Persist source availability in flags_json for resumed queue jobs.
     var hasDanmakuSource: Bool?
+    /// The user's own pause also counts after a restart, where every interrupted task is paused.
+    var pausedByUser: Bool?
     public var danmakuFPS: Int
     public var danmakuAreaPercent: Int
 
@@ -903,9 +905,12 @@ public struct DownloadTaskRecord: Identifiable, Sendable, Equatable, Codable {
         note: String? = nil,
         errorMessage: String? = nil,
         workDirectory: String? = nil,
+        pausedByUser: Bool? = nil,
         updatedAt: Date = Date()
     ) -> DownloadTaskRecord {
-        DownloadTaskRecord(
+        var flags = flags
+        if let pausedByUser { flags.pausedByUser = pausedByUser ? true : nil }
+        return DownloadTaskRecord(
             id: id,
             title: title,
             platform: platform,

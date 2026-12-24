@@ -373,8 +373,8 @@ public actor LiveDownloadQueue: DownloadQueue {
     /// Writes down what the user asked for. The network must not restart a task the user stopped.
     private func recordUserStop(_ stop: UserStop, taskID: String) async {
         userStops[taskID] = stop
-        if let record = tasksByID[taskID], record.heldByNetwork {
-            let updated = record.updating(heldByNetwork: false)
+        if let record = tasksByID[taskID], record.heldByNetwork || stop == .pause {
+            let updated = record.updating(heldByNetwork: false, pausedByUser: stop == .pause)
             tasksByID[taskID] = updated
             await persistCurrent(updated)
         }
@@ -445,11 +445,13 @@ public actor LiveDownloadQueue: DownloadQueue {
     }
 
     /// Stops the system download for a pause. A finished one without a live selection keeps its rows and plan:
-    /// they are all that is left to merge and save it.
+    /// they are all that is left to merge and save it. The same goes for one whose parts could not be put together,
+    /// for example because the disk is full.
     private func stopBackgroundDownload(_ taskID: String) async {
         if liveHandles[taskID] == nil {
             _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
-            if await isFinishedWithoutSelection(taskID) { return }
+            if let chunks = try? await store.fetchChunks(taskID: taskID, states: nil), !chunks.isEmpty,
+               chunks.allSatisfy({ $0.state == .completed || $0.state == .reconciled }) { return }
         }
         _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
     }
@@ -529,7 +531,11 @@ public actor LiveDownloadQueue: DownloadQueue {
     public func retry(taskID: String) async {
         ensureNetGuardObserverStarted()
         wireBackgroundTransferIfNeeded()
-        guard let current = tasksByID[taskID] else { return }
+        // Without a selection only a finished download can go on. Its parts may not have been put together yet.
+        if tasksByID[taskID]?.status == .failed, liveHandles[taskID] == nil {
+            _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
+        }
+        guard let current = tasksByID[taskID]?.updating(pausedByUser: false) else { return }
         guard current.status == .failed,
               DownloadStateMachine.canTransition(from: current.status, to: .queued) else {
             return
@@ -662,7 +668,7 @@ public actor LiveDownloadQueue: DownloadQueue {
     }
 
     private func isBeingStopped(_ taskID: String) -> Bool {
-        userStops[taskID] != nil || pausingIDs.contains(taskID) || cancellingIDs.contains(taskID)
+        userStops[taskID] != nil || tasksByID[taskID]?.flags.pausedByUser == true || pausingIDs.contains(taskID) || cancellingIDs.contains(taskID)
     }
 
     private func isHandoffWanted(_ taskID: String) -> Bool {
@@ -782,7 +788,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         var inlineTaskIDs: [String] = []
         for taskID in taskIDs {
-            guard let record = tasksByID[taskID],
+            guard let record = tasksByID[taskID], record.flags.pausedByUser != true,
                   record.status == .backgroundDownloading || record.status == .paused else {
                 continue
             }
@@ -1921,7 +1927,10 @@ public actor LiveDownloadQueue: DownloadQueue {
             return false
         }
         guard !cancellingIDs.contains(taskID) else { return false }
-        if byUser { userStops.removeValue(forKey: taskID) }
+        if byUser {
+            userStops.removeValue(forKey: taskID)
+            tasksByID[taskID] = current.updating(pausedByUser: false)
+        }
         if current.status == .paused, userStops[taskID] == nil {
             pausingIDs.remove(taskID) // the pause is recorded, its worker is only tidying up
         }
@@ -1931,6 +1940,9 @@ public actor LiveDownloadQueue: DownloadQueue {
         // Reclaim removes chunk records. Only do it when a live foreground transfer can take over.
         if liveHandles[taskID] != nil {
             _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
+        } else {
+            // Only a download whose parts are together can be merged without a selection. The last one may just have arrived.
+            _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
         }
 
         let progressBytes = await latestProgressDownloadedBytes(for: taskID, baseline: current.downloadedBytes)
