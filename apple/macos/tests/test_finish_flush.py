@@ -9,10 +9,27 @@ from unittest.mock import patch
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation
 
 install_test_isolation()
-from app import config, core, task_files
+from app import config, core, task_files, task_store
 from app.core import gallery
 
 assert_runtime_isolated()
+
+
+class _Full:
+    def __init__(self, file):
+        self.file = file
+
+    def __getattr__(self, name):
+        return getattr(self.file, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.file.close()
+
+    def write(self, _):
+        raise OSError(errno.ENOSPC, 'full')
 
 
 @unittest.skipIf(os.name == 'nt', 'Windows keeps its behavior')
@@ -110,10 +127,10 @@ class FinishFlushTest(unittest.TestCase):
         source.write_bytes(b'video')
         made = []
 
-        def ffmpeg(command, should_stop):       # -n: an existing file is left as it is, without an error
+        def ffmpeg(command, should_stop):
+            self.assertIn('-y', command)        # with -n, an existing file is left as it is, without an error
             made.append(command[-1])
-            if not os.path.exists(made[-1]):
-                Path(made[-1]).write_bytes(b'half' if len(made) == 1 else b'whole')
+            Path(made[-1]).write_bytes(b'half' if len(made) == 1 else b'whole')
             if len(made) == 1:
                 task._stop = 'pause'
                 raise InterruptedError()
@@ -125,6 +142,110 @@ class FinishFlushTest(unittest.TestCase):
             task.files._active.clear()
             self.assertEqual(Path(self.manager._extract_audio(task, str(source))).read_bytes(), b'whole')
         self.assertEqual(made[0], made[1])
+
+    def killed(self, content, change=None):
+        """The app dies while or after ffmpeg writes the audio. Its saved list is from before ffmpeg started."""
+        self.enterContext(patch.object(task_store, 'PATH', str(self.root.parent / 'tasks.json')))
+        task = self.make()
+        task._expected_name = str(self.root / 'a.m4a')
+        path = Path(task.files.prepare(task._expected_name))
+        task_store.save([task])
+        with open(path, 'wb') as f:     # in place, like ffmpeg -y
+            f.write(content)
+        if change:
+            change(path)
+        task, = task_store.load()
+        task.status = core.RUNNING
+        return task, path
+
+    def test_audio_of_a_killed_app_is_found_again(self):
+        for content in (b'half', b'the whole audio'):
+            with self.subTest(content=content):
+                task, path = self.killed(content)
+                self.assertEqual(task.files.prepare(task._expected_name), str(path))     # used again, not a second one
+                task.files.cleanup()
+                self.assertEqual(list(self.root.iterdir()), [])
+                task, path = self.killed(content)
+                self.manager.cancel(task)
+                task.files.cleanup()
+                self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_file_of_someone_else_in_the_hidden_folder_is_kept(self):
+        def replace(path):
+            path.rename(path.with_name('old'))      # keeps the number in use, so the new file gets another one
+            path.write_bytes(b'someone else')
+            path.with_name('old').unlink()
+
+        def add(path):
+            path.with_name('mine.txt').write_bytes(b'someone else')
+        for change, running in ((replace, False), (replace, True), (add, False)):
+            with self.subTest(change=change.__name__, running=running):
+                if running:     # replaced during the download; every save of the list looks into the folder
+                    task = self.make()
+                    path = Path(task.files.prepare(str(self.root / 'a.m4a')))
+                    task._expected_name = str(self.root / 'a.m4a')
+                    change(path)
+                    task.files.collect()
+                    task.files._active.clear()      # the next attempt
+                else:
+                    task, path = self.killed(b'half', change)
+                self.assertNotEqual(task.files.prepare(task._expected_name), str(path))
+                task.files.cleanup()
+                self.assertEqual([p.read_bytes() for p in self.root.rglob('*') if p.is_file()], [b'someone else'])
+                for p in list(self.root.rglob('*'))[::-1]:
+                    p.unlink() if p.is_file() else p.rmdir()
+
+    def test_creation_time_decides_where_the_system_has_one(self):
+        # ExFAT gives a file another number when it is emptied; a deleted file's number can be used again.
+        for number, after, ours in ((-1, [2, 5.5], True), (-1, [2, 6.5], False), (None, [2, 5.5], False),
+                                    (None, [None, 6.5], False), (None, [None, 5.5], True)):
+            def born(path, first=[True]):
+                real = os.lstat(path).st_ino
+                if first.pop() if first else False:
+                    return [number or real, 5.5]
+                return [after[0] or real, after[1]]
+            with self.subTest(number=number, after=after), patch.object(task_files, '_born',
+                                                                        lambda p, f=[True], b=born: b(p, f)):
+                task, path = self.killed(b'half')
+                self.assertEqual(task.files.dump()['files'].get(str(path)) == task_files.signature(path), ours)
+
+    def test_full_disk_leaves_no_unknown_file(self):
+        files = self.make().files
+        with patch.object(task_files, 'open', lambda *a, **k: _Full(open(*a, **k)), create=True), self.assertRaises(OSError):
+            files.prepare(str(self.root / 'a.m4a'))
+        files.cleanup()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_audio_replaced_while_it_is_written(self):
+        files = self.make().files
+        path = Path(files.prepare(str(self.root / 'a.m4a')))
+        path.rename(path.with_name('old'))
+        path.write_bytes(b'someone else')
+        files.written(str(path))
+        with self.assertRaises(OSError):
+            files.check(str(path))      # publish asks the same
+        files.cleanup()
+        self.assertEqual(path.read_bytes(), b'someone else')
+
+    def test_drive_gone_while_the_audio_is_written(self):
+        files = self.make().files
+        path = Path(files.prepare(str(self.root / 'a.m4a')))
+        path.write_bytes(b'half')
+        away = self.root.with_name('away')
+        self.root.rename(away)
+        files.written(str(path))
+        away.rename(self.root)
+        files.cleanup()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_finished_audio_is_no_longer_taken_back(self):
+        task, path = self.killed(b'whole')
+        task.files.prepare(task._expected_name)
+        task.files.written(str(path))
+        path.write_bytes(b'edited')
+        task.files.rebind()
+        task.files.cleanup()
+        self.assertEqual(path.read_bytes(), b'edited')
 
     def test_pictures(self):
         info = {'id': 'g', 'title': 'post', 'webpage_url': 'https://example.invalid/g'}
