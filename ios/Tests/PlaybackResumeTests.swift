@@ -68,12 +68,14 @@ final class PlaybackResumeTests: XCTestCase {
             try? FileManager.default.removeItem(at: root)
         }
         let store = PlaybackPositions(defaults: defaults)
+        // Written first: encoding must not run while a player's clock does.
+        let urls = (0..<2).map { root.appendingPathComponent("silent\($0).mp4") }
+        for url in urls { try await MP4MergerWiringTests.writeSyntheticH264Video(to: url, durationSeconds: 40) }
         var players: [AVPlayer] = []
         var keys: [String] = []
         let resumes = [true, false].map { _ in PlaybackResume(defaults: defaults) }
         for (index, inWindow) in [true, false].enumerated() {
-            let url = root.appendingPathComponent("silent\(index).mp4")
-            try await MP4MergerWiringTests.writeSyntheticH264Video(to: url, durationSeconds: 40)
+            let url = urls[index]
             let target = MediaPlayerTarget(title: "Silent", source: .localFile(url))
             store.save(14, duration: 40, for: target.positionKey) // plays from 12, next save at 15
             let player = AVPlayer(url: url)
@@ -100,10 +102,12 @@ final class PlaybackResumeTests: XCTestCase {
         }
         let store = PlaybackPositions(defaults: defaults)
         let resume = PlaybackResume(defaults: defaults)
+        // Written first: encoding must not run while a player's clock does.
+        let urls = (0..<2).map { root.appendingPathComponent("silent\($0).mp4") }
+        for url in urls { try await MP4MergerWiringTests.writeSyntheticH264Video(to: url, durationSeconds: 40) }
         var opened: [(player: AVPlayer, key: String)] = []
         for (index, position) in [10.0, 30.0].enumerated() {
-            let url = root.appendingPathComponent("silent\(index).mp4")
-            try await MP4MergerWiringTests.writeSyntheticH264Video(to: url, durationSeconds: 40)
+            let url = urls[index]
             let target = MediaPlayerTarget(title: "Silent", source: .localFile(url))
             store.save(position, duration: 40, for: target.positionKey)
             let player = AVPlayer(url: url)

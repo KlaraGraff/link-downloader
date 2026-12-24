@@ -76,7 +76,7 @@ final class PlayerPictureInPictureTests: XCTestCase {
         let (controls, _) = try install(pictureInPicture: false, video: video, lookup: lookup)
         let overlay = try XCTUnwrap(overlay)
         let system = AVPlayerViewController()
-        try await eventually { !overlay.isHidden }
+        try await eventually { controls.available && !overlay.isHidden } // comments loaded and showing
 
         overlay.playerViewControllerWillStartPictureInPicture(system)
         XCTAssertTrue(controls.pip)
