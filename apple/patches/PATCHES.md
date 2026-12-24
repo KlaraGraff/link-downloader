@@ -46,6 +46,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P37** | `b_upstream_pr` | `pan/internal/engine/download.go`, new `pan/internal/fsutil/appledouble.go`, `pan/internal/provider/torrent/writers.go`, `pan/internal/queue/files.go`, `pan/internal/queue/files_unix.go`, `pan/internal/queue/files_windows.go`, `pan/internal/queue/removal.go`, `pan/internal/queue/single_file.go`, new `pan/internal/queue/volume_darwin.go`, new `pan/internal/queue/volume_other.go`, new `pan/internal/queue/volume_test.go` | 640 | low | not prepared yet (saved file IDs follow a renumbered volume, unclear files start over, ExFAT placeholder numbers; call site in P23) | Merged upstream |
 | **P38** | `b_upstream_pr` | `app/bili_lists.py`, `app/collection.py`, `app/core/parser.py`, `app/fsutil.py` | 60 | low | not prepared yet (half emoji dropped from site text, plus file names compared in one Unicode form; calls counted in P01 and P28) | Merged upstream |
 | **P39** | `b_upstream_pr` | `app/render_files.py` | 40 | low | not prepared yet (own GIF and danmaku output recognized on ExFAT and FAT; one more line in P26) | Merged upstream |
+| **P40** | `b_upstream_pr` | `app/core_update.py` | 20 | low | none (stop the startup update check from breaking the yt-dlp preload) | Merged upstream |
 
 ### P30 notes
 

@@ -983,6 +983,29 @@
         "python -B -m unittest apple.macos.tests.test_exfat_numbers"
       ],
       "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P40",
+      "title": "Read the bundled yt-dlp version without importing it",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos",
+        "windows"
+      ],
+      "files": [
+        "app/core_update.py"
+      ],
+      "max_changed_lines": 20,
+      "reason": "Packaged apps have no version.py on disk, so the background update check imported yt_dlp.version while the preload thread was importing yt_dlp. Python broke the lock cycle with _DeadlockError in the preload. The version now comes from the file written at build time, and the last fallback goes through the shared import lock.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Stop the startup update check from breaking the yt-dlp preload in packaged builds."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python tools/release_check.py --bare 内核接口"
+      ],
+      "removal_condition": "Merged upstream"
     }
   ]
 }
