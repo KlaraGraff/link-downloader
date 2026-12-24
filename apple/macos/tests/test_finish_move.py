@@ -34,7 +34,8 @@ class Drive:
         return Path(path).parent == self.root
 
     def sync(self, path):
-        if self.fault in ('gone', 'delete', 'folder') and os.path.isdir(path) or self.fault == 'write':
+        if self.fault in ('gone', 'delete', 'folder') and os.path.isdir(path) or self.fault == 'write' \
+                or self.fault == 'companion' and path.endswith('.srt'):
             self.broken = True
             self.fail()
         SYNC(path)
@@ -194,6 +195,10 @@ class FinishMoveTest(unittest.TestCase):
                 if restart:
                     task, = task_store.load()
                 self.assert_downloads_again(task)
+                # An unsure file stays until the new download is complete, and cancel removes it.
+                self.assertEqual({v for v in self.files().values() if v} - {b'words'},
+                                 set() if damage else {b'sound' if audio else b'video'})
+                self.manager.cancel(task)
                 self.assertFalse([k for k, v in self.files().items() if v])
 
     def assert_downloads_again(self, task):
@@ -201,6 +206,28 @@ class FinishMoveTest(unittest.TestCase):
         with patch.object(core, 'new_ydl', side_effect=RuntimeError('downloads again')):
             self.manager._download(task)
         self.assertIn('downloads again', task.error_raw)
+
+    def test_unsure_companion_does_not_cost_the_video(self):
+        # Finishes from the disk alone, so it makes no difference whether the source is gone.
+        for missing, kind, restart in itertools.product((True, False), ('subtitle', 'cover'), (True, False)):
+            with self.subTest(missing=missing, kind=kind, restart=restart):
+                task = self.start(True, 'companion', False)
+                self.assertEqual(task.status, core.FAILED)
+                companion, = task.recovery['attachments']
+                task.recovery['attachments'][companion] = kind
+                if missing:
+                    os.unlink(companion)
+                task_store.save([task])
+                self.repair()
+                self.drive.shift = 1
+                if restart:
+                    task, = task_store.load()
+                task.status = core.RUNNING
+                with patch.object(core, 'new_ydl', side_effect=AssertionError('downloads again')):
+                    self.manager._download(task)
+                self.assertEqual((task.status, self.files()), (core.DONE, {'a.mp4': b'video'}), task.error_raw)
+                self.assertIn('没有保留', task.note)
+                self.assertFalse(list(self.root.glob('.vd-*')))
 
     def test_disk_that_still_fails_loses_nothing(self):
         for fault, audio in itertools.product(('write', 'folder'), (True, False)):
@@ -238,6 +265,7 @@ class FinishMoveTest(unittest.TestCase):
                 for p in self.root.rglob('*.m4a'):
                     p.unlink()
                 self.assert_downloads_again(task)
+                self.manager.cancel(task)
                 self.assertFalse(list(self.root.glob('.vd-*')))
 
     def test_changed_video_is_not_replaced(self):

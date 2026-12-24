@@ -420,12 +420,24 @@ class DownloadManager:
             try:
                 task.files.reopen(files[0], files[1:])
             except OSError as exc:
-                # 有错误码的是硬盘还在出错，留着下次再试。音频一直是有问题就重新下载。
-                if exc.errno is not None or not (task.files.unsure(files[0], files[1:]) or task.option.convert == 'm4a'):
+                if exc.errno is not None:       # 硬盘还在出错，留着下次再试
                     raise
-                self.log('warning', f'[任务{task.id}] 留下的文件不完整或不在了，重新下载：{exc}')
-                self._cleanup_partial(task)     # 变动过的文件不删
-                return True
+                unsure = task.files.unsure(files)
+                if files[0] in unsure or task.option.convert == 'm4a':      # 音频一直是有问题就重新下载
+                    self.log('warning', f'[任务{task.id}] 留下的文件不完整或不在了，重新下载：{exc}')
+                    task.files.retire(files[0])
+                    task.recovery = {}
+                    return True
+                if not unsure:
+                    raise
+                # 视频是好的，只是附件没写完：不要这些附件，视频照样移出去
+                task.files.reopen(files[0], [p for p in files[1:] if p not in unsure])
+                for p in unsure:
+                    task.files.discard(p)
+                rec = task.recovery = {
+                    **rec, 'burned': '' if rec['burned'] in unsure else rec['burned'], 'xml': '' if rec['xml'] in unsure else rec['xml'],
+                    'attachments': {p: k for p, k in rec['attachments'].items() if p not in unsure},
+                    'note': '；'.join(filter(None, (rec['note'], '硬盘断开过，没写完的附件（字幕、弹幕或封面）没有保留')))}
             task.filepath, task.burned_path, task.danmaku_xml = rec['path'], rec['burned'], rec['xml']
             task.attachments, task.note = rec['attachments'].copy(), rec['note']
             if task._stop:
@@ -518,10 +530,8 @@ class DownloadManager:
                     except InterruptedError:
                         raise y.DownloadCancelled() from None
                     finally:
-                        if task.filepath:
-                            task.files.cleanup(keep=os.path.dirname(task.filepath))     # 原视频用完了
-                        elif task._stop != 'pause':
-                            task.files.cleanup()
+                        if not task.filepath and task._stop != 'pause':
+                            task.files.cleanup(active=True)
                 elif path:
                     task.filepath = path
                     if staged:
@@ -544,6 +554,8 @@ class DownloadManager:
                 self._drop_old_partials(task, first_name)
                 if staged or extract:       # 音频只差移出这一步。出错后重试从这里接着做，不用重新下载
                     self._checkpoint(task, 'publish' if extract else 'fix')
+                    if extract:
+                        task.files.cleanup(keep=os.path.dirname(task.filepath))     # 原视频用完了
                     self._complete_local(task, logger)
                 else:
                     self._download_extras(task, logger)

@@ -361,7 +361,7 @@ class TaskFiles:
     def rebind(self):
         """唯一能把登记换成新设备号的地方。硬盘可能是没弹出就拔掉的：大小、时间都对，内容却没写完。所以只有确认写到
         盘上的才换，其余的设备号永久作废（None）：再保存、重开、换回旧编号都不能续传，只能清理。停下来时在的文件少了
-        一个，整组也作废：没有进度文件，预分配的 .part 看起来就是下完的。换了编号的目录同时停用，collect 不会重新认领。"""
+        一个，同一目录的 .part 也作废：没有进度文件，预分配的 .part 看起来就是下完的。换了编号的目录同时停用，collect 不会重新认领。"""
         with self._lock:
             lost = {os.path.dirname(p) for p in self._synced if not signature(p) and p not in self._placed}
             for folder, entry in self._dirs.items():
@@ -373,24 +373,48 @@ class TaskFiles:
                 now = renumbered(stamp, signature(path))
                 if now == stamp:
                     continue
-                if self._synced.get(path) == stamp and os.path.dirname(path) not in lost:
+                if self._synced.get(path) == stamp and (os.path.dirname(path) not in lost
+                                                       or '.part' not in os.path.basename(path)):
                     self._files[path] = self._synced[path] = now
                 else:
                     self._files[path] = [None, *stamp[1:]]
             for folder, stamp in self._subdirs.items():
                 self._subdirs[folder] = renumbered(stamp, signature(folder, True))
 
-    def unsure(self, path, others):
-        """重试用不了留下的文件时才问：是不是硬盘中途断开过、内容没写完，只能重新下载。path 是视频或音频本身，它没事就
-        不为附件丢掉它。确认写到盘上以后才变的，是别人动的，不算。硬盘还在报错就照样报错，不能当成文件没了。"""
-        for p in (self.root, os.path.dirname(path), path, *others):
+    def unsure(self, paths):
+        """哪些可能没写完（硬盘中途断开过），或者没写到盘上就不见了。确认写到盘上以后才变的，是别人动的，不算。
+        附件变了也不算，可能是别人改的。硬盘还在报错就照样报错，不能当成文件没了。第一个是视频或音频本身。"""
+        for p in (self.root, *map(os.path.dirname, paths), *paths):
             try:
                 os.lstat(p)
             except (FileNotFoundError, NotADirectoryError):
                 if p == self.root:
                     raise
-        return any((self._files.get(p) or [0])[0] is None for p in (path, *others)) or (
-            path not in self._synced and path not in self._placed and signature(path) != self._files.get(path, 0))
+        return {p for p in paths if (self._files.get(p) or [0])[0] is None
+                or p not in self._synced and p not in self._placed
+                and (signature(p) != self._files.get(p, 0) if p == paths[0] else not signature(p))}
+
+    def discard(self, path):
+        """不要这个没写完的附件了。变动过的不删。"""
+        stamp, now = self._files.pop(path, None), signature(path)
+        if stamp and now and renumbered(stamp, now) == now:
+            with contextlib.suppress(OSError):
+                os.remove(path)
+
+    def retire(self, path):
+        """重新下载时不再用这个目录，里面的文件等新的下好（或者取消）再一起清理。"""
+        with self._lock:
+            self._forget_moves()
+            if entry := self._dirs.get(os.path.dirname(path)):
+                entry[0] = ''
+
+    def _forget_moves(self):
+        for target, stamp, digest in self._placed.values():     # 已经移出去的不删，只收回占名字的空文件
+            now = signature(target)
+            if now and now == renumbered(stamp, now) and digest == _EMPTY.hex() and not now[2]:
+                with contextlib.suppress(OSError):
+                    os.unlink(target)
+        self._placed = {}
 
     def sync(self):
         """状态改成暂停或失败之前，在下载线程里调用。已经确认过、之后没再用过的不用看硬盘：硬盘可能正好没接上。"""
@@ -632,21 +656,16 @@ class TaskFiles:
                             if path not in self._sealed:
                                 self.remember(path)
 
-    def cleanup(self, old=None, keep=None):
-        """old：只清理这个成品名的。keep：留下这个临时目录，其余的都清理。"""
+    def cleanup(self, old=None, keep=None, active=False):
+        """old：只清理这个成品名的。keep：留下这个临时目录，其余的都清理。active：只清理这一次下载用的目录。"""
         def skip(folder):
             top = folder if folder in self._dirs else os.path.dirname(folder)
-            return old and self._dirs.get(top, [None])[0] != old or keep and top == keep
+            return old and self._dirs.get(top, [None])[0] != old or keep and top == keep or active and top not in self._active
 
         with self._lock:
             self.rebind()
             if not old:
-                for target, stamp, digest in self._placed.values():     # 已经移出去的不删，只收回占名字的空文件
-                    now = signature(target)
-                    if now and now == renumbered(stamp, now) and digest == _EMPTY.hex() and not now[2]:
-                        with contextlib.suppress(OSError):
-                            os.unlink(target)
-                self._placed = {}
+                self._forget_moves()
             removed = 0
             for path, stamp in list(self._files.items()):
                 folder = os.path.dirname(path)
