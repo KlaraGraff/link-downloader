@@ -71,6 +71,42 @@ assert cu.current_version() not in ('2099.01.01', '未知', '（加载中）')
             self.assertEqual(p.returncode, 0, p.stderr[-600:])
             self.assertFalse((root / 'executed').exists(), '查版本时已执行损坏的更新包')
 
+    def test_version_check_during_preload(self):
+        """打包版在磁盘上没有 version.py。预加载导入到一半时后台检查更新，两边不能互相等。"""
+        code = """
+import os, sys, threading
+from app import core_update as cu, core
+cu._read_version = lambda path: None            # 和打包版一样，读不到 version.py
+sys._MEIPASS, recorded = os.environ['APPDATA'], sys.argv[1]
+if recorded:
+    with open(os.path.join(sys._MEIPASS, 'ytdlp_version.txt'), 'w') as f:
+        f.write(recorded)
+got, checks = [], []
+class DuringImport:
+    def find_spec(self, name, path=None, target=None):
+        if name != 'yt_dlp.globals' or checks:
+            return None
+        assert 'yt_dlp.version' not in sys.modules
+        got.append(cu.current_version(block=False))
+        checks.append(threading.Thread(target=lambda: got.append(cu.current_version())))
+        checks[0].start()
+        checks[0].join(1)                       # 等它查完，或者停在锁上
+sys.meta_path.insert(0, DuringImport())
+core.preload()
+checks[0].join(20)
+import yt_dlp.version
+real = yt_dlp.version.__version__
+assert got == ([recorded] * 2 if recorded else ['（加载中）', real]), got
+assert yt_dlp.utils and yt_dlp.networking        # 没有导入到一半又重来
+"""
+        for recorded in ('2001.02.03', ''):
+            with self.subTest(recorded=recorded), tempfile.TemporaryDirectory(dir=_BOX) as appdata:
+                Path(appdata, 'VideoDownloader').mkdir()
+                Path(appdata, 'VideoDownloader', 'config.json').write_bytes(b'{}')
+                p = subprocess.run([sys.executable, '-B', '-c', child_code(code, appdata), recorded], cwd=ROOT, timeout=60,
+                                   env=dict(os.environ, APPDATA=appdata), capture_output=True)
+                self.assertEqual(p.returncode, 0, p.stderr.decode('utf-8', 'replace')[-900:])
+
     def test_broken_update(self):
         """文件哈希全对也可能不能用。不能把坏包的一部分和内置版混起来。"""
         for problem in ('raise RuntimeError("broken module")', 'class YoutubeDL: pass'):
