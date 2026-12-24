@@ -113,8 +113,9 @@ case "$tool" in
     builder)
         case "$1" in
             -c) echo 1 ;;
-            -m) mkdir -p dist/链接解析下载器.app/Contents
-                cp "$PLIST" dist/链接解析下载器.app/Contents/Info.plist ;;
+            -m) app="dist/${LD_TEST_NAME:-链接解析下载器}.app/Contents"
+                mkdir -p "$app"
+                cp "$PLIST${LD_TEST_NAME:+.test}" "$app/Info.plist" ;;
         esac ;;
 esac
 '''
@@ -135,6 +136,9 @@ class SigningSafetyTests(unittest.TestCase):
         self.plist = self.root / "main.plist"
         self.plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": "io.github.linkdownloader.mac",
                                                "CFBundleShortVersionString": "1.2"}))
+        Path(f"{self.plist}.test").write_bytes(plistlib.dumps({
+            "CFBundleIdentifier": "io.github.linkdownloader.mac.test", "CFBundleShortVersionString": "1.2",
+            "LDTestName": "链接解析下载器 测试版 1.2 (1)"}))
         (self.root / "app/__init__.py").write_text("APP_VERSION = '1.2'\n")
         (self.root / "apple/version.json").write_text('{"apple_release": 1}')
         (self.root / "login").touch()
@@ -232,8 +236,19 @@ class SigningSafetyTests(unittest.TestCase):
         self.assertEqual({path.name for path in (self.root / "dist").iterdir()} - {".metadata_never_index"},
                          {name + ".app", Path(DMG).stem + "-test.dmg"})
         self.assertIn(f"codesign --force --deep --sign - dist/{name}.app", self.log.read_text())
-        self.log.unlink()
+        self.refuse_as_release(name)
+
+    def test_failed_local_package_leaves_no_unmarked_app(self):
+        del self.env["LD_RELEASE_BUILD"]
+        self.invoke("package", extra={"NO_PLAYER": "1"}, success=False)
+        name = "链接解析下载器 测试版 1.2 (1)"
+        self.assertEqual([path.name for path in (self.root / "dist").glob("*.app")], [name + ".app"])
+        self.assertIn("LDTestName", plistlib.loads((self.root / f"dist/{name}.app/Contents/Info.plist").read_bytes()))
+        self.refuse_as_release(name)
+
+    def refuse_as_release(self, name):
         # Neither the missing variable nor a renamed test build gets past the first checks.
+        self.log.unlink()
         (self.root / f"dist/{name}.app").rename(self.app)
         self.assertIn(b"LD_RELEASE_BUILD=1", self.invoke("sign_and_notarize", success=False).stderr)
         self.assertFalse(self.log.exists())

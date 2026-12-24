@@ -16,6 +16,15 @@ NAME=链接解析下载器
 VER=$(sed -n "s/^APP_VERSION = '\(.*\)'/\1/p" app/__init__.py)
 APPLE_REL=$("$PY" -c "import json; m=json.load(open('apple/version.json', encoding='utf-8')); print(m.get('apple_release', m.get('mac_release', '')))")
 [ -n "$VER" ] && [ -n "$APPLE_REL" ] || { echo "无法读取版本号（app/__init__.py / apple/version.json）"; exit 1; }
+suffix=
+player_id=io.github.linkdownloader.mac.player
+export LD_TEST_NAME=      # build_mac.spec 按它标记测试版，中途失败留下的 .app 也带标记
+if [[ "${LD_RELEASE_BUILD:-}" != 1 && "${GITHUB_ACTIONS:-}" != true ]]; then
+    LD_TEST_NAME="$NAME 测试版 $VER ($APPLE_REL)"
+    NAME=$LD_TEST_NAME
+    suffix=-test
+    player_id=io.github.linkdownloader.mac.test.player
+fi
 ARCH=$(uname -m)
 
 for f in "$PY" ffmpeg/ffmpeg ffmpeg/ffprobe; do
@@ -69,16 +78,7 @@ install -m 644 "$SCRIPT_DIR/Player/Info.plist" "$player/Contents/Info.plist"
 LD_MAC_APP="dist/$NAME.app" "$PY" apple/macos/tests/test_mac_bundle.py -q || { echo "应用包校验失败"; exit 1; }
 # 本地化的 App 名（InfoPlist.strings），要在签名前放进去
 ditto apple/macos/resources "dist/$NAME.app/Contents/Resources"
-suffix=
-player_id=io.github.linkdownloader.mac.player
-if [[ "${LD_RELEASE_BUILD:-}" != 1 && "${GITHUB_ACTIONS:-}" != true ]]; then
-    test_name=$(python3 apple/ci/name_test_build.py "dist/$NAME.app" "$APPLE_REL")
-    mv "dist/$NAME.app" "dist/$test_name.app"
-    NAME=$test_name
-    player_id=io.github.linkdownloader.mac.test.player
-    player="dist/$NAME.app/Contents/Helpers/LinkPlayer.app"
-    suffix=-test
-fi
+if [[ -n "$LD_TEST_NAME" ]]; then python3 apple/ci/name_test_build.py "dist/$NAME.app"; fi
 
 # 没有苹果开发者证书：用临时签名（Apple 芯片的 Mac 上没有签名的程序不能运行）
 codesign --force --sign - "$player"

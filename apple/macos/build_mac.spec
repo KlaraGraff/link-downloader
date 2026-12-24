@@ -66,15 +66,18 @@ pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name='LinkDownloader', console=False, upx=False,
           argv_emulation=False)
 coll = COLLECT(exe, a.binaries, a.datas, name='LinkDownloader', upx=False)
+TEST_NAME = os.environ.get('LD_TEST_NAME')    # 只有 package.sh 打测试版时才有；LDTestName 见 apple/macos/test_build.py
+APP_NAME = TEST_NAME or '链接解析下载器'
 app = BUNDLE(
     coll,
-    name='链接解析下载器.app',
+    name=APP_NAME + '.app',
     icon=os.path.join(build_dir, 'icon.icns'),
-    bundle_identifier='io.github.linkdownloader.mac',
+    bundle_identifier='io.github.linkdownloader.mac' + ('.test' if TEST_NAME else ''),
     version=VERSION,
     info_plist={
-        'CFBundleDisplayName': '链接解析下载器',
-        'CFBundleName': '链接解析下载器',
+        **({'LDTestName': TEST_NAME} if TEST_NAME else {}),
+        'CFBundleDisplayName': APP_NAME,
+        'CFBundleName': APP_NAME,
         # 名字按系统语言显示：中文系统「链接解析下载器」，其他语言「LinkDownloader」（见 apple/macos/resources/*.lproj）
         'CFBundleDevelopmentRegion': 'en',
         'CFBundleLocalizations': ['zh_CN', 'zh-Hans', 'zh-Hant', 'en'],   # 中文系统里「打开」「存储」对话框显示中文

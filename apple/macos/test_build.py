@@ -1,6 +1,6 @@
 """Keep a test build apart from the installed app: own data, download folder and defaults.
 
-apple/ci/name_test_build.py marks the bundle of a test build with LDTestName. A release and a run from source
+build_mac.spec marks the bundle of a test build with LDTestName. A release and a run from source
 have no mark, so nothing here applies to them.
 """
 
