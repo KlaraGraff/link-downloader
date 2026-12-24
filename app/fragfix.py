@@ -336,6 +336,8 @@ def install(target):
         name = f'{ctx["tmpfilename"]}-Frag{n}'
         had = os.path.isfile(name)          # 上次就下好了、还没合并：yt-dlp 不联网，直接算下成了
         _now.frag = (state, key)
+        if not had and (made := self.params.get('vd_made')):
+            made(self.temp_name(name))
 
         def others(status=0):
             return state.net(key[0], lambda *good: probe(self.ydl, *good), status)
@@ -435,7 +437,10 @@ def install(target):
 
     def _write_ytdl_file(self, ctx):
         n = ctx.get('vd_merged')            # ctx['fragment_index'] 会被别的线程的进度回调改成「下完了几片」
-        return write_ytdl(self, ctx if n is None else dict(ctx, fragment_index=n))
+        write_ytdl(self, ctx if n is None else dict(ctx, fragment_index=n))
+        if made := self.params.get('vd_made'):
+            made(ctx['tmpfilename'])
+            made(self.ytdl_filename(ctx['filename']), create=False)
 
     if target == 'manifest':
         HlsFD.can_download = staticmethod(can_download)
