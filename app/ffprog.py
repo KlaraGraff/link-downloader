@@ -102,7 +102,7 @@ def _install():
         report = self.get_param('vd_post_progress')
         if made := self.get_param('vd_made'):
             for p, _ in output_path_opts:
-                if p and os.path.splitext(p)[0].endswith('.temp'):      # 做好后会改名换掉原来的
+                if p:
                     made(p)
         inputs = [p for p, _ in input_path_opts if p]
         if not report or not inputs or self.basename != 'ffmpeg':

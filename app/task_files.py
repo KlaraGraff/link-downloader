@@ -358,10 +358,10 @@ class TaskFiles:
         self._made = {}         # 正在往里写的音频：位置 -> _born()，写完就去掉
         self._placed = {}       # 移出到一半的成品：临时位置 -> [最终位置, 签名, 内容]，整组移完才清空
         self._books = {}        # 隐藏目录 -> 里面那份清单（_BOOK）的 _born()。下载中新建的文件随时记进去，见 mine
-        self._booked = set()
+        self._booked = {}       # 隐藏目录 -> {文件名: 清单里最后记下的编号和创建时间}
         self._open = set()      # 正在下载的隐藏目录，停下来（sync）才清空
-        self._unread = set()    # 软件被强制关掉时还在下载的隐藏目录，要看清单才知道多了哪些文件
-        self.unsaved = False    # 新建了清单，任务列表要再存一次，不然下次找不到它
+        self._unread = set()    # 软件被强制关掉时还在下载的隐藏目录，要看清单才知道多了哪些文件。清理掉或接着用才去掉
+        self.unsaved = False    # 开始用一个隐藏目录、新建了清单，任务列表要再存一次，不然下次找不到
         self._sealed = set()
         self._streams = set()
         self._live = set()
@@ -426,7 +426,10 @@ class TaskFiles:
 
     def _start(self, folder):
         self._active.add(folder)
-        self._open.add(folder)
+        self._unread.discard(folder)
+        if folder not in self._open:        # 连接慢时，状态变化那次存盘早就过了
+            self._open.add(folder)
+            self.unsaved = True
 
     def _book_paths(self):
         return {p for f, born in self._books.items() if _still(p := os.path.join(f, _BOOK), born)}
@@ -450,11 +453,12 @@ class TaskFiles:
             if not signature(path):
                 return
             number, born = _born(path)
-            entry = (name, number if self._books[folder][0] else None, born)
-            if (folder, entry) not in self._booked:
+            entry = [number if self._books[folder][0] else None, born]
+            booked = self._booked.setdefault(folder, {})
+            if booked.get(name) != entry:
                 with open(book, 'ab', buffering=0) as f:        # 先换行：上一行可能只写了一半
-                    f.write(b'\n' + json.dumps(entry).encode() + b'\n')
-                self._booked.add((folder, entry))
+                    f.write(b'\n' + json.dumps([name, *entry]).encode() + b'\n')
+                booked[name] = entry
 
     def _read_book(self, folder):
         """软件被强制关掉后，按清单认回隐藏目录里的文件。名字、编号、创建时间都对得上才认。只能清理，不能续传：没确认写完。"""
@@ -516,11 +520,10 @@ class TaskFiles:
                     self._files[path] = [None, *stamp[1:]]
             for folder, stamp in self._subdirs.items():
                 self._subdirs[folder] = renumbered(stamp, signature(folder, True))
-            for folder in list(self._unread):
-                if signature(folder, True) == self._dirs[folder][1]:        # 硬盘没接上就等下次
+            for folder in self._unread:     # 每次都看：ExFAT 上的空文件，重新接上又会换编号
+                if signature(folder, True) == self._dirs[folder][1]:
                     with contextlib.suppress(OSError):
                         self._read_book(folder)
-                        self._unread.discard(folder)
             for path in self._made:     # 软件被强制关掉时还在写：大小和存下的对不上，但确实是当时建的那个
                 if self._ours(path):
                     self._files[path] = signature(path)
@@ -569,6 +572,12 @@ class TaskFiles:
     def sync(self):
         """状态改成暂停或失败之前，在下载线程里调用。已经确认过、之后没再用过的不用看硬盘：硬盘可能正好没接上。"""
         with self._lock:
+            for path, stamp in list(self._files.items()):       # 还没收到数据的空文件不用留，ExFAT 上它的编号也不固定
+                if (os.path.dirname(path) in self._open and '.part' in os.path.basename(path) and stamp[2] == 0
+                        and path not in self._sealed and signature(path) == stamp):
+                    with contextlib.suppress(OSError):
+                        os.remove(path)
+                        del self._files[path]
             files = self._files.copy()
             synced = {p: s for p, s in self._synced.items() if files.get(p, s) == s}
         for path, stamp in files.items():
@@ -631,7 +640,7 @@ class TaskFiles:
                         fastdl.park_partial(part, state)
             # 分片、ffmpeg 的在 fragfix、ffdl 里登记：先要读播放列表，读不到就什么也不留
             if (info and info.get('protocol') in ('http', 'https') and not info.get('fragments')
-                    and not os.path.lexists(name) and not os.path.lexists(state)):
+                    and not os.path.lexists(name) and (os.path.lexists(part) or not os.path.lexists(state))):
                 self.mine(part)
             return download(name, *args, **kwargs)
 
@@ -652,8 +661,8 @@ class TaskFiles:
                         or parent != folder and (os.path.dirname(parent) != folder
                         or not self._subdirs.get(parent) or signature(parent, True) != self._subdirs[parent])):
                     raise OSError('原文件已变动，已保留现有文件，请检查保存位置')
-            self._active = {folder}
-            self._open.add(folder)
+            self._active.clear()
+            self._start(folder)
             self._sealed.update((path, *companions))
             self._reuse(folder)
 
@@ -801,11 +810,14 @@ class TaskFiles:
                 for path in self._streams:
                     if os.path.dirname(path) == folder:
                         name = os.path.basename(path)
-                        exact.add('.temp'.join(os.path.splitext(name)))
                         exact.update(name + x for x in ('', '.part', '.part.vdstate', '.part.vdstate.tmp', '.ytdl', '.ytdl.tmp'))
                 ours = {same_name(x): x for x in exact}
                 with contextlib.suppress(OSError):
+                    booked = {same_name(n): (os.path.join(folder, n), born) for n, born in self._booked.get(folder, {}).items()}
                     for listed in map(same_name, os.listdir(folder)):
+                        path, born = booked.get(listed, ('', None))
+                        if path and path not in self._sealed and path not in self._made and _still(path, born):
+                            self.remember(path)     # 转换到一半的，名字和上面的不一样
                         whole = ours.get(listed)
                         name = whole or ours.get(re.sub(r'-Frag\d+(?:\.part)?$', '', listed))
                         if name:
@@ -850,7 +862,7 @@ class TaskFiles:
                             if name.startswith('.vd-publish-') and signature(os.path.join(folder, name)):
                                 os.remove(os.path.join(folder, name))       # 复制到一半、当时没删掉的
             for folder, born in list(self._books.items()):      # 我们的文件都删掉了，才不要清单
-                if skip(folder) or folder in self._unread or any(
+                if skip(folder) or any(
                         os.path.dirname(p) == folder and (now := signature(p)) and stamp and renumbered(stamp, now) == now
                         for p, stamp in self._files.items()):
                     continue
@@ -860,6 +872,7 @@ class TaskFiles:
                     with contextlib.suppress(OSError):
                         os.remove(book)
                         del self._books[folder]
+                        self._unread.discard(folder)
                         if shadow and os.path.lexists(shadow):
                             os.remove(shadow)
             for folder, identity in list(self._subdirs.items()):

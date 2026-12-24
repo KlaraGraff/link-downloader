@@ -31,7 +31,7 @@ fmt = {'format_id': 'v', 'ext': 'mp4', 'vcodec': 'h264', 'acodec': 'aac',
 info = {'id': 'v', 'title': 'a', 'webpage_url': url, 'extractor': 'x', 'extractor_key': 'X', 'formats': [fmt]}
 option = core.QualityOption('HD', 'HD', 'v', 'video', streams=[('v', 1)])
 manager.add(core.DownloadTask(core.ParsedVideo(url, info, 'a', '', 60.0, '', [option]), option, root))
-while not manager.tasks[0].files.unsaved:       # the list is saved once, before most of the files exist
+while not manager.tasks[0].files.dump()['books']:       # the list is saved once, before most of the files exist
     time.sleep(.01)
 task_store.save(manager.tasks)
 print('saved', flush=True)
@@ -224,8 +224,9 @@ class KilledVideoTest(unittest.TestCase):
         away.rename(self.root)
         for files in (files, self.killed(saved)):
             files.rebind()
-            self.assertEqual(files.dump()['open'], [])
+            self.assertIn('a.temp.mp4', map(os.path.basename, files.dump()['files']))
         files.cleanup()
+        self.assertEqual(files.dump()['open'], [])
         self.assertEqual(list(self.root.iterdir()), [])
 
     def test_volume_without_lasting_numbers(self):
@@ -240,10 +241,103 @@ class KilledVideoTest(unittest.TestCase):
     def test_new_folder_is_saved_soon(self):
         files, video = self.start()
         task, host = Mock(files=files, status=core.RUNNING, id=1), Mock(_prev_status={1: core.RUNNING})
-        for due in (0, 1, 1):
-            task_events.update(host, task)
+        for due, name in ((1, 'a.mp4.part'), (2, 'a.mp4.part-Frag1.part'), (2, 'a.mp4.part-Frag2.part')):
+            task_events.update(host, task)      # the folder, then its list, then nothing new
             self.assertEqual(host._tasks_save_timer.start.call_count, due)
-            self.write(files, video.with_name(f'a.mp4.part-Frag{due}.part'))
+            self.write(files, video.with_name(name))
+        files.sync()
+        files.watch(Mock(), Mock(live=False))
+        files.temp(self.target)                 # goes on after a pause; connecting can take longer than the timer
+        task_events.update(host, task)
+        self.assertEqual(host._tasks_save_timer.start.call_count, 3)
+
+    def test_paused_then_killed(self):
+        files, video = self.start()
+        self.write(files, video.with_name('a.mp4.part'))
+        files.collect()
+        files.sync()
+        files = self.killed(files.dump())
+        files.watch(Mock(), Mock(live=False))
+        self.assertEqual(files.temp(self.target), str(video))
+        saved = files.dump()
+        self.write(files, video.with_name('a.mp4.part'), b'more')
+        self.write(files, video.with_name('a.mp4.part-Frag3.part'))
+        self.killed(saved).cleanup()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_empty_files(self):
+        # ExFAT gives an empty file another number after reconnecting, so a pause must not leave one of ours.
+        files, video = self.start()
+        self.write(files, video.with_name('a.mp4.part'))
+        self.write(files, video.with_name('a.mp4.part-Frag3.part'), b'')
+        files.collect()
+        self.assertEqual(len(files.dump()['files']), 2)     # saving the list while it runs removes nothing
+        files.sync()
+        self.assertEqual(self.names(), ['.vd-files', 'a.mp4.part'])
+        self.assertEqual(self.killed(files.dump()).temp(self.target), str(video))
+        # Killed instead: it is recognised again after each reconnect.
+        saved, video = self.download()
+        empty = video.with_name('a.temp.mp4')
+        empty.write_bytes(b'')
+        files = self.killed(saved)
+        files._files[str(empty)][1] += 1
+        files.cleanup()
+        self.assertFalse(video.parent.exists())
+
+    def dl(self, files):
+        class Ydl:
+            params = {}
+
+            def get_output_path(self, kind='', name=None):
+                return name
+
+            def dl(self, name, info):
+                return name
+        ydl = Ydl()
+        files.watch(ydl, Mock(live=False))
+        name = ydl.get_output_path('', self.target)
+        ydl.dl(name, {'protocol': 'https'})
+        return Path(name)
+
+    def test_list_of_an_older_version(self):
+        files, video = self.start()
+        part = video.with_name('a.mp4.part')
+        part.write_bytes(b'half')
+        video.with_name('a.mp4.part.vdstate').write_text('{}')
+        files.collect()
+        files.sync()
+        files = self.killed({k: v for k, v in files.dump().items() if k not in ('books', 'open')})
+        with patch('app.fastfd.can_resume', return_value=True):
+            self.assertEqual(self.dl(files), video)
+        saved = files.dump()
+        part.write_bytes(b'more')
+        video.with_name('a.mp4.part.vdstate').unlink()
+        self.killed(saved).cleanup()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_converted_file(self):
+        """ffmpeg writes a.mp3 without a temporary name. Killed, or failed and then cancelled."""
+        from yt_dlp import YoutubeDL
+        from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+        from app import ffprog
+        ffprog.install()
+        for killed in (True, False):
+            with self.subTest(killed=killed):
+                files, video = self.start()
+                source = self.write(files, video)
+                saved = files.dump()
+                pp = FFmpegPostProcessor(YoutubeDL({'vd_made': files.mine, 'quiet': True}))
+                with patch.object(FFmpegPostProcessor, 'check_version'), \
+                        patch('yt_dlp.postprocessor.ffmpeg.Popen.run', return_value=('', 'bad', 1)), \
+                        patch.object(FFmpegPostProcessor, 'executable', 'ffmpeg'), self.assertRaises(Exception):
+                    pp.real_run_ffmpeg([(str(source), [])], [(str(video.with_suffix('.mp3')), [])])
+                self.assertIn('a.mp3', self.names())
+                if killed:
+                    files = self.killed(saved)
+                else:
+                    files.collect()
+                files.cleanup()
+                self.assertEqual(list(self.root.iterdir()), [])
 
 
 if __name__ == '__main__':
