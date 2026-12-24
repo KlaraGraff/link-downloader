@@ -703,6 +703,9 @@ final class ParityGroupBTests: XCTestCase {
         let postProcessingBGID = try XCTUnwrap(startedIDsByName["LinkDownloader.PostProcessing"])
 
         try? await Task.sleep(nanoseconds: 60_000_000)
+        for _ in 0..<250 where endedBGIDs.count < 1 {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
         let pausedBeforeExpiry = await queue.pausedCalls
         XCTAssertTrue(pausedBeforeExpiry.isEmpty)
         XCTAssertEqual(
@@ -716,6 +719,9 @@ final class ParityGroupBTests: XCTestCase {
         let expirePostProcessing = try XCTUnwrap(capturedExpirationsByName["LinkDownloader.PostProcessing"])
         expirePostProcessing()
         try? await Task.sleep(nanoseconds: 60_000_000)
+        for _ in 0..<250 where endedBGIDs.count < 2 {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
         let pausedAfterExpiry = await queue.pausedCalls
         XCTAssertEqual(pausedAfterExpiry.map(\.taskID), ["merge-bg-1"])
         XCTAssertEqual(pausedAfterExpiry.map(\.reason), [.backgroundSuspended])
