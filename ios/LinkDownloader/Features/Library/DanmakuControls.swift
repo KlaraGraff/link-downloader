@@ -6,6 +6,8 @@ final class DanmakuControls {
     var showingItems = false
     var available = false
     var pip = false
+    /// Shows a short message; the player clears it after a few seconds.
+    var pipFailed = false
     /// Set only for the glass player; the system controls run their own.
     @ObservationIgnored var pictureInPicture: PlayerPictureInPicture?
     private static let key = "player.danmaku"

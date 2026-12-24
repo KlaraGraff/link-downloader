@@ -100,7 +100,16 @@ struct MediaPlayerSheet: View {
                             .accessibilityIdentifier("danmaku.state")
                             .accessibilityValue(danmaku.showingItems ? "visible" : "hidden")
                     }
-                    if let time = resume.hint, !glassControls || !danmaku.pip {
+                    if danmaku.pipFailed {
+                        Text("Could not start Picture in Picture")
+                            .playerHint()
+                            .accessibilityIdentifier("mediaPlayer.pictureInPictureFailed")
+                            .frame(maxWidth: .infinity)
+                            .task {
+                                try? await Task.sleep(for: .seconds(4))
+                                if !Task.isCancelled { danmaku.pipFailed = false }
+                            }
+                    } else if let time = resume.hint, !glassControls || !danmaku.pip {
                         ResumeHint(time: time) {
                             Task { await resume.restart(player) }
                         }
@@ -194,7 +203,7 @@ struct MediaPlayerSheet: View {
         case .localFile(let url):
             let avPlayer = AVPlayer(url: url)
             player = avPlayer
-            resume.start(avPlayer, target: target)
+            resume.start(avPlayer, target: target) { [danmaku] in danmaku.pip }
 
         case .photoLibrary(let localIdentifier):
             let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
@@ -223,7 +232,7 @@ struct MediaPlayerSheet: View {
                 if let item {
                     let avPlayer = AVPlayer(playerItem: item)
                     player = avPlayer
-                    resume.start(avPlayer, target: target)
+                    resume.start(avPlayer, target: target) { [danmaku] in danmaku.pip }
                 } else {
                     errorMessage = "无法从相册加载视频流（可能正在从 iCloud 同步）。"
                 }

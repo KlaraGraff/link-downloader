@@ -38,6 +38,8 @@ final class PlaybackResume {
     init(defaults: UserDefaults = .standard) {
         positions = PlaybackPositions(defaults: defaults)
     }
+    /// The video being tracked. Late callbacks from an earlier one must not write under this one's key.
+    @ObservationIgnored private weak var player: AVPlayer?
     private var token: Any?
     private var status: NSKeyValueObservation?
     private var control: NSKeyValueObservation?
@@ -45,20 +47,23 @@ final class PlaybackResume {
     private var key: String?
     var hint: String?
 
-    func start(_ player: AVPlayer, target: MediaPlayerTarget) {
+    func start(_ player: AVPlayer, target: MediaPlayerTarget,
+               inWindow: @escaping @MainActor () -> Bool = { false }) {
+        if let old = self.player { stop(old) }
         guard let item = player.currentItem else { return }
+        self.player = player
         player.isMuted = LinkDownloaderApp.isUITestIsolated
         status = item.observe(\.status, options: [.initial, .new]) { [weak self, weak player] item, _ in
             guard item.status == .readyToPlay else { return }
             Task { @MainActor in
-                guard let self, let player, self.status != nil else { return }
+                guard let self, let player, self.player === player, self.status != nil else { return }
                 self.status = nil
                 let key = target.positionKey
                 if let seconds = self.positions.position(for: key),
                    PlaybackPositions.shouldSave(seconds, duration: item.duration.seconds) {
                     let time = CMTime(seconds: seconds - 2, preferredTimescale: 600)
                     let finished = await player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
-                    guard self.token != nil else { return }
+                    guard self.player === player else { return }
                     if finished {
                         self.hint = Duration.seconds(seconds - 2).formatted(.time(pattern: .minuteSecond))
                     }
@@ -68,8 +73,13 @@ final class PlaybackResume {
             }
         }
         token = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 5, preferredTimescale: 1),
-                                               queue: .main) { [weak self] time in
-            MainActor.assumeIsolated { self?.sample = time.seconds }
+                                               queue: .main) { [weak self, weak player] time in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.sample = time.seconds
+                // iOS can end the app while the small window plays, with no pause or background event.
+                if inWindow() { self.save(player) }
+            }
         }
         control = player.observe(\.timeControlStatus) { [weak self, weak player] _, _ in
             Task { @MainActor in
@@ -90,7 +100,7 @@ final class PlaybackResume {
     }
 
     private func save(_ player: AVPlayer?) {
-        guard let key, let player, let duration = player.currentItem?.duration.seconds,
+        guard let key, let player, player === self.player, let duration = player.currentItem?.duration.seconds,
               duration.isFinite, duration > 0 else { return }
         let current = player.currentTime().seconds
         positions.save(current.isFinite ? current : sample, duration: duration, for: key)
@@ -100,6 +110,7 @@ final class PlaybackResume {
         save(player)
         if let token { player?.removeTimeObserver(token) }
         token = nil
+        self.player = nil
         key = nil
         status = nil
         control = nil
@@ -118,9 +129,16 @@ struct ResumeHint: View {
             Button("Start over", action: restart)
                 .accessibilityIdentifier("mediaPlayer.restart")
         }
-        .font(.subheadline)
-        .padding(.horizontal, 14).padding(.vertical, 10)
-        .background(.regularMaterial, in: Capsule())
-        .padding(.top, 62)
+        .playerHint()
+    }
+}
+
+extension View {
+    /// The short messages at the top of the player.
+    func playerHint() -> some View {
+        font(.subheadline)
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(.regularMaterial, in: Capsule())
+            .padding(.top, 62)
     }
 }
