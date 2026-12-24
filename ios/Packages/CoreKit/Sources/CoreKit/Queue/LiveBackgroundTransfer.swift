@@ -101,6 +101,14 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         stateLock.withLock { onHandoffRefused = handler }
     }
 
+    /// Tasks the system goes on with while the app is open. No system event tells when such a download is over.
+    private var followedTaskIDs: Set<String> = []
+    private var onFollowedDownloadEnded: (@Sendable (String) async -> Void)?
+
+    func setFollowedDownloadEndHandler(_ handler: @escaping @Sendable (String) async -> Void) {
+        stateLock.withLock { onFollowedDownloadEnded = handler }
+    }
+
     private var onChunksReconciled: (@Sendable (_ taskIDs: [String], _ waitForCompletion: Bool) async -> Void)?
 
     private let delegateQueue: OperationQueue
@@ -700,8 +708,46 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         return tasksToResume.count
     }
 
+    public func continueSystemDownload(taskID: String) async -> Bool {
+        await waitForPendingDelegateWrites() // before the lock, because those writes need it too
+        return await pumpGate.withLock(for: taskID) {
+            // Before reading the rows, so that a part that ends from now on is noticed.
+            _ = stateLock.withLock { followedTaskIDs.insert(taskID) }
+            if await hasLiveSystemDownload(taskID) { return true }
+            _ = stateLock.withLock { followedTaskIDs.remove(taskID) }
+            return false
+        }
+    }
+
+    /// Every missing part must be under way or able to start. A row alone proves nothing: iOS drops the downloads of
+    /// an app that the user closed in the app switcher.
+    private func hasLiveSystemDownload(_ taskID: String) async -> Bool {
+        guard !isReclaiming(taskID), loadOrCacheHandoffPlan(forTaskID: taskID) != nil,
+              let rows = try? await store.fetchChunks(taskID: taskID, states: nil),
+              !rows.contains(where: { $0.state == .failed }) else { return false }
+        let missing = rows.filter { $0.state == .downloading }
+        let live = Set(await getOrCreateURLSession().allTasks.compactMap { task in
+            Self.metadata(of: task).flatMap { $0.taskID == taskID ? $0.chunkID : nil }
+        })
+        guard missing.allSatisfy({ live.contains($0.id) }) else { return false }
+        guard rows.contains(where: { $0.state == .pending }) else { return !missing.isEmpty }
+        let started = (try? await pumpPendingChunksLocked(forTaskID: taskID, initialPendingChunks: nil, fallbackMeta: nil)) ?? 0
+        return started > 0 || !missing.isEmpty
+    }
+
+    /// Tells the queue when nothing of a followed download is left to wait for, whether it is complete or not.
+    private func reportEndOfFollowedDownload(_ taskID: String) async {
+        guard stateLock.withLock({ followedTaskIDs.contains(taskID) }),
+              let open = try? await store.fetchChunks(taskID: taskID, states: [.pending, .downloading]), open.isEmpty,
+              let handler = stateLock.withLock({ followedTaskIDs.remove(taskID) == nil ? nil : onFollowedDownloadEnded })
+        else { return }
+        // Separate, because the queue waits for the delegate writes, and this is called by one of them.
+        Task.detached(priority: .utility) { await handler(taskID) }
+    }
+
     public func cancelAndReclaim(taskID: String, flushCompleted: Bool) async -> Bool {
         stateLock.withLock {
+            followedTaskIDs.remove(taskID)
             reclaimingTaskIDs.insert(taskID)
             if !flushCompleted { discardingTaskIDs.insert(taskID) }
         }
@@ -964,6 +1010,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         isExpired: (@Sendable () -> Bool)? = nil,
         onPauseTask: @escaping @Sendable (String) async -> Void
     ) async {
+        // From here on the system wakes the app when a download is over, and the app has little time then.
+        stateLock.withLock { followedTaskIDs.removeAll() }
         guard !activeTaskIDs.isEmpty || stateLock.withLock({ !latestTrips.isEmpty }) else { return }
 
         let effectiveIsExpired: @Sendable () -> Bool
@@ -1181,6 +1229,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                     try? await self.store.markChunkFlushedToPart(chunkID: meta.chunkID)
                     await self.reportCumulativeProgress(forTaskID: meta.taskID)
                     _ = try? await self.pumpPendingChunks(forTaskID: meta.taskID, fallbackMeta: meta)
+                    await self.reportEndOfFollowedDownload(meta.taskID)
                 }
                 return
             }
@@ -1222,6 +1271,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
                 // 4. Refill the bounded sliding window with the next pending slice (skipped if reclaiming).
                 _ = try? await self.pumpPendingChunks(forTaskID: meta.taskID, fallbackMeta: meta)
+                await self.reportEndOfFollowedDownload(meta.taskID)
             }
         } catch {
             recordChunkFailureAsync(meta: meta)
@@ -1353,6 +1403,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                     fallbackMeta: meta
                 )
             }
+            await self.reportEndOfFollowedDownload(meta.taskID)
         }
     }
 
@@ -1437,12 +1488,10 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         return cancelled
     }
 
-    private static func taskID(from task: URLSessionTask) -> String? {
-        guard let data = task.taskDescription?.data(using: .utf8),
-              let meta = try? JSONDecoder().decode(ChunkTaskMetadata.self, from: data) else {
-            return nil
-        }
-        return meta.taskID
+    private static func taskID(from task: URLSessionTask) -> String? { metadata(of: task)?.taskID }
+
+    private static func metadata(of task: URLSessionTask) -> ChunkTaskMetadata? {
+        task.taskDescription?.data(using: .utf8).flatMap { try? JSONDecoder().decode(ChunkTaskMetadata.self, from: $0) }
     }
 
     private func drainDelegateQueue() async {

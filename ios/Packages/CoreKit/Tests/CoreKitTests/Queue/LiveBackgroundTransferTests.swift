@@ -13,9 +13,9 @@ private struct HookedPreferences: PreferencesStore {
 
 final class LiveBackgroundTransferTests: XCTestCase {
     private func saveTestPlan(id: String, part: URL, total: Int64, pre: Int64 = 0,
-                              finish: BackgroundFinishPlan? = nil, paths: StoragePaths) throws {
+                              finish: BackgroundFinishPlan? = nil, urls: [String] = [], paths: StoragePaths) throws {
         let stream = BackgroundHandoffStreamMeta(
-            streamIndex: 0, urlCandidates: [], partFilePath: part.path, stateFilePath: part.path + ".vdstate",
+            streamIndex: 0, urlCandidates: urls, partFilePath: part.path, stateFilePath: part.path + ".vdstate",
             totalBytes: total, preHandoffDownloadedBytes: pre
         )
         try BackgroundHandoffPlanStore.save(BackgroundHandoffPlan(
@@ -780,6 +780,92 @@ final class LiveBackgroundTransferTests: XCTestCase {
 
     private struct Ended: Error {}
 
+    private static func mockSession() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [RangeMockURLProtocol.self]
+        return configuration
+    }
+
+    /// After a restart the system still has to download the last part, which takes `delayMs`.
+    private func exerciseUnfinishedDownloadAfterRestart(
+        delayMs: Int = 300, isBroken: Bool = false, open: (LiveDownloadQueue, LiveBackgroundTransfer) async throws -> Void = { _, _ in }
+    ) async throws {
+        let url = try XCTUnwrap(URL(string: "https://cdn.example.test/rest-\(delayMs)-\(isBroken)-\(UUID().uuidString).mp4"))
+        let payload = Data((0..<32_000).map { UInt8(($0 * 17 + 3) & 0xFF) })
+        RangeMockURLProtocol.register(url: url, data: isBroken ? payload.prefix(100) : payload, delayMs: delayMs)
+        defer { RangeMockURLProtocol.unregister(url: url) }
+        try await exerciseRelaunchAfterBackgroundFinish(
+            finish: Self.matchingFinish, saves: true, lastPartURL: url, launch: { queue, transfer in
+                await queue.recoverAfterLaunch()
+                await queue.resume(taskID: "bg-launch-task")
+                try await open(queue, transfer)
+            })
+    }
+
+    private func waitForStatus(_ status: DownloadStatus, in queue: LiveDownloadQueue) async throws {
+        for _ in 0..<200 {
+            if await queue.tasks().first?.status == status { return }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let record = await queue.tasks().first
+        XCTAssertEqual(record?.status, status, record?.errorMessage ?? "")
+    }
+
+    func testAnUnfinishedSystemDownloadGoesOnAfterARestartAndIsSaved() async throws {
+        try await exerciseUnfinishedDownloadAfterRestart(open: { queue, _ in
+            let status = await queue.tasks().first?.status
+            XCTAssertEqual(status, .backgroundDownloading)
+        })
+        // The last part arrives while the queue still takes the task over.
+        for _ in 0..<10 { try await exerciseUnfinishedDownloadAfterRestart(delayMs: 0) }
+        // The user leaves again and comes back before or after the last part arrives.
+        for awayMs in [0, 900] {
+            try await exerciseUnfinishedDownloadAfterRestart(open: { queue, transfer in
+                await queue.handOver(to: transfer) { false }
+                try await Task.sleep(for: .milliseconds(awayMs))
+                let status = await queue.tasks().first?.status
+                XCTAssertEqual(status, .backgroundDownloading, "away \(awayMs) ms")
+                await Self.openApp(queue, transfer)
+            })
+        }
+    }
+
+    func testADownloadTheSystemCannotFinishAsksForANewParse() async throws {
+        do {
+            try await exerciseUnfinishedDownloadAfterRestart(isBroken: true, open: { queue, _ in
+                try await waitForStatus(.failed, in: queue)
+                let message = await queue.tasks().first?.errorMessage
+                XCTAssertEqual(message?.contains("重新解析"), true)
+                throw Ended()
+            })
+        } catch is Ended {}
+        // iOS dropped the download, for example because the user closed the app in the app switcher.
+        do {
+            try await exerciseRelaunchAfterBackgroundFinish(
+                finish: Self.matchingFinish, saves: true, lastPartIsLate: true, launch: { queue, _ in
+                    await queue.recoverAfterLaunch()
+                    await queue.resume(taskID: "bg-launch-task")
+                    try await waitForStatus(.failed, in: queue)
+                    throw Ended()
+                })
+        } catch is Ended {}
+    }
+
+    func testStoppingAContinuedSystemDownloadWins() async throws {
+        for cancels in [true, false] {
+            do {
+                try await exerciseUnfinishedDownloadAfterRestart(open: { queue, transfer in
+                    if cancels { await queue.cancel(taskID: "bg-launch-task") }
+                    else { await queue.pause(taskID: "bg-launch-task", reason: .user) }
+                    try await Task.sleep(for: .milliseconds(600))
+                    await Self.openApp(queue, transfer)
+                    try await waitForStatus(cancels ? .cancelled : .paused, in: queue)
+                    throw Ended()
+                })
+            } catch is Ended {}
+        }
+    }
+
     func testOpeningTheAppSavesADownloadWhoseLastPartJustArrived() async throws {
         try await exerciseLastPartJustBeforeOpening()
         try await exerciseLastPartJustBeforeOpening(finish: nil, saves: false) // saved by an older version
@@ -931,6 +1017,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
         finish: BackgroundFinishPlan?, saves: Bool, clip: TimeRangeSeconds? = nil,
         inlineLimit: Int64 = LiveDownloadQueue.maxInlineBackgroundFinishBytes,
         lastPartIsLate: Bool = false,
+        lastPartURL: URL? = nil,
         freeSpace: @escaping LiveDownloadQueue.AvailableDiskSpaceProvider = { _ in nil },
         onImport: @escaping @Sendable () async -> Void = {},
         onMerge: @escaping @Sendable () async -> Void = {},
@@ -1000,8 +1087,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
                 partFilePath: partURL.path,
                 startOffset: 16_000,
                 endOffset: Int64(totalSize),
-                state: lastPartIsLate ? .downloading : .completed,
-                localFilePath: lastPartIsLate ? nil : chunkURL.path
+                state: lastPartURL != nil ? .pending : lastPartIsLate ? .downloading : .completed,
+                localFilePath: lastPartIsLate || lastPartURL != nil ? nil : chunkURL.path
             )
         ])
         deliverLastPart = {
@@ -1013,7 +1100,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
         defer { (deliverLastPart, partFile, makeApp, relaunched) = (nil, nil, nil, nil) }
 
         try Data("audio".utf8).write(to: workDir.appendingPathComponent("audio.m4a"))
-        try saveTestPlan(id: taskID, part: partURL, total: Int64(totalSize), pre: 16_000, finish: finish, paths: paths)
+        try saveTestPlan(id: taskID, part: partURL, total: Int64(totalSize), pre: 16_000, finish: finish,
+                         urls: lastPartURL.map { [$0.absoluteString] } ?? [], paths: paths)
         let runtime = Tier2EndToEndMockRuntime(
             fullPayload: fullPayload,
             initialDownloadedBytes: 16_000,
@@ -1029,7 +1117,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
                 progressStore: progressStore,
                 netGuard: netGuard,
                 notifier: notifier,
-                paths: paths
+                paths: paths,
+                sessionConfiguration: lastPartURL.map { _ in Self.mockSession() }
             )
             let queue = LiveDownloadQueue(
                 store: store,

@@ -227,6 +227,8 @@ public protocol BackgroundTransfer: Sendable {
     func handleBackgroundSessionEvents(identifier: String, completionHandler: @escaping @Sendable () -> Void) async
     func reconcilePendingChunks() async throws -> Int
     func reconcilePendingChunks(forTaskID taskID: String) async throws -> Int
+    /// Whether the system still downloads the rest of this task. Starts parts that were waiting for a free slot.
+    func continueSystemDownload(taskID: String) async -> Bool
     func handleAppDidEnterBackground(
         activeTaskIDs: [String],
         isExpired: (@Sendable () -> Bool)?,
@@ -245,6 +247,10 @@ public extension BackgroundTransfer {
     ) async {}
 
     func cancelAndReclaim(taskID: String, flushCompleted: Bool) async -> Bool {
+        false
+    }
+
+    func continueSystemDownload(taskID: String) async -> Bool {
         false
     }
 
