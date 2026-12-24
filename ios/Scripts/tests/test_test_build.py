@@ -35,7 +35,12 @@ class TestBuildTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.stub(self.root / "ios/Scripts/bootstrap.sh", "")
+        # The scripts put Homebrew first in PATH, which would hide these stubs on a Mac.
+        for script in (self.root / "ios/Scripts").glob("*.sh"):
+            lines = script.read_text().splitlines(keepends=True)
+            script.write_text("".join(line for line in lines if not line.startswith("export PATH=")))
         self.stub(self.bin / "xcodegen", "")
+        self.stub(self.bin / "xcrun", "")
         self.stub(self.bin / "xcodebuild", f'''touch "{self.root}/built"
 while [ $# -gt 0 ]; do
   if [ "$1" = -archivePath ]; then
@@ -125,6 +130,32 @@ done''')
                     self.assertEqual(done.returncode, 1)
                     self.assertIn("name or bundle ID of a test build", done.stderr)
         self.assertFalse((self.root / "built").exists())
+
+    def build_local(self, **env):
+        return self.run_script("build_local.sh", "--skip-tests", "--skip-pan", SIMULATOR_UDID="none", **env)
+
+    def test_build_local(self):
+        for env, suffix, bundle_id in (({}, "-test", ID + ".test"), ({"LD_RELEASE_BUILD": "1"}, "", ID)):
+            with self.subTest(env):
+                done = self.build_local(**env)
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                [ipa] = (self.root / "ios/Build").glob("LinkDownloader-*.ipa")
+                self.assertEqual(ipa.name.endswith("-test-unsigned.ipa"), bool(suffix), ipa.name)
+                app = self.root / "ios/Build/LinkDownloader.xcarchive/Products/Applications/LinkDownloader.app"
+                self.assertEqual(load(app / "Info.plist")["CFBundleIdentifier"], bundle_id)
+                ipa.unlink()
+
+    def test_build_local_release_refuses_a_built_test_identity(self):
+        """Xcode reads Local.xcconfig here, so only the built app shows a wrong name or ID."""
+        path = self.app / "Info.plist"
+        good = path.read_bytes()
+        for change in ({"CFBundleIdentifier": ID + ".test"}, {"CFBundleDisplayName": "链接测试版"}):
+            with self.subTest(change):
+                path.write_bytes(plistlib.dumps(plistlib.loads(good) | change))
+                done = self.build_local(LD_RELEASE_BUILD="1")
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("name or bundle ID of a test build", done.stderr)
+                self.assertEqual(list((self.root / "ios/Build").glob("*.ipa")), [])
 
     def test_testflight_needs_the_release_variable(self):
         for env in ({}, {"GITHUB_ACTIONS": "true"}):

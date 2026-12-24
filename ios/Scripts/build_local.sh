@@ -308,7 +308,7 @@ if [[ "$SKIP_ARCHIVE" != "1" ]]; then
     exit 1
   fi
 
-  mark_test_build "$APP_BUNDLE"
+  finish_build "$APP_BUNDLE"
 
   TMP_PAYLOAD="$BUILD_DIR/ipa-payload"
   rm -rf "$TMP_PAYLOAD"

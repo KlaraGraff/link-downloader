@@ -194,7 +194,7 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
   exit 1
 fi
 
-mark_test_build "$APP_BUNDLE"
+finish_build "$APP_BUNDLE"
 
 echo "==> [4/4] Packaging unsigned IPA"
 TMP_PAYLOAD="$BUILD_DIR/ipa-payload"

@@ -73,6 +73,8 @@ ios/Scripts/build_local.sh
 
 构建完成后产出：
 - 归档包：`ios/Build/LinkDownloader.xcarchive`
-- 未签名侧载安装包：`ios/Build/LinkDownloader-<版本>-ios.<N>-unsigned.ipa`
+- 未签名侧载安装包：`ios/Build/LinkDownloader-<版本>-ios.<N>-test-unsigned.ipa`
+
+默认生成测试版：桌面名字是「链接测试版」，可以和正式版同时安装，不接收磁力、迅雷链接和种子文件。要打正式版，在命令前加 `LD_RELEASE_BUILD=1`，文件名里就没有 `-test`。
 
 逐项自动化与真机验收用例表见 [ios/TESTING.md](../ios/TESTING.md)；整体架构与模块设计见 [ios/PLAN.md](../ios/PLAN.md)。
