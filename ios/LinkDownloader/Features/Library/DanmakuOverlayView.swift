@@ -1,6 +1,7 @@
 import AVKit
 import CoreKit
 import MediaKit
+import os
 import Photos
 
 final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
@@ -33,17 +34,17 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
 
     required init?(coder: NSCoder) { nil }
 
-    func install(on controller: AVPlayerViewController, target: MediaPlayerTarget, lookup: DanmakuFileLookup) {
+    func install(on controller: AVPlayerViewController, target: MediaPlayerTarget, lookup: DanmakuFileLookup,
+                 pictureInPicture: Bool = UserDefaults.standard.bool(forKey: "LD_GLASS_PIP")) {
         guard let host = controller.contentOverlayView, let player = controller.player else { return }
         self.controller = controller
         controller.delegate = self
         host.addSubview(self)
         // Off unless `-LD_GLASS_PIP YES`: it adds a second player layer to every video, the app declares
         // no background audio mode, and it has not been tried on a device.
-        if !controller.showsPlaybackControls, UserDefaults.standard.bool(forKey: "LD_GLASS_PIP") {
-            controls.pictureInPicture = PlayerPictureInPicture(player: player, host: host) { [weak self] active in
-                self?.controls.pip = active
-                self?.refresh()
+        if !controller.showsPlaybackControls, pictureInPicture {
+            controls.pictureInPicture = PlayerPictureInPicture(player: player, host: host) { [weak self] change in
+                self?.pictureInPictureChanged(change)
             }
         }
         let isolated = LinkDownloaderApp.isUITestIsolated
@@ -218,19 +219,32 @@ final class DanmakuOverlayView: UIView, AVPlayerViewControllerDelegate {
         #endif
     }
 
-    func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
-        controls.pip = true
+    func pictureInPictureChanged(_ change: PlayerPictureInPicture.Change) {
+        switch change {
+        case .started:
+            controls.pip = true
+            controls.pipFailed = false
+        case .stopped:
+            controls.pip = false
+        case .failed(let reason):
+            controls.pip = false
+            controls.pipFailed = true
+            Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Player")
+                .error("Picture in picture failed to start: \(reason, privacy: .public)")
+        }
         refresh()
     }
 
+    func playerViewControllerWillStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+        pictureInPictureChanged(.started)
+    }
+
     func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
-        controls.pip = false
-        refresh()
+        pictureInPictureChanged(.stopped)
     }
 
     func playerViewController(_ playerViewController: AVPlayerViewController,
                               failedToStartPictureInPictureWithError error: Error) {
-        controls.pip = false
-        refresh()
+        pictureInPictureChanged(.failed(error.localizedDescription))
     }
 }

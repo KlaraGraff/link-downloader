@@ -3,6 +3,7 @@
   "strings": {
     "Playback speed" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Playback speed"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"播放速度"}}}},
     "Picture in Picture" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Picture in Picture"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"画中画"}}}},
+    "Could not start Picture in Picture" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Could not start Picture in Picture"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"无法开启画中画"}}}},
     "Audio" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Audio"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"音轨"}}}},
     "Off" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Off"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"关闭"}}}},
     "Subtitles" : {"extractionState":"manual","localizations":{"en":{"stringUnit":{"state":"translated","value":"Subtitles"}},"zh-Hans":{"stringUnit":{"state":"translated","value":"字幕"}}}},
