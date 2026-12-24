@@ -30,6 +30,7 @@
    GitHub Actions 仓库设置以下五个 Secrets。`APPLE_CERTIFICATE` 是 Developer ID Application 私钥 `.p12` 的 Base64 编码，`APPLE_CERTIFICATE_PASSWORD` 是导出密码，`APPLE_ID` 是有公证权限的账户，`APPLE_PASSWORD` 是 App 专用密码，`APPLE_TEAM_ID` 是证书所属团队。限制发布标签的创建和修改权限。不要提交证书或密钥。
 3. **提交并推送版本**
    通过 PR 同步 `app/__init__.py`、`apple/version.json` 和 `ios/project.yml`。版本检查通过后，由维护者给已合入 `apple` 的提交推送 `v<APP_VERSION>-apple.<N>` 标签。手动运行工作流生成 ad hoc 测试 DMG，并构建、检查未签名 IPA（该 IPA 不上传），不读取 Secrets。
+   在本机运行 `package.sh` 默认生成测试版：名字带「测试版」和版本号，DMG 文件名带 `-test`，Bundle ID、数据和下载文件夹都和正式版分开，不能签名发布。在本机打正式包时，`apple/macos/package.sh` 和 `apple/macos/sign_and_notarize.sh` 都要加 `LD_RELEASE_BUILD=1`。GitHub 上打的包一律用正式名字，手动运行生成的测试 DMG 也没有「测试版」标记。
 4. **审核工作流产物**
    标签工作流在临时钥匙串中签名、公证、装订 DMG 并验证 Gatekeeper，之后清理钥匙串。单独任务生成未签名侧载 IPA，并提供 `altstore-review` 产物。缺少密钥、公证失败或构建失败不会建草稿。通过 PR 同步核对过的 `ios/altstore-source.json`。同名 Release 或草稿已存在时请先人工核查。
 5. **人工发布**

@@ -25,7 +25,7 @@ export APPDATA="$(mktemp -d)"
 export PY="$PWD/.venv/bin/python"
 suite=apple/macos/uitests/player-tart
 bash "$suite/make_fixture.sh"
-bash apple/macos/package.sh
+LD_RELEASE_BUILD=1 bash apple/macos/package.sh
 target=/Applications/链接解析下载器.app
 [[ ! -e "$target" && ! -L "$target" ]]
 ditto dist/链接解析下载器.app "$target"

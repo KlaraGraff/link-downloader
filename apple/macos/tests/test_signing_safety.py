@@ -1,5 +1,6 @@
 """Exercise the release scripts with a private allowlisted PATH and dummy inputs."""
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -112,7 +113,8 @@ case "$tool" in
     builder)
         case "$1" in
             -c) echo 1 ;;
-            -m) mkdir -p dist/链接解析下载器.app/Contents ;;
+            -m) mkdir -p dist/链接解析下载器.app/Contents
+                cp "$PLIST" dist/链接解析下载器.app/Contents/Info.plist ;;
         esac ;;
 esac
 '''
@@ -125,10 +127,14 @@ class SigningSafetyTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         tools = self.root / "bin"
-        for folder in ("bin", "apple/macos", "app", "ffmpeg", "pan"):
+        for folder in ("bin", "apple/macos", "apple/ci", "app", "ffmpeg", "pan"):
             (self.root / folder).mkdir(parents=True)
         for script in ("package.sh", "sign_and_notarize.sh", "ci_sign.sh", "entitlements.plist"):
             shutil.copy(MAC / script, self.root / "apple/macos")
+        shutil.copy(MAC.parent / "ci/name_test_build.py", self.root / "apple/ci")
+        self.plist = self.root / "main.plist"
+        self.plist.write_bytes(plistlib.dumps({"CFBundleIdentifier": "io.github.linkdownloader.mac",
+                                               "CFBundleShortVersionString": "1.2"}))
         (self.root / "app/__init__.py").write_text("APP_VERSION = '1.2'\n")
         (self.root / "apple/version.json").write_text('{"apple_release": 1}')
         (self.root / "login").touch()
@@ -148,12 +154,14 @@ class SigningSafetyTests(unittest.TestCase):
         (self.app / "Contents").mkdir(parents=True)
         (self.root / "apple/macos/Player").mkdir()
         shutil.copy(MAC / "Player/Info.plist", self.root / "apple/macos/Player")
+        shutil.copy(self.plist, self.app / "Contents/Info.plist")
         self.player = self.app / "Contents/Helpers/LinkPlayer.app"
         self.binary = self.player / "Contents/MacOS/LinkPlayer"
         self.binary.parent.mkdir(parents=True)
         self.binary.touch(mode=0o755)
         shutil.copy(MAC / "Player/Info.plist", self.player / "Contents")
-        self.env = dict(PATH=str(tools), LOG=str(self.log), SIGN_ID="inherited", PY=str(tools / "builder"))
+        self.env = dict(PATH=str(tools), LOG=str(self.log), SIGN_ID="inherited", PY=str(tools / "builder"),
+                        LD_RELEASE_BUILD="1", PLIST=str(self.plist))
         self.hosted = dict(GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted",
                            RUNNER_TEMP=str(self.root), GITHUB_OUTPUT=str(self.output),
                            GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", GITHUB_EVENT_NAME="push",
@@ -217,7 +225,32 @@ class SigningSafetyTests(unittest.TestCase):
         self.invoke("sign_and_notarize", success=False)
         self.assertEqual({line.split()[0] for line in self.log.read_text().splitlines()}, {"uname"})
 
+    def test_local_package_is_a_test_build_and_cannot_be_released(self):
+        del self.env["LD_RELEASE_BUILD"]
+        self.invoke("package")
+        name = "链接解析下载器 测试版 1.2 (1)"
+        self.assertEqual({path.name for path in (self.root / "dist").iterdir()} - {".metadata_never_index"},
+                         {name + ".app", Path(DMG).stem + "-test.dmg"})
+        self.assertIn(f"codesign --force --deep --sign - dist/{name}.app", self.log.read_text())
+        self.log.unlink()
+        # Neither the missing variable nor a renamed test build gets past the first checks.
+        (self.root / f"dist/{name}.app").rename(self.app)
+        self.assertIn(b"LD_RELEASE_BUILD=1", self.invoke("sign_and_notarize", success=False).stderr)
+        self.assertFalse(self.log.exists())
+        result = self.invoke("sign_and_notarize", extra={"LD_RELEASE_BUILD": "1"}, success=False)
+        self.assertIn(b"test build", result.stderr)
+        self.assertNotIn("codesign", self.log.read_text())
+
+    def test_release_and_github_packages_are_plain(self):
+        for extra in ({"LD_RELEASE_BUILD": "1"}, {"LD_RELEASE_BUILD": "", "GITHUB_ACTIONS": "true"}):
+            with self.subTest(extra=extra):
+                self.invoke("package", extra=extra)
+                self.assertEqual({path.name for path in (self.root / "dist").iterdir()} - {".metadata_never_index"},
+                                 {APP, Path(DMG).name})
+                self.assertEqual((self.app / "Contents/Info.plist").read_bytes(), self.plist.read_bytes())
+
     def test_passwords_and_cleanup(self):
+        del self.env["LD_RELEASE_BUILD"]  # GitHub does not set it.
         self.invoke("ci_sign", "sign", DMG, extra=self.hosted)
         state = self.output.read_text().strip().split("=")[1]
         directory = self.root / state.split(":")[0]

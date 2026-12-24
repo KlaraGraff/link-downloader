@@ -9,7 +9,7 @@ import threading
 import time
 from contextlib import suppress
 
-from apple.macos import player_target
+from apple.macos import player_target, test_build
 
 _LIMIT = 16 * 1024
 _MAX_ID = (1 << 53) - 1
@@ -36,7 +36,7 @@ def _activate(pid):
     app = NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
     if (app and not app.isTerminated() and app.executableURL()
             and app.executableURL().path() == str(_executable())
-            and app.bundleIdentifier() == 'io.github.linkdownloader.mac.player'):
+            and app.bundleIdentifier() == test_build.player_id()):
         NSApplication.sharedApplication().yieldActivationToApplication_(app)
         app.activateWithOptions_(0)
 

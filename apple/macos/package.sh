@@ -1,5 +1,8 @@
 #!/bin/bash
 # 打包 macOS 版：生成 dist/链接解析下载器.app 和 dist/LinkDownloader-版本-mac.N-macos-芯片.dmg（N 来自 apple/version.json 的 apple_release）
+# 本机打的包默认是测试版：名字是「链接解析下载器 测试版 版本 (N)」，DMG 文件名带 -test，
+# 有自己的 Bundle ID、数据文件夹和下载文件夹（见 apple/macos/test_build.py），不碰已安装的正式版。
+# GitHub 上打的包和设了 LD_RELEASE_BUILD=1 的用正式名字；sign_and_notarize.sh 只认正式名字。
 # 先准备好（见 使用文档/Mac版说明.md）：.venv（Python 3.13）、Go、ffmpeg/ 里的 ffmpeg 和 ffprobe
 set -euo pipefail
 unset SIGN_ID
@@ -66,20 +69,30 @@ install -m 644 "$SCRIPT_DIR/Player/Info.plist" "$player/Contents/Info.plist"
 LD_MAC_APP="dist/$NAME.app" "$PY" apple/macos/tests/test_mac_bundle.py -q || { echo "应用包校验失败"; exit 1; }
 # 本地化的 App 名（InfoPlist.strings），要在签名前放进去
 ditto apple/macos/resources "dist/$NAME.app/Contents/Resources"
+suffix=
+player_id=io.github.linkdownloader.mac.player
+if [[ "${LD_RELEASE_BUILD:-}" != 1 && "${GITHUB_ACTIONS:-}" != true ]]; then
+    test_name=$(python3 apple/ci/name_test_build.py "dist/$NAME.app" "$APPLE_REL")
+    mv "dist/$NAME.app" "dist/$test_name.app"
+    NAME=$test_name
+    player_id=io.github.linkdownloader.mac.test.player
+    player="dist/$NAME.app/Contents/Helpers/LinkPlayer.app"
+    suffix=-test
+fi
 
 # 没有苹果开发者证书：用临时签名（Apple 芯片的 Mac 上没有签名的程序不能运行）
 codesign --force --sign - "$player"
 codesign --force --deep --sign - "dist/$NAME.app"
 codesign --verify --deep --strict "dist/$NAME.app"
 
-codesign --verify --strict -R='identifier "io.github.linkdownloader.mac.player"' "$player"
+codesign --verify --strict -R="identifier \"$player_id\"" "$player"
 
 echo "生成 DMG …"
 mkdir -p build/dmg
 touch build/dmg/.metadata_never_index
 ditto "dist/$NAME.app" "build/dmg/$NAME.app"
 ln -s /Applications build/dmg/Applications
-DMG="dist/LinkDownloader-$VER-mac.$APPLE_REL-macos-$ARCH.dmg"
+DMG="dist/LinkDownloader-$VER-mac.$APPLE_REL-macos-$ARCH$suffix.dmg"
 hdiutil create -quiet -volname "$NAME" -srcfolder build/dmg -fs HFS+ -format UDZO -ov "$DMG"
 rm -rf build
 echo "完成：$DMG"

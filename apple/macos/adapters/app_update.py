@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from apple.macos import test_build
 from apple.shared import app_update_apple, core_policy
 
 _installed = False
@@ -33,7 +34,7 @@ def install(gui: bool = False) -> None:
             # Upstream desktop callers pass 'windows'; route macOS desktop checks to fork DMG releases.
             target = "macos" if platform in ("macos", "windows") else platform
             if target in app_update_apple.APPLE_PLATFORMS:
-                if not core_policy.allows_app_update_check():
+                if test_build.active() or not core_policy.allows_app_update_check():
                     return None
                 return app_update_apple.check(target, current=current, timeout=timeout, proxy=proxy)
             return orig_check(platform, current or app_update.APP_VERSION, timeout=timeout, proxy=proxy)

@@ -1,12 +1,17 @@
 #!/bin/bash
 # 使用 Apple Developer ID 对 macOS 版进行签名、重新打包 DMG、公证并装订票据
-# 用法：SIGN_ID='Developer ID Application: 名称 (TEAMID)' apple/macos/sign_and_notarize.sh
+# 用法：LD_RELEASE_BUILD=1 SIGN_ID='Developer ID Application: 名称 (TEAMID)' apple/macos/sign_and_notarize.sh
 set +x
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
 ENTITLEMENTS="$SCRIPT_DIR/entitlements.plist"
+
+if [[ "${LD_RELEASE_BUILD:-}" != 1 && "${GITHUB_ACTIONS:-}" != true ]]; then
+    echo "本机签名发布要先设 LD_RELEASE_BUILD=1，打包（package.sh）和签名都要设。没设时打出来的是测试版，不能发布。" >&2
+    exit 1
+fi
 
 SIGN_ID="${SIGN_ID:-}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-linkdownloader-notary}"
@@ -21,7 +26,7 @@ if [ -z "$SIGN_ID" ]; then
     echo "   xcrun notarytool store-credentials linkdownloader-notary --apple-id <email> --team-id <TEAMID>"
     echo ""
     echo "3. 设置 SIGN_ID 后重新运行本脚本："
-    echo "   SIGN_ID='Developer ID Application: 名称 (TEAMID)' apple/macos/sign_and_notarize.sh"
+    echo "   LD_RELEASE_BUILD=1 SIGN_ID='Developer ID Application: 名称 (TEAMID)' apple/macos/sign_and_notarize.sh"
     exit 1
 fi
 
@@ -30,7 +35,7 @@ APP_PATH="$ROOT_DIR/dist/链接解析下载器.app"
 cd "$ROOT_DIR"
 
 if [ ! -d "$APP_PATH/Contents" ]; then
-    echo "找不到应用包：${APP_PATH}（请先运行 ./apple/macos/package.sh）"
+    echo "找不到应用包：${APP_PATH}（请先运行 LD_RELEASE_BUILD=1 ./apple/macos/package.sh）"
     exit 1
 fi
 
@@ -74,6 +79,11 @@ def abort(error):
 
 for directory in (app.parent, app, app / "Contents"):
     check(directory, stat.S_ISDIR)
+main_info = app / "Contents/Info.plist"
+check(main_info, stat.S_ISREG)
+main_info = plistlib.loads(main_info.read_bytes())
+if "LDTestName" in main_info or main_info["CFBundleIdentifier"] != "io.github.linkdownloader.mac":
+    raise SystemExit("This is a test build, it can't be released")
 helpers = app / "Contents/Helpers"
 player = helpers / "LinkPlayer.app"
 contents = player / "Contents"

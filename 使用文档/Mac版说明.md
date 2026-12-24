@@ -38,7 +38,7 @@ Mac 版在任务和历史记录的菜单里默认提供「播放」。内置播�
 1. Python 3.13：`python3.13 -m venv .venv`，再 `.venv/bin/python -m pip install -r requirements.txt -r apple/macos/requirements-mac.txt`
 2. [Go](https://go.dev/dl/)，版本见 `pan/go.mod`
 3. 把 `ffmpeg`、`ffprobe` 放进 `ffmpeg/`。要带 libass 的静态版（Homebrew 默认的不带），用的是 [Martin Riedl 的 9.1 版](https://ffmpeg.martin-riedl.de/)
-4. 运行 `./apple/macos/package.sh`，结果在 `dist/LinkDownloader-<版本>-mac.<N>-macos-arm64.dmg`
+4. 运行 `./apple/macos/package.sh`，结果在 `dist/LinkDownloader-<版本>-mac.<N>-macos-arm64-test.dmg`。这是测试版，名字带「测试版」，数据和下载文件夹与正式版分开。要打正式名字的包，用 `LD_RELEASE_BUILD=1 ./apple/macos/package.sh`
 
 测试：`.venv/bin/python tools/test_mac.py`（移植部分，会短暂打开浏览器窗口），另外两个测试见开发说明。
 
@@ -48,6 +48,6 @@ Mac 版在任务和历史记录的菜单里默认提供「播放」。内置播�
 
 1. 在「钥匙串访问」中安装 `Developer ID Application` 证书，可用 `security find-identity -v -p codesigning` 查看完整证书名称
 2. 首次公证前存一次凭据（按提示输入 App 专用密码）：`xcrun notarytool store-credentials linkdownloader-notary --apple-id <你的AppleID> --team-id <TEAMID>`
-3. 按上面步骤运行 `./apple/macos/package.sh`，生成 `dist/链接解析下载器.app`
-4. 执行签名和公证：`SIGN_ID='Developer ID Application: …' apple/macos/sign_and_notarize.sh`（如自定义了凭据名，可加 `NOTARY_PROFILE=<名称>`）
+3. 按上面步骤运行 `LD_RELEASE_BUILD=1 ./apple/macos/package.sh`，生成 `dist/链接解析下载器.app`
+4. 执行签名和公证：`LD_RELEASE_BUILD=1 SIGN_ID='Developer ID Application: …' apple/macos/sign_and_notarize.sh`（如自定义了凭据名，可加 `NOTARY_PROFILE=<名称>`）
 5. 生成的 `dist/LinkDownloader-<版本>-mac.<N>-macos-arm64.dmg` 已附带公证票据，双击打开不会再弹出 Gatekeeper 拦截提示（完整 Apple 合并发布流程见 `apple/RELEASING.md`）
