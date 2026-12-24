@@ -226,6 +226,8 @@ public actor LiveDownloadQueue: DownloadQueue {
     /// a new action by the user clears it. `pausingIDs` and `cancellingIDs` only track the worker's progress.
     private enum UserStop { case pause, cancel }
     private var userStops: [String: UserStop] = [:]
+    /// Tasks the queue is leaving to the system right now, and whether that download has already ended.
+    private var takeovers: [String: Bool] = [:]
     private var didWireBackgroundTransfer = false
     private var didRequestNotificationAuthorization = false
     private var lastContinuedProgressReportAt: [String: CFAbsoluteTime] = [:]
@@ -686,6 +688,10 @@ public actor LiveDownloadQueue: DownloadQueue {
     /// Saves a system download that ended while the app is open, or lets it fail if parts are missing.
     private func finishFollowedDownload(_ taskID: String) async {
         guard liveHandles[taskID] == nil else { return }
+        if takeovers[taskID] != nil {
+            takeovers[taskID] = true
+            return
+        }
         await transitionToQueuedForForeground(
             taskID: taskID, allowBackgroundDownloading: true, allowPaused: false,
             bypassMeteredGuard: false, scheduleImmediately: true)
@@ -732,7 +738,9 @@ public actor LiveDownloadQueue: DownloadQueue {
                 mergedIDs.append(id)
             }
         }
-        for taskID in mergedIDs {
+        // The others may have to wait for the system.
+        let withSelection = mergedIDs.filter { liveHandles[$0] != nil }
+        for taskID in withSelection + mergedIDs.filter({ liveHandles[$0] == nil }) {
             guard let current = tasksByID[taskID] else { continue }
             let isEligible = current.status == .backgroundDownloading
                 || (passedSet.contains(taskID) && current.status == .paused)
@@ -1955,6 +1963,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             // Only a download whose parts are together can be merged without a selection. The last one may just have arrived.
             _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
             if await !isFinishedWithoutSelection(taskID) {
+                takeovers[taskID] = false
                 systemGoesOn = await backgroundTransfer.continueSystemDownload(taskID: taskID)
                 // It may have ended in between.
                 if !systemGoesOn { _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID) }
@@ -1968,6 +1977,7 @@ public actor LiveDownloadQueue: DownloadQueue {
               isEligible(latest.status),
               DownloadStateMachine.canTransition(from: latest.status, to: .queued),
               !isBeingStopped(taskID) else {
+            takeovers.removeValue(forKey: taskID)
             return false
         }
 
@@ -2011,6 +2021,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
         if systemGoesOn { updated = updated.updating(status: .backgroundDownloading) } // no worker could do anything
         tasksByID[taskID] = updated
+        let endedEarly = takeovers.removeValue(forKey: taskID) == true
         await persistCurrent(updated)
 
         if (updated.totalBytes ?? 0) >= Self.longDownloadNotificationByteThreshold {
@@ -2020,10 +2031,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         if scheduleImmediately {
             await scheduleNextIfNeeded()
         }
-        // The download may have ended before the new status was set, when its end was still ignored.
-        if systemGoesOn, await !backgroundTransfer.continueSystemDownload(taskID: taskID) {
-            await finishFollowedDownload(taskID)
-        }
+        if endedEarly { await finishFollowedDownload(taskID) }
         return !systemGoesOn
     }
 
