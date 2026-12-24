@@ -163,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.plist is not None:
         with args.plist.open("rb") as fh:
             plist_info = plistlib.load(fh)
+        if "LDTestName" in plist_info:
+            sys.exit("Error: this is a test build; build the release with LD_RELEASE_BUILD=1")
         dist = str(plist_info.get("LDDistribution") or "")
         if dist and dist != "sideload":
             sys.exit(f"Error: expected sideload Info.plist LDDistribution, got {dist!r}")

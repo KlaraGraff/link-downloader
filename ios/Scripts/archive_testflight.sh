@@ -2,9 +2,16 @@
 set -euo pipefail
 
 # Builds and exports a signed TestFlight IPA locally for manual upload by the developer.
+# Needs LD_RELEASE_BUILD=1: TestFlight always gets the release name and bundle ID.
 # Never uploads automatically (ExportOptions.plist uses destination=export, method=app-store-connect).
 
+if [[ "${LD_RELEASE_BUILD:-}" != 1 ]]; then
+  echo "Error: a TestFlight build is a release build. Set LD_RELEASE_BUILD=1 to make one." >&2
+  exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/test_build.sh"
 IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 REPO_ROOT="$(cd "$IOS_DIR/.." && pwd)"
 BUILD_DIR="$IOS_DIR/Build"
@@ -66,6 +73,7 @@ CFG_DISPLAY_NAME="$(read_xcconfig_value APP_DISPLAY_NAME)"
 TEAM_ID="${TEAM_ID:-${DEVELOPMENT_TEAM:-$CFG_TEAM_ID}}"
 BUNDLE_ID="${BUNDLE_ID:-${APP_BUNDLE_IDENTIFIER:-$CFG_BUNDLE_ID}}"
 DISPLAY_NAME="${DISPLAY_NAME:-${APP_DISPLAY_NAME:-$CFG_DISPLAY_NAME}}"
+require_release_identity
 
 # If BUNDLE_ID was overridden via env while APP_GROUP was not explicitly overridden, derive group.<BUNDLE_ID>.
 if [[ -n "${APP_GROUP:-}" ]]; then

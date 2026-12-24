@@ -3,7 +3,8 @@ import Foundation
 // MARK: - Link Extraction & Deep-Link Builder
 
 enum ShareLinkPayloadBuilder {
-    static let urlScheme = "linkdl"
+    /// A test build has its own scheme, so that its share extension opens the test app (ios/Scripts/name_test_build.py).
+    static let urlScheme = Bundle.main.object(forInfoDictionaryKey: "LDTestName") == nil ? "linkdl" : "linkdl-test"
     static let parseHost = "parse"
     static let maxPayloadLength = 2048
 

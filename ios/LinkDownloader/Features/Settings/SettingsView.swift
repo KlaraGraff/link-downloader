@@ -559,7 +559,9 @@ struct SettingsView: View {
     }
 
     private var appDisplayVersion: String {
-        AppVersionFormatter.displayVersion(shortVersion: appShortVersion, buildVersion: appBuildVersion)
+        // Set by ios/Scripts/name_test_build.py, because the Home Screen has no room for a test build's full name.
+        Bundle.main.object(forInfoDictionaryKey: "LDTestName") as? String
+            ?? AppVersionFormatter.displayVersion(shortVersion: appShortVersion, buildVersion: appBuildVersion)
     }
 }
 
