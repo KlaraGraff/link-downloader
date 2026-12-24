@@ -904,12 +904,15 @@ class OriginalAudioTest(unittest.TestCase):
         self.addCleanup(srv.close)
         url = f'http://127.0.0.1:{srv.port}/file.mp4'
 
-        def run(cancel=False):
+        tasks = []
+
+        def run(cancel=False, kept=False):
             info = dict(id='s', title='样本', webpage_url=url, extractor='generic', extractor_key='Generic',
                         formats=[dict(format_id='v', url=url, ext='mp4', vcodec='avc1')])
             opt = next(o for o in core.build_options(info) if o.convert == 'm4a')
             v = core.ParsedVideo(url, info, '样本', '网页', 2, '', [opt])
             task = core.DownloadTask(v, opt, str(dest))
+            tasks.append(task)
 
             def changed(t):
                 if cancel and t.stage == '提取音轨':
@@ -917,7 +920,8 @@ class OriginalAudioTest(unittest.TestCase):
             core.DownloadManager(core_settings, changed, lambda *_: None)._download(task)
             self.assertEqual(neighbor.read_bytes(), b'picture')
             self.assertEqual((other / 'source.mp4').read_bytes(), b'keep')
-            self.assertFalse([p for p in dest.iterdir() if p not in (other, neighbor) and p.suffix != '.m4a'])
+            if not kept:
+                self.assertFalse([p for p in dest.iterdir() if p not in (other, neighbor) and p.suffix != '.m4a'])
             return task
         for sample in ('silent.mp4', 'bad.mp4', 'other.mp4'):
             task = run()
@@ -925,9 +929,19 @@ class OriginalAudioTest(unittest.TestCase):
             self.assertFalse(task.outputs)
         sample = 'good.mp4'
         self.assertEqual(run(True).status, core.CANCELED)
-        with mock.patch.object(core.DownloadManager, '_publish_audio', side_effect=OSError('写入失败')):
-            self.assertEqual(run().status, core.FAILED)
+
+        def quitting(path):
+            tasks[-1]._stop = 'pause'
+        with mock.patch('app.task_files.flush', side_effect=quitting):
+            self.assertEqual(run().status, core.DONE)       # 移出时退出软件，原视频也不会留在隐藏目录
+        next(dest.glob('*.m4a')).unlink()
+        with mock.patch('app.task_files._move_new', side_effect=OSError('写入失败：Thumbnail')):    # 不能当成封面嵌入失败
+            task = run(kept=True)
+        self.assertEqual(task.status, core.FAILED)
         self.assertFalse(list(dest.glob('*.m4a')))
+        hidden, = dest.glob('.vd-*/*.m4a')     # 取好的音频留着，重试只做最后一步；取消才删
+        core.DownloadManager(core_settings, lambda t: None, lambda *_: None).cancel(task)
+        self.assertFalse(hidden.parent.exists())
         from app.history import History
         from app.task_files import output_paths
         history = History(':memory:')

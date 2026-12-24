@@ -103,18 +103,6 @@ class FinishFlushTest(unittest.TestCase):
         task.files.publish(task, task.filepath)
         self.assertTrue(self.final.exists())
 
-    def test_audio(self):
-        source = self.root / 'hidden' / 'a.m4a'
-        source.parent.mkdir()
-        source.write_bytes(b'x')
-        core.DownloadManager._publish_audio(str(source), str(self.root / 'a.m4a'))
-        self.assertEqual(self.seen, [('a.m4a', []), ('folder', ['a.m4a']), ('above', ['a.m4a'])])
-        os.rename(self.root / 'a.m4a', source)
-        self.errors = {'folder': errno.EIO}
-        with self.assertRaises(OSError):
-            core.DownloadManager._publish_audio(str(source), str(self.root / 'a.m4a'))
-        self.assertEqual((source.exists(), (self.root / 'a.m4a').exists()), (True, False))
-
     def test_half_audio_of_a_pause_is_made_again(self):
         task = self.make()
         task._expected_name = str(self.root / 'a.m4a')
@@ -137,29 +125,6 @@ class FinishFlushTest(unittest.TestCase):
             task.files._active.clear()
             self.assertEqual(Path(self.manager._extract_audio(task, str(source))).read_bytes(), b'whole')
         self.assertEqual(made[0], made[1])
-
-    def test_audio_moved_back_by_copying(self):
-        # Drives without hard links copy instead, so the file that comes back is a new one.
-        self.errors = {'folder': errno.EIO}
-        final, real = self.root / 'a.m4a', self.sync
-        for replaced in (False, True):
-            with self.subTest(replaced=replaced):
-                files = self.make().files
-                source = files.temp(str(final))
-                Path(source).write_bytes(b'x')
-                files.remember(source)
-
-                def sync(path):
-                    if replaced and os.path.isdir(path):
-                        final.unlink()
-                        final.write_bytes(b'someone else')
-                    real(path)
-                with patch('os.link', side_effect=OSError(errno.ENOTSUP, 'none')), patch.object(task_files, '_sync', sync), \
-                        self.assertRaises(OSError):
-                    core.DownloadManager._publish_audio(source, str(final), files=files)
-                self.assertEqual((os.path.exists(source), final.exists()), (not replaced, replaced))
-                files.cleanup()
-                self.assertEqual([p.name for p in self.root.iterdir()], ['a.m4a'] if replaced else [])
 
     def test_pictures(self):
         info = {'id': 'g', 'title': 'post', 'webpage_url': 'https://example.invalid/g'}

@@ -52,6 +52,14 @@ class StagedPublishTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.enterContext(patch.object(task_files, '_rename_exclusive', side_effect=OSError(errno.ENOTSUP, 'flag')))
 
+    def publish_audio(self, content, target):
+        files = task_files.TaskFiles(str(self.root))
+        path = Path(files.temp(str(target)))
+        path.write_bytes(content)
+        files.remember(str(path))
+        task = SimpleNamespace(filepath=str(path), attachments={}, burned_path='', danmaku_xml='')
+        return task, lambda: files.publish(task, str(path)) or task.filepath
+
     def test_interrupted_copy(self):
         source, dest = self.root / 'temp', self.root / 'clip.mp4'
         source.write_bytes(b'video')
@@ -75,10 +83,8 @@ class StagedPublishTest(unittest.TestCase):
         target = self.root / 'clip.m4a'
         target.write_bytes(b'personal')
         for code in (errno.EPERM, errno.ENOTSUP):
-            src = self.root / 'temp'
-            src.write_bytes(b'audio')
             with patch('os.link', side_effect=OSError(code, 'no links')):
-                result = core.DownloadManager._publish_audio(str(src), str(target))
+                result = self.publish_audio(b'audio', target)[1]()
             self.assertEqual(Path(result).read_bytes(), b'audio')
             self.assertEqual(target.read_bytes(), b'personal')
 
@@ -107,8 +113,9 @@ class StagedPublishTest(unittest.TestCase):
             self.assertEqual((self.root / ('clip (2)' + ext)).read_bytes(), ext.encode())
 
     def test_audio_retry_after_short_copy(self):
-        src, dst = self.root / 'stage', self.root / 'clip.m4a'
-        src.write_bytes(b'audio')
+        dst = self.root / 'clip.m4a'
+        task, publish = self.publish_audio(b'audio', dst)
+        src = Path(task.filepath)
 
         def short_copy(reader, writer):
             writer.write(reader.read(2))
@@ -117,10 +124,10 @@ class StagedPublishTest(unittest.TestCase):
         with patch('os.link', side_effect=OSError(errno.ENOTSUP, 'unsupported')):
             for _ in range(2):
                 with patch('shutil.copyfileobj', short_copy), self.assertRaises(OSError):
-                    core.DownloadManager._publish_audio(str(src), str(dst))
+                    publish()
                 self.assertEqual(src.read_bytes(), b'audio')
                 self.assertFalse(dst.exists())
-            self.assertEqual(core.DownloadManager._publish_audio(str(src), str(dst)), str(dst))
+            self.assertEqual(publish(), str(dst))
         self.assertEqual(dst.read_bytes(), b'audio')
         self.assertEqual(list(self.root.iterdir()), [dst])
 
@@ -180,8 +187,9 @@ class StagedPublishTest(unittest.TestCase):
     def test_late_destination_wins_without_exclusive_rename(self):
         link, rename = os.link, os.rename
         for code in (0, errno.EXDEV, errno.ENOTSUP, errno.EPERM):
-            src, dst = self.root / 'temp', self.root / f'clip{code}.m4a'
-            src.write_bytes(b'owned')
+            dst = self.root / f'clip{code}.m4a'
+            task, publish = self.publish_audio(b'owned', dst)
+            src = Path(task.filepath)
 
             def race(source, target, op=link):
                 if Path(source) == src:
@@ -193,9 +201,9 @@ class StagedPublishTest(unittest.TestCase):
                 return op(source, target)
 
             with patch('os.link', race), patch('os.rename', lambda a, b: race(a, b, rename)):
-                result = core.DownloadManager._publish_audio(str(src), str(dst))
+                result = publish()
             self.assertEqual(dst.read_bytes(), b'personal')
             self.assertEqual(Path(result), self.root / f'clip{code} (2).m4a')
             self.assertEqual(Path(result).read_bytes(), b'owned')
             self.assertFalse(src.exists())
-            self.assertFalse(list(self.root.glob('.vd-publish-*')))
+            self.assertFalse(list(self.root.glob('.vd-*')))

@@ -17,6 +17,8 @@ from .fsutil import same_name
 
 
 _publish_lock = threading.Lock()
+_OWN_DIR = re.compile(r'\.vd-[a-f0-9]{16}')
+_EMPTY = hashlib.sha256().digest()
 _NO_LINK = (errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM, errno.ENOSYS)
 
 
@@ -40,7 +42,7 @@ def _require(path, expected):
     _require_content(path, expected)
 
 
-def _publish_hidden(hidden, dest, stamp, digest):
+def _publish_hidden(hidden, dest, stamp, digest, made):
     try:
         _rename_exclusive(hidden, dest)
     except OSError as exc:
@@ -55,27 +57,42 @@ def _publish_hidden(hidden, dest, stamp, digest):
             # verified hidden file. A killed copy never exposes final bytes.
             with open(dest, 'xb') as placeholder:
                 reserved = _stamp(os.fstat(placeholder.fileno()))
+            made(reserved, _EMPTY)
             try:
                 if signature(dest) != reserved or reserved[2] != 0:
                     raise FileExistsError(dest)
                 os.rename(hidden, dest)
+                made(stamp, digest)
             except OSError:
                 if signature(dest) == reserved:
                     with contextlib.suppress(OSError):
                         os.unlink(dest)
                 raise
             stamp = _stamp(os.stat(dest))
+    made(stamp, digest)
     _require(dest, (stamp, digest))
     return stamp
 
 
-def _copy_new(source, dest, expected=None):
+def _ignore(*_):
+    pass
+
+
+def _staging(source, dest):
+    """复制时先写的临时文件放在任务自己的 .vd- 目录里（和下载目录同一个卷），万一删不掉，清理任务时还能收回。"""
+    for folder in map(os.path.dirname, (source, dest)):
+        if any(_OWN_DIR.fullmatch(os.path.basename(p)) for p in (folder, os.path.dirname(folder))):
+            return folder
+    return os.path.dirname(dest)
+
+
+def _copy_new(source, dest, expected=None, made=_ignore):
     expected = expected or (signature(source), _content_hash(source))
     _require(source, expected)
     with open(source, 'rb') as src:
         if _stamp(os.fstat(src.fileno())) != (expected[0] if isinstance(expected, tuple) else expected):
             raise OSError('下载文件已变化，请重新下载')
-        hidden = tempfile.NamedTemporaryFile(prefix='.vd-publish-', dir=os.path.dirname(dest), delete=False)
+        hidden = tempfile.NamedTemporaryFile(prefix='.vd-publish-', dir=_staging(source, dest), delete=False)
         identity = os.fstat(hidden.fileno())
         try:
             with hidden:
@@ -94,7 +111,7 @@ def _copy_new(source, dest, expected=None):
             if digest != _content_hash(source):
                 raise OSError('下载文件复制校验失败')
             _require(hidden.name, (stamp, digest))
-            copied = _publish_hidden(hidden.name, dest, stamp, digest)
+            copied = _publish_hidden(hidden.name, dest, stamp, digest, made)
         finally:
             with contextlib.suppress(OSError):
                 if os.path.samestat(identity, os.lstat(hidden.name)):
@@ -114,15 +131,18 @@ def _rename_exclusive(source, dest):
         raise OSError(code, os.strerror(code), dest)
 
 
-def _move_new(source, dest, expected=None):
+def _move_new(source, dest, expected=None, made=_ignore):
+    """dest 一放好就用它的签名和内容调用 made，之后的步骤（比如删掉 source）再出错，调用方也知道 dest 是自己的。"""
     before = expected or (signature(source), _content_hash(source))
     _require(source, before)
     if os.name == 'nt':
         os.rename(source, dest)  # Windows 不覆盖
+        made(*before)
     else:
         if sys.platform == 'darwin':
             try:
                 _rename_exclusive(source, dest)
+                made(*before)
                 return before
             except OSError as exc:
                 if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
@@ -133,7 +153,8 @@ def _move_new(source, dest, expected=None):
         except OSError as exc:
             if exc.errno not in _NO_LINK:
                 raise
-            return _copy_new(source, dest, before)
+            return _copy_new(source, dest, before, made)
+        made(*before)
         _require(dest, before)
         _require(source, before)
         os.unlink(source)
@@ -207,15 +228,17 @@ def _sync(path):
 def flush(path):
     """成品用上最终的名字之前先写到盘上，改名后再写文件夹（名字记在那里）：显示完成后马上拔掉硬盘，也不会剩一个
     坏文件。只在下载线程里调用。有的网络盘不支持，那就和以前一样；真的写不进去要报错，不能算下载完成。
-    Windows 只读打开的文件不能这样写，保持原样。"""
+    Windows 只读打开的文件不能这样写，保持原样。确实写好了才返回 True。"""
     if os.name == 'nt':
-        return
+        return False
     try:
         _sync(path)
+        return True
     except OSError as exc:
         if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY, errno.ENOSYS,
                              errno.EPERM, errno.EACCES, errno.EBADF):
             raise
+        return False
 
 
 def flush_folders(folder, root):
@@ -286,6 +309,7 @@ class TaskFiles:
         self._files = {}
         self._subdirs = {}
         self._synced = {}       # 停下来时确认写到盘上的文件和当时的签名
+        self._placed = {}       # 移出到一半的成品：临时位置 -> [最终位置, 签名, 内容]，整组移完才清空
         self._sealed = set()
         self._streams = set()
         self._live = set()
@@ -339,7 +363,7 @@ class TaskFiles:
         盘上的才换，其余的设备号永久作废（None）：再保存、重开、换回旧编号都不能续传，只能清理。停下来时在的文件少了
         一个，整组也作废：没有进度文件，预分配的 .part 看起来就是下完的。换了编号的目录同时停用，collect 不会重新认领。"""
         with self._lock:
-            lost = {os.path.dirname(p) for p in self._synced if not signature(p)}
+            lost = {os.path.dirname(p) for p in self._synced if not signature(p) and p not in self._placed}
             for folder, entry in self._dirs.items():
                 now = renumbered(entry[1], signature(folder, True))
                 if now != entry[1]:
@@ -355,6 +379,18 @@ class TaskFiles:
                     self._files[path] = [None, *stamp[1:]]
             for folder, stamp in self._subdirs.items():
                 self._subdirs[folder] = renumbered(stamp, signature(folder, True))
+
+    def unsure(self, path, others):
+        """重试用不了留下的文件时才问：是不是硬盘中途断开过、内容没写完，只能重新下载。path 是视频或音频本身，它没事就
+        不为附件丢掉它。确认写到盘上以后才变的，是别人动的，不算。硬盘还在报错就照样报错，不能当成文件没了。"""
+        for p in (self.root, os.path.dirname(path), path, *others):
+            try:
+                os.lstat(p)
+            except (FileNotFoundError, NotADirectoryError):
+                if p == self.root:
+                    raise
+        return any((self._files.get(p) or [0])[0] is None for p in (path, *others)) or (
+            path not in self._synced and path not in self._placed and signature(path) != self._files.get(path, 0))
 
     def sync(self):
         """状态改成暂停或失败之前，在下载线程里调用。已经确认过、之后没再用过的不用看硬盘：硬盘可能正好没接上。"""
@@ -425,6 +461,7 @@ class TaskFiles:
 
     def reopen(self, path, companions):
         # 只重新启用这一个目录，绝不把邻居或途中换入的文件登记为下载所得。
+        self._undo()        # 要读完整个文件，不能占着锁：主线程存任务列表时也要用
         with self._lock:
             folder = os.path.dirname(path)
             if (folder not in self._dirs or not self._inside(folder)
@@ -473,6 +510,28 @@ class TaskFiles:
             os.mkdir(folder)
             self._subdirs[folder] = signature(folder, True)
 
+    def _undo(self):
+        """把移出到一半的成品放回临时目录。硬盘出错时可能放不回，登记就留着，重试时再放，不会多出一份，也不会一直
+        失败。最终位置上的文件要签名和内容都对得上才动，换成了别人的就不管。"""
+        for p, (target, stamp, digest) in list(self._placed.items()):
+            now, digest, folder = signature(target), bytes.fromhex(digest), os.path.dirname(p)
+            identity = self._dirs[folder][1] if folder in self._dirs else self._subdirs.get(folder)
+            if not identity or signature(folder, True) != identity:
+                raise OSError('原任务目录已变动，已保留现有文件，请检查保存位置')
+            if now and now == renumbered(stamp, now) and _content_hash(target) == digest:
+                here = signature(p)
+                if here and digest == _EMPTY:       # 只占了名字，内容还没移出去
+                    os.unlink(target)
+                elif here and _content_hash(p) == digest:       # 临时目录里的那份还在
+                    self._files[p] = here
+                    os.unlink(target)
+                else:
+                    if here and not here[2]:        # 上次放回时只占了名字
+                        os.unlink(p)
+                    _move_new(target, p, (now, digest), lambda s, _, p=p: self._files.__setitem__(p, s))
+            if signature(p):        # 两边都看不到，可能是硬盘没接上
+                del self._placed[p]
+
     def publish(self, task, original):
         """在同盘一次移出成品。同组视频、字幕、弹幕和封面共用一个空闲名字。"""
         folder, name = os.path.split(original)
@@ -482,7 +541,11 @@ class TaskFiles:
             raise OSError('下载临时目录已变化，请重新下载')
         parts = {}
         for p in (task.filepath, task.burned_path, task.danmaku_xml, *task.attachments):
-            if not p or p in parts or not signature(p):
+            if not p or p in parts:
+                continue
+            try:
+                os.lstat(p)     # 别的错误要报，不能当成没有这个文件，后面会把它清理掉
+            except FileNotFoundError:
                 continue  # 嵌入字幕后已删掉独立字幕
             parent, leaf = os.path.split(p)
             if not leaf.startswith(stem) or parent not in (folder, os.path.join(folder, '弹幕数据')):
@@ -497,30 +560,31 @@ class TaskFiles:
         if task.filepath not in parts:
             raise OSError('没有找到本次下载的成品')
         for p in parts:         # 全部写完再开始改名，中途退出时整组都还在临时目录里，重试能接着做
-            flush(p)
+            if flush(p):
+                self._synced[p] = self._files[p]
         with _publish_lock:
             for i in range(1, 10001):
                 suffix = '' if i == 1 else f' ({i})'
                 targets = {p: base + suffix + ext for p, (base, ext, _, _) in parts.items()}
                 if any(os.path.lexists(t) for t in targets.values()):
                     continue
-                moved = []
                 try:
                     for p, target in targets.items():
                         if signature(p) != parts[p][2] or _content_hash(p) != parts[p][3]:
                             raise OSError('下载文件已变化，请重新下载')
-                        moved.append((p, _move_new(p, target, (parts[p][2], parts[p][3]))))
+                        _move_new(p, target, (parts[p][2], parts[p][3]), lambda s, digest, p=p, target=target:
+                                  self._placed.__setitem__(p, [target, s, digest.hex()]))
                     for parent in {os.path.dirname(t) for t in targets.values()}:
                         flush_folders(parent, self.root)
                 except OSError as e:
-                    for p, published in reversed(moved):
-                        if published and signature(targets[p]) == published[0]:
-                            restored = _move_new(targets[p], p, published)
-                            self._files[p] = restored[0]
-                            parts[p] = (*parts[p][:2], signature(p), restored[1])
                     if isinstance(e, FileExistsError):
+                        self._undo()
+                        parts = {p: (*x[:2], self._files[p], x[3]) for p, x in parts.items()}
                         continue
+                    with contextlib.suppress(OSError):      # 报最初的错误。没放回的留给重试
+                        self._undo()
                     raise
+                self._placed = {}
                 break
             else:
                 raise OSError('同名文件太多，请更换下载目录')
@@ -568,13 +632,25 @@ class TaskFiles:
                             if path not in self._sealed:
                                 self.remember(path)
 
-    def cleanup(self, old=None):
+    def cleanup(self, old=None, keep=None):
+        """old：只清理这个成品名的。keep：留下这个临时目录，其余的都清理。"""
+        def skip(folder):
+            top = folder if folder in self._dirs else os.path.dirname(folder)
+            return old and self._dirs.get(top, [None])[0] != old or keep and top == keep
+
         with self._lock:
             self.rebind()
+            if not old:
+                for target, stamp, digest in self._placed.values():     # 已经移出去的不删，只收回占名字的空文件
+                    now = signature(target)
+                    if now and now == renumbered(stamp, now) and digest == _EMPTY.hex() and not now[2]:
+                        with contextlib.suppress(OSError):
+                            os.unlink(target)
+                self._placed = {}
             removed = 0
             for path, stamp in list(self._files.items()):
                 folder = os.path.dirname(path)
-                if old and self._dirs.get(folder, [None])[0] != old:
+                if skip(folder):
                     continue
                 now = signature(path)
                 if not stamp or not now or not self._inside(path) or renumbered(stamp, now) != now:
@@ -589,15 +665,21 @@ class TaskFiles:
                         os.remove(shadow)       # 系统多半已经一起删了
                 del self._files[path]
                 removed += 1
+            for folder, identity in [*self._subdirs.items(), *((f, x[1]) for f, x in self._dirs.items())]:
+                if not skip(folder) and identity and self._inside(folder) and signature(folder, True) == identity:
+                    with contextlib.suppress(OSError):
+                        for name in os.listdir(folder):
+                            if name.startswith('.vd-publish-') and signature(os.path.join(folder, name)):
+                                os.remove(os.path.join(folder, name))       # 复制到一半、当时没删掉的
             for folder, identity in list(self._subdirs.items()):
-                if old and self._dirs.get(os.path.dirname(folder), [None])[0] != old:
+                if skip(folder):
                     continue
                 if identity and self._inside(folder) and signature(folder, True) == identity:
                     with contextlib.suppress(OSError):
                         _rmdir(folder)  # 只收回本任务建立的空目录
                         del self._subdirs[folder]
-            for folder, (original, identity) in list(self._dirs.items()):
-                if identity and (not old or old == original) and self._inside(folder) and signature(folder, True) == identity:
+            for folder, (_, identity) in list(self._dirs.items()):
+                if identity and not skip(folder) and self._inside(folder) and signature(folder, True) == identity:
                     with contextlib.suppress(OSError):
                         _rmdir(folder)
                         del self._dirs[folder]
@@ -606,7 +688,7 @@ class TaskFiles:
     def dump(self):
         with self._lock:
             return {'dirs': self._dirs.copy(), 'files': self._files.copy(), 'subdirs': self._subdirs.copy(),
-                    'synced': self._synced.copy()}
+                    'synced': self._synced.copy(), 'placed': self._placed.copy()}
 
     def restore(self, data):
         if not isinstance(data, dict):
@@ -627,7 +709,7 @@ class TaskFiles:
                     continue
                 if key == 'dirs':
                     if (len(value) == 2 and isinstance(value[0], str) and value[1]
-                            and re.fullmatch(r'\.vd-[a-f0-9]{16}', os.path.basename(path))
+                            and _OWN_DIR.fullmatch(os.path.basename(path))
                             and isinstance(value[1], list) and len(value[1]) == 2 and same(path, value[1], True)):
                         self._dirs[path] = value
                 elif key == 'subdirs':
@@ -636,6 +718,13 @@ class TaskFiles:
                         self._subdirs[path] = value
                 elif len(value) == 4 and same(path, value):
                     self._files[path] = value
+        placed = data.get('placed')
+        for path, value in placed.items() if isinstance(placed, dict) else ():
+            if (isinstance(value, list) and len(value) == 3 and isinstance(value[0], str) and self._inside(value[0])
+                    and isinstance(value[1], list) and len(value[1]) == 4 and isinstance(value[2], str)
+                    and re.fullmatch('[0-9a-f]{64}', value[2])
+                    and (os.path.dirname(path) in self._dirs or os.path.dirname(path) in self._subdirs)):
+                self._placed[path] = value
         synced = data.get('synced')
         if isinstance(synced, dict):
             self._synced = synced.copy()        # 文件不在了也留着，rebind 要知道少了哪个
