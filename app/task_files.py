@@ -383,7 +383,8 @@ class TaskFiles:
 
     def unsure(self, paths):
         """哪些可能没写完（硬盘中途断开过），或者没写到盘上就不见了。确认写到盘上以后才变的，是别人动的，不算。
-        附件变了也不算，可能是别人改的。硬盘还在报错就照样报错，不能当成文件没了。第一个是视频或音频本身。"""
+        附件变了也不算，可能是别人改的。硬盘还在报错就照样报错，不能当成文件没了。第一个是视频或音频本身。
+        Windows 上从来没法确认，设备号也不会变，所以变了就当成别人动的。"""
         for p in (self.root, *map(os.path.dirname, paths), *paths):
             try:
                 os.lstat(p)
@@ -392,7 +393,7 @@ class TaskFiles:
                     raise
         return {p for p in paths if (self._files.get(p) or [0])[0] is None
                 or p not in self._synced and p not in self._placed
-                and (signature(p) != self._files.get(p, 0) if p == paths[0] else not signature(p))}
+                and (not signature(p) or p == paths[0] and os.name != 'nt' and signature(p) != self._files.get(p))}
 
     def discard(self, path):
         """不要这个没写完的附件了。变动过的不删。"""

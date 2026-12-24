@@ -257,6 +257,16 @@ class FinishMoveTest(unittest.TestCase):
         self.manager._download(task)
         self.assertEqual((task.status, sorted(self.files().values())), (core.FAILED, [b'edited', b'video']))
 
+    def test_replaced_video_on_windows(self):
+        # Nothing can be confirmed as written there, so a change does not mean that the drive went away.
+        task = self.start(True, 'write', False)
+        self.repair()
+        Path(task.filepath).write_bytes(b'edited')
+        self.drive.name, task.status = 'nt', core.RUNNING
+        self.manager._download(task)
+        self.assertEqual((task.status, bool(task.recovery)), (core.FAILED, True))
+        self.assertIn('已变动', task.error_raw)
+
     def test_audio_that_was_removed_by_hand(self):
         for fault in ('folder', 'gone'):        # kept in the hidden folder, or left at its final place
             with self.subTest(fault=fault):
