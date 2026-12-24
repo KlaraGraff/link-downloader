@@ -39,10 +39,11 @@ def prepare_environment() -> None:
     global _env_prepared
     if _env_prepared or sys.platform != "darwin":
         return
-    os.environ.setdefault(
-        "APPDATA",
-        os.path.join(os.path.expanduser("~"), "Library", "Application Support"),
-    )
+    from apple.macos import test_build
+
+    if test_build.active() and not os.environ.get("APPDATA"):
+        os.environ["APPDATA"] = test_build.data_base()
+    os.environ.setdefault("APPDATA", test_build.data_base())
     from apple.macos.wording import open_path
 
     if not hasattr(os, "startfile"):
@@ -67,7 +68,7 @@ def install_core_adapters() -> None:
     prepare_environment()
 
     from app import config, core_update, danmaku, gdrive, runtime_update, secure_store
-    from apple.macos import mac_native
+    from apple.macos import mac_native, test_build
     from apple.macos.adapters import (
         app_update as app_update_adapter,
         browser as browser_adapter,
@@ -84,7 +85,7 @@ def install_core_adapters() -> None:
     # bool types here because the loader checks field types by identity.
     config.Settings = make_dataclass(
         "MacSettings",
-        [("save_danmaku", bool, True), ("burn_danmaku", bool, False)],
+        [("save_danmaku", bool, True), ("burn_danmaku", bool, False), *test_build.setting_defaults()],
         bases=(config.Settings,),
     )
 

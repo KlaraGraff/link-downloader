@@ -109,14 +109,14 @@ fi
 if [[ ! -f "$DMG_PATH" ]]; then
   echo "Error: macOS DMG not found: $DMG_PATH" >&2
   echo "Build and sign/notarize first:" >&2
-  echo "  apple/macos/package.sh" >&2
-  echo "  SIGN_ID='Developer ID Application: ...' apple/macos/sign_and_notarize.sh" >&2
+  echo "  LD_RELEASE_BUILD=1 apple/macos/package.sh" >&2
+  echo "  LD_RELEASE_BUILD=1 SIGN_ID='Developer ID Application: ...' apple/macos/sign_and_notarize.sh" >&2
   exit 1
 fi
 if [[ ! -f "$IPA_PATH" ]]; then
   echo "Error: iOS unsigned IPA not found: $IPA_PATH" >&2
   echo "Build sideload IPA first:" >&2
-  echo "  ios/Scripts/package_sideload.sh" >&2
+  echo "  LD_RELEASE_BUILD=1 ios/Scripts/package_sideload.sh" >&2
   exit 1
 fi
 
