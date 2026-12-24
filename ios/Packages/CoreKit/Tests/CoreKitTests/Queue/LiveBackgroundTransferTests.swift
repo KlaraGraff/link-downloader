@@ -653,6 +653,10 @@ final class LiveBackgroundTransferTests: XCTestCase {
     }
 
     private var deliverLastPart: (() async throws -> Void)?
+    private var partFile: URL?
+    /// A new queue on the same saved data, as after a restart; the test puts it into `relaunched`.
+    private var makeApp: (() -> (LiveDownloadQueue, LiveBackgroundTransfer))?
+    private var relaunched: LiveDownloadQueue?
 
     private static let matchingFinish = BackgroundFinishPlan(
         videoKey: "BiliBili:BVLaunch", title: "重启后自动收尾任务", tag: "1080P", index: 0, audioOnly: false,
@@ -740,6 +744,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
         freeSpace: @escaping LiveDownloadQueue.AvailableDiskSpaceProvider = { _ in nil },
         onImport: @escaping @Sendable () async -> Void = {},
         onMerge: @escaping @Sendable () async -> Void = {},
+        pausesInQueue: Bool = false,
         open: (LiveDownloadQueue, LiveBackgroundTransfer) async throws -> Void = { await LiveBackgroundTransferTests.openApp($0, $1) }
     ) async throws {
         let (waiting, release) = (AsyncStream<Void>.makeStream(), AsyncStream<Void>.makeStream())
@@ -755,9 +760,10 @@ final class LiveBackgroundTransferTests: XCTestCase {
                 await holds.mutate { $0 = true }
                 let resume = Task { await queue.resume(taskID: "bg-launch-task") }
                 for await _ in waiting.stream { break }
+                if pausesInQueue { await queue.pause(taskID: "bg-launch-task", reason: .user) }
                 await queue.handOver(to: transfer) { false }
                 let status = await queue.tasks().first?.status
-                XCTAssertEqual(status, .backgroundDownloading)
+                XCTAssertEqual(status, pausesInQueue ? .paused : .backgroundDownloading)
                 await holds.mutate { $0 = false }
                 release.continuation.finish()
                 await resume.value
@@ -807,18 +813,50 @@ final class LiveBackgroundTransferTests: XCTestCase {
         }
     }
 
-    func testPauseOfAFinishedBackgroundDownloadSurvivesARestart() async throws {
-        try await exerciseLastPartJustBeforeOpening(open: { queue, transfer in
+    func testUserPauseWinsAfterARestart() async throws {
+        let check: (LiveDownloadQueue, LiveBackgroundTransfer) async throws -> Void = { [self] queue, transfer in
             await queue.pause(taskID: "bg-launch-task", reason: .user)
-            for isRestart in [false, true] {
-                if isRestart { await queue.recoverAfterLaunch() }
-                await Self.openApp(queue, transfer)
-                try await Task.sleep(for: .milliseconds(100))
-                let status = await queue.tasks().first?.status
-                XCTAssertEqual(status, .paused)
-            }
-            await queue.resume(taskID: "bg-launch-task") // nothing is lost
-        })
+            await Self.openApp(queue, transfer)
+            var status = await queue.tasks().first?.status
+            XCTAssertEqual(status, .paused)
+            let app = try XCTUnwrap(makeApp)()
+            relaunched = app.0
+            await app.0.recoverAfterLaunch()
+            await Self.openApp(app.0, app.1)
+            try await Task.sleep(for: .milliseconds(100))
+            status = await app.0.tasks().first?.status
+            XCTAssertEqual(status, .paused)
+            await app.0.resume(taskID: "bg-launch-task") // nothing is lost
+        }
+        try await exerciseLastPartJustBeforeOpening(open: check)
+        try await exerciseLastPartJustBeforeOpening(pausesInQueue: true, open: check)
+        // A large download that waits for the user to open the app.
+        try await exerciseRelaunchAfterBackgroundFinish(
+            finish: Self.matchingFinish, saves: true, inlineLimit: 1, launch: { queue, transfer in
+                _ = try await transfer.reconcilePendingChunks(forTaskID: "bg-launch-task")
+                await queue.resumeAfterBackgroundReconciliation(taskIDs: ["bg-launch-task"], waitForCompletion: true)
+                try await check(queue, transfer)
+            })
+    }
+
+    /// The parts can't be put together, as on a full disk. A folder in place of the part file makes every write fail.
+    func testPartsThatCannotBePutTogetherYetAreKept() async throws {
+        for pauses in [false, true] {
+            try await exerciseLastPartJustBeforeOpening(open: { queue, transfer in
+                let part = try XCTUnwrap(partFile)
+                let aside = part.appendingPathExtension("aside")
+                try FileManager.default.moveItem(at: part, to: aside)
+                try FileManager.default.createDirectory(at: part, withIntermediateDirectories: false)
+                if pauses { await queue.pauseAll(reason: .meteredNetwork) } else { await Self.openApp(queue, transfer) }
+                for _ in 0..<200 {
+                    if await queue.tasks().first?.status == (pauses ? .paused : .failed) { break }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                try FileManager.default.removeItem(at: part)
+                try FileManager.default.moveItem(at: aside, to: part)
+                if pauses { await queue.resumeHeldByNetwork() } else { await queue.retry(taskID: "bg-launch-task") }
+            })
+        }
     }
 
     func testStoppingWhileTheOpenedAppPutsThePartsTogetherWins() async throws {
@@ -971,7 +1009,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
                 try await store.markChunkCompleted(chunkID: chunk.id, localFilePath: chunkURL.path)
             }
         }
-        defer { deliverLastPart = nil }
+        partFile = partURL
+        defer { (deliverLastPart, partFile, makeApp, relaunched) = (nil, nil, nil, nil) }
 
         try Data("audio".utf8).write(to: workDir.appendingPathComponent("audio.m4a"))
         try saveTestPlan(id: taskID, part: partURL, total: Int64(totalSize), pre: 16_000, finish: finish, paths: paths)
@@ -983,40 +1022,46 @@ final class LiveBackgroundTransferTests: XCTestCase {
             onImport: onImport
         )
 
-        let transfer = LiveBackgroundTransfer(
-            store: store,
-            pythonRuntime: runtime,
-            progressStore: progressStore,
-            netGuard: netGuard,
-            notifier: notifier,
-            paths: paths
-        )
-        let queue = LiveDownloadQueue(
-            store: store,
-            progressStore: progressStore,
-            pythonRuntime: runtime,
-            mediaSaver: mediaSaver,
-            library: library,
-            backgroundTransfer: transfer,
-            netGuard: netGuard,
-            preferencesStore: prefsStore,
-            paths: paths,
-            postProcessor: MediaPostProcessor(merge: { video, audio, output, _ in
-                XCTAssertEqual([video.lastPathComponent, audio.lastPathComponent], ["video.mp4", "audio.m4a"])
-                await onMerge()
-                try (Data(contentsOf: video) + Data(contentsOf: audio)).write(to: output)
-                return output
-            }, exportLocal: { _, target, range, _ in
-                XCTAssertEqual(range, clip)
-                try Data("clip".utf8).write(to: target)
-                return .init(range: range, duration: range?.duration ?? 0, video: true, audio: true)
-            }, verifyExport: { _, _ in }),
-            notifier: notifier,
-            availableDiskSpace: freeSpace,
-            maxInlineBackgroundFinishBytes: inlineLimit
-        )
+        let newApp = {
+            let transfer = LiveBackgroundTransfer(
+                store: store,
+                pythonRuntime: runtime,
+                progressStore: progressStore,
+                netGuard: netGuard,
+                notifier: notifier,
+                paths: paths
+            )
+            let queue = LiveDownloadQueue(
+                store: store,
+                progressStore: progressStore,
+                pythonRuntime: runtime,
+                mediaSaver: mediaSaver,
+                library: library,
+                backgroundTransfer: transfer,
+                netGuard: netGuard,
+                preferencesStore: prefsStore,
+                paths: paths,
+                postProcessor: MediaPostProcessor(merge: { video, audio, output, _ in
+                    XCTAssertEqual([video.lastPathComponent, audio.lastPathComponent], ["video.mp4", "audio.m4a"])
+                    await onMerge()
+                    try (Data(contentsOf: video) + Data(contentsOf: audio)).write(to: output)
+                    return output
+                }, exportLocal: { _, target, range, _ in
+                    XCTAssertEqual(range, clip)
+                    try Data("clip".utf8).write(to: target)
+                    return .init(range: range, duration: range?.duration ?? 0, video: true, audio: true)
+                }, verifyExport: { _, _ in }),
+                notifier: notifier,
+                availableDiskSpace: freeSpace,
+                maxInlineBackgroundFinishBytes: inlineLimit
+            )
+            return (queue, transfer)
+        }
+        makeApp = newApp
+        let (firstQueue, transfer) = newApp()
 
-        try await launch(queue, transfer)
+        try await launch(firstQueue, transfer)
+        let queue = relaunched ?? firstQueue
 
         let deadline = Date().addingTimeInterval(5.0)
         while Date() < deadline {
