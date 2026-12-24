@@ -292,11 +292,18 @@ def current_version(block=True):
         # 更新包缺失或读不出 version.py 时，不能为了查版本提前执行它的 __init__.py。
         # 交给解析器在首次加载时统一自检，设置页和后台检查都不抢先导入。
         return '（加载中）'
-    if not block and 'yt_dlp' in sys.modules:      # 别的线程正在导入，不要在这里等
+    # 打包版的内核在程序包里面，磁盘上没有 version.py：用打包时记下的版本号
+    v = None if override_active() else bundled_version()
+    if v:
+        return v
+    if not block:                               # 只能等内核加载完才知道，界面线程不等
         return '（加载中）'
     try:
-        from yt_dlp.version import __version__
-        return __version__
+        # 不能在这里直接导入 yt_dlp.version：预加载线程正在导入 yt_dlp 时会互相等，预加载报 _DeadlockError。
+        # 首次导入都走 core.yt() 那一把锁
+        from . import core
+        core.yt()
+        return sys.modules['yt_dlp.version'].__version__
     except Exception as fallback:  # noqa: BLE001
         logging.getLogger(__name__).info('获取当前版本失败：%s', type(fallback).__name__)
         return '未知'
