@@ -1,0 +1,102 @@
+# Temporary: release checks for v2.9.3-apple.4. Never merge this into apple.
+name: tmp iOS suites
+on:
+  push:
+    branches: [claude/project-thread-9bw62i]
+    paths: ['.github/workflows/tmp-ios-suites.yml']
+permissions:
+  contents: read
+env:
+  COMMIT: 2d683418fc2308c15a1c7ec0f78c1331e38fed9f
+jobs:
+  suite:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { key: iphone, name: link iPhone 17e, type: iPhone 17e }
+          - { key: ipad, name: link iPad Pro 11, type: iPad Pro 11 }
+    name: ${{ matrix.key }}
+    runs-on: xcode-27
+    timeout-minutes: 240
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v7
+        with: { path: harness, persist-credentials: false }
+      - uses: actions/checkout@v7
+        with: { ref: '${{ env.COMMIT }}', path: src, persist-credentials: false }
+      - uses: actions/setup-python@v7
+        with: { python-version: '3.13' }
+      - uses: actions/setup-go@v7
+        with: { go-version-file: src/pan/go.mod, cache: false }
+      - name: Tools and versions
+        working-directory: ${{ runner.temp }}
+        run: |
+          test "$(git -C "$GITHUB_WORKSPACE/src" rev-parse HEAD)" = "$COMMIT"
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o xcodegen.zip
+          echo '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip' | shasum -a 256 -c -
+          unzip -q xcodegen.zip
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          sw_vers; sysctl hw.memsize hw.ncpu; xcodebuild -version
+          xcrun simctl list runtimes
+          xcrun simctl list devicetypes | grep -E 'iPhone 17|iPad Pro.*11'
+      - name: Silent sample video
+        run: |
+          url=https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1
+          curl -fsSL "$url/ffmpeg.zip" -o "$RUNNER_TEMP/ffmpeg.zip"
+          echo '1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1  '"$RUNNER_TEMP/ffmpeg.zip" | shasum -a 256 -c -
+          unzip -oq "$RUNNER_TEMP/ffmpeg.zip" -d "$RUNNER_TEMP/ff"
+          "$RUNNER_TEMP/ff/ffmpeg" -nostdin -v error -f lavfi -i testsrc2=size=1280x720:rate=30 -t 90 -an -c:v libx264 -preset veryfast -pix_fmt yuv420p -g 30 -movflags +faststart "$RUNNER_TEMP/silent90.mp4"
+          "$RUNNER_TEMP/ff/ffmpeg" -hide_banner -i "$RUNNER_TEMP/silent90.mp4" 2>&1 | grep -E 'Duration|Stream'
+          ! "$RUNNER_TEMP/ff/ffmpeg" -hide_banner -i "$RUNNER_TEMP/silent90.mp4" 2>&1 | grep Audio
+      - name: Build
+        working-directory: src
+        run: |
+          ios/Scripts/bootstrap.sh
+          PAN_TARGET=iossimulator/arm64 ios/Scripts/build_pan.sh > "$RUNNER_TEMP/pan.log" 2>&1 || { tail -80 "$RUNNER_TEMP/pan.log"; exit 1; }
+          xcodegen generate --spec ios/project.yml --project ios
+          runtime=$(xcrun simctl list runtimes -j | python3 -c "import json,sys; print(max((r for r in json.load(sys.stdin)['runtimes'] if r['isAvailable'] and r['platform']=='iOS'), key=lambda r: [int(x) for x in r['version'].split('.')])['identifier'])")
+          type=$(xcrun simctl list devicetypes -j | python3 -c "import json,sys; print([t['identifier'] for t in json.load(sys.stdin)['devicetypes'] if t['name'].startswith('${{ matrix.type }}') or t['name'].startswith('${{ matrix.type }}'.replace('Pro 11','Pro 11-inch'))][-1])")
+          sim=$(xcrun simctl create "${{ matrix.name }}" "$type" "$runtime")
+          echo "USING $type $runtime"
+          echo "SIM=$sim" >> "$GITHUB_ENV"
+          xcodebuild build-for-testing -project ios/LinkDownloader.xcodeproj -scheme LinkDownloader -configuration Debug \
+            -destination "id=$sim" -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/build.log" 2>&1 \
+            || { grep -E 'error:' "$RUNNER_TEMP/build.log" | head -40; tail -40 "$RUNNER_TEMP/build.log"; exit 1; }
+          xcrun simctl boot "$sim"; xcrun simctl bootstatus "$sim" -b | tail -3
+      - name: Full suite
+        id: suite
+        working-directory: src
+        run: |
+          set +e
+          TEST_RUNNER_LD_SAMPLE_VIDEO="$RUNNER_TEMP/silent90.mp4" xcodebuild test-without-building -project ios/LinkDownloader.xcodeproj -scheme LinkDownloader -configuration Debug \
+            -destination "id=$SIM" -derivedDataPath "$RUNNER_TEMP/dd" -parallel-testing-enabled NO \
+            -resultBundlePath "$RUNNER_TEMP/out/${{ matrix.key }}.xcresult" CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/test.log" 2>&1
+          echo "xcodebuild exit $?"
+          tail -15 "$RUNNER_TEMP/test.log"
+          python3 ../harness/cloud-check/ios_summary.py "$RUNNER_TEMP/out/${{ matrix.key }}.xcresult" full "$RUNNER_TEMP/failed.txt"
+      - name: Failed tests, one repeat
+        if: failure() && steps.suite.outcome == 'failure'
+        working-directory: src
+        run: |
+          set +e
+          args=()
+          while IFS= read -r t || [[ -n $t ]]; do t=${t#test://com.apple.xcode/LinkDownloader/}; args+=("-only-testing:$t"); done < "$RUNNER_TEMP/failed.txt"
+          [[ ${#args[@]} -gt 0 ]] || { echo "No list of failed tests"; exit 0; }
+          printf '%s\n' "${args[@]}"
+          TEST_RUNNER_LD_SAMPLE_VIDEO="$RUNNER_TEMP/silent90.mp4" xcodebuild test-without-building -project ios/LinkDownloader.xcodeproj -scheme LinkDownloader -configuration Debug \
+            -destination "id=$SIM" -derivedDataPath "$RUNNER_TEMP/dd" -parallel-testing-enabled NO "${args[@]}" \
+            -resultBundlePath "$RUNNER_TEMP/out/${{ matrix.key }}-repeat.xcresult" CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/repeat.log" 2>&1
+          python3 ../harness/cloud-check/ios_summary.py "$RUNNER_TEMP/out/${{ matrix.key }}-repeat.xcresult" repeat "$RUNNER_TEMP/failed2.txt"
+          exit 0
+      - name: Source unchanged
+        if: always()
+        run: git -C src status --porcelain --untracked-files=no
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: xcresult-${{ matrix.key }}
+          path: ${{ runner.temp }}/out
+          retention-days: 14
+          if-no-files-found: warn
