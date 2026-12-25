@@ -19,7 +19,6 @@ jobs:
     timeout-minutes: 90
     env:
       PYTHONUNBUFFERED: '1'
-      RUNNER_ENVIRONMENT: ${{ runner.environment }}
     steps:
       - uses: actions/checkout@v7
         with: { persist-credentials: false }
