@@ -21,6 +21,7 @@ def report(name, ok, note=""):
 
 
 def finish():
+    explain_crashes()
     print("\n===== SUMMARY =====")
     for r in results:
         print(" | ".join(r))
@@ -122,6 +123,22 @@ def quit_app(name="Cmd+Q"):
 
 def crashes():
     return sorted(p.name for p in REPORTS.glob("*") if p.name.startswith(("LinkDownloader", "LinkPlayer"))) if REPORTS.is_dir() else []
+
+
+def explain_crashes():
+    """The crashed thread of every report, and a copy for the artifact."""
+    for p in sorted(REPORTS.glob("Link*.ips")) if REPORTS.is_dir() else []:
+        shutil.copy(p, OUT / p.name)
+        try:
+            d = json.loads(p.read_text(encoding="utf-8").split("\n", 1)[1])
+            images = d["usedImages"]
+            print(f"--- {p.name} {d.get('exception')} {d.get('termination')} {d.get('asi')} {d.get('procLaunch')} {d.get('captureTime')}")
+            t = d["threads"][d["faultingThread"]]
+            print("thread", t.get("name"), t.get("queue"))
+            for f in t["frames"][:45]:
+                print("   ", images[f["imageIndex"]].get("name"), f.get("symbol"), f.get("symbolLocation"), f.get("imageOffset"))
+        except Exception as e:
+            print(p.name, repr(e))
 
 
 def install(dmg):

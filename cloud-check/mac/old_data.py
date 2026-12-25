@@ -5,7 +5,7 @@ old, new = sys.argv[1], sys.argv[2]
 PW = "ci"       # a new keychain only for this disposable Mac, so that the prompt can be answered
 kc = str(Path.home() / "Library/Keychains/cloudcheck.keychain-db")
 for a in (["create-keychain", "-p", PW, kc], ["set-keychain-settings", kc], ["unlock-keychain", "-p", PW, kc],
-          ["list-keychains", "-d", "user", "-s", kc], ["default-keychain", "-d", "user", "-s", kc], ["login-keychain", "-d", "user", "-s", kc]):
+          ["list-keychains", "-d", "user", "-s", kc], ["default-keychain", "-d", "user", "-s", kc]):
     subprocess.check_call(["security", *a])
 _, signed = install(old)
 report("D2 public apple.3 installed", signed)
