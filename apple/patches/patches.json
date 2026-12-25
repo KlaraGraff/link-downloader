@@ -636,15 +636,15 @@
         "app/fragfix.py",
         "pan/internal/fsutil/publish_other.go"
       ],
-      "max_changed_lines": 720,
-      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive. Partial files are reused under a new number only if they were flushed to the disk when the task stopped. Finished files are flushed before they get their final name (call sites in P01 and P16). A move that a disk error stopped halfway is recorded and undone on the retry, also after a restart, so no finished file stays hidden or is saved twice. A finished video is kept when only a companion file was not written completely. Extracted audio is recorded before ffmpeg writes it, so it is found again after the app was killed. The downloaders record every new temporary file of a video in a list inside the hidden folder (one call each in fragfix, ffdl, ffprog and fastfd), so files newer than the saved task list are found again too.",
+      "max_changed_lines": 745,
+      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive. Partial files are reused under a new number only if they were flushed to the disk when the task stopped. Finished files are flushed before they get their final name (call sites in P01 and P16). A move that a disk error stopped halfway is recorded and undone on the retry, also after a restart, so no finished file stays hidden or is saved twice. A finished video is kept when only a companion file was not written completely. Extracted audio is recorded before ffmpeg writes it, so it is found again after the app was killed. The downloaders record every new temporary file of a video in a list inside the hidden folder (one call each in fragfix, ffdl, ffprog and fastfd), so files newer than the saved task list are found again too. A piece that was paused with all its data but without its final name is fetched again from the start when the server has nothing to add, instead of being skipped.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Preserve user files during staged publication on removable volumes."
       },
       "conflict_risk": "low",
       "verified_by": [
-        "python -m unittest apple.macos.tests.test_staged_publish apple.macos.tests.test_volume_renumber apple.macos.tests.test_stop_flush apple.macos.tests.test_finish_flush apple.macos.tests.test_finish_move apple.macos.tests.test_killed_video",
+        "python -m unittest apple.macos.tests.test_staged_publish apple.macos.tests.test_volume_renumber apple.macos.tests.test_stop_flush apple.macos.tests.test_finish_flush apple.macos.tests.test_finish_move apple.macos.tests.test_killed_video apple.macos.tests.test_piece_end",
         "cd pan && go test ./internal/fsutil ./internal/queue"
       ],
       "removal_condition": "Merged upstream"

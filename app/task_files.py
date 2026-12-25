@@ -358,6 +358,8 @@ class TaskFiles:
         self._made = {}         # 正在往里写的音频：位置 -> _born()，写完就去掉
         self._placed = {}       # 移出到一半的成品：临时位置 -> [最终位置, 签名, 内容]，整组移完才清空
         self._books = {}        # 隐藏目录 -> 里面那份清单（_BOOK）的 _born()。下载中新建的文件随时记进去，见 mine
+        self._created = {}      # 自己新建的文件 -> 编号和创建时间
+        self._foreign = set()   # 下载中发现被换成了别人的文件：不认领、不删
         self._booked = {}       # 隐藏目录 -> {文件名: 清单里最后记下的编号和创建时间}
         self._open = set()      # 正在下载的隐藏目录，停下来（sync）才清空
         self._unread = set()    # 软件被强制关掉时还在下载的隐藏目录，要看清单才知道多了哪些文件。清理掉或接着用才去掉
@@ -434,9 +436,10 @@ class TaskFiles:
     def _book_paths(self):
         return {p for f, born in self._books.items() if _still(p := os.path.join(f, _BOOK), born)}
 
-    def mine(self, path, create=True):
+    def mine(self, path, create=True, strict=False):
         """下载器马上要写（create=False：刚写了）隐藏目录里的这个文件，把编号和创建时间记进清单。任务列表只在状态变化时
-        存盘，软件被强制关掉时，之后新建的文件全靠它认出来。写之前先建好空的，下载器再接着写，还是同一个文件。"""
+        存盘，软件被强制关掉时，之后新建的文件全靠它认出来。写之前先建好空的，下载器再接着写，还是同一个文件。
+        strict：已经在那里、又不是我们的文件就不登记，以后也不认领，返回 False。"""
         path = os.path.abspath(path)
         folder, name = os.path.split(path)
         book = os.path.join(folder, _BOOK)
@@ -448,17 +451,24 @@ class TaskFiles:
                 self.unsaved = True
             if folder not in self._books or not _still(book, self._books[folder]):
                 return
-            if create and not os.path.lexists(path):
+            booked, new = self._booked.setdefault(folder, {}), create and not os.path.lexists(path)
+            if new:
                 open(path, 'xb').close()
             if not signature(path):
                 return
             number, born = _born(path)
             entry = [number if self._books[folder][0] else None, born]
-            booked = self._booked.setdefault(folder, {})
+            if new:
+                self._created[path] = entry     # 清单写不进去时，也知道是自己建的
+            if strict and not (self._files.get(path) == signature(path)
+                               or any(_still(path, e) for e in (booked.get(name), self._created.get(path)) if e)):
+                self._foreign.add(path)
+                return False
             if booked.get(name) != entry:
                 with open(book, 'ab', buffering=0) as f:        # 先换行：上一行可能只写了一半
                     f.write(b'\n' + json.dumps([name, *entry]).encode() + b'\n')
                 booked[name] = entry
+            return True
 
     def _claim_rest(self):
         """停下来或清理时，认回 collect 不知道的文件，比如转换到一半的 MP3。下载中不能认：还在改名、改写。"""
@@ -829,7 +839,7 @@ class TaskFiles:
                         if name:
                             # 登记我们自己的写法，不用硬盘列出来的
                             path = os.path.join(folder, name if whole else name + re.search(r'-Frag\d+(?:\.part)?$', listed)[0])
-                            if path not in self._sealed and (path not in self._made or self._ours(path)):
+                            if path not in self._sealed | self._foreign and (path not in self._made or self._ours(path)):
                                 self.remember(path)
 
     def cleanup(self, old=None, keep=None, active=False):
