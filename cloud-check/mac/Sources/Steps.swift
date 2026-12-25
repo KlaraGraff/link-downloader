@@ -10,7 +10,7 @@ final class Steps: XCTestCase {
         let steps = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(env["STEPS"]).utf8)) as? [[String: Any]])
         let app: XCUIApplication
         if let id = env["APP_ID"], !id.isEmpty {
-            app = XCUIApplication(bundleIdentifier: id)
+            app = id.hasPrefix("/") ? XCUIApplication(url: URL(fileURLWithPath: id)) : XCUIApplication(bundleIdentifier: id)
         } else {
             app = XCUIApplication(url: URL(fileURLWithPath: "/Applications/链接解析下载器.app"))
         }

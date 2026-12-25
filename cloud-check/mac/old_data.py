@@ -195,7 +195,8 @@ report("D2 paused task from apple.3 goes on and is complete", ok and bool(got) a
 ok, texts = ui({"do": "click", "text": "历史记录", "id": "NavItem"}, {"do": "click", "text": "已下载的视频", "op": "BEGINSWITH"}, {"do": "sleep", "timeout": 1},
                {"do": "tree"}, {"do": "menu", "text": "clip", "notId": "NavItem"}, {"do": "item", "text": "播放"}, {"do": "sleep", "timeout": 3}, name="new-history")
 shot("new-history-play")
-moving, _ = ui({"do": "moving"}, app_id="io.github.linkdownloader.mac.player", name="moving")
+print("player process:", sh("pgrep", "-fl", "LinkPlayer").stdout, windows())
+moving, _ = ui({"do": "moving"}, app_id=str(APP / "Contents/Helpers/LinkPlayer.app"), name="moving")
 report("D2 finished video from apple.3 opens", ok and moving, f"menu {ok}, picture moves {moving}")
 paste(URL + "clip.mp4")
 ok, _ = ui(*parse_steps(), {**DOWNLOAD, "do": "wait"}, name="new-parse")
