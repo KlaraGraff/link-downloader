@@ -160,7 +160,7 @@ class _SizedResponse:
 
 def _guard_fallback_ranges(ydl: Any, fmt: dict[str, Any]) -> None:
     """Check requests from yt-dlp's single-connection and fragment downloaders before they read."""
-    from app import fastdl
+    from app import fastdl, fragfix
 
     send = ydl.urlopen
     totals = {}
@@ -199,6 +199,9 @@ def _guard_fallback_ranges(ydl: Any, fmt: dict[str, Any]) -> None:
                         live_wrappers.append(wrapper)
                     return wrapper
                 span = fastdl._CONTENT_RANGE.fullmatch(content_range.strip())
+                if status == 206 and start and (int(span[3]) <= start if span and span[3] != "*"
+                                                else fastdl._header(response, "Content-Length") == "0"):
+                    raise fastdl.DownloadFailed(fragfix.PAST_END)
                 if status != 206 or not span or span[3] == "*":
                     raise fastdl.DownloadFailed("服务器没有按分段返回")
                 total = int(span[3])

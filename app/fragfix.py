@@ -35,8 +35,10 @@ import threading
 import urllib.parse
 
 from . import fastdl
+from .task_files import signature
 
 GONE_STATUS = (404, 410)
+PAST_END = '服务器上这一段后面没有内容了'      # iPhone 版先核对回应的范围，空的回应到不了 yt-dlp
 GONE_TRIES = 3              # 服务器说没有的片：试几次就停
 STALL_RETRIES = 4           # 连上了却不给数据：再试几次（超时见 core/session.py 的 _FRAG_TIMEOUTS）
 KNOWN_RETRIES = 2           # 上一轮已经下不下来的片：再试几次
@@ -336,13 +338,26 @@ def install(target):
         name = f'{ctx["tmpfilename"]}-Frag{n}'
         had = os.path.isfile(name)          # 上次就下好了、还没合并：yt-dlp 不联网，直接算下成了
         _now.frag = (state, key)
-        if not had and (made := self.params.get('vd_made')):
-            made(self.temp_name(name))
+        part, made = self.temp_name(name), self.params.get('vd_made') or (lambda path, strict: True)
+        left = signature(part)              # 上次下了一半的
+        ours = None if had else made(part, strict=True)
 
         def others(status=0):
             return state.net(key[0], lambda *good: probe(self.ydl, *good), status)
         try:
-            ok = one(self, ctx, frag_url, info_dict, headers, request_data)
+            if ours is False:
+                raise DownloadError('下了一半的临时文件被换过，请重试')     # 不接在别人的文件后面，也不删。重试时换一个文件夹
+            try:
+                ok = one(self, ctx, frag_url, info_dict, headers, request_data)
+            except (HTTPError, DownloadError, fastdl.DownloadFailed) as e:
+                # 正好在最后一块写完、还没改名时暂停：接着要的是文件末尾之后的内容，服务器回 416 或者什么都不给。
+                # 不能怪这一片：删掉下了一半的，从头下一次
+                if not (ours and left and left[2] and signature(part) == left
+                        and (getattr(e, 'status', 0) == 416 or _THIS_ONE[1] in str(e) or PAST_END in str(e))):
+                    raise
+                os.remove(part)
+                made(part, strict=True)
+                ok = one(self, ctx, frag_url, info_dict, headers, request_data)
         except HTTPError as e:
             err, status = e, getattr(e, 'status', 0)
             act = state.refused(key, status, self.params.get('fragment_retries') or 0)
