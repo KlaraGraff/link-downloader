@@ -1,0 +1,61 @@
+# Temporary: release checks for v2.9.3-apple.4. Never merge this into apple.
+name: tmp Mac checks
+on:
+  push:
+    branches: [claude/project-thread-9bw62i]
+    paths: ['.github/workflows/tmp-mac-checks.yml', 'cloud-check/mac/**']
+permissions:
+  contents: read
+  actions: read
+concurrency: { group: tmp-mac-checks, cancel-in-progress: true }
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [clean, old_data]
+    name: ${{ matrix.script }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      PYTHONUNBUFFERED: '1'
+      RUNNER_ENVIRONMENT: ${{ runner.environment }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-python@v7
+        with: { python-version: '3.13' }
+      # The DMG built by run 51701790787. Its commit has the same git tree as 2d683418.
+      - uses: actions/download-artifact@v8
+        with:
+          name: LinkDownloader-macos-arm64
+          run-id: 51701790787
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/new
+      - name: Public v2.9.3-apple.3
+        if: matrix.script == 'old_data'
+        run: |
+          curl -fsSL https://github.com/KlaraGraff/link-downloader/releases/download/v2.9.3-apple.3/LinkDownloader-2.9.3-mac.3-macos-arm64.dmg -o "$RUNNER_TEMP/old.dmg"
+          echo "80a329fd336d96836d5afafb646be1ad5f89161b328535688700f260d04afd96  $RUNNER_TEMP/old.dmg" | shasum -a 256 -c -
+      - name: Build the UI driver
+        run: |
+          sw_vers; xcodebuild -version; ls -l "$RUNNER_TEMP/new"
+          command -v xcodegen || brew install --quiet xcodegen
+          sudo DevToolsSecurity -enable || true
+          sudo automationmodetool enable-automationmode-without-authentication
+          swiftc -O cloud-check/mac/windows.swift -o "$RUNNER_TEMP/windows"
+          cp -R cloud-check/mac "$RUNNER_TEMP/ui"
+          (cd "$RUNNER_TEMP/ui" && xcodegen generate -q)
+          xcodebuild build-for-testing -project "$RUNNER_TEMP/ui/CloudCheck.xcodeproj" -scheme CloudCheck \
+            -destination 'platform=macOS,arch=arm64' -derivedDataPath "$RUNNER_TEMP/dd" > "$RUNNER_TEMP/b.log" 2>&1 || { grep error: "$RUNNER_TEMP/b.log"; tail -30 "$RUNNER_TEMP/b.log"; exit 1; }
+      - name: Checks
+        run: |
+          new=$(ls "$RUNNER_TEMP"/new/*.dmg)
+          if [[ ${{ matrix.script }} == clean ]]; then python3 cloud-check/mac/clean.py "$new" 2.9.3-apple.4
+          else python3 cloud-check/mac/old_data.py "$RUNNER_TEMP/old.dmg" "$new"; fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mac-${{ matrix.script }}
+          path: ${{ runner.temp }}/out
+          retention-days: 14
