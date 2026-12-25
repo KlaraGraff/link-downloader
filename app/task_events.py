@@ -16,6 +16,9 @@ def update(host, task):
         finally:
             # 卡片创建失败也要处理状态变化，尤其是启动存盘计时器。
             advance(host._prev_status, task, host._on_status_changed)
+            if task.files.unsaved:      # 连接慢时，隐藏目录和清单在状态变化那次存盘之后才建
+                task.files.unsaved = False
+                host._tasks_save_timer.start()
         if cards.defer:
             cards.ensure(task)
         cards.refresh(task)

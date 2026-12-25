@@ -100,7 +100,7 @@ def fd_class():
             if not self.params.get('continuedl', True):
                 _remove(tmp, state, state + '.tmp')
             douyin = info_dict.get('extractor_key') == 'DouyinShare'
-            if not douyin and conns <= 1 and not os.path.exists(state) and not os.path.exists(tmp):
+            if not douyin and conns <= 1 and not os.path.exists(state) and not (os.path.exists(tmp) and os.path.getsize(tmp)):
                 return self._plain(filename, info_dict)
             urls = candidates(info_dict)
             if not urls or not all(hasattr(self, name) for name in _NEEDED):
@@ -136,7 +136,11 @@ def fd_class():
             def stopping():
                 return bool(stopped) or bool(should_stop())
 
+            made = self.params.get('vd_made')
+
             def on_progress(done, total, speed):
+                if made:
+                    made(tmp, create=False)     # 服务器上的文件变了会从头下，另建一个 .part
                 if stopped:
                     return
                 eta = int((total - done) / speed) if speed and total and total > done else None
@@ -174,6 +178,8 @@ def fd_class():
                     # 服务器其实不支持分段：删掉多连接的临时文件，交给 yt-dlp 单连接从头下
                     self.report_warning(f'这个地址不支持多连接下载，改用单连接：{e}')
                     _remove(tmp, state, state + '.tmp')
+                    if made:
+                        made(tmp)
                     return self._plain(filename, info_dict)
                 except Exception as e:  # noqa: BLE001
                     if not stopping():

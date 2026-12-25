@@ -302,6 +302,7 @@ class DownloadManager:
             'postprocessor_args': {k: ['-strict', 'unofficial'] for k in ('merger+ffmpeg_o', 'embedthumbnail+ffmpeg_o')},
             'external_downloader_args': {'ffmpeg_o': ['-strict', 'unofficial']},      # 只下一段时是 ffmpeg 直接下载
             'vd_cancel': lambda: bool(task._stop) and not task.live,
+            'vd_made': task.files.mine,                     # 新建临时文件时登记，软件被强制关掉也找得回来
             'vd_frag': task._frag,                           # 分片下不下来时怎么办，见 fragfix.py
         })
         if not (task.live or task.section):
@@ -1108,6 +1109,7 @@ class DownloadManager:
                     code = self._LANG3.get(base) or self._LANG3.get(base.split('-')[0]) or 'und'
                     cmd += [f'-metadata:s:s:{i}', f'language={code}', f'-metadata:s:s:{i}', f'title={name}',
                             f'-metadata:s:s:{i}', f'handler_name={name}', f'-disposition:s:{i}', '0' if i else 'default']
+                task.files.mine(tmp)
                 try:
                     run_ffmpeg([*cmd, '-strict', 'unofficial', '-movflags', '+faststart', tmp], should_stop=lambda: bool(task._stop))
                     task.files.check(path)

@@ -143,6 +143,8 @@ def _install():
     def _call_downloader(self, tmpfilename, info_dict):
         if not (self.params or {}).get('vd_should_stop'):
             return call(self, tmpfilename, info_dict)
+        if not info_dict.get('is_live') and (made := self.params.get('vd_made')):
+            made(tmpfilename)
         _now.job = _Job(self, tmpfilename, info_dict)
         try:
             return call(self, tmpfilename, info_dict)
