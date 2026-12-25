@@ -251,6 +251,8 @@ def load():
     def get(obj, key, default):
         nonlocal broken
         v = obj.get(key, default)
+        if type(default) is int and type(v) is float and valid(v, float):
+            v = int(v)      # 旧版存过估算的大小，带小数，不算损坏
         if valid(v, type(default)):
             return v
         broken = True

@@ -1342,7 +1342,7 @@ class DownloadManager:
             now = sum(min(d / t, 1.0) if t else 0 for d, t in pairs) / len(pairs)
         # HLS / DASH 的总大小是边下边估的，算出来的百分比会来回跳：数据没变少就不往回退（从头重下时数据会变少，照实写）
         task.progress = max(now, task.progress) if done_sum >= task.downloaded else now
-        task.downloaded, task.total = done_sum, total_sum
+        task.downloaded, task.total = int(done_sum), int(total_sum)       # 估算的大小带小数
         if len(streams) > 1 and not together:
             idx = max(1, sum(1 for fid, _ in streams if fid in task._stream_progress))
             task.stage = f'{"视频" if idx == 1 else "音频"} {idx}/{len(streams)}'

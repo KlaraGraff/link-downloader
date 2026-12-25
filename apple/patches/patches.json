@@ -466,7 +466,7 @@
         "tools/offline/boundaries.py"
       ],
       "max_changed_lines": 121,
-      "reason": "Streaming every JSON token through a wrapped temporary file costs millions of writes for large queues. Encode 128 rows per chunk inside the same atomic replacement.",
+      "reason": "Streaming every JSON token through a wrapped temporary file costs millions of writes for large queues. Encode 128 rows per chunk inside the same atomic replacement. Estimated sizes are saved as whole numbers, and older lists that hold them with decimals are not reported as damaged.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Reduce desktop task save time while preserving the exact recovery file format."

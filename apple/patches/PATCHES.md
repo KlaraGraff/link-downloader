@@ -25,7 +25,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P16** | `b_upstream_pr` | `app/core/gallery.py`, `tools/test_audit_281.py` | 190 | low | upstream PR candidate (A02 desktop gallery collisions) | Merged upstream |
 | **P17** | `b_upstream_pr` | `android/app/src/main/python/bridge_download.py` | 12 | low | upstream PR candidate for media identity checks on URL refresh | Merged upstream |
 | **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 280 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
-| **P19** | `b_upstream_pr` | `app/task_store.py`, `tools/offline/boundaries.py` | 115 | low | desktop task snapshot batching | Merged upstream |
+| **P19** | `b_upstream_pr` | `app/task_store.py`, `tools/offline/boundaries.py` | 115 | low | desktop task snapshot batching, estimated sizes in saved lists | Merged upstream |
 | **P20** | `c_local_only` | `.github/workflows/ci.yml` | 4 | low | none (P25 offscreen test) | Equivalent Apple-owned workflow |
 | **P21** | `b_upstream_pr` | `pan/internal/queue/transfer_test.go` | 18 | low | upstream PR candidate (Windows transfer lifecycle test, #52) | Merged upstream |
 | **P22** | `b_upstream_pr` | `app/fastdl.py`, `app/clip.py`, `android/app/src/main/python/bridge_clip.py` | 65 | low | upstream PR candidate for strict iOS range validation | Merged upstream |
