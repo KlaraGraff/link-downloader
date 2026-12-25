@@ -59,6 +59,7 @@ final class Steps: XCTestCase {
             case "item":
                 let item = app.menuItems[text].firstMatch
                 ok = item.waitForExistence(timeout: timeout)
+                if !ok { out("TREE " + app.debugDescription) }
                 if ok {
                     let r = item.frame, w = app.windows.firstMatch, o = w.frame.origin
                     w.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: r.midX - o.x, dy: r.midY - o.y)).click()

@@ -44,8 +44,23 @@ def shot(name):
     sh("screencapture", "-x", OUT / f"{shots:02d}-{name}.png")
 
 
+def dismiss():
+    """macOS asks whether Python (the test server) may use the local network; that window covers the app."""
+    for _ in range(3):
+        if not any(w[0] == "UserNotificationCenter" and w[2] == "8" for w in windows()):
+            return
+        p = sh("osascript", "-e", """tell application "System Events" to tell process "UserNotificationCenter"
+set t to value of static texts of window 1
+click button 1 of window 1
+return t
+end tell""", timeout=30)
+        print("   system window closed:", p.stdout.strip(), p.stderr.strip(), flush=True)
+        time.sleep(1)
+
+
 def ui(*steps, app_id="", activate=True, name="ui"):
     """Returns (worked, texts). Prints what each step did."""
+    dismiss()
     env = {**os.environ, "TEST_RUNNER_STEPS": json.dumps(steps, ensure_ascii=False), "TEST_RUNNER_APP_ID": app_id}
     if not activate:
         env["TEST_RUNNER_NO_ACTIVATE"] = "1"
