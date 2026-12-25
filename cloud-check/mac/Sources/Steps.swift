@@ -23,11 +23,14 @@ final class Steps: XCTestCase {
             var ok = true
             func find() -> XCUIElement {
                 let op = step["op"] as? String ?? "=="
-                var format = "(title \(op) %@ OR label \(op) %@ OR value \(op) %@)"
+                let asked = step["kind"] as? String ?? ""
+                // BEGINSWITH on a value that is a number raises inside XCTest's helper and ends the app, so only labels may use value.
+                let fields = op == "==" ? ["title", "label", "value"] : asked == "text" ? ["value", "label"] : ["title", "label"]
+                var format = "(" + fields.map { "\($0) \(op) %@" }.joined(separator: " OR ") + ")"
                 if let id = step["id"] as? String { format += " AND identifier ENDSWITH '\(id)'" }
                 if let id = step["notId"] as? String { format += " AND NOT (identifier ENDSWITH '\(id)')" }
-                let kind: XCUIElement.ElementType = (step["kind"] as? String) == "button" ? .button : .any
-                let all = app.windows.descendants(matching: kind).matching(NSPredicate(format: format, text, text, text))
+                let kind: XCUIElement.ElementType = asked == "button" ? .button : asked == "text" ? .staticText : .any
+                let all = app.windows.descendants(matching: kind).matching(NSPredicate(format: format, argumentArray: fields.map { _ in text }))
                 return all.element(boundBy: step["index"] as? Int ?? 0)
             }
             switch what {

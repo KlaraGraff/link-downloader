@@ -70,7 +70,7 @@ ok2b, _ = ui(DOWNLOAD, {"do": "sleep", "timeout": 6}, name="old-bad")
 ctl(gone="", rate=300000)
 paste(URL + "long.m3u8")
 ok3, _ = ui(*parse_steps(), DOWNLOAD, {"do": "sleep", "timeout": 12}, {**TASKS}, {"do": "click", "text": "暂停", "kind": "button", "op": "BEGINSWITH"},
-            {"do": "wait", "text": "已暂停", "op": "BEGINSWITH", "timeout": 15}, {"do": "texts"}, name="old-paused")
+            {"do": "wait", "text": "已暂停", "kind": "text", "op": "BEGINSWITH", "timeout": 15}, {"do": "texts"}, name="old-paused")
 ok4, texts = ui({"do": "texts"}, {"do": "tree"}, name="old-list")
 shot("apple3-tasks")
 print("apple.3 list:", texts)
@@ -172,12 +172,12 @@ ok, texts = ui({"do": "texts"}, {**TASKS}, {"do": "sleep", "timeout": 1}, {"do":
 shot("new-tasks")
 print("new list:", texts)
 report("D2 no damaged message", ok and not any("损坏" in t for t in texts))
-ok, texts = ui({"do": "click", "text": "继续", "kind": "button", "op": "BEGINSWITH"}, {"do": "wait", "text": "已完成", "op": "BEGINSWITH", "timeout": 90}, {"do": "texts"}, name="new-continue")
+ok, texts = ui({"do": "click", "text": "继续", "kind": "button", "op": "BEGINSWITH"}, {"do": "wait", "text": "已完成", "kind": "text", "op": "BEGINSWITH", "timeout": 90}, {"do": "texts"}, name="new-continue")
 long = next(iter(save.rglob("long*.mp4")), None)
 want, got = probe(folder / "full.mp4"), probe(long) if long else None
 report("D2 paused task from apple.3 goes on and is complete", ok and bool(got) and abs(want["duration"] - got["duration"]) < .2, f"{got}, original {want}; {texts[-10:]}")
 ok, texts = ui({"do": "click", "text": "历史记录", "id": "NavItem"}, {"do": "click", "text": "已下载的视频", "op": "BEGINSWITH"}, {"do": "sleep", "timeout": 1},
-               {"do": "tree"}, {"do": "menu", "text": "clip", "op": "BEGINSWITH"}, {"do": "item", "text": "播放"}, {"do": "sleep", "timeout": 3}, name="new-history")
+               {"do": "tree"}, {"do": "menu", "text": "clip", "kind": "text", "op": "BEGINSWITH"}, {"do": "item", "text": "播放"}, {"do": "sleep", "timeout": 3}, name="new-history")
 shot("new-history-play")
 moving, _ = ui({"do": "moving"}, app_id="io.github.linkdownloader.mac.player", name="moving")
 report("D2 finished video from apple.3 opens", ok and moving, f"menu {ok}, picture moves {moving}")

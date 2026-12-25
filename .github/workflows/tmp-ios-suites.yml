@@ -62,7 +62,7 @@ jobs:
           echo "USING $type $runtime"
           echo "SIM=$sim" >> "$GITHUB_ENV"
           xcodebuild build-for-testing -project ios/LinkDownloader.xcodeproj -scheme LinkDownloader -configuration Debug \
-            -destination "id=$sim" -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/build.log" 2>&1 \
+            -destination "id=$sim" -derivedDataPath "$PWD/ios/Build/DerivedData" CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/build.log" 2>&1 \
             || { grep -E 'error:' "$RUNNER_TEMP/build.log" | head -40; tail -40 "$RUNNER_TEMP/build.log"; exit 1; }
           xcrun simctl boot "$sim"; xcrun simctl bootstatus "$sim" -b | tail -3
       - name: Full suite
@@ -71,7 +71,7 @@ jobs:
         run: |
           set +e
           TEST_RUNNER_LD_SAMPLE_VIDEO="$RUNNER_TEMP/silent90.mp4" xcodebuild test-without-building -project ios/LinkDownloader.xcodeproj -scheme LinkDownloader -configuration Debug \
-            -destination "id=$SIM" -derivedDataPath "$RUNNER_TEMP/dd" -parallel-testing-enabled NO \
+            -destination "id=$SIM" -derivedDataPath "$PWD/ios/Build/DerivedData" -parallel-testing-enabled NO \
             -resultBundlePath "$RUNNER_TEMP/out/${{ matrix.key }}.xcresult" CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/test.log" 2>&1
           echo "xcodebuild exit $?"
           tail -15 "$RUNNER_TEMP/test.log"
@@ -86,7 +86,7 @@ jobs:
           [[ ${#args[@]} -gt 0 ]] || { echo "No list of failed tests"; exit 0; }
           printf '%s\n' "${args[@]}"
           TEST_RUNNER_LD_SAMPLE_VIDEO="$RUNNER_TEMP/silent90.mp4" xcodebuild test-without-building -project ios/LinkDownloader.xcodeproj -scheme LinkDownloader -configuration Debug \
-            -destination "id=$SIM" -derivedDataPath "$RUNNER_TEMP/dd" -parallel-testing-enabled NO "${args[@]}" \
+            -destination "id=$SIM" -derivedDataPath "$PWD/ios/Build/DerivedData" -parallel-testing-enabled NO "${args[@]}" \
             -resultBundlePath "$RUNNER_TEMP/out/${{ matrix.key }}-repeat.xcresult" CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/repeat.log" 2>&1
           python3 ../harness/cloud-check/ios_summary.py "$RUNNER_TEMP/out/${{ matrix.key }}-repeat.xcresult" repeat "$RUNNER_TEMP/failed2.txt"
           exit 0
