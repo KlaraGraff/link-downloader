@@ -10,7 +10,8 @@
 
 - **`v2.9.3-apple.3` 和更早的版本，Mac 和 iOS 都有这个问题**：下载分段视频时暂停再继续，如果正好停在一小段刚下完的时候，成品可能少约 2 秒，任务仍显示「已完成」。
 - 这一版会把那一小段重新下载，不再漏掉。
-- 已经下载好的视频不会自动补上。如果以前下载时暂停过，播放时又发现少了一小段，请重新下载。Mac 版的任务卡片上可能写着「有 1 小段视频（约 2 秒）一直下不下来，已跳过」；iOS 版没有提示。
+- 已经下载好的视频不会自动补上。如果任务里写着「有 1 小段视频（约 2 秒）一直下不下来，已跳过」，或者播放时发现少了一小段，请重新下载。
+- iOS 版下载这类视频时，切到别的 App 也可能让下载自动暂停，所以没有手动暂停过的视频也可能受影响。
 
 ### Mac 版修复
 
@@ -20,8 +21,8 @@
 
 ### iOS 版修复
 
-- App 被系统关闭后，如果后台下载正好在你重新打开 App 之前完成，任务可能失败，并要求重新解析。现在会正常合并并保存。
-- App 被系统关闭后重新打开，系统还在下载的任务点「继续」会失败，并要求重新解析。现在会接着下载，完成后保存。
+- App 被系统关闭后，如果后台下载正好在你重新打开 App 之前完成，任务可能失败，并要求重新解析。现在会正常合并并保存（X / Twitter 除外）。
+- App 被系统关闭后重新打开，系统还在下载的任务点「继续」会失败，并要求重新解析。现在会接着下载，完成后保存（X / Twitter 除外）。
 
 ## 已知问题
 
@@ -78,7 +79,8 @@ This version only has fixes, no new features.
 
 - **`v2.9.3-apple.3` and earlier have this problem on both Mac and iOS.** Some videos are downloaded in small pieces. If you paused just as one piece was complete and then continued, the finished video could miss about 2 seconds, and the task still showed as done.
 - This version downloads that piece again, so nothing is left out.
-- Videos you already have are not repaired. If you paused a download before and the video skips a short part, download it again. On the Mac, the task card may say 「有 1 小段视频（约 2 秒）一直下不下来，已跳过」 (one short piece was skipped). The iOS app shows no message.
+- Videos you already have are not repaired. If the task says 「有 1 小段视频（约 2 秒）一直下不下来，已跳过」 (one short piece was skipped), or the video skips a short part, download it again.
+- On iOS, switching to another app can also pause this kind of download, so videos you never paused yourself can be affected too.
 
 #### Mac Fixes
 
@@ -88,8 +90,8 @@ This version only has fixes, no new features.
 
 #### iOS Fixes
 
-- If iOS closed the app and a background download finished just before you opened it again, the task could fail and ask you to parse the link again. The video is now merged and saved.
-- If iOS closed the app and you tapped continue while the system was still downloading, the task failed and asked you to parse the link again. It now goes on and is saved when complete.
+- If iOS closed the app and a background download finished just before you opened it again, the task could fail and ask you to parse the link again. The video is now merged and saved (not for X / Twitter).
+- If iOS closed the app and you tapped continue while the system was still downloading, the task failed and asked you to parse the link again. It now goes on and is saved when complete (not for X / Twitter).
 
 ### Known Issues
 
