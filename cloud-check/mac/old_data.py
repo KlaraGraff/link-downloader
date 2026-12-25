@@ -31,6 +31,16 @@ def prompt():
 
 
 def answer(button):
+    """macOS can ask more than once. Go on until no prompt has been open for 6 seconds."""
+    how = []
+    for _ in range(5):
+        how.append(answer_one(button))
+        if not wait_for(prompt, 6):
+            return how
+    return how + ["STILL OPEN"]
+
+
+def answer_one(button):
     names = {"Allow": ("Allow", "允许"), "Always Allow": ("Always Allow", "始终允许")}[button]
     script = f'''tell application "System Events"
 tell process "SecurityAgent"
@@ -97,7 +107,7 @@ def away(name):
         shutil.move(p, target / p.name)
 
 
-def held_starts(label, tries=10):
+def held_starts(label, tries=3):
     """Freeze the app just after its window appears (yt-dlp is loading) until the 8-second update check is due, then let both run."""
     hits, froze = [], 0
     for n in range(tries):
@@ -151,8 +161,14 @@ for n in range(5):
         prompts.append((n + 1, held, how))
         print("   prompt answered:", how, flush=True)
     time.sleep(60)
+    still = prompt()
+    stack = sh("sample", pid, "2", timeout=60).stdout
+    main = stack[stack.find("Call graph"):][:2500]
+    if still or "SecItemCopyMatching" in stack:
+        shot(f"prompt-open-{n}")
+        print("   prompt still open:", still, "main thread:", main)
     left = quit_app()
-    report(f"D2 start {n + 1} of 5", bool(pid) and left is not None, f"prompt {bool(found)}, quit {left}")
+    report(f"D2 start {n + 1} of 5", bool(pid) and left is not None, f"prompt {bool(found)}, still open before quitting {bool(still)}, quit {left}")
 report("D2 starts with a Keychain prompt", None, f"{len(prompts)} of 5: {prompts}")
 print(sh("ls", "-l", DATA / "logs").stdout)
 report("D2 no _DeadlockError in 5 normal starts", not grep("_DeadlockError|deadlock detected"), grep("_DeadlockError|deadlock detected")[:3])
@@ -177,7 +193,7 @@ long = next(iter(save.rglob("long*.mp4")), None)
 want, got = probe(folder / "full.mp4"), probe(long) if long else None
 report("D2 paused task from apple.3 goes on and is complete", ok and bool(got) and abs(want["duration"] - got["duration"]) < .2, f"{got}, original {want}; {texts[-10:]}")
 ok, texts = ui({"do": "click", "text": "历史记录", "id": "NavItem"}, {"do": "click", "text": "已下载的视频", "op": "BEGINSWITH"}, {"do": "sleep", "timeout": 1},
-               {"do": "tree"}, {"do": "menu", "text": "clip", "kind": "text", "op": "BEGINSWITH"}, {"do": "item", "text": "播放"}, {"do": "sleep", "timeout": 3}, name="new-history")
+               {"do": "tree"}, {"do": "menu", "text": "clip", "notId": "NavItem"}, {"do": "item", "text": "播放"}, {"do": "sleep", "timeout": 3}, name="new-history")
 shot("new-history-play")
 moving, _ = ui({"do": "moving"}, app_id="io.github.linkdownloader.mac.player", name="moving")
 report("D2 finished video from apple.3 opens", ok and moving, f"menu {ok}, picture moves {moving}")

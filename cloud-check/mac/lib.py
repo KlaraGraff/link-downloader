@@ -71,6 +71,8 @@ def ui(*steps, app_id="", activate=True, name="ui"):
     texts = [l[5:] for l in lines if l.startswith("TEXT ")]
     for l in lines:
         if l.startswith("TREE "):
+            if "DONE" not in lines:
+                print("   tree:\n" + "\n".join(x for x in l.replace("\\n", "\n").split("\n") if re.search("clip|播放|Menu|打开|HistoryList|Row|Window", x))[:6000])
             (OUT / f"tree-{name}-{int(time.time())}.txt").write_text(l[5:].replace("\\n", "\n"), encoding="utf-8")
         elif not l.startswith("TEXT "):
             print("   ui", l, flush=True)
