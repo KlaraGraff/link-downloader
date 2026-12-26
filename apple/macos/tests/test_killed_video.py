@@ -240,7 +240,7 @@ class KilledVideoTest(unittest.TestCase):
 
     def test_new_folder_is_saved_soon(self):
         files, video = self.start()
-        task, host = Mock(files=files, status=core.RUNNING, id=1), Mock(_prev_status={1: core.RUNNING})
+        task, host = Mock(files=files, status=core.RUNNING, id=1), Mock(_prev_status={1: core.RUNNING}, _dropping=set())
         for due, name in ((1, 'a.mp4.part'), (2, 'a.mp4.part-Frag1.part'), (2, 'a.mp4.part-Frag2.part')):
             task_events.update(host, task)      # the folder, then its list, then nothing new
             self.assertEqual(host._tasks_save_timer.start.call_count, due)

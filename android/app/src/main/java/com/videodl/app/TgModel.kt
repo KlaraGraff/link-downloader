@@ -21,8 +21,8 @@ import org.json.JSONObject
 import java.io.File
 
 /** 扫描分类（顺序就是界面里的顺序）；post = 链接指向的那条消息 */
-val TG_KINDS = listOf("video", "audio", "voice", "round", "file")
-val TG_KIND_NAMES = linkedMapOf("post" to "这条消息", "video" to "视频", "audio" to "音频", "voice" to "语音",
+val TG_KINDS = listOf("video", "photo", "gif", "audio", "voice", "round", "file")
+val TG_KIND_NAMES = linkedMapOf("post" to "这条消息", "video" to "视频", "photo" to "图片", "gif" to "动图", "audio" to "音频", "voice" to "语音",
     "round" to "视频消息", "file" to "文件")
 const val TG_PROVIDER = "telegram"
 const val TG_BATCH = 100
@@ -40,7 +40,8 @@ class TgItem(o: JSONObject) {
     val id: String = o.optString("id")
     val msgId = o.optInt("msgId")
     val kind: String = o.optString("kind")
-    val name: String = o.optString("name")
+    val isProtected = o.optBoolean("protected")
+    val name: String = if (isProtected) "" else o.optString("name")
     val title: String = o.optString("title").ifEmpty { name }
     val caption: String = o.optString("caption")
     val size = o.optLong("size", -1)
@@ -49,7 +50,7 @@ class TgItem(o: JSONObject) {
     val height = o.optInt("height")
     val mime: String = o.optString("mime")
     val date = o.optLong("date")
-    private val thumbUri: String = o.optString("thumb")
+    private val thumbUri: String = if (isProtected) "" else o.optString("thumb")
     val thumb: ImageBitmap? by lazy { dataUriBitmap(thumbUri) }
     var checked by mutableStateOf(false)
     /** "" / queued 已加入下载 / done 已下载（保存位置里已经有这个文件） */
@@ -66,12 +67,14 @@ class TgScan {
 /** 首页里的一个 Telegram 频道（或其中的一条消息）。state：opening / login 要先登录 / error / list */
 class TgShare(val seq: Long, val link: JSONObject, override val batch: Int) : ResultCard {
     override val cardKey get() = "t$seq"
-    val url: String = link.optString("url")
+    val token: String = link.optString("token")
+    val isDirect get() = token.isNotEmpty()
+    val url: String = if (isDirect) "" else link.optString("url")
     var state by mutableStateOf("opening")
     var error by mutableStateOf("")
     var res by mutableStateOf<JSONObject?>(null)
     var session = ""
-    var title by mutableStateOf(url)
+    var title by mutableStateOf(if (isDirect) "私聊" else url)
     var avatar by mutableStateOf<ImageBitmap?>(null)
     val counts = mutableStateMapOf<String, Int>()
     val items = mutableStateMapOf<String, SnapshotStateList<TgItem>>()
@@ -84,12 +87,19 @@ class TgShare(val seq: Long, val link: JSONObject, override val batch: Int) : Re
     var req = 0L
     var filter by mutableStateOf("")
     var adding by mutableStateOf(false)
+    private var reopenAfterAdd = false
     var repeatBatch by mutableStateOf("")
     val batchIds = mutableStateListOf<Long>()
     var saveDir = ""
     val key get() = TgModel.linkKey(link)
 
     fun list(kind: String = this.kind): List<TgItem> = items[kind] ?: emptyList()
+
+    fun selectKind(next: String) {
+        // 少于 31 项的分类不显示筛选框，不能继续套用上一分类的筛选词。
+        if (kind != next) filter = ""
+        kind = next
+    }
 
     /** 现在列出来的行（按筛选文字过滤） */
     fun visible(): List<TgItem> {
@@ -98,19 +108,86 @@ class TgShare(val seq: Long, val link: JSONObject, override val batch: Int) : Re
         return if (f.isEmpty()) l else l.filter { f in (it.title + " " + it.caption + " " + it.name).lowercase() }
     }
 
+    /** 多个分类可能返回同一条消息。若新结果已受保护，移除所有分类里的旧预览和勾选。 */
+    fun mergeItem(o: JSONObject): TgItem {
+        val previous = byId[o.optString("id")]
+        if (previous != null && (previous.isProtected || !o.optBoolean("protected"))) return previous
+        val item = TgItem(o)
+        if (previous != null) {
+            previous.checked = false
+            items.values.forEach { row ->
+                val at = row.indexOf(previous)
+                if (at >= 0) row[at] = item
+            }
+        }
+        byId[item.id] = item
+        return item
+    }
+
+    fun setAll(on: Boolean) = visible().forEach {
+        if (!on || it.state != TaskStatus.DONE) it.checked = on && !it.isProtected
+    }
+
+    fun only(item: TgItem) {
+        if (item.isProtected || byId[item.id] !== item) return
+        byId.values.forEach { it.checked = it === item }
+    }
+
     fun picked(): List<TgItem> {
         val out = LinkedHashMap<String, TgItem>()
-        for (k in listOf("post") + TG_KINDS) list(k).forEach { if (it.checked) out.putIfAbsent(it.id, it) }
+        for (k in listOf("post") + TG_KINDS) list(k).forEach { if (!it.isProtected && it.checked) out.putIfAbsent(it.id, it) }
         return out.values.toList()
+    }
+
+    val readyForBatch get() = state == "list" && batchIds.isEmpty() && !adding &&
+        items.values.any { rows -> rows.any { !it.isProtected && it.checked } }
+
+    /** 别的分类扫描到同一条消息已不可见，撤下所有旧行及其预览和勾选。 */
+    internal fun removeItems(ids: Set<String>, fallback: String) {
+        if (ids.isEmpty()) return
+        ids.forEach { byId.remove(it)?.checked = false }
+        items.values.forEach { rows -> rows.removeAll { it.id in ids } }
+        if (kind == "post" && list("post").isEmpty()) selectKind(fallback)
+    }
+
+    /** 提交期间的手动刷新和会话过期合并一次，等回执到达再关闭原会话。 */
+    internal fun deferOpen(): Boolean {
+        if (!adding) return false
+        reopenAfterAdd = true
+        return true
+    }
+
+    internal fun finishAdding(batchId: Long?, picked: List<TgItem>): Boolean {
+        adding = false
+        if (batchId != null) {
+            if (batchId !in batchIds) batchIds.add(batchId)
+            picked.forEach {
+                if (byId[it.id] === it) {
+                    it.checked = false
+                    // 批次事件可能先于回执到达，不能把已下载的文件改回排队中。
+                    if (it.state != TaskStatus.DONE) it.state = TaskStatus.QUEUED
+                }
+            }
+        }
+        return reopenAfterAdd.also { reopenAfterAdd = false }
     }
 
     /** 收藏夹没有链接（res 还没拿到时按链接本身判断） */
     val isSaved get() = url == TgModel.SAVED_URL
 
-    /** 消息的链接；和机器人的私聊、收藏夹里的消息没有链接，返回空的 */
+    val folder get() = if (isDirect) "私聊" else TgModel.safeDirName(title)
+
+    /** 私聊只在本机保存，不把对话名、消息正文或临时标识写进历史或发给云盘。 */
+    fun downloadTitle(picked: List<TgItem>): String = when {
+        isDirect -> if (picked.size == 1) picked[0].name else "Telegram 私聊 · ${picked.size} 个文件"
+        picked.size == 1 -> picked[0].title
+        else -> "$title · ${picked.size} 个文件"
+    }
+
+    /** 私聊、收藏夹里的消息没有链接。 */
     fun messageUrl(it: TgItem): String {
         val r = res ?: return ""
-        if (r.optString("kind") in TgModel.PRIVATE_KINDS) return ""
+        if (isDirect || r.optString("kind") in TgModel.PRIVATE_KINDS) return ""
         val user = r.optString("username")
         return if (user.isNotEmpty()) "https://t.me/$user/${it.msgId}" else "https://t.me/c/${r.optLong("peerId")}/${it.msgId}"
     }
@@ -134,11 +211,31 @@ class TgLogin(mode: String) {
 }
 
 /** 「我的 Telegram 对话」窗口 */
-class TgPicker {
+class TgPicker(val direct: Boolean = false) {
+    var request = 0L
     var dialogs by mutableStateOf<List<JSONObject>?>(null)
     var error by mutableStateOf("")
     var search by mutableStateOf("")
     val checked = mutableStateListOf<String>()
+
+    fun value(d: JSONObject): String = d.optString(if (direct) "token" else "url")
+
+    fun load(rows: JSONArray) {
+        dialogs = List(rows.length()) { rows.getJSONObject(it) }
+            .filter { (it.optString("kind") == "private") == direct && value(it).isNotBlank() }
+            .distinctBy { value(it) }
+    }
+
+    fun selected(): List<JSONObject> {
+        val allowed = dialogs.orEmpty().map { value(it) }.toSet()
+        return checked.distinct().filter { it in allowed }.map { u ->
+            if (direct) return@map JSONObject().put("token", u)
+            val o = JSONObject().put("url", u)
+            Regex("https://t\\.me/c/(\\d+)").find(u)?.let { o.put("channel", it.groupValues[1].toLong()) }
+                ?: Regex("https://t\\.me/([A-Za-z0-9_]+)").find(u)?.let { o.put("username", it.groupValues[1]) }
+            o
+        }
+    }
 }
 
 /**
@@ -164,14 +261,15 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
         private val TG_URL = Regex("^$HOST(?!(?:$RESERVED)(?:[/?#]|$))[A-Za-z0-9_+]", RegexOption.IGNORE_CASE)
         /** 收藏夹（本软件自己定的写法，Telegram 没有收藏夹的链接） */
         const val SAVED_URL = "tg://saved"
-        /** 和机器人的私聊、自己的收藏夹：里面的消息没有链接 */
-        val PRIVATE_KINDS = setOf("bot", "saved")
+        /** 私聊、自己的收藏夹里的消息没有链接。 */
+        val PRIVATE_KINDS = setOf("bot", "saved", "private")
         private val TG_TEXT = Regex("$HOST[A-Za-z0-9_+]|tg://(?:resolve|privatepost|join)\\?|$SAVED_URL\\b", RegexOption.IGNORE_CASE)
 
         fun isTgUrl(url: String) = url.trim().let { it == SAVED_URL || TG_URL.containsMatchIn(it) }
         fun hasTgLink(text: String) = TG_TEXT.containsMatchIn(text)
 
         fun linkKey(l: JSONObject): String {
+            l.optString("token").takeIf { it.isNotEmpty() }?.let { return "private:$it" }
             val base = when {
                 l.optBoolean("saved") || l.optString("url") == SAVED_URL -> "saved"
                 l.optString("username").isNotEmpty() -> "u:" + l.optString("username").lowercase()
@@ -216,11 +314,20 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
         } else "$n"
     }
 
-    fun onReady() = refreshStatus()
+    fun onReady() {
+        clearPrivate()
+        refreshStatus()
+    }
 
     fun refreshStatus(then: ((JSONObject) -> Unit)? = null) {
         PanEngine.call("tgStatus") { r, _ ->
-            (r as? JSONObject)?.let { status = it }
+            (r as? JSONObject)?.let {
+                if (!it.optBoolean("loggedIn") ||
+                    status.optJSONObject("user")?.optLong("id") != it.optJSONObject("user")?.optLong("id")) {
+                    clearPrivate()
+                }
+                status = it
+            }
             then?.invoke(status)
         }
     }
@@ -260,13 +367,15 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
     }
 
     fun open(s: TgShare) {
+        if (s !in shares || s.deferOpen()) return
         s.repeatBatch = ""
+        s.filter = ""
         PanEngine.retryIfNeeded()
         close(s)
         s.state = "opening"
         s.error = ""
         s.items.clear(); s.byId.clear(); s.scans.clear(); s.counts.clear()
-        s.req = PanEngine.call("tgOpen", JSONObject().put("url", s.url)) { r, e ->
+        s.req = PanEngine.call("tgOpen", JSONObject().put("url", s.url).put("token", s.token)) { r, e ->
             s.req = 0
             if (s !in shares) {
                 (r as? JSONObject)?.optString("sessionId")?.takeIf { it.isNotEmpty() }?.let {
@@ -277,17 +386,18 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
             val res = r as? JSONObject
             if (e.isNotEmpty() || res == null) {
                 val needLogin = e.login
+                if (privateExpired(s, e)) return@call
                 s.state = if (needLogin) "login" else "error"
                 s.error = e.message.ifEmpty { "打开失败" }
                 return@call
             }
             s.res = res
             s.session = res.optString("sessionId")
-            s.title = res.optString("title").ifEmpty { s.url }
+            s.title = res.optString("title").ifEmpty { if (s.isDirect) "私聊" else s.url }
             s.avatar = dataUriBitmap(res.optString("avatar"))
-            s.saveDir = File(root(), safeDirName(res.optString("title"))).path
+            s.saveDir = File(root(), s.folder).path
             res.optJSONObject("counts")?.let { c -> c.keys().forEach { k -> s.counts[k] = c.optInt(k) } }
-            val post = res.optJSONArray("postItems")
+            val post = res.remove("postItems") as? JSONArray
             if (post != null && post.length() > 0) {
                 val l = mutableStateListOf<TgItem>()
                 for (i in 0 until post.length()) TgItem(post.getJSONObject(i)).let {
@@ -297,10 +407,10 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
                 s.items["post"] = l
                 s.scans["post"] = TgScan().also { it.loaded = l.size; it.total = l.size; it.done = true }
                 markFiles(s, l)
-                l.forEach { if (it.state != TaskStatus.DONE) it.checked = true }
-                s.kind = "post"
+                l.forEach { if (!it.isProtected && it.state != TaskStatus.DONE) it.checked = true }
+                s.selectKind("post")
             } else {
-                s.kind = TG_KINDS.firstOrNull { (s.counts[it] ?: 0) > 0 } ?: "video"
+                s.selectKind(TG_KINDS.firstOrNull { (s.counts[it] ?: 0) > 0 } ?: "video")
             }
             s.state = "list"
             recordParse(s)
@@ -313,6 +423,7 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
 
     /** 打开成功：记一条解析记录（历史记录页 + 网盘分区里的 Telegram，以后点一下就能重新打开） */
     private fun recordParse(s: TgShare) {
+        if (s.isDirect) return
         val res = s.res ?: return
         val info = TG_KINDS.filter { (s.counts[it] ?: 0) > 0 }.joinToString(" · ") { "${TG_KIND_NAMES[it]} ${s.counts[it]}" }
         val post = s.link.optInt("post")
@@ -341,6 +452,28 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
 
     fun clear() = shares.toList().forEach { remove(it) }
 
+    private fun clearPrivate() {
+        dismissPicker()
+        shares.filter { it.isDirect }.forEach { remove(it) }
+    }
+
+    fun onAuthLost() {
+        clearPrivate()
+        status = JSONObject(status.toString()).put("loggedIn", false).apply { remove("user") }
+    }
+
+    private fun privateExpired(s: TgShare, e: EngineError): Boolean {
+        if (e.login) onAuthLost()
+        if (!s.isDirect || (!e.login && !e.expired)) return false
+        if (e.expired) {
+            remove(s)
+            vm.toast("请在「私聊」里重新选择这个对话")
+        } else {
+            vm.toast("请重新登录后在「私聊」里选择对话")
+        }
+        return true
+    }
+
     // ---- 扫描
     fun scan(s: TgShare, kind: String, limit: Int) {
         if (s.scanReq != 0L || s.session.isEmpty() || kind == "post") return
@@ -353,27 +486,35 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
             s.scanNote = ""
             if (s !in shares) return@call
             if (e.isNotEmpty()) {
+                if (privateExpired(s, e)) return@call
                 if (e.expired) { vm.toast("打开太久了，已重新打开"); open(s) }
                 else if (!e.cancelled) vm.toast("扫描失败：$e")
                 return@call
             }
             val res = r as? JSONObject ?: return@call
             val arr = res.optJSONArray("items") ?: JSONArray()
+            val removed = res.optJSONArray("removed")?.let { ids ->
+                List(ids.length()) { ids.getString(it) }.toHashSet()
+            }.orEmpty()
+            s.removeItems(removed, kind)
             val list = s.items.getOrPut(kind) { mutableStateListOf() }
             val have = list.map { it.id }.toHashSet()
             val added = ArrayList<TgItem>()
             for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                val it = s.byId[o.optString("id")] ?: TgItem(o).also { s.byId[it.id] = it }
+                val row = arr.getJSONObject(i)
+                if (row.optString("id") in removed) continue
+                val it = s.mergeItem(row)
                 if (have.add(it.id)) added.add(it)
             }
             markFiles(s, added)
             list.addAll(added)
             s.scans.getOrPut(kind) { TgScan() }.apply {
-                loaded = res.optInt("loaded")
+                loaded = res.optInt("scanned", res.optInt("loaded"))
                 total = res.optInt("total")
                 done = res.optBoolean("done")
             }
+            // 在上一类请求完成前切了标签，继续加载最后选中的分类。
+            if (s.kind != kind && s.kind !in s.scans) scan(s, s.kind, TG_BATCH)
         }
     }
 
@@ -394,23 +535,16 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
 
     fun switchKind(s: TgShare, kind: String) {
         if (kind == s.kind) return
-        s.kind = kind
+        s.selectKind(kind)
         if (kind != "post" && kind !in s.scans && s.scanReq == 0L) scan(s, kind, TG_BATCH)
-    }
-
-    fun setAll(s: TgShare, on: Boolean) = s.visible().forEach { if (!on || it.state != TaskStatus.DONE) it.checked = on }
-
-    fun only(s: TgShare, item: TgItem) {
-        s.byId.values.forEach { it.checked = false }
-        item.checked = true
     }
 
     /** 保存位置里已经有的文件标成「已下载」 */
     private fun markFiles(s: TgShare, list: List<TgItem>) {
-        if (s.saveDir.isEmpty()) return
+        if (s.saveDir.isEmpty() || list.all { it.isProtected }) return
         val dir = File(s.saveDir)
         val names = runCatching { dir.list()?.toHashSet() }.getOrNull() ?: return
-        list.forEach { if (it.name in names && it.state != TaskStatus.QUEUED) it.state = TaskStatus.DONE }
+        list.forEach { if (!it.isProtected && it.name in names && it.state != TaskStatus.QUEUED) it.state = TaskStatus.DONE }
     }
 
     // ---- 下载
@@ -419,26 +553,33 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
         s.repeatBatch = ""
         val picked = s.picked()
         if (picked.isEmpty()) { vm.toast("还没有勾选要下载的文件"); return }
-        val dir = File(s.saveDir.ifEmpty { File(root(), safeDirName(s.title)).path })
+        val dir = File(s.saveDir.ifEmpty { File(root(), s.folder).path })
         if (!dir.isDirectory && !dir.mkdirs()) {
             vm.toast("没法写入「下载/${Storage.FOLDER}/Telegram」：请在系统设置里允许本应用使用存储空间")
             return
         }
         s.adding = true
-        val title = if (picked.size == 1) picked[0].title else "${s.title} · ${picked.size} 个文件"
-        val owner = vm.cloud.wantedAccount
+        val title = s.downloadTitle(picked)
+        val owner = if (s.isDirect) "" else vm.cloud.wantedAccount
         val ids = picked.map { it.id }
         val addedBatch = (app as LinkApplication).transfers.Addition(TG_PROVIDER, title, s.url, dir.path, owner)
-        s.req = PanEngine.call("tgDownload", JSONObject().put("sessionId", s.session).put("ids", JSONArray(ids))
+        // 卡片移除时只关闭列表和扫描，不要丢掉进程负责登记的下载回执。
+        PanEngine.call("tgDownload", JSONObject().put("sessionId", s.session).put("ids", JSONArray(ids))
             .put("saveDir", dir.path).put("repeatBatch", repeat), save = addedBatch::save) { r, e ->
-            s.req = 0
-            s.adding = false
+            if (s !in shares) return@call
+            val refresh = s.finishAdding(addedBatch.batch?.id, picked)
             if (e.isNotEmpty()) {
+                if (privateExpired(s, e)) return@call
                 if (e.expired) { vm.toast("打开太久了，已重新打开，请重新勾选后再点下载"); open(s) }
-                else vm.toast("未能确认添加：$e")
+                else {
+                    vm.toast("未能确认添加：$e")
+                    if (refresh) open(s)
+                }
                 return@call
             }
+            if (refresh) open(s)
             val res = r as? JSONObject ?: return@call
+            if (refresh && res.optString("duplicate").isNotEmpty()) return@call
             s.repeatBatch = res.optString("duplicate")
             if (s.repeatBatch.isNotEmpty()) return@call
             val added = res.optJSONArray("added") ?: JSONArray()
@@ -448,8 +589,6 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
                 return@call
             }
             val b = addedBatch.batch ?: return@call
-            if (b.id !in s.batchIds) s.batchIds.add(b.id)
-            picked.forEach { it.checked = false; it.state = TaskStatus.QUEUED }
             vm.toast("✓ 已开始下载 ${b.taskIds.size} 个文件，进度在通知栏" + if (errors > 0) "（$errors 个没加进去）" else "")
             vm.maybeAskBattery()
         }
@@ -599,8 +738,9 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
                 login = null
                 val who = st.optJSONObject("user")?.optString("name").orEmpty()
                 vm.toast("✓ 已登录 Telegram" + if (who.isNotEmpty()) "：$who" else "")
+                clearPrivate()
                 refreshStatus()
-                shares.filter { it.state == "login" }.forEach { open(it) }
+                shares.filter { it.state == "login" && !it.isDirect }.forEach { open(it) }
                 afterLogin?.invoke()
                 afterLogin = null
                 return
@@ -617,6 +757,7 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
     }
 
     fun logout() {
+        clearPrivate()
         PanEngine.call("tgLogout") { _, e ->
             vm.toast(if (e.isNotEmpty()) "退出登录出错：$e" else "已退出 Telegram 登录")
             refreshStatus()
@@ -628,27 +769,45 @@ class TgModel(private val vm: MainViewModel, private val app: Application) {
         if (!PanEngine.alive) { vm.toast(PanEngine.error.ifEmpty { "解析组件还没启动好，请稍后再试" }); return }
         refreshStatus { st ->
             if (!st.optBoolean("loggedIn")) { startLogin { openPicker() }; return@refreshStatus }
-            val p = TgPicker()
-            picker = p
-            PanEngine.call("tgDialogs") { r, e ->
-                if (picker !== p) return@call
-                val arr = r as? JSONArray
-                if (e.isNotEmpty() || arr == null) { p.error = "读取失败：$e"; return@call }
-                p.dialogs = List(arr.length()) { arr.getJSONObject(it) }
+            showPicker(false)
+        }
+    }
+
+    fun dismissPicker() {
+        val old = picker ?: return
+        picker = null
+        if (old.request != 0L) PanEngine.cancel(old.request)
+        old.dialogs = null
+        old.checked.clear()
+        old.search = ""
+    }
+
+    fun showPicker(direct: Boolean) {
+        if (picker?.direct == direct) return
+        dismissPicker()
+        val p = TgPicker(direct)
+        picker = p
+        p.request = PanEngine.call("tgDialogs", JSONObject().put("kind", if (direct) "private" else "")) { r, e ->
+            if (picker !== p) return@call
+            p.request = 0
+            val arr = r as? JSONArray
+            if (e.isNotEmpty() || arr == null) {
+                if (e.login) {
+                    onAuthLost()
+                    vm.toast("Telegram 登录已失效，请重新登录")
+                    return@call
+                }
+                p.error = "读取失败：$e"
+                return@call
             }
+            p.load(arr)
         }
     }
 
     fun openPicked(p: TgPicker) {
-        val urls = p.checked.toList()
-        picker = null
-        if (urls.isEmpty()) return
-        val links = urls.map { u ->
-            val o = JSONObject().put("url", u)
-            Regex("https://t\\.me/c/(\\d+)").find(u)?.let { o.put("channel", it.groupValues[1].toLong()) }
-                ?: Regex("https://t\\.me/([A-Za-z0-9_]+)").find(u)?.let { o.put("username", it.groupValues[1]) }
-            o
-        }
-        vm.openTelegramLinks(links)
+        if (picker !== p) return
+        val links = p.selected()
+        dismissPicker()
+        if (links.isNotEmpty()) vm.openTelegramLinks(links)
     }
 }

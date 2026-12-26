@@ -31,12 +31,16 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.concurrent.thread
 
-internal fun engineWarning(data: JSONObject): String {
-    val cleanup = data.optJSONObject("cleanup")
-    val pending = cleanup?.optInt("pending") ?: 0
-    val kept = cleanup?.optInt("retained") ?: 0
-    val message = if (pending > 0 || kept > 0) "网盘临时转存待清理 $pending 项，累计保留 $kept 项。请在网盘核对。" else ""
-    return listOf(data.optString("loginWarning"), message).filter { it.isNotBlank() }.joinToString("  ")
+/** 临时转存的副本这次没清理掉、或者留在了用户的网盘里。发生时说一次，以后不再翻出来：用户自己删了没有，软件不去查。
+ *  [told]：已经说过「留在网盘里」的平台。一批文件一个一个下完，每个都会报一次，各说一遍就够了 */
+internal fun cleanupWarning(data: JSONObject, told: MutableSet<String>): String {
+    val key = data.optString("provider")
+    val name = PAN_PROVIDERS[key] ?: "网盘"
+    val pending = data.optInt("pending")
+    val left = if (pending > 0) "${name}有 $pending 份临时文件还没清理掉，稍后会自动再试。" else ""
+    val other = if (key == "pikpak") "或者它默认的保存文件夹" else ""        // 没转存完就移除的，还没挪过去
+    return if (data.optInt("retained") == 0 || !told.add(key)) left
+    else left + "下载时用到的临时文件留在${name}的「PanDL临时转存（可删除）」文件夹${other}里，软件不会自动删。不要了可以自己去删，已经删了就不用管。"
 }
 
 /** 网盘引擎里的一个下载任务（一个文件）。status：queued / running / paused / completed / failed */
@@ -86,13 +90,16 @@ object PanEngine {
 
     var onTasks: ((List<String>) -> Unit)? = null
     var onCaptcha: (() -> Unit)? = null
+    var onCleanupWarning: ((String) -> Unit)? = null
     var onAddProgress: ((JSONObject) -> Unit)? = null
     /** 读取大文件夹的进度：第一次带着第一页（先显示出来），之后只有读到的条数 */
     var onListProgress: ((JSONObject) -> Unit)? = null
     /** Telegram 频道「全部扫描」的进度：{sessionId, kind, loaded, total} */
     var onTgScanProgress: ((JSONObject) -> Unit)? = null
+    var onTgAuthLost: (() -> Unit)? = null
     var onReady: (() -> Unit)? = null
     private var loginWarning = ""
+    private val keptTold = mutableSetOf<String>()
 
     // 文件只会备份一次。引擎在后台就绪时保留这条提示，交给下一个页面。
     fun takeLoginWarning(): String = loginWarning.also { loginWarning = "" }
@@ -122,9 +129,11 @@ object PanEngine {
         onMessage = null
         onTasks = null
         onCaptcha = null
+        onCleanupWarning = null
         onAddProgress = null
         onListProgress = null
         onTgScanProgress = null
+        onTgAuthLost = null
         onReady = null
         callbacks.values.forEach { it.reply.detach() }
     }
@@ -200,13 +209,19 @@ object PanEngine {
              cb: ((Any?, EngineError) -> Unit)? = null): Long {
         val id = ids.getAndIncrement()
         val pipe = writer
-        val timeout = engineTimeout(method)
+        val provider = params?.optJSONObject("link")?.optString("provider")
+        val timeout = engineTimeout(method, provider)
         val waiting = cb != null || save != null
         if (waiting) {
             val expiry = Runnable {
                 val request = take(id) ?: return@Runnable
                 if (request.pipe === writer) interrupt(id)
-                deliver(request, null, "网盘解析组件没有响应，请先核对任务列表再重试")
+                val reason = when {
+                    method == "openShare" && provider == "torrent" -> "未能及时取得种子信息，请检查网络和代理，或换一种解析方式"
+                    method == "saveMagnet" -> "未能确认迅雷云盘是否已接单，请先核对云盘的传输列表"
+                    else -> "网盘解析组件没有响应，请先核对任务列表再重试"
+                }
+                deliver(request, null, reason)
             }
             callbacks[id] = Pending(pipe, EngineReply(save, cb), expiry)
             main.postDelayed(expiry, timeout)
@@ -366,7 +381,7 @@ object PanEngine {
                 tasksLoaded = false
                 (data as? JSONObject)?.optJSONObject("settings")?.let { settings = it }
                 requestTasks()
-                (data as? JSONObject)?.let { engineWarning(it) }?.takeIf { it.isNotBlank() }?.let { loginWarning = it }
+                (data as? JSONObject)?.optString("loginWarning")?.takeIf { it.isNotBlank() }?.let { loginWarning = it }
                 onReady?.invoke()
             }
             "tasks" -> {
@@ -400,6 +415,23 @@ object PanEngine {
             "addProgress" -> (data as? JSONObject)?.let { onAddProgress?.invoke(it) }
             "listProgress" -> (data as? JSONObject)?.let { onListProgress?.invoke(it) }
             "tgScanProgress" -> (data as? JSONObject)?.let { onTgScanProgress?.invoke(it) }
+            "tgAuthLost" -> onTgAuthLost?.invoke()
+            "xunleiWeb" -> {
+                val request = data as? JSONObject ?: return
+                if (request.optString("op") == "cancel") {
+                    XunleiWeb.cancel(request.optString("id"))
+                    return
+                }
+                val app = appCtx ?: return
+                val run = generation
+                XunleiWeb.execute(app, request) { result ->
+                    if (generation == run && alive)
+                        PanEngine.call("xunleiWebReply", JSONObject().put("id", request.optString("id")).put("webResult", result))
+                }
+            }
+            "cleanupWarning" -> (data as? JSONObject)?.let { cleanupWarning(it, keptTold) }?.takeIf { it.isNotBlank() }?.let {
+                onCleanupWarning?.invoke(it) ?: run { loginWarning = listOf(loginWarning, it).filter(String::isNotBlank).joinToString("  ") }
+            }
             "captcha" -> onCaptcha?.invoke()
             "fatal" -> fail(data?.toString() ?: "网盘解析组件出错")
         }
@@ -414,6 +446,7 @@ object PanEngine {
         val closed = writer
         writer = null
         closed?.close()
+        XunleiWeb.cancelAll()
         proc = null
         for ((id, request) in callbacks) {
             if (request.pipe === closed) take(id)?.let { deliver(it, null, "网盘解析组件已退出") }

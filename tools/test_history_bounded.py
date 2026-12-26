@@ -114,6 +114,7 @@ class HistoryHarness(QMainWindow, HistoryPage, CloudMixin):
         self.hist_mode, self.hist_kind, self.hist_section = 'parses', None, None
         self.hist_scope, self.hist_picking, self.hist_submitting = None, False, False
         self.hist_rows, self.sections, self._hist_limit, self._hist_gen = [], {}, 150, 0
+        self.hist_targets, self.hist_selected = {}, set()
         self._hist_bounded_cursor = None
         self._hist_bounded_has_more = False
         self._hist_bounded_loading = False
@@ -165,6 +166,8 @@ class HistoryHarness(QMainWindow, HistoryPage, CloudMixin):
     def _reparse_record(self, row): self.context_row = row
     def _reparse_url(self, url): self.context_url = url
     def _parse_menu(self, row, pos): self.context_row = row
+    def _open_recent(self, row): os.startfile(row['filepath'])
+    def reveal(self, path, inside=False): pass
     def _filter_kind(self, *_args): pass
     def _show_downloads_here(self): pass
     def _filter_history(self, *_args): pass
@@ -443,7 +446,7 @@ class BoundedHistoryTest(unittest.TestCase):
                 target = page.hist_bounded_view if page.hist_bounded_view is not None else page.hist_scroll
                 self.assertIs(shortcut.parent(), target)
                 self.assertEqual(shortcut.context(), Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            with patch('app.history_page.reveal_in_explorer') as reveal:
+            with patch.object(HistoryHarness, 'reveal') as reveal:
                 legacy_existing.setFocus()
                 legacy._reveal_history_download()
                 self.assertEqual(reveal.call_args.args[0], existing)
@@ -735,13 +738,13 @@ class BoundedHistoryTest(unittest.TestCase):
 
         QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=centre(0))
         QTest.mouseClick(view.viewport(), Qt.LeftButton, Qt.ControlModifier, centre(1))
-        picked = set(page.hist_bounded_selected)
+        picked = set(page.hist_selected)
         self.assertEqual(len(picked), 2)
         for row in (3, 0):
             QTest.mousePress(view.viewport(), Qt.RightButton, pos=centre(row))
             QTest.mouseMove(view.viewport(), centre(row + 1))
             QTest.mouseRelease(view.viewport(), Qt.RightButton, pos=centre(row + 1))
-            self.assertEqual(page.hist_bounded_selected, picked)
+            self.assertEqual(page.hist_selected, picked)
         self.assertEqual({i.data(Qt.ItemDataRole.UserRole)['id'] for i in view.selectionModel().selectedRows()},
                          picked)
 
@@ -765,7 +768,7 @@ class BoundedHistoryTest(unittest.TestCase):
         view, model = page.hist_bounded_view, page.hist_bounded_model
         view.setCurrentIndex(model.index(0, 0))          # what a click or a right-click leaves behind
         page._pick_history(True)
-        self.assertEqual((page.hist_bounded_selected, page.hist_send.isEnabled()), (set(), False))
+        self.assertEqual((page.hist_selected, page.hist_send.text()), (set(), '全部解析'))      # nothing picked: the button means all
         QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(model.index(2, 0)).center())
         self.assertEqual(self._picked_urls(page), [model.rows[2]['url']])
 
@@ -779,16 +782,16 @@ class BoundedHistoryTest(unittest.TestCase):
 
         QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=centre(0))
         QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=centre(1))
-        self.assertEqual(page.hist_bounded_selected, {model.rows[0]['id'], model.rows[1]['id']})
+        self.assertEqual(page.hist_selected, {model.rows[0]['id'], model.rows[1]['id']})
         QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=centre(0))
-        self.assertEqual(page.hist_bounded_selected, {model.rows[1]['id']})
+        self.assertEqual(page.hist_selected, {model.rows[1]['id']})
         QTest.mousePress(view.viewport(), Qt.LeftButton, pos=centre(3))
         for row in (4, 5):
             move = QMouseEvent(QEvent.MouseMove, QPointF(centre(row)), QPointF(view.viewport().mapToGlobal(centre(row))),
                                Qt.NoButton, Qt.LeftButton, Qt.NoModifier)
             QApplication.sendEvent(view.viewport(), move)
         QTest.mouseRelease(view.viewport(), Qt.LeftButton, pos=centre(5))
-        self.assertEqual(page.hist_bounded_selected, {model.rows[1]['id'], model.rows[3]['id']})
+        self.assertEqual(page.hist_selected, {model.rows[1]['id'], model.rows[3]['id']})
 
     def test_removing_the_current_row_picks_nothing_else(self):
         page = self._picking_page()
@@ -797,8 +800,8 @@ class BoundedHistoryTest(unittest.TestCase):
         QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(model.index(2, 0)).center())
         self.assertEqual(view.currentIndex().row(), 2)
         page._delete_parse(model.rows[2])
-        self.assertEqual((view.selectionModel().selectedRows(), page.hist_bounded_selected), ([], set()))
-        self.assertFalse(page.hist_send.isEnabled())
+        self.assertEqual((view.selectionModel().selectedRows(), page.hist_selected), ([], set()))
+        self.assertEqual(page.hist_send.text(), '全部解析')
 
     def test_refresh_keeps_picks_from_older_pages(self):
         page = self._picking_page()
@@ -811,7 +814,7 @@ class BoundedHistoryTest(unittest.TestCase):
         self.db.add_parse('video', 'brand-new', 'Added meanwhile', 'test', '', 'https://example.test/new', '')
         self._load_first_page(page, reset=False)
         self.assertEqual(model.rows[0]['url'], 'https://example.test/new')
-        self.assertEqual(page.hist_bounded_selected, {older['id']})
+        self.assertEqual(page.hist_selected, {older['id']})
         self.assertEqual(self._picked_urls(page), [older['url']])
 
     def test_next_page_keeps_picks_on_rows_that_moved(self):
@@ -856,12 +859,12 @@ class BoundedHistoryTest(unittest.TestCase):
                 self._load_first_page(page, reset=False)
                 self.assertFalse({ids[3], ids[200]} & {row['id'] for row in model.rows})
                 if mode == 'parses':
-                    self.assertEqual(page.hist_bounded_selected, {ids[4], ids[201]})
+                    self.assertEqual(page.hist_selected, {ids[4], ids[201]})
                     self.assertEqual(page.hist_send.text(), '重新解析（2）')
                     # The next page read drops them too.
                     move([ids[201]], there)
                     self._load_next_page(page)
-                    self.assertEqual(page.hist_bounded_selected, {ids[4]})
+                    self.assertEqual(page.hist_selected, {ids[4]})
                     self.assertEqual(len(self._picked_urls(page)), 1)
 
     def test_renamed_out_of_the_search_leaves_the_picks(self):
@@ -893,12 +896,12 @@ class BoundedHistoryTest(unittest.TestCase):
         QTest.mouseClick(view.viewport(), Qt.LeftButton, pos=view.visualRect(model.index(1, 0)).center())
         view.setFocus()
         self.assertEqual(outline(1), outline(5))        # a mouse click looks as it did in the old list
-        picked = set(page.hist_bounded_selected)
+        picked = set(page.hist_selected)
         QTest.keyClick(view, Qt.Key_Down)
         self.app.processEvents()
         self.assertEqual(view.currentIndex().row(), 2)
         self.assertNotEqual(outline(2), plain)
-        self.assertEqual(page.hist_bounded_selected, picked)    # moving alone picks nothing
+        self.assertEqual(page.hist_selected, picked)    # moving alone picks nothing
 
     def test_current_row_from_an_older_page_survives_a_refresh(self):
         page = self._picking_page()
@@ -1005,7 +1008,7 @@ class BoundedHistoryTest(unittest.TestCase):
         self.db.rename_parse(row_id, 'New name')
         self._load_first_page(page, reset=False)
         self.assertEqual(model.index(200, 0).data(), 'New name')
-        self.assertEqual(page.hist_bounded_selected, {row_id})
+        self.assertEqual(page.hist_selected, {row_id})
         # A page asked for before the refresh lands must not bring the old name back.
         page.jobs.clear()
         self.db.rename_parse(row_id, 'Newer name')
@@ -1148,7 +1151,7 @@ class BoundedHistoryTest(unittest.TestCase):
         os.environ['LD_BOUNDED_HISTORY'] = '0'
         for mac in (True, False):
             with self.subTest(mac=mac), patch('app.history_page.MAC', mac), \
-                    patch('app.history_page.reveal_in_explorer') as reveal:
+                    patch.object(HistoryHarness, 'reveal') as reveal:
                 db = History(os.path.join(self.tmp.name, f'focus-{mac}.db'))
                 self.addCleanup(db.conn.close)
                 for name in ('A', 'B'):
@@ -1219,7 +1222,7 @@ class BoundedHistoryTest(unittest.TestCase):
         view.setCurrentIndex(index)
         page._remove_bounded_history_id(key, 'parses')
         self.assertEqual(model.rows[0]['id'], key)
-        with patch('app.history_page.reveal_in_explorer') as reveal:
+        with patch.object(HistoryHarness, 'reveal') as reveal:
             QTest.keyClick(view, Qt.Key_R, Qt.ControlModifier)
             reveal.assert_called_once_with(model.rows[0]['filepath'])
             reveal.reset_mock()
@@ -1258,7 +1261,7 @@ class BoundedHistoryTest(unittest.TestCase):
         page._reparse_url = lambda url: calls.append(('url', url))
         self.enterContext(patch('app.history_rows.os.startfile', create=True,
                                 side_effect=lambda path: calls.append(('open', path))))
-        self.enterContext(patch('app.history_rows.reveal_in_explorer',
+        self.enterContext(patch.object(HistoryHarness, 'reveal',
                                 side_effect=lambda path: calls.append(('reveal', path))))
         self.enterContext(patch('app.history_rows.copy_parse_link',
                                 side_effect=lambda win, row: calls.append(('copy', row['id']))))
@@ -1329,6 +1332,7 @@ class BoundedHistoryTest(unittest.TestCase):
                 page._bounded_history_menu(pos)
                 self.assertEqual(calls, [])
                 page._pick_history(False)
+                self.app.processEvents()        # the row of picking buttons goes away and the list moves up
 
         # Negative control: silently replace the target without any model notification.
         stale = hover()
@@ -1411,7 +1415,7 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertEqual(interface.child(0).text(QAccessible.Text.Name), '重命名')
         self.assertEqual(interface.child(1).text(QAccessible.Text.Name), 'video.mp4')
 
-    @patch('app.history_page.reveal_in_explorer')
+    @patch.object(HistoryHarness, 'reveal')
     def test_reveal_only_selected_existing_download(self, reveal):
         # Reveal behavior is part of the bounded-list opt-in path.
         os.environ['LD_BOUNDED_HISTORY'] = '1'
@@ -1742,7 +1746,7 @@ class BoundedHistoryTest(unittest.TestCase):
         for row in page.hist_bounded_model.rows:
             row['filepath'] = f'/fixture/{row["id"]}'
         with patch('app.history_page.os.path.exists', return_value=True), \
-                patch('app.history_page.reveal_in_explorer') as reveal:
+                patch.object(HistoryHarness, 'reveal') as reveal:
             page._reveal_history_download()
         return int(reveal.call_args.args[0].rsplit('/', 1)[1]) if reveal.called else None
 
@@ -1820,7 +1824,7 @@ class BoundedHistoryTest(unittest.TestCase):
                     self.db.delete_parse(current)
                 self._load_next_page(page)
                 self.assertEqual(self._current_id(page), None if deleted else current)
-                self.assertEqual(page.hist_bounded_selected, picks)
+                self.assertEqual(page.hist_selected, picks)
 
     def _click_filter(self, page, mode):
         if mode == 'downloads':
@@ -1852,7 +1856,7 @@ class BoundedHistoryTest(unittest.TestCase):
                     self.app.processEvents()
                 self.assertEqual([row['id'] for row in model.rows], ids)
                 self.assertEqual((page._bounded_anchor(), self._current_id(page)), (place, current))
-                self.assertEqual((page.hist_picking, page.hist_bounded_selected), (picking, picks))
+                self.assertEqual((page.hist_picking, page.hist_selected), (picking, picks))
                 other = 'parses' if mode == 'downloads' else 'downloads'
                 self._click_filter(page, other)
                 self._finish_jobs(page)

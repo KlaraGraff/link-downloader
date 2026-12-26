@@ -37,6 +37,8 @@ type Options struct {
 
 const unknownEnd = math.MaxInt64
 
+var errSourceRedirect = Permanent(errors.New("网盘下载地址发生跳转，无法核实，请重新解析"))
+
 // Download 是一个文件的下载过程。
 //
 // 工作方式：把文件分成若干段，每条连接负责一段；某条连接下完自己那段后，
@@ -261,8 +263,12 @@ func (d *Download) Run(ctx context.Context) (runErr error) {
 		return Permanent(errors.New("不知道文件大小，没法下载"))
 	}
 	if size < 0 {
-		info, err := Probe(ctx, d.opts.Client, src.URL, src.Header)
+		info, err := Probe(ctx, src.HTTPClient(d.opts.Client), src.URL, src.Header)
 		if err != nil {
+			var he *HTTPError
+			if src.NoRedirect && errors.As(err, &he) && he.Code >= 300 && he.Code < 400 {
+				return errSourceRedirect
+			}
 			return err
 		}
 		size, ranges = info.Size, info.Ranges && ranges
@@ -443,7 +449,11 @@ func (d *Download) prepare(size int64, ranges bool, stopIO context.CancelFunc) e
 
 	if !d.started {
 		d.started = true
-		d.segs = initialSegments(size, d.ranges, d.opts.Conns, d.opts.MinSplit, front)
+		conns := d.opts.Conns
+		if d.src.MaxConns > 0 { // 和 runWorkers 用同样的上限。多切出来的段要等前面的连接下完才有人接，收尾会变慢
+			conns = min(conns, d.src.MaxConns)
+		}
+		d.segs = initialSegments(size, d.ranges, conns, d.opts.MinSplit, front)
 	}
 	d.downloaded.Store(d.countDownloaded())
 	return nil
@@ -576,6 +586,8 @@ func (d *Download) worker(ctx context.Context, n int, finished chan struct{}) er
 	var buf []byte
 	fails := 0
 	afterCut := false
+	var last503Gen int
+	var last503Bytes int64
 	for {
 		seg, wait := d.claim(n)
 		if seg == nil {
@@ -602,6 +614,7 @@ func (d *Download) worker(ctx context.Context, n int, finished chan struct{}) er
 		afterCut = false
 		if err == nil {
 			fails = 0
+			last503Gen = 0
 			continue
 		}
 		if ctx.Err() != nil {
@@ -611,6 +624,17 @@ func (d *Download) worker(ctx context.Context, n int, finished chan struct{}) er
 			return err // 交回队列等网络，保留已经写入的进度
 		}
 		kind := classify(err)
+		if n > 1 && kind == kindThrottle && d.canShrinkOn503(err, gen) {
+			// 同一地址连续两次拒绝这条连接，退避期间其他连接仍在写入。
+			// release 已交回未完成的分段。只退出多余的连接，保留最后一条的重试上限。
+			written := d.downloaded.Load()
+			if last503Gen == gen && written > last503Bytes && d.active.Load() > 0 {
+				return nil
+			}
+			last503Gen, last503Bytes = gen, written
+		} else {
+			last503Gen = 0
+		}
 		switch kind {
 		case kindSlowCut: // 被限速了：马上重连，不算失败
 			afterCut = true
@@ -653,6 +677,16 @@ func (d *Download) worker(ctx context.Context, n int, finished chan struct{}) er
 			return ctx.Err()
 		}
 	}
+}
+
+func (d *Download) canShrinkOn503(err error, gen int) bool {
+	var he *HTTPError
+	if !errors.As(err, &he) || he.Code != http.StatusServiceUnavailable {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.ranges && d.srcGen == gen && d.src.ShrinkOn503
 }
 
 func backoff(attempt int, base, max time.Duration) time.Duration {
@@ -982,7 +1016,7 @@ func (d *Download) request(ctx context.Context, src *Source, pos, end, limit int
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", pos, min(end, limit)-1))
 		}
 	}
-	resp, err := doDownloadRequest(d.opts.Client, req)
+	resp, err := doDownloadRequest(src.HTTPClient(d.opts.Client), req)
 	if err != nil {
 		return nil, err
 	}
@@ -999,6 +1033,9 @@ func (d *Download) request(ctx context.Context, src *Source, pos, end, limit int
 		}
 	default:
 		resp.Body.Close()
+		if src.NoRedirect && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			return nil, errSourceRedirect
+		}
 		return nil, &HTTPError{Code: resp.StatusCode, Status: resp.Status}
 	}
 	return resp.Body, nil

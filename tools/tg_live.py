@@ -26,7 +26,7 @@ def telegram(root, live):
     exe = engine_path()
     from app import browser, config, pan
     pan.engine_path = lambda: exe
-    pan._extra_env = lambda: dict(os.environ, PAN_ENGINE_KEY=os.urandom(32).hex())
+    pan.extra_env = lambda: {"PAN_ENGINE_KEY": os.urandom(32).hex()}
     text = sys.stdin.read().strip()
     login = '--login' in sys.argv
     if not (text or login) or (text and (not tg.is_tg_url(text) or len(text.split()) != 1)):

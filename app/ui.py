@@ -1721,6 +1721,14 @@ class NoticeBar(Card):
     def place(self):
         parent = self.parentWidget()
         if parent and self.isVisible():
+            # 放得下就一行，放不下让字折行：按钮和关闭不能跑到窗口外面去
+            self.label.setWordWrap(False)
+            self.label.setMinimumWidth(0)           # 上一句定的宽度也算在 sizeHint 里
+            self.label.setFixedWidth(self.label.sizeHint().width())
+            over = self.sizeHint().width() - (parent.width() - 32)
+            if over > 0:
+                self.label.setWordWrap(True)
+                self.label.setFixedWidth(self.label.width() - over)
             self.adjustSize()
             self.move((parent.width() - self.width()) // 2, parent.height() - self.height() - self.bottom)
 
@@ -1881,6 +1889,17 @@ class Dialog(Overlay):
             self._default.click()
         else:
             super().keyPressEvent(e)
+
+
+class Modal(QDialog):
+    """单独一个窗口的弹窗，用 exec() 打开，关掉就删，结果从 self.xxx 里读。
+    QDialog 自己不删：关掉的会一直留在主窗口下面，没停的定时器、没回来的请求也还在对着它跑。"""
+
+    def exec(self):
+        try:
+            return super().exec()
+        finally:
+            self.deleteLater()
 
 
 def _host_of(w):

@@ -73,7 +73,6 @@ class DownloadTask:
     cloud_account: str
     # 只在实际开始下载、创建图文目录或第一次报告进度时写入。
     _slot: bool
-    _new_gallery_dir: str
     _last_emit: float
     _slim_info: tuple[dict, dict]  # 保存或恢复任务时才缓存原始信息和精简副本
 
@@ -102,7 +101,8 @@ class DownloadTask:
         self._stop = None
         self._stream_progress = {}
         self._expected_name = ''
-        self.save_cover = save_cover and bool(video.info.get('thumbnail'))
+        self.save_cover = (save_cover and bool(video.info.get('thumbnail'))
+                           and video.info.get('extractor_key') not in ('Pixiv', 'PixivNovel'))
         self.pick = None
         self.overwrite = False
         self.save_subs = True
@@ -138,6 +138,9 @@ class DownloadTask:
     def tag(self):
         """清晰度标签；片段任务带上起止时间（写进文件名、历史记录）。精确剪切的也写明：同一段已经有快速剪的，
         再下一份精确的是另一个文件，名字一样的话会被当成「已存在」，同时下还会互相覆盖"""
+        if self.pick and self.option.kind == 'gallery' and self.video.info.get('extractor_key') == 'Pixiv':
+            from ..history import pixiv_gallery_tag
+            return pixiv_gallery_tag(len(set(self.pick)), len(self.video.info['vd_gallery']))
         if not self.section:
             return self.option.tag
         return f'{self.option.tag}] [片段 {clip.label(self.section)}' + (' 精确' if self.precise else '')

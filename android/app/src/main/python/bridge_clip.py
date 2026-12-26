@@ -66,7 +66,7 @@ def clip_prepare(key, index, start, end, out_dir, callback):
             f.get('ext') if f.get('ext') in ('webm', 'mp3') else 'm4a' if opt.kind == 'audio' else 'mp4'
         return json.dumps({'title': info.get('title') or info.get('id'), 'index': index, 'choice': _choice(opt), 'ext': ext,
                            'tag': f'{opt.tag}] [片段 {clip.label((start, end))}', 'note': frag.note(end - start),
-                           'streams': streams}, ensure_ascii=False)
+                           'streams': streams, 'cover': bool(bridge._cover_url(info))}, ensure_ascii=False)
 
 
 class _NoClip(Exception):
@@ -87,7 +87,15 @@ _clip_renew_lock = threading.Lock()
 def _clip_reader(key, opt, info, f, callback):
     from app import clip, fastdl
     core = bridge._core
-    ydl = core.new_ydl(core.base_options(bridge._settings(), core._Logger()))
+
+    class Pace(fastdl.Pace):
+        def heard(self, now):
+            if self._told:
+                callback.on_retry('')       # 又有数据了就收回那句话，不然网慢时要等这一块（1 MB）收齐才消失
+            super().heard(now)
+    # 服务器不回应时，点取消、不要了（closed）都马上停，不等它超时。连接慢得离谱、不给数据：和平常下载一样另开一条接着要
+    ydl = core.new_ydl(dict(core.base_options(bridge._settings(), core._Logger()), vd_cancel_http=lambda: r.closed or callback.is_cancelled(),
+                            vd_pace=Pace(), vd_on_stall=lambda: callback.on_retry('网络没有反应，正在重新连接')))
 
     def urls(x):
         return (x.get('url_candidates') or [x['url']]) if x else []
@@ -122,7 +130,7 @@ def _clip_fragments(info, f, fid, start, end, out_dir, callback, frag):
         if cut:
             f['fragments'] = cut[0]
     elif (f.get('protocol') or '').startswith('m3u8'):
-        with core.new_ydl(core.base_options(bridge._settings(), core._Logger())) as ydl:
+        with core.new_ydl(dict(core.base_options(bridge._settings(), core._Logger()), vd_cancel_http=callback.is_cancelled)) as ydl:
             resp = ydl.urlopen(Request(f['url'], headers=bridge._headers(info, f)))
             cut = clip.trim_m3u8(resp.read().decode('utf-8', 'ignore'), start, end)
             if cut:

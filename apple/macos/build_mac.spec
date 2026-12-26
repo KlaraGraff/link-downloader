@@ -44,6 +44,7 @@ a = Analysis(
     datas=[
         (os.path.join(REPO, 'app', 'icon.ico'), 'app'),
         (os.path.join(REPO, 'app', 'fonts'), 'app/fonts'),
+        (os.path.join(REPO, 'app', 'xunlei_web.js'), 'app'),
         (os.path.join(REPO, 'apple', 'version.json'), 'apple'),
         (os.path.join(REPO, '使用文档', 'Apple版使用条款与免责声明.md'), '使用文档'),
         (os.path.join(REPO, 'LICENSE'), '.'),
@@ -60,6 +61,7 @@ a = Analysis(
         'tkinter', 'unittest', 'pydoc', 'PySide6.QtNetwork', 'PySide6.QtQml', 'PySide6.QtQuick', 'PySide6.QtSql',
         'PySide6.QtTest', 'PySide6.QtXml', 'PySide6.QtOpenGL', 'PySide6.QtPdf', 'PySide6.QtConcurrent',
         'PySide6.QtPrintSupport',
+        'mcp', 'pydantic', 'cryptography',      # AI 助手的下载程序只有 Windows 版
     ],
 )
 pyz = PYZ(a.pure)

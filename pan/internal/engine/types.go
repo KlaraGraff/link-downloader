@@ -22,6 +22,8 @@ type Source struct {
 	AllFiles []SourceFile
 	URL      string
 	Header   http.Header
+	// NoRedirect 只访问适配器核准的下载地址。探测和每次分段读取均禁止跳转、隔离共享 Cookie。
+	NoRedirect bool
 	// Open 不为 nil 时下载不走 HTTP：每条连接调用它，拿到从 offset 开始的数据（end 是这条连接负责的这一段的结尾，
 	// 读到 end 就够了；流可以比 end 多给，多出的部分不会写入）。Telegram 用：文件要通过它的接口一块一块地读。
 	// 用 Open 时 Size 必须已知。
@@ -36,6 +38,8 @@ type Source struct {
 	NoRange bool
 	// MaxConns 是平台建议的最大连接数，0 表示不限制。
 	MaxConns int
+	// ShrinkOn503 允许在并发请求连续被 503 拒绝、其他连接仍有进展时减少并发。
+	ShrinkOn503 bool
 	// ReconnectSlow 为 true 表示服务器对每条连接先给高速、几秒后限速（有用户反馈夸克非会员是这样：先 4～6 MB/s，
 	// 几秒后掉到 250 KB/s，暂停一下再继续又快几秒）：发现一条连接从高速掉下来，就断开重连；重连也快不起来时换一次下载地址。
 	// 只在「先快后慢」时触发（见 slowWatch），一直慢的不会反复重连。

@@ -36,6 +36,7 @@ _INFO = _MEDIA | set(core._IDENTITY_KEYS) | set("""
     season_number episode_number track artist album chapter_number section_start section_end
 """.split())
 _HEADERS = {'user-agent', 'referer', 'origin', 'accept', 'accept-language', 'accept-encoding', 'range', 'connection'}
+_BOOK = {'kind', 'id', 'count', 'total', 'series_id', 'series_title', 'is_concluded'}
 
 
 def _clean(value, allowed=_MEDIA):
@@ -62,6 +63,12 @@ def _clean(value, allowed=_MEDIA):
 def slim_info(info, option):
     """这个任务续传需要的视频信息（不含 Cookie）。"""
     out = _clean({k: v for k, v in info.items() if k != 'automatic_captions'}, _INFO)
+    if info.get('extractor_key') in ('Pixiv', 'PixivNovel'):
+        # 重启后仍须核对解析时的账号。只保留重读书目需要的字段，不保存正文或登录凭据。
+        if isinstance(info.get('vd_pixiv_uid'), str):
+            out['vd_pixiv_uid'] = info['vd_pixiv_uid']
+        if core.is_novel(info):
+            out['vd_novel'] = _clean(info['vd_novel'], _BOOK)
     ids = {fid for fid, _ in option.streams or []}
     formats = info.get('formats') or []
     keep = [f for f in formats if f.get('format_id') in ids] or formats
@@ -90,7 +97,7 @@ def _snapshot(tasks):
         failed = t.status == core.FAILED
         info = slim[1]
         refresh = t.refresh_source
-        if failed and t.option.kind != 'gallery' and info.get('webpage_url') and not core._sniffed(info):
+        if failed and t.option.kind not in ('gallery', 'text') and info.get('webpage_url') and not core._sniffed(info):
             # 网站的临时地址可能过期。重试才请求原页，直链仍可按原地址续传。
             if info['webpage_url'] != info.get('url') and not any(
                     f.get('url') == info['webpage_url'] for f in info.get('formats', ())):
@@ -100,6 +107,8 @@ def _snapshot(tasks):
                     info['formats'] = [{k: f[k] for k in keys if k in f} for f in slim[1].get('formats', [])]
                 refresh = True
         items.append({
+            # 点了取消、还没停下来：下次打开只清掉半成品，不再列出来
+            'canceled': t._stop == 'cancel' and t.status in (core.RUNNING, core.MERGING),
             'recovery': t.recovery,
             'failed': failed, 'refresh_source': refresh,
             'error': logsafe.redact(t.error)[:1000] if failed else '',
@@ -215,14 +224,16 @@ def _drain():
 
 def save(tasks):
     """立即保存（退出软件时用）。返回保存了几个任务。"""
-    # 退出刚发出暂停时，分段下载还会换一次进度文件。等它交回最终清单，所有任务共用一个时限。
-    # 移动硬盘上的内容也要写完，才能记成可以续传。
-    deadline = time.monotonic() + 4
-    for t in tasks:
-        if t._stop in ('pause', 'cancel'):
-            t._settled.wait(max(0, deadline - time.monotonic()))
-    job = _pending(tasks)
-    _persist(job)
+    # 退出刚发出暂停时，分段下载还会换一次进度文件。等它交回最终清单，所有任务共用一个时限。刚点了取消的，等它自己清完。
+    # 有连接没动静的要一秒多才停稳：先存一份（电脑关机时不一定等得到），停稳了再存一次。
+    # 只存前一份的话，进度文件和清单对不上，重新打开以后已经下好的几个 GB 全部从头下
+    began = time.monotonic()
+    for limit in (1, 5):
+        late = [t for t in tasks if t._stop in ('pause', 'cancel') and not t._settled.wait(max(0, began + limit - time.monotonic()))]
+        job = _pending(tasks)
+        _persist(job)
+        if not late:
+            break
     return len(job[1])
 
 
@@ -308,9 +319,10 @@ def load():
             option.streams = [tuple(stream) for stream in option.streams]
             video.options = [option]
             t = core.DownloadTask(video, option, it['out_dir'], save_cover=get(it, 'save_cover', False))
-            for k in ('save_subs', 'save_danmaku', 'overwrite', 'precise', 'cloud', 'cloud_account',
-                      'progress', 'downloaded', 'total'):
+            for k in ('save_subs', 'save_danmaku', 'overwrite', 'precise', 'cloud', 'cloud_account', 'progress'):
                 setattr(t, k, get(it, k, getattr(t, k)))
+            for k in ('downloaded', 'total'):       # 2.9.2 存的总大小会带小数
+                setattr(t, k, get(it, k, 0))
             # 选区或选择的图片坏了，不能改成下载、上传全部。
             if it.get('section') is not None:
                 if not isinstance(it['section'], list):
@@ -326,6 +338,9 @@ def load():
                 t.pick = tuple(pick)
             t._expected_name = get(it, 'expected_name', '')
             t.files.restore(it.get('files'))
+            if get(it, 'canceled', False):
+                t.files.cleanup()
+                continue
             t._frag.load(it.get('skipped'))
             # 在单条任务的保护范围里试做快照，避免加载成功后阻断整批保存。
             t._slim_info = (info, slim_info(info, option))

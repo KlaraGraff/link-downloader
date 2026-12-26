@@ -444,7 +444,7 @@ class Mac(unittest.TestCase):
         src, ass, out = (os.path.join(_tmp.name, n) for n in ('a.mp4', 'a.ass', 'b.mp4'))
         subprocess.run([ff, '-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=black:s=640x360:d=2', src], check=True)
         head = ('[Script Info]\nPlayResX: 640\nPlayResY: 360\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour\n'
-                f'Style: D,{danmaku.DANMAKU_FONT},60,&H00FFFFFF\n[Events]\nFormat: Start, End, Style, Text\n')
+                f'Style: D,{danmaku.DEFAULT_FONT},60,&H00FFFFFF\n[Events]\nFormat: Start, End, Style, Text\n')
         with open(ass, 'w', encoding='utf-8') as f:
             f.write(head + 'Dialogue: 0:00:00.00,0:00:02.00,D,弹幕测试\n')
         danmaku.burn(ff, src, ass, out, fps=30, duration=2)

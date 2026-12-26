@@ -235,7 +235,7 @@ class MacPortContractTests(unittest.TestCase):
         from apple.macos.adapters.pan_ui import mac_reveal
 
         binders = set(_module_level_imports("reveal_in_explorer")) | {"app.ui_kit"}
-        self.assertTrue({"app.history_page", "app.history_rows", "app.task_views", "app.gui"} <= binders)
+        self.assertIn("app.gui", binders)                 # history and task pages call the window's reveal()
         self.assertEqual(binders, set(bootstrap.REVEAL_MODULES))
         for mod in sorted(binders):
             with self.subTest(module=mod):
@@ -244,13 +244,13 @@ class MacPortContractTests(unittest.TestCase):
     def test_reveal_from_history_selects_file_in_finder(self):
         import tempfile
 
-        from app import history_page, ui_kit
+        from app import gui, ui_kit
         from apple.macos.adapters import pan_ui as pan_ui_adapter
 
         with tempfile.NamedTemporaryFile(suffix=".mp4", dir=os.environ["HOME"]) as fh, \
                 mock.patch.object(pan_ui_adapter, "select_file") as select_file, \
                 mock.patch.object(ui_kit.subprocess, "Popen") as popen:
-            history_page.reveal_in_explorer(fh.name)
+            gui.reveal_in_explorer(fh.name)
             select_file.assert_called_once_with(fh.name)
             popen.assert_not_called()
 

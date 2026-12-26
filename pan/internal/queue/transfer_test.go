@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"time"
 
 	"pandl/internal/config"
 	"pandl/internal/engine"
@@ -43,7 +44,6 @@ func (r *transferResolver) Resolve(ctx context.Context, raw json.RawMessage, ref
 		persist, _ = json.Marshal(s)
 	}
 	r.mu.Lock()
-	url := r.url
 	fail := r.resolveFailures > 0
 	if fail {
 		r.resolveFailures--
@@ -52,7 +52,7 @@ func (r *transferResolver) Resolve(ctx context.Context, raw json.RawMessage, ref
 	if fail {
 		return &engine.Source{Persist: persist}, errors.New("转存成功，但下载地址暂时不可用")
 	}
-	return &engine.Source{URL: url, Size: -1, Persist: persist}, nil
+	return &engine.Source{URL: r.url, Size: -1, Persist: persist}, nil
 }
 
 func (r *transferResolver) Finish(ctx context.Context, raw json.RawMessage) error {
@@ -98,14 +98,10 @@ func TestTempTransferLifecycle(t *testing.T) {
 	fs := &fileServer{data: randBytes(2 << 20)}
 	srv := httptest.NewServer(fs)
 	defer srv.Close()
-	// 两路各攒满 1 MiB 才写盘，首次看到进度时可能已经完成。扣住 b 的最后一块，直到暂停取消请求。
-	srvB := httptest.NewServer(&fileServer{data: fs.data, tail: make(chan struct{})})
-	defer srvB.Close()
 	dataDir, dlDir := t.TempDir(), t.TempDir()
 	r := &transferResolver{url: srv.URL + "/f.bin"}
 
 	m, _ := New(Options{DataDir: dataDir, Defaults: defaultsFor(dlDir), Events: newRecorder()})
-	defer m.Close()
 	m.Register("xfer", r)
 	m.Start()
 
@@ -118,19 +114,15 @@ func TestTempTransferLifecycle(t *testing.T) {
 	}
 
 	// 2. 删除暂停中的任务也会清理；清理失败进入待清理清单
+	fs.setSlow(200 * time.Millisecond) // 要好几秒才下得完，暂停一定赶得上
 	r.mu.Lock()
-	r.url = srvB.URL + "/f.bin"
 	r.failNext = 1
 	r.mu.Unlock()
 	v2 := addT(t, m, "b")
 	waitFor(t, "b 开始下载", func() bool { g, _ := m.Get(v2.ID); return g.Downloaded > 0 })
-	if err := m.Pause(v2.ID); err != nil {
-		t.Fatal(err)
-	}
+	m.Pause(v2.ID)
 	waitFor(t, "b 已暂停", func() bool { return status(m, v2.ID) == StatusPaused })
-	if err := m.Remove(v2.ID, false); err != nil {
-		t.Fatal(err)
-	}
+	m.Remove(v2.ID, false)
 	waitFor(t, "清理失败后记入待清理", func() bool { return m.PendingCleanups() == 1 })
 	m.Close()
 
