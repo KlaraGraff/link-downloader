@@ -24,6 +24,7 @@ _NO_LENGTH = 'should be 18446744073709551615'
 # HLS、DASH 少了一片、一片没给完：ffmpeg 跳过去接着下，也不算出错
 _HOLE_RE = re.compile(r'Segment \d+ of playlist \d+ failed too many times, skipping|Failed to open fragment of playlist|Stream ends prematurely')
 _OPENING_RE = re.compile(r'\[in#\d+ @')      # 还在打开，从头读几片认格式（真的开始剪以后是 [in#0/hls @）：不从头剪的用不着这几片，缺了也没关系
+_READING_RE = re.compile(r'^(?:\[(?:in#\d+|https?|tcp|tls|hls|dash)\b|Error opening input)')
 _DENIED_RE = re.compile(r'(?:HTTP error|Server returned)\s+4', re.I)
 _NOTHING = 'unable to download video data: nothing in this section'
 _HTTP_RE = re.compile(r'(?:HTTP error|Server returned)\s+([45][\dX]{2})\s*([^\r\n(]*)', re.I)
@@ -108,6 +109,8 @@ class _Job:
         try:
             for line in pipe:
                 if text := line.decode('utf-8', 'replace').strip():
+                    if _READING_RE.search(text):        # 读网络断了。Mac、Linux 的说法和硬盘坏了一样，不换的话会当成写不进硬盘，也不重试
+                        text = text.replace('Input/output error', 'I/O error')
                     self.errors.append(text)
                     if (m := _HTTP_RE.search(text)) and m[1].isdigit():
                         self.codes.add(m[1])

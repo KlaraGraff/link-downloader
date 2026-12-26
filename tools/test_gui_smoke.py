@@ -1348,7 +1348,10 @@ class CardTest(kit.Smoke):
         row = WIN.rows[token]
         self.assertTrue(WIN._download_row(token))
         task, = WIN.manager.tasks
-        kit.spin(lambda: task.id in WIN.task_lines and task.id in WIN.task_views, why='任务显示出来')
+        kit.spin(lambda: task.id in WIN.task_lines, why='进度行显示出来')
+        WIN._go('tasks')                        # Mac 的卡片打开这一页才建
+        kit.spin(lambda: task.id in WIN.task_views, why='任务显示出来')
+        WIN._go('parse')
         tag = 'TXT · 2 章（共 3 章）'
         # manager._download_novel 下完以后换的就是这三样
         info = core.novel_saved(book.info, [2])
@@ -1876,6 +1879,8 @@ class CardTest(kit.Smoke):
                     kit.step(WIN._cancel_all, click('连失败的 1 个一起清掉'))
                     self.assertIn('盘不要了，就点任务右边的叉，再点一次移除', notify.call_args.args[0])
                     self.assertEqual(WIN.manager.tasks, given)
+                    WIN._go('tasks')            # Mac 的卡片打开这一页才建
+                    kit.spin(lambda: all(t.id in WIN.task_views for t in given), why='任务显示出来')
                     for t in given:
                         for _ in range(1 + (t.status == core.PAUSED)):
                             WIN.task_views[t.id].b2.click()
@@ -2130,11 +2135,13 @@ class CardTest(kit.Smoke):
             click('其他应用打开')
             self.assertEqual(launch.call_args.args[0].toString(), link['url'])
             proc.startDetached.return_value = True, 1
-            for path in ('', exe + '.cmd', exe):
+            mac = sys.platform == 'darwin'          # Mac 选的是 .app，交给系统的 open 打开；选择窗口只让选 .app
+            tool = '/Applications/磁链 工具.app' if mac else exe
+            for path in ('', tool) if mac else ('', exe + '.cmd', exe):
                 kit.MENU.pick = kit.MENU.items.index('选择磁链工具…')
                 choose.return_value = path, ''
                 click('其他应用打开')
-            proc.startDetached.assert_called_once_with(exe, [link['url']], kit.SAVE)
+            proc.startDetached.assert_called_once_with(*(('/usr/bin/open', ['-a', tool, link['url']]) if mac else (exe, [link['url']], kit.SAVE)))
             launch.assert_called_once()
         preview = ENGINE.do_openShare(link, '')
         preview.update(sessionId='cloud-test', title='示例种子', entries=preview['entries'][2:],
@@ -2912,7 +2919,7 @@ class WindowTest(kit.Smoke):
                     need = bar.label.heightForWidth(bar.label.width()) if bar.label.wordWrap() else bar.label.sizeHint().height()
                     self.assertGreaterEqual(bar.label.height(), need, '字被切掉了')
                     sizes.append(bar.size())
-                host.resize(2600, 640)                              # 拉宽以后又放得下了
+                host.resize(2600 if sys.platform == 'win32' else 9000, 640)     # 拉宽以后又放得下了。Mac、Linux 的字宽，2600 还不够
                 bar.show_notice(long)
                 bar.place()
                 kit.spin(least=2)
