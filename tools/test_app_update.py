@@ -346,6 +346,7 @@ class DownloadPackage(unittest.TestCase):
                     return
                 if path == '/gh/' + test.NAME:          # GitHub：跳转到带签名的地址，过一阵子就失效
                     self.send_response(302)
+                    test.asked.append((path, 0))
                     self.send_header('Location', f'/signed/{test.NAME}?t={time.monotonic()}')
                     self.send_header('Content-Length', '0')
                     self.end_headers()
@@ -463,7 +464,9 @@ class DownloadPackage(unittest.TestCase):
         self.dead.add('/mirror/' + self.NAME)
         with mock.patch.object(fastdl, 'RETRY_STEP', 0.05):
             self.ok(app_update.download_package(self.rel(), self.dir.name))
-        self.assertGreater(len([p for p, n in self.asked if p.startswith('/signed/') and n < 0]), 3)
+        first = next(i for i, (p, n) in enumerate(self.asked) if p.startswith('/signed/') and n < 0)
+        # 有一条连接被拒绝，别的就不再用旧地址：几条同时碰上才都算，次数靠运气。要看的是过期以后重新要了几次
+        self.assertGreater(len([p for p, n in self.asked[first:] if p.startswith('/gh/')]), 3)
         self.assertLess(self.served('/signed/'), len(self.payload) * 1.5)
 
     def test_cancel_then_resume(self):

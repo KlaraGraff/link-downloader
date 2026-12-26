@@ -241,7 +241,7 @@
         "tools/agent_tests/gui_fixture.py"
       ],
       "max_changed_lines": 40,
-      "reason": "Ensures standalone unittest runs (test_app_update.py, test_consistency.py from #42 and the tools/offline core suite) redirect APPDATA/HOME/XDG_* into a temp dir before importing app.* and fail fast on real user data paths. The offscreen window of the agent coexistence test starts in an already redirected profile, so it names its temporary folder itself.",
+      "reason": "Ensures standalone unittest runs (test_app_update.py, test_consistency.py from #42 and the tools/offline core suite) redirect APPDATA/HOME/XDG_* into a temp dir before importing app.* and fail fast on real user data paths. The offscreen window of the agent coexistence test starts in an already redirected profile, so it names its temporary folder itself. The repeated address expiry test counts renewed addresses after the first refusal; the number of simultaneous refusals it counted before depended on timing and failed on GitHub Windows runners.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Fork test-isolation guard wired to apple/shared/test_isolation.py."
