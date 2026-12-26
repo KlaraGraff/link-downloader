@@ -106,7 +106,7 @@ class IosBridgeUnitTests(unittest.TestCase):
         from app import fastdl
         ab = ios_bridge._ensure_bridge()
         for body, status, length, valid in [(b"ABCD", 200, True, False), (b"ABCD", 206, True, False),
-                                            (b"ABCD", 200, False, False), (b"ABCDWXYZ", 200, False, True)]:
+                                            (b"ABCD", 200, False, False), (b"\x00\x00\x00\x08ftyp", 200, False, True)]:
             def get(url, headers):
                 r = io.BytesIO(body)
                 r.status, r.headers = status, {"Content-Type": "video/mp4"}
@@ -130,6 +130,56 @@ class IosBridgeUnitTests(unittest.TestCase):
                     with self.assertRaises((fastdl.DownloadFailed, fastdl.ChangedStream)):
                         run()
                     self.assertFalse((Path(tmp) / "v.18.mp4").exists())
+
+    def _init_bridge(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ios_bridge._set_host_call_for_test(lambda *_: "{}")
+        ios_bridge._fn_init({"files_dir": tmp.name + "/files", "cache_dir": tmp.name + "/cache"})
+
+    def test_init_replaces_android_only_parts(self):
+        self._init_bridge()
+        from app import comments, douyin_comments, douyin_detail, douyin_posts, fragfix
+        key, iv = bytes(range(16)), bytes(range(16, 32))
+        plain = b"link downloader " * 3
+        from yt_dlp.aes import aes_cbc_encrypt_bytes
+        data = bytes(aes_cbc_encrypt_bytes(plain, key, iv))  # adds one block of padding
+        if fragfix.aes_cbc is None:
+            self.assertNotEqual(sys.platform, "darwin")
+        else:
+            self.assertEqual(fragfix.aes_cbc(data, key, iv), plain + b"\x10" * 16)
+            for bad in ((data[:-1], key, iv), (data, key[:-1], iv), (data, key, iv[:-1])):
+                with self.assertRaises(ValueError):
+                    fragfix.aes_cbc(*bad)
+        with self.assertRaisesRegex(RuntimeError, "iPhone/iPad"):
+            douyin_posts.first("uid", ())
+        with self.assertRaisesRegex(comments.CommentError, "iPhone/iPad"):
+            douyin_comments.fetch(None, "https://www.douyin.com/video/1")
+        self.assertEqual(douyin_detail.higher("1", 1, 1080), [])
+
+    def test_unsupported_links_get_a_plain_card(self):
+        self._init_bridge()
+        ab = ios_bridge._ensure_bridge()
+        from unittest.mock import patch
+        for url in ("https://www.pixiv.net/artworks/1", "https://drive.uc.cn/s/abcdef", "pan.xunlei.com/s/abcdefgh"):
+            with self.subTest(url=url), patch.object(ab, "parse", side_effect=AssertionError("asked the core")):
+                got = ios_bridge._fn_parse({"url": url})
+                self.assertIn("iPhone/iPad 版还不支持", got["error"])
+                self.assertEqual((got["act"], got["dead"]), ("", True))
+        self.assertIsNone(ios_bridge._unsupported_link("https://example.com/?u=pixiv.net"))
+
+    def test_page_watch_takes_the_bridge_arguments(self):
+        self._init_bridge()
+        ios_bridge._set_host_call_for_test(
+            lambda kind, _payload: '{"title": "T", "hits": []}' if kind == "page.watch" else "{}")
+        self.assertEqual(ios_bridge._ensure_bridge()._page_watch("https://example.com/", None)["title"], "T")
+
+    def test_history_details_returns_rows(self):
+        from unittest.mock import patch
+        ab = ios_bridge._ensure_bridge()
+        for raw, want in (('{"rows": [["名称", "内容", ""]], "texts": []}', [["名称", "内容", ""]]), ("{}", [])):
+            with patch.object(ab, "history_details", return_value=raw):
+                self.assertEqual(ios_bridge._fn_history_details({"row_id": 1}), want)
 
     def test_clip_reader_checks_exact_size_on_first_request(self):
         import io

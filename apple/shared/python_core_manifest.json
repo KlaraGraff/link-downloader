@@ -31,9 +31,16 @@
     "sniffer.py",
     "browser.py",
     "motion_photo.py",
+    "song_tags.py",
     "comments.py",
     "comment_page.py",
     "help_guide.py",
+    "douyin_posts.py",
+    "douyin_comments.py",
+    "douyin_detail.py",
+    "pixiv.py",
+    "pixiv_lists.py",
+    "pixiv_novel.py",
     "fonts/VDSans-Regular.ttf",
     "fonts/VDSans-SemiBold.ttf",
     "fonts/VDSerif-Regular.ttf",
@@ -53,6 +60,7 @@
     "idna",
     "charset-normalizer",
     "certifi",
-    "segno"
+    "segno",
+    "mutagen"
   ]
 }
