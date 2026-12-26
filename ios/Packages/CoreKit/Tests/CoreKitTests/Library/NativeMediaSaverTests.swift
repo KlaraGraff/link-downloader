@@ -159,7 +159,8 @@ final class NativeMediaSaverTests: XCTestCase {
                 work = pathlib.Path(sys.argv[2])
                 opts = [NS(tag=f'{n}p', res=n, kind='video', preview=False, streams=[n], convert='') for n in (1080, 720)]
                 sys.modules['parse_results'] = NS(selection=lambda *_: ({'title':'test'}, opts, 0), _choice=lambda _: '')
-                sys.modules['app'] = NS(fastdl=NS(ChangedPart=KeyError, ChangedStream=ValueError))
+                sys.modules['app'] = NS(fastdl=NS(ChangedPart=KeyError, ChangedStream=ValueError, Starved=TimeoutError),
+                                        song_tags=NS(of=lambda _: None))
                 def transfer(info, opt, *args, **kwargs):
                     if opt.res == 1080:
                         raise RuntimeError('unavailable')
@@ -168,7 +169,8 @@ final class NativeMediaSaverTests: XCTestCase {
                     video.write_bytes(b'video')
                     return [str(video)], []
                 frag = NS(next_round=lambda: None, can_skip=lambda: False, offline=False, dead=True, note=lambda _: '')
-                sys.modules['android_bridge'] = NS(_core=NS(fragfix=NS(FragState=lambda: frag)), _download_option=transfer)
+                sys.modules['android_bridge'] = NS(_core=NS(fragfix=NS(FragState=lambda: frag)), _download_option=transfer,
+                                                   _cover_url=lambda _: None)
                 import bridge_download as bridge
                 bridge._answers = lambda *_: True
                 result = json.loads(bridge.download('test', 0, str(work), NS(is_cancelled=lambda: False), False))

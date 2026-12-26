@@ -30,6 +30,7 @@ class GalleryCollisionTest(unittest.TestCase):
         self.addCleanup(self.history.conn.close)
         self.manager.places, self.manager.placed = self.history.places, self.history.placed
         self.requests = []
+        self.creating = threading.Lock()
         self.before_read = lambda _: None
 
         def open_offline(ydl, req):
@@ -50,7 +51,8 @@ class GalleryCollisionTest(unittest.TestCase):
                     vd_gallery=[dict(url=url + str(i), ext='png') for i in range(1, count + 1)])
         options = core.gallery_options(info)
         video = core.ParsedVideo(url, info, 'Shared', 'Fixture', 0, '', options)
-        task = core.DownloadTask(video, options[0], str(self.folder))
+        with self.creating:         # the app creates tasks on the main thread only
+            task = core.DownloadTask(video, options[0], str(self.folder))
         task.pick = pick
         task.overwrite = overwrite
         task.status = core.RUNNING

@@ -141,13 +141,13 @@ class IosBridgeUnitTests(unittest.TestCase):
         self._init_bridge()
         from app import comments, douyin_comments, douyin_detail, douyin_posts, fragfix
         key, iv = bytes(range(16)), bytes(range(16, 32))
-        plain = b"link downloader " * 3
+        plain = b"link downloader " * 3 + b"\x10" * 16  # yt-dlp's helper adds no padding to full blocks
         from yt_dlp.aes import aes_cbc_encrypt_bytes
-        data = bytes(aes_cbc_encrypt_bytes(plain, key, iv))  # adds one block of padding
+        data = bytes(aes_cbc_encrypt_bytes(plain, key, iv))
         if fragfix.aes_cbc is None:
             self.assertNotEqual(sys.platform, "darwin")
         else:
-            self.assertEqual(fragfix.aes_cbc(data, key, iv), plain + b"\x10" * 16)
+            self.assertEqual(fragfix.aes_cbc(data, key, iv), plain)
             for bad in ((data[:-1], key, iv), (data, key[:-1], iv), (data, key, iv[:-1])):
                 with self.assertRaises(ValueError):
                     fragfix.aes_cbc(*bad)

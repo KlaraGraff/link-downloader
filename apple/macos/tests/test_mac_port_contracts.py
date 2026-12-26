@@ -31,8 +31,9 @@ from apple.macos import bootstrap  # noqa: E402
 
 APP_DIR = pathlib.Path(ROOT) / "app"
 # Modules that import APP_VERSION but must keep the upstream value: app_update compares against the
-# upstream release feed through the adapter's `current=` argument; pan passes it to pan-engine.
-_UPSTREAM_VERSION_OK = {"app.app_update", "app.pan"}
+# upstream release feed through the adapter's `current=` argument; pan passes it to pan-engine; bilibili sends it
+# to the site as its name, the same one as upstream.
+_UPSTREAM_VERSION_OK = {"app.app_update", "app.pan", "app.bilibili"}
 
 
 def _module_level_imports(name: str) -> dict[str, set[str]]:
