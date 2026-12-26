@@ -1,6 +1,7 @@
 """Offline desktop gallery publication and resume tests (audit A02)."""
 import errno
 import io
+import json
 import os
 import tempfile
 import threading
@@ -203,6 +204,54 @@ class GalleryCollisionTest(unittest.TestCase):
         self.post('A', count, overwrite=True)
         self.assertEqual(edited.read_bytes(), b'edited')
         self.assertEqual((folder / 'Shared_01.jpg').read_bytes()[-2:], b'A1')
+
+    def test_second_run_of_a_redownload_keeps_what_appeared(self):
+        from app import task_store
+        for restart in (False, True):
+            with self.subTest(restart=restart):
+                who = 'R' if restart else 'S'
+                self.before_read = lambda _: None
+                folder = Path(self.post(who, 12).filepath)
+                names = {n: folder / f'Shared_{n:02d}.jpg' for n in (1, 2, 11, 12)}
+                names[12].unlink()
+                self.requests.clear()
+
+                def interrupted(name):
+                    if name == who + '1':
+                        names[12].write_bytes(b'personal')
+                        names[2].write_bytes(b'edited')
+                    if name == who + '11':
+                        raise OSError('offline')
+
+                self.before_read = interrupted
+                url = 'https://example.invalid/' + who
+                info = dict(id=who, title='Shared', extractor_key='Fixture', webpage_url=url,
+                            vd_gallery=[dict(url=url + str(i), ext='png') for i in range(1, 13)])
+                video = core.ParsedVideo(url, info, 'Shared', 'Fixture', 0, '', core.gallery_options(info))
+                task = core.DownloadTask(video, video.options[0], str(self.folder))
+                task.overwrite, task.status = True, core.RUNNING
+                self.manager._register(task)
+                with patch.object(self.manager, 'GALLERY_WORKERS', 1):
+                    self.manager._download_gallery(task)
+                self.assertEqual(task.status, core.FAILED)
+                if restart:
+                    self.manager.remove(task)
+                    path = self.folder / 'tasks.json'
+                    path.write_text(json.dumps(task_store._snapshot([task])), encoding='utf-8')
+                    with patch.object(task_store, 'PATH', str(path)):
+                        task = task_store.load()[0]
+                    path.unlink()
+                    self.manager._register(task)
+                self.before_read = lambda _: None
+                done = len(self.requests)
+                task.status = core.RUNNING
+                self.manager._download_gallery(task)
+                self.assertEqual(task.status, core.DONE, task.error)
+                self.assertEqual(self.requests[done:], [who + '11'])       # the rest was already downloaded again
+                self.assertEqual(names[12].read_bytes(), b'personal')
+                self.assertEqual(names[2].read_bytes(), b'edited')
+                self.assertEqual(sum(p.read_bytes() == b'\xff\xd8\xff' + f'{who}12'.encode() for p in folder.iterdir()), 1)
+                self.manager.remove(task)
 
     def test_failed_copy_keeps_in_place_edit(self):
         from app.task_files import _copy_new

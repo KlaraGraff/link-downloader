@@ -1019,7 +1019,7 @@ class DownloadManager:
     def _download_gallery(self, task):
         """图文：几张图同时下（不经过 yt-dlp 的格式选择），存进以标题命名的文件夹（只有一张图时直接存成一个文件）。
         已经下好的跳过：暂停后继续 = 接着下还没下的；取消 = 删掉这次新下的，以前就有的（点了「重新下载」）不删。"""
-        from ..task_files import signature
+        from ..task_files import renumbered, signature
         info = task.video.info
         s = self.get_settings()
         logger = core._Logger(self.log, f'[任务{task.id}] ')
@@ -1044,9 +1044,21 @@ class DownloadManager:
                     from .. import pixiv
                     jobs = pixiv.checked_pages(ydl, info, jobs)
                 paths = self._gallery_place(task, *core.gallery_paths(ydl, info, task.video.title, self._outtmpl(task, s), jobs))
+                if task.overwrite and task.gallery_old is None:
+                    # 重新下载时只换掉开始时就在那里的那张。只记一次：途中出现或改过的，暂停、重试以后也不动
+                    there = ((path, core.existing_variant(path, video=job[4])) for job, path in zip(jobs, paths))
+                    task.gallery_old = {path: [old, signature(old), False] for path, old in there if old}
                 ydl.vd_gallery_files, ydl.vd_gallery_replace = True, {}
                 for job, path in zip(jobs, paths):
-                    have = '' if task.overwrite else core.existing_variant(path, video=job[4])
+                    if task.overwrite:
+                        old, stamp, new = task.gallery_old.get(path, ('', None, False))
+                        now = signature(old) if old else None
+                        same = bool(now) and now == renumbered(stamp, now)
+                        have = old if new and same else ''          # 暂停以前已经重新下好的
+                        if same and not new:
+                            ydl.vd_gallery_replace[path] = old, now
+                    else:
+                        have = core.existing_variant(path, video=job[4])
                     if have:
                         record(job, have, existing=True)
                         saved.append(have)
@@ -1054,9 +1066,6 @@ class DownloadManager:
                         got['done'] += 1
                     else:
                         pending.append((job, path))
-                        # 重新下载时只换掉开始时就在那里的那张，途中出现或改过的不动。要在开始下之前全部记好
-                        if old := task.overwrite and core.existing_variant(path, video=job[4]):
-                            ydl.vd_gallery_replace[path] = old, signature(old)
                 task.files.makedirs(os.path.dirname(paths[0]))
 
                 def report(force=False):
@@ -1088,6 +1097,8 @@ class DownloadManager:
                         created.append(final)
                         saved.append(final)
                         record(job, final)
+                        if task.overwrite:
+                            task.gallery_old = {**task.gallery_old, path: [final, signature(final), True]}
                         if mine or final != old:
                             task.files.remember(final)
                     report()
@@ -1129,6 +1140,7 @@ class DownloadManager:
             task.filepath = saved[0]
         task.progress, task.stage = 1.0, ''
         task.downloaded = task.total = got['bytes']
+        task.gallery_old = None
         self._transition(task, core.DONE if got['new'] or not got['done'] else core.EXISTS)
         self.log('info', f'[任务{task.id}] 图文已保存 {len(jobs)} 个文件 → {task.filepath}')
 

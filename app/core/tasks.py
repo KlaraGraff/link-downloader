@@ -105,6 +105,7 @@ class DownloadTask:
                            and video.info.get('extractor_key') not in ('Pixiv', 'PixivNovel'))
         self.pick = None
         self.overwrite = False
+        self.gallery_old = None     # 图文「重新下载」：{位置: [文件, 签名, 是不是这次下的]}，第一次开始时记下。暂停、重试、重开软件都照这份
         self.save_subs = True
         self.save_danmaku = True
         self.extras = []

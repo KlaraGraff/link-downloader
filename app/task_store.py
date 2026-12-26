@@ -120,7 +120,7 @@ def _snapshot(tasks):
             'save_danmaku': t.save_danmaku, 'overwrite': t.overwrite, 'section': t.section, 'precise': t.precise,
             'cloud': t.cloud, 'cloud_account': t.cloud_account if t.cloud else '',
             'expected_name': t._expected_name, 'files': t.files.dump(),
-            'pick': list(t.pick) if t.pick else None,
+            'pick': list(t.pick) if t.pick else None, 'gallery_old': t.gallery_old,
             'progress': t.progress, 'downloaded': t.downloaded, 'total': t.total,
             'skipped': t._frag.dump(),              # 跳过了哪几片：下完以后要告诉用户缺了多少
         })
@@ -337,6 +337,11 @@ def load():
                     raise ValueError
                 t.pick = tuple(pick)
             t._expected_name = get(it, 'expected_name', '')
+            old = it.get('gallery_old')
+            if isinstance(old, dict) and all(isinstance(x, list) and len(x) == 3 and isinstance(x[0], str) for x in old.values()):
+                t.gallery_old = old
+            elif t.overwrite and t._expected_name:      # 已经开始过，却没有记下当时有哪些：一张也不换，另存
+                t.gallery_old = {}
             t.files.restore(it.get('files'))
             if get(it, 'canceled', False):
                 t.files.cleanup()
