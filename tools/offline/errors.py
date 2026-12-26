@@ -58,7 +58,7 @@ class FriendlyErrorTest(unittest.TestCase):
         # 新版的 ffmpeg 在「_internal-版本」里，更新以后位置会变，要说清是哪一个
         from app.core import errors
         with mock.patch.object(errors, 'ffmpeg_dir', lambda: os.path.join(errors.ROOT, '_internal-9.9', 'ffmpeg')):
-            self.assertEqual(errors._ffmpeg(), os.path.join('_internal-9.9', 'ffmpeg', 'ffmpeg.exe'))
+            self.assertEqual(errors._ffmpeg(), os.path.join('_internal-9.9', 'ffmpeg', exe_name('ffmpeg')))
         # 别的程序（杀毒软件检查刚写完的文件）只占一会儿的：先等一下再试
         self.assertTrue(core.DownloadManager._LOCKED_RE.search('ERROR: Postprocessing: Conversion failed!（Permission denied）'))
         self.assertFalse(core.DownloadManager._LOCKED_RE.search('ERROR: unable to open for writing: [Errno 13] Permission denied'))
