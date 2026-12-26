@@ -65,6 +65,15 @@ class UpstreamContractTests(unittest.TestCase):
         self.assertTrue(hasattr(single_instance, "SingleInstance"))
         self.assertTrue(callable(pan.engine_path))
 
+    def test_mac_instance_has_every_upstream_method(self):
+        # The window polls the instance several times a second; a missing method fails on every poll.
+        from app.single_instance import SingleInstance
+        from apple.macos.adapters.single_instance import MacSingleInstance
+
+        wanted = {n for n, f in vars(SingleInstance).items() if callable(f) and not n.startswith("_")}
+        self.assertLessEqual(wanted, set(vars(MacSingleInstance)))
+        self.assertFalse(MacSingleInstance.ai_requested(None))
+
     @unittest.skipUnless(sys.platform == "darwin", "macOS only")
     def test_zero_arg_stay_awake_auto_releases(self):
         from app import proc_job

@@ -1054,6 +1054,9 @@ class DownloadManager:
                         got['done'] += 1
                     else:
                         pending.append((job, path))
+                        # 重新下载时只换掉开始时就在那里的那张，途中出现或改过的不动。要在开始下之前全部记好
+                        if old := task.overwrite and core.existing_variant(path, video=job[4]):
+                            ydl.vd_gallery_replace[path] = old, signature(old)
                 task.files.makedirs(os.path.dirname(paths[0]))
 
                 def report(force=False):
@@ -1077,18 +1080,15 @@ class DownloadManager:
 
                 def one(job, path):
                     _i, urls, headers, _ext, live = job
-                    old = core.existing_variant(path, video=live)
+                    old = ydl.vd_gallery_replace.get(path, ('',))[0]
                     mine = not old or task.files.owns(old)
-                    # 重新下载时只换掉开始时就在那里的那张，途中出现或改过的不动
-                    if old:
-                        ydl.vd_gallery_replace[path] = old, signature(old)
                     _n, final = core.fetch_file(ydl, urls, headers, path, on_bytes, lambda: bool(task._stop))
                     with lock:
                         got['done'] += 1
                         created.append(final)
                         saved.append(final)
                         record(job, final)
-                        if mine:
+                        if mine or final != old:
                             task.files.remember(final)
                     report()
 

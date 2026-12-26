@@ -898,6 +898,7 @@ class GalleryCancelTest(unittest.TestCase):
         self.assertEqual((away(str(home)), away(str(inside))), (False, False))
         with unplugged(home):
             self.assertEqual((away(str(home)), away(str(inside))), (True, True))
+        self.assertTrue(away('/Volumes/没插的盘/下载'))       # Mac 的外接盘都在 /Volumes 里，拔了以后 /Volumes 还在
         if os.name == 'nt':
             letter = next(x for x in 'QRSTUVWXYZ' if not os.path.exists(f'{x}:\\'))
             self.assertEqual((away(f'{letter}:\\'), away(f'{letter}:\\下载\\B站')), (True, True))

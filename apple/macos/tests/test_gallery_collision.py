@@ -177,6 +177,33 @@ class GalleryCollisionTest(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b'personal')
         self.assertEqual(Path(task.filepath).read_bytes()[-2:], b'A1')
 
+    def test_file_that_appears_while_its_picture_waits(self):
+        count = 12         # two-digit names
+        last = 'Shared_12.jpg'
+        held = []
+
+        def appear(name):
+            if name == 'A1' and not held:
+                held.append(name)
+                for path in list(self.folder.iterdir()):
+                    if path.is_dir():
+                        (path / last).write_bytes(b'personal')
+
+        self.enterContext(patch.object(self.manager, 'GALLERY_WORKERS', 1))
+        self.before_read = appear
+        task = self.post('A', count)
+        folder = Path(task.filepath)
+        self.assertEqual((folder / last).read_bytes(), b'personal')
+        self.assertEqual(sum(p.read_bytes().endswith(f'A{count}'.encode()) for p in folder.iterdir()), 1)
+
+        # The same during an explicit re-download: a picture edited while it waits stays
+        held.clear()
+        edited = folder / 'Shared_02.jpg'
+        self.before_read = lambda name: name == 'A1' and edited.write_bytes(b'edited')
+        self.post('A', count, overwrite=True)
+        self.assertEqual(edited.read_bytes(), b'edited')
+        self.assertEqual((folder / 'Shared_01.jpg').read_bytes()[-2:], b'A1')
+
     def test_failed_copy_keeps_in_place_edit(self):
         from app.task_files import _copy_new
         src, dest = self.folder / 'source.part', self.folder / 'image.jpg'

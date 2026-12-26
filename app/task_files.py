@@ -360,6 +360,8 @@ def _real(path):
 def away(folder):
     """盘没插、没解锁，网络盘没连上，进不去。只是文件夹被删了的不算：里面的也一起没了"""
     while not os.path.lexists(folder) and os.path.dirname(folder) != folder:
+        if os.path.dirname(folder) == '/Volumes':       # Mac：盘拔掉以后这一层就没了，再往上总是在的
+            return True
         folder = os.path.dirname(folder)
     return not os.path.isdir(folder)
 
