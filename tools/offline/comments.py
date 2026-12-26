@@ -322,13 +322,14 @@ class CommentStuckTest(unittest.TestCase):
 
         def serve(h, _n):
             body = json.dumps([{'id': h.path[1:], 'parent': 'root', 'text': '好', 'author': '@a'}]).encode()
-            if h.path == stuck and not half:
+            here, after = h.path == stuck, half     # 先记下：上一种情况的请求松开得晚，再看就是下一种情况的了，会替它提前点停止
+            if here and not after:
                 self.hang()
             h.send_response(200)
             h.send_header('Content-Length', str(len(body)))
             h.end_headers()
             h.wfile.write(body[:9])
-            if h.path == stuck and half:
+            if here and after:
                 self.hang()
             h.wfile.write(body[9:])
         srv = _Server(serve)

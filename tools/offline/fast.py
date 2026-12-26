@@ -1766,7 +1766,7 @@ class FastDownloadTest(unittest.TestCase):
 
     def test_rank_does_not_wait_for_dead_node(self):
         """有一个节点连不上：别的测完就开始，不陪它等；画面测过的节点，声音不用再测"""
-        asked = []
+        asked, first = [], threading.Event()
 
         class R:
             def __init__(self):
@@ -1777,11 +1777,13 @@ class FastDownloadTest(unittest.TestCase):
                 return b'x' * n if self.left >= 0 else b''
 
             def close(self):
-                pass
+                first.set()
 
         def opener(url, headers):
             asked.append(url)
-            time.sleep(6 if 'dead' in url else 0.2 if 'slow' in url else 0.02)
+            if 'slow' in url:
+                first.wait(6)           # 快的测完它才动：电脑顿一下，也不会两个一样快，或者慢到不等它了
+            time.sleep(6 if 'dead' in url else 0.05 if 'slow' in url else 0.02)
             return R()
         known = {}
         t0 = time.monotonic()

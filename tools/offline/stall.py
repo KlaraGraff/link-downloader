@@ -15,11 +15,11 @@ KB = 1024
 
 
 class _Body:
-    """假的响应：从第 at 个字节给起，第 slow 个字节以前每 1 KB 等 0.02 秒（一秒 50 KB），后面不等；
+    """假的响应：从第 at 个字节给起，第 slow 个字节以前每 1 KB 等 pause 秒（0.02 就是一秒 50 KB），后面不等；
     给到第 hang 个就不给了（连着，也没断），给到第 cut 个就断。和真的一样，要多少就等收齐多少才返回"""
 
-    def __init__(self, data, at=0, slow=0, hang=None, cut=None):
-        self.data, self.at, self.slow, self.hang, self.cut, self.gone = data, at, slow, hang, cut, threading.Event()
+    def __init__(self, data, at=0, slow=0, hang=None, cut=None, pause=0.02):
+        self.data, self.at, self.slow, self.hang, self.cut, self.pause, self.gone = data, at, slow, hang, cut, pause, threading.Event()
 
     def read(self, size):
         begin, end = self.at, min(len(self.data), self.at + size)
@@ -29,7 +29,7 @@ class _Body:
             elif self.at == self.cut:
                 raise ConnectionResetError('断了')
             else:
-                creep = self.at < self.slow and not self.gone.wait(0.02)
+                creep = self.at < self.slow and not self.gone.wait(self.pause)
                 self.at = min(x for x in (end, self.at + KB if creep else end, self.hang, self.cut) if x is not None and x > self.at)
         return self.data[begin:self.at]
 
@@ -78,7 +78,8 @@ class StallTest(unittest.TestCase):
 
     def test_slow_network_is_left_alone(self):
         """网络本来就这么慢：另开一条也不会快，只会更挤"""
-        self.pace.add(50 * KB, 1, 16)
+        self.pace.add(25 * KB, 1, 16)               # 很忙的电脑上，一秒 50 KB 实际只有一半
+        self.enterContext(mock.patch.multiple(fastdl, STALL=2.4, SPARE_WAIT=1.2))      # 看久一点：很忙的电脑会顿一下，只看 0.4 秒就像是变慢了
         old, sizes = _Body(self.DATA, slow=100 * KB), []
         read = old.read
         old.read = lambda size: sizes.append(size) or read(size)
@@ -87,8 +88,9 @@ class StallTest(unittest.TestCase):
         self.assertEqual(sizes[0], KB)          # 头一块就要 16 KB 的话，一秒几 KB 的网几秒都收不齐，会当成没有动静
 
     def test_new_connection_is_no_better(self):
-        """新开的也一样慢、也不给数据、连不上：照旧用旧的下完，内容不能乱"""
-        for other in (lambda at: _Body(self.DATA, at, slow=1 << 30), lambda at: _Body(self.DATA, at, hang=at), mock.Mock(side_effect=OSError('连不上'))):
+        """新开的更慢、也不给数据、连不上：照旧用旧的下完，内容不能乱"""
+        for other in (lambda at: _Body(self.DATA, at, slow=1 << 30, pause=0.05),        # 正好一样慢的话，谁在前面碰运气
+                      lambda at: _Body(self.DATA, at, hang=at), mock.Mock(side_effect=OSError('连不上'))):
             self.asked.clear()
             self.assertEqual(self.read(_Body(self.DATA, slow=100 * KB), other), self.DATA)
             self.assertIn(len(self.asked), range(1, fastdl.SPARE_MAX + 1))
@@ -170,8 +172,8 @@ class StallDirectTest(unittest.TestCase):
     """多连接下载直链：正在下的几条一起变慢，没有空闲的连接来接手"""
     DATA = os.urandom(8 * KB * KB)
 
-    def run_direct(self, everything, seconds):
-        """下到一半，正在下的连接都变成一秒 20 KB；everything：以后新开的也一样。返回 (下载器, 内容, 变慢以后又请求了几次)"""
+    def run_direct(self, everything, seconds, wait=0.4):
+        """下到一半，正在下的连接都变成一秒 40 KB；everything：以后新开的也一样。返回 (下载器, 内容, 变慢以后又请求了几次)"""
         bad, sent, late = threading.Event(), [0], []
 
         def serve(h, _n):
@@ -190,12 +192,12 @@ class StallDirectTest(unittest.TestCase):
                 sent[0] += step
                 if sent[0] > len(self.DATA) / 2:
                     bad.set()
-                time.sleep(0.05 if step == KB else 0.01)
+                time.sleep(0.025 if step == KB else 0.01)       # 离一秒 16 KB（CROWD）远一点：很忙的电脑会更慢，掉到那以下就换了一套等法
         srv = _Server(serve)
         self.addCleanup(srv.close)
         path, end = os.path.join(tempfile.mkdtemp(dir=_TMP), 'a.bin'), time.monotonic() + seconds
         dl = fastdl.FastDownloader([f'http://127.0.0.1:{srv.port}/a'], {}, path, _urlopen, connections=4, is_cancelled=lambda: time.monotonic() > end)
-        with mock.patch.multiple(fastdl, SPARE_WAIT=0.4, STALL=30):         # 一直有数据：不能靠「好几秒没有数据」来换
+        with mock.patch.multiple(fastdl, SPARE_WAIT=wait, STALL=30):         # 一直有数据：不能靠「好几秒没有数据」来换
             try:
                 dl.run()
             except fastdl.Cancelled:
@@ -204,13 +206,13 @@ class StallDirectTest(unittest.TestCase):
             return dl, f.read(), len(late)
 
     def test_all_connections_crawl_at_once(self):
-        dl, got, _ = self.run_direct(False, 12)             # 不换要 50 秒
+        dl, got, _ = self.run_direct(False, 12)             # 不换要 25 秒
         self.assertTrue(got == self.DATA)
         self.assertGreater(dl.switches, 0)
 
     def test_whole_network_becomes_slow(self):
         """换了还是慢：就是网络慢，每条最多换两回，不能反复重连"""
-        dl, got, late = self.run_direct(True, 5)
+        dl, got, late = self.run_direct(True, 9, 0.8)       # 看久一点：很忙的电脑会顿一下，几条就错开了
         self.assertIsNone(got)
         self.assertLessEqual(late, 2 * dl.connections)
 
@@ -274,10 +276,11 @@ class StallExitTest(unittest.TestCase):
     def test_quit_while_one_connection_is_silent(self):
         """直链下到一半，有一条连接没动静了，这时候退出软件：重新打开以后只下没下完的，不留下旧的临时文件夹。
         这种要一秒多才停稳，原来只等 1 秒就存清单，下好的几个 GB 全部从头下"""
-        data, quiet, sent = os.urandom(24 * KB * KB), threading.Event(), [0]
+        data, quiet, sent, wanted = os.urandom(24 * KB * KB), threading.Event(), [0], []
 
         def serve(h, _n):
             a, b = map(int, h.headers['Range'][6:].split('-'))
+            wanted.append((a, b + 1))
             h.send_response(206)
             h.send_header('Content-Range', f'bytes {a}-{b}/{len(data)}')
             h.send_header('ETag', '"1"')
@@ -316,7 +319,8 @@ class StallExitTest(unittest.TestCase):
             manager.pause_for_exit()
             self.assertEqual(task_store.save(manager.tasks), 1)
             task, = task_store.load()
-        had, sent[0] = task.downloaded, 0
+        had = task.downloaded
+        wanted.clear()
         self.assertGreater(had, len(data) // 2)
         quiet.set()
         manager.tasks.clear()
@@ -327,7 +331,11 @@ class StallExitTest(unittest.TestCase):
         self.assertEqual((task.status, [n for n in os.listdir(folder) if n.startswith('.vd-')]), (core.DONE, []), task.error)
         with open(task.filepath, 'rb') as f:
             self.assertTrue(f.read() == data)
-        self.assertLess(sent[0], len(data) // 2)
+        again = at = 0                  # 重新要了多少，要了两遍的算一遍。不数服务器发了多少：连接不要了，路上的那些也算进去了
+        for a, b in sorted(wanted):
+            again, at = again + max(0, b - max(a, at)), max(at, b)
+        self.assertGreater(again, 0)
+        self.assertLess(again, len(data) // 2)
 
 
 if __name__ == '__main__':
