@@ -1294,7 +1294,7 @@ class FastDownloader:
                 self._try_at, self._gap = now, TRY_GAP
             if now >= self._try_at:
                 self._tried, self._try_done, self._try_at, self._gap = now, self.done, now + self._gap, min(2 * self._gap, 6 * TRY_GAP)
-            slow = s.fetch_start < self._tried
+            slow = s.fetch_start < self._tried - SPARE_WAIT     # 前后脚刚换过的算试过了：几条不是同一刻下结论的，不然又多换一回
         self._pace.add(size, now - s.mark, 4 if s.hold > SPARE_WAIT and not s.seen else 1)      # 刚换过来的还这么慢：现在就是这个速度，记重一点，别的不用再试
         if not slow:
             s.hold = SPARE_WAIT         # 换好了，以后照常看。不还原的话越换越迟钝，要看一分多钟才下结论

@@ -487,7 +487,7 @@
         "android/app/src/main/python/bridge_clip.py"
       ],
       "max_changed_lines": 65,
-      "reason": "The shared downloader and clip reader know the requested end offset. The iOS adapter cannot check it after bytes have been written. Budget 65 covers bounded staging until EOF, exact-size checks and clip reads. The yt-dlp fallback hook and exact-size argument count under P17.",
+      "reason": "The shared downloader and clip reader know the requested end offset. The iOS adapter cannot check it after bytes have been written. Budget 65 covers bounded staging until EOF, exact-size checks and clip reads. The yt-dlp fallback hook and exact-size argument count under P17. One line outside strict mode: connections renewed just before the periodic renewal round starts count as already renewed, otherwise they were renewed a third time (offline.stall test_whole_network_becomes_slow failed 20 of 80 runs on unchanged v2.9.8). Remove that line when upstream fixes it.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Support strict Content-Range checks on clients that require exact chunks."
