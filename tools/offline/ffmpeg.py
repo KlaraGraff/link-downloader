@@ -835,9 +835,9 @@ class SectionTroubleTest(unittest.TestCase):
         def quick(formats, *rest):  # 等的时间都改短
             args = real(formats, *rest)
             args = {k: [{'20000000': '2000000', '8': '1'}.get(x, x) for x in v] for k, v in args.items()}
-            for k, v in args.items():   # 要跳的不比接收缓冲区远，ffmpeg 就用原来的连接读过去，碰不到这里要试的断开。Mac、Linux 的缓冲区大，定小一点
+            for k, v in args.items():   # 要跳的不比接收缓冲区远，ffmpeg 就用原来的连接读过去，碰不到这里要试的断开。Mac、Linux 的缓冲区大，不让它看
                 if '-reconnect' in v:
-                    v += ['-recv_buffer_size', '65536']
+                    v += ['-short_seek_size', '1']
             return args
         for p in (mock.patch.object(ffdl, 'input_args', quick), mock.patch.object(ffdl._Job, 'SAY', 0.5),
                   mock.patch.object(ffdl._Job, 'STALL', 3), mock.patch.object(core.DownloadManager, 'CUT_GAP', 0.2)):
@@ -1017,6 +1017,7 @@ class SectionTroubleTest(unittest.TestCase):
             with self.subTest(how), mock.patch.object(ffdl._Job, 'STALL', 1.5):
                 began = time.monotonic()
                 task, _ = self.cut(how, 99)
+                self.assertLess(self.times, 99)         # 真的断过
                 self.assertEqual((task.status, task.error[:len(want)]), (core.FAILED, want))
                 self.assertLess(time.monotonic() - began, 40)       # 平时几秒，以前一直等下去
 
