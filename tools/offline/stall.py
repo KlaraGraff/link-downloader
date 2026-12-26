@@ -80,7 +80,7 @@ class StallTest(unittest.TestCase):
         """网络本来就这么慢：另开一条也不会快，只会更挤"""
         self.pace.add(25 * KB, 1, 16)               # 很忙的电脑上，一秒 50 KB 实际只有一半
         self.enterContext(mock.patch.multiple(fastdl, STALL=2.4, SPARE_WAIT=1.2))      # 看久一点：很忙的电脑会顿一下，只看 0.4 秒就像是变慢了
-        old, sizes = _Body(self.DATA, slow=100 * KB), []
+        old, sizes = _Body(self.DATA, slow=160 * KB), []       # 要比 STALL 久：一直有数据，就不能当成没有动静
         read = old.read
         old.read = lambda size: sizes.append(size) or read(size)
         self.assertEqual(self.read(old, lambda at: _Body(self.DATA, at)), self.DATA)
@@ -280,7 +280,8 @@ class StallExitTest(unittest.TestCase):
 
         def serve(h, _n):
             a, b = map(int, h.headers['Range'][6:].split('-'))
-            wanted.append((a, b + 1))
+            if b:                       # 只要一个字节的是在问文件多大，不算
+                wanted.append((a, b + 1))
             h.send_response(206)
             h.send_header('Content-Range', f'bytes {a}-{b}/{len(data)}')
             h.send_header('ETag', '"1"')
@@ -319,7 +320,7 @@ class StallExitTest(unittest.TestCase):
             manager.pause_for_exit()
             self.assertEqual(task_store.save(manager.tasks), 1)
             task, = task_store.load()
-        had = task.downloaded
+        had, sent[0] = task.downloaded, 0
         wanted.clear()
         self.assertGreater(had, len(data) // 2)
         quiet.set()
@@ -336,6 +337,7 @@ class StallExitTest(unittest.TestCase):
             again, at = again + max(0, b - max(a, at)), max(at, b)
         self.assertGreater(again, 0)
         self.assertLess(again, len(data) // 2)
+        self.assertLess(sent[0], len(data))         # 也不能把同一段下好几遍
 
 
 if __name__ == '__main__':
