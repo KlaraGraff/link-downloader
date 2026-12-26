@@ -781,6 +781,7 @@ def listed():
 # 名单是在 Windows 上写的。设置里「软件更新」那一条，Mac 版写的是另外两句（settings_dialog 里按系统分）
 MAC = sys.platform == 'darwin'
 ABOUT = ('SettingsPanel', '文字', '新版本发布在 GitHub。用安装包装的可以在软件里直接下载并安装；免安装版下载新的压缩包，解压成一个新的文件夹来用。设…')
+VERSION = ('SettingsPanel', '文字', '当前版本 {APP_VERSION}')
 MAC_ABOUT = {('SettingsPanel', '文字', '当前版本 N.N.N（Mac 移植版）'),
              ('SettingsPanel', '文字', '这是按 GPL-N.N 维护的非官方 Mac 版，新版本发布在 GitHub。有新版本时可在浏览器打开下载页获取 DMG…')}
 
@@ -792,13 +793,17 @@ def same_as_list(test):
         return
     want = listed()
     if MAC:
-        want = {name: MAC_ABOUT | items - {ABOUT} if ABOUT in items else items for name, items in want.items()}
+        want = {name: MAC_ABOUT | items - {ABOUT, VERSION} if ABOUT in items else items for name, items in want.items()}
     if not ai_assistant.AVAILABLE:      # 别的系统上设置里没有「AI 助手」这一页
         want = {name: {tuple(x.replace(' ¦ AI 助手', '') for x in item) for item in items} for name, items in want.items()}
     # Mac 用系统自己的红绿灯，窗口里没有画出来的这几个按钮
     native = {('MainWindow', '按钮', x) for x in ('最小化', '最大化', '还原', '关闭')} if sys.platform != 'win32' else ()
     gone = [x for x in sorted(want.get(test, ())) if x not in WORDS and x not in native]
     more = [x for x in WORDS if not any(x in had for had in want.values())]
+    if sys.platform != 'win32':         # 详情的标题按宽度省略：字宽的系统上断得早。前面的字要对得上名单里省略的那一条
+        cut = {x[2][:-1] for had in want.values() for x in had if x[0] == 'DetailsDialog' and x[2].endswith('…')}
+        more = [x for x in more if not (x[0] == 'DetailsDialog' and x[2].endswith('…') and len(x[2]) > 20
+                                        and any(full.startswith(x[2][:-1]) for full in cut))]
     if gone or more:
         raise AssertionError('看得见的东西和 tools/gui_items.txt 不一样（界面真的改了的话，怎么重新写见 guikit.py 开头）：'
                              + ''.join(f'\n  少了  {"  ".join(x)}' for x in gone) + ''.join(f'\n  多了  {"  ".join(x)}' for x in more))

@@ -1959,7 +1959,7 @@ class FastFDTest(unittest.TestCase):
                         seen.append(d['downloaded_bytes'])
                         if seen[-1] > half:
                             stop.set()
-                srv = FastDownloadTest._range_server(data, delay=lambda a: 0.02, strong=strong, busy=busy)
+                srv = FastDownloadTest._range_server(data, delay=lambda a: 0.02 if on.is_set() else 0.1, strong=strong, busy=busy)     # 停之前慢一点：电脑忙的时候，进度还没报就下完了
                 self.addCleanup(srv.close)
                 out, url = tempfile.mkdtemp(dir=_TMP), f'http://127.0.0.1:{srv.port}/v'
                 with self.assertRaises(DownloadCancelled):
