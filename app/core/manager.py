@@ -1048,6 +1048,7 @@ class DownloadManager:
                     # 重新下载时只换掉开始时就在那里的那张。只记一次：途中出现或改过的，暂停、重试以后也不动
                     there = ((path, core.existing_variant(path, video=job[4])) for job, path in zip(jobs, paths))
                     task.gallery_old = {path: [old, signature(old), False] for path, old in there if old}
+                    task.files.unsaved = True       # 这份名单要尽快存盘
                 ydl.vd_gallery_files, ydl.vd_gallery_replace = True, {}
                 for job, path in zip(jobs, paths):
                     if task.overwrite:
@@ -1060,7 +1061,7 @@ class DownloadManager:
                     else:
                         have = core.existing_variant(path, video=job[4])
                     if have:
-                        record(job, have, existing=True)
+                        record(job, have, existing=not task.overwrite)       # 重新下载的都是这次下的，刚核对过
                         saved.append(have)
                         got['bytes'] += _file_size(have)
                         got['done'] += 1

@@ -250,8 +250,23 @@ class GalleryCollisionTest(unittest.TestCase):
                 self.assertEqual(self.requests[done:], [who + '11'])       # the rest was already downloaded again
                 self.assertEqual(names[12].read_bytes(), b'personal')
                 self.assertEqual(names[2].read_bytes(), b'edited')
+                self.assertEqual(len(task.outputs), 12)
                 self.assertEqual(sum(p.read_bytes() == b'\xff\xd8\xff' + f'{who}12'.encode() for p in folder.iterdir()), 1)
                 self.manager.remove(task)
+
+    def test_saved_before_the_list_of_old_pictures_replaces_nothing(self):
+        from app import task_store
+        info = dict(id='Q', title='Shared', extractor_key='Fixture', webpage_url='https://example.invalid/Q',
+                    vd_gallery=[dict(url='https://example.invalid/Q1', ext='png')])
+        video = core.ParsedVideo(info['webpage_url'], info, 'Shared', 'Fixture', 0, '', core.gallery_options(info))
+        task = core.DownloadTask(video, video.options[0], str(self.folder))
+        task.overwrite = True
+        for status, want in ((core.QUEUED, None), (core.RUNNING, {})):
+            task.status = status
+            path = self.folder / 'tasks.json'
+            path.write_text(json.dumps(task_store._snapshot([task])), encoding='utf-8')
+            with patch.object(task_store, 'PATH', str(path)):
+                self.assertEqual(task_store.load()[0].gallery_old, want)
 
     def test_failed_copy_keeps_in_place_edit(self):
         from app.task_files import _copy_new

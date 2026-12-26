@@ -48,6 +48,7 @@ class DownloadTask:
     _expected_name: str
     pick: tuple | None  # 图文：只下其中几张（第几张，从 1 起，排好序的元组）；None = 全部
     overwrite: bool  # 用户确认「重新下载」时覆盖已有文件
+    gallery_old: dict | None  # 图文「重新下载」：{位置: [文件, 签名, 是不是这次下的]}，第一次开始时记下。暂停、重试、重开软件都照这份
     save_subs: bool
     save_danmaku: bool
     extras: list
@@ -105,7 +106,7 @@ class DownloadTask:
                            and video.info.get('extractor_key') not in ('Pixiv', 'PixivNovel'))
         self.pick = None
         self.overwrite = False
-        self.gallery_old = None     # 图文「重新下载」：{位置: [文件, 签名, 是不是这次下的]}，第一次开始时记下。暂停、重试、重开软件都照这份
+        self.gallery_old = None
         self.save_subs = True
         self.save_danmaku = True
         self.extras = []

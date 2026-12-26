@@ -106,6 +106,9 @@ def _snapshot(tasks):
                     keys = ('format_id', 'width', 'height', 'vcodec', 'acodec', 'filesize')
                     info['formats'] = [{k: f[k] for k in keys if k in f} for f in slim[1].get('formats', [])]
                 refresh = True
+        listed = t.gallery_old
+        if listed is None and t.overwrite and t.status == core.RUNNING:
+            listed = {}                 # 已经开始、名单还没记好：这时候闪退的话，以后一张也不换，另存
         items.append({
             # 点了取消、还没停下来：下次打开只清掉半成品，不再列出来
             'canceled': t._stop == 'cancel' and t.status in (core.RUNNING, core.MERGING),
@@ -120,7 +123,7 @@ def _snapshot(tasks):
             'save_danmaku': t.save_danmaku, 'overwrite': t.overwrite, 'section': t.section, 'precise': t.precise,
             'cloud': t.cloud, 'cloud_account': t.cloud_account if t.cloud else '',
             'expected_name': t._expected_name, 'files': t.files.dump(),
-            'pick': list(t.pick) if t.pick else None, 'gallery_old': t.gallery_old,
+            'pick': list(t.pick) if t.pick else None, 'gallery_old': listed,
             'progress': t.progress, 'downloaded': t.downloaded, 'total': t.total,
             'skipped': t._frag.dump(),              # 跳过了哪几片：下完以后要告诉用户缺了多少
         })
