@@ -34,7 +34,7 @@ class SavedSizesTest(unittest.TestCase):
         for done in (10, 10.5, 10.5):
             manager._on_progress(self.task, {'status': 'downloading', 'downloaded_bytes': done, 'total_bytes_estimate': 100.5,
                                              'info_dict': {'format_id': 'v'}})
-        self.assertAlmostEqual(self.task.progress, 10.5 / 100.5)
+        self.assertAlmostEqual(self.task.progress, 10.5 / 100)      # the estimate is a whole number from the start
         task_store.save([self.task])
         saved, = json.loads(self.path.read_text())
         self.assertEqual([type(saved[k]) for k in ('downloaded', 'total')], [int, int])

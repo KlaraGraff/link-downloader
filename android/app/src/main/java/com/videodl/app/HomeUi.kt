@@ -35,7 +35,12 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -43,6 +48,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.edit
 import kotlinx.coroutines.launch
 
 private fun clipboardText(ctx: Context): String {
@@ -52,9 +58,23 @@ private fun clipboardText(ctx: Context): String {
 
 // ================================================================ 侧边栏（像 Claude 手机版：打开时占满整个屏幕）
 
+/** 只折叠侧边栏，和隐藏单个分区、历史页的筛选互不影响。 */
+internal class DrawerGroups(initial: Set<String>, private val save: (Set<String>) -> Unit) {
+    private var folded by mutableStateOf(initial)
+    fun expanded(kind: String) = kind !in folded
+    fun toggle(kind: String) {
+        folded = if (expanded(kind)) folded + kind else folded - kind
+        save(folded)
+    }
+}
+
 @Composable
 internal fun Drawer(vm: MainViewModel, page: String, onNavigate: (String) -> Unit, onNew: () -> Unit,
                    onSection: (Long) -> Unit, goHome: () -> Unit) {
+    val groups = remember(vm) {
+        val key = "drawer_folded"
+        DrawerGroups(vm.prefs.getStringSet(key, null).orEmpty()) { folded -> vm.prefs.edit { putStringSet(key, folded) } }
+    }
     Surface(color = P.bg, modifier = Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 14.dp)) {
             Row(Modifier.fillMaxWidth().height(72.dp).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -76,13 +96,24 @@ internal fun Drawer(vm: MainViewModel, page: String, onNavigate: (String) -> Uni
                 }
                 // 视频分区：下载好的视频；网盘分区：网盘分享的解析记录（点开后点一下就重新解析）
                 for ((kind, title) in listOf("video" to "视频分区", "pan" to "网盘分区")) {
+                    val expanded = groups.expanded(kind)
                     item(key = "head-$kind") {
-                        Row(Modifier.padding(start = 10.dp, top = if (kind == "pan") 12.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = P.text3, modifier = Modifier.weight(1f))
-                            RoundIcon(LineIcons.Plus, { vm.sectionEditor = SectionEdit(null, null, kind) }, size = 38.dp, iconSize = 19.dp)
+                        Row(Modifier.padding(top = if (kind == "pan") 8.dp else 0.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Row(Modifier.weight(1f).clip(RoundedCornerShape(12.dp))
+                                .clickable(role = Role.Button, onClickLabel = if (expanded) "收起" else "展开") { groups.toggle(kind) }
+                                .semantics { stateDescription = if (expanded) "已展开" else "已收起" }
+                                .heightIn(min = 48.dp).padding(horizontal = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                LIcon(if (expanded) LineIcons.ChevronDown else LineIcons.ChevronRight, P.text3, 19.dp)
+                                Spacer(Modifier.width(8.dp))
+                                Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = P.text3)
+                            }
+                            RoundIcon(LineIcons.Plus, {
+                                if (!groups.expanded(kind)) groups.toggle(kind)
+                                vm.sectionEditor = SectionEdit(null, null, kind)
+                            }, size = 48.dp, iconSize = 19.dp, modifier = Modifier.semantics { contentDescription = "新建$title" })
                         }
                     }
-                    items(vm.sections.filter { it.kind == kind && !it.hidden }, key = { "s${it.id}" }) { s ->
+                    if (expanded) items(vm.sections.filter { it.kind == kind && !it.hidden }, key = { "s${it.id}" }) { s ->
                         DrawerItem(LineIcons.named(s.icon), s.name, page == "history" && vm.historySection == s.id,
                             trailing = if (s.count > 0) "${s.count}" else "",
                             onLongClick = { vm.sectionEditor = SectionEdit(s, null, s.kind) }) {
@@ -147,14 +178,14 @@ private fun RecentRow(h: HistoryRecord, vm: MainViewModel, goHome: () -> Unit) {
 }
 
 internal fun openRecord(ctx: Context, h: HistoryRecord, vm: MainViewModel) {
-    if (h.exists) openSaved(ctx, h.uri, vm)
+    if (h.exists) openSaved(ctx, h.uri, vm, h.isText)
     else vm.toast("文件已被删除，可以长按选「重新解析」再下载一次")
 }
 
 /** 打开以前下载的文件：记录里没存类型，问系统（视频、音频、图文的图片、GIF 都有） */
-internal fun openSaved(ctx: Context, uri: String, vm: MainViewModel) {
+internal fun openSaved(ctx: Context, uri: String, vm: MainViewModel, text: Boolean) {
     val u = Uri.parse(uri)
-    openUri(ctx, u, runCatching { ctx.contentResolver.getType(u) }.getOrNull() ?: "video/*", vm)
+    openUri(ctx, u, if (text) "text/plain" else runCatching { ctx.contentResolver.getType(u) }.getOrNull() ?: "video/*", vm)
 }
 
 /** 一条下载记录的菜单（侧边栏、历史记录、搜索通用） */
@@ -162,7 +193,9 @@ internal fun openSaved(ctx: Context, uri: String, vm: MainViewModel) {
 internal fun RecordMenu(h: HistoryRecord, vm: MainViewModel, expanded: Boolean, onDismiss: () -> Unit, goHome: () -> Unit) {
     val ctx = LocalContext.current
     DropdownMenu(expanded, onDismiss, containerColor = P.surface, shape = RoundedCornerShape(14.dp)) {
-        if (h.exists) MenuItem(LineIcons.PlayCircle, "打开") { onDismiss(); openSaved(ctx, h.uri, vm) }
+        if (h.exists) MenuItem(if (h.isText) LineIcons.Book else LineIcons.PlayCircle, "打开") {
+            onDismiss(); openRecord(ctx, h, vm)
+        }
         MenuItem(LineIcons.Info, "详细信息") { onDismiss(); vm.detailsOf = h }
         MenuItem(LineIcons.Edit, "重命名") { onDismiss(); vm.renaming = h }
         MenuItem(LineIcons.FolderMove, "移至分区") { onDismiss(); vm.moving = h }
@@ -192,10 +225,11 @@ internal fun HomeScreen(vm: MainViewModel, focus: FocusRequester, openDrawer: ()
             val active = vm.tasks.count { it.active } + PanEngine.activeCount
             Box {
                 RoundIcon(LineIcons.Download, goTasks, size = 46.dp, iconSize = 24.dp, tint = P.text)
-                if (active > 0) Text("$active", color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                // 行高不写就是正文的 24，角标会被拉成竖着的椭圆。最小宽度跟着行高走，字调大了也还是圆的
+                if (active > 0) Text("$active", color = Color.White, fontSize = 10.sp, lineHeight = 16.sp, fontWeight = FontWeight.Bold,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.align(Alignment.TopEnd).padding(top = 6.dp, end = 4.dp).clip(CircleShape)
-                        .background(P.brand).widthIn(min = 16.dp).padding(horizontal = 4.dp))
+                        .background(P.brand).widthIn(min = with(LocalDensity.current) { 16.sp.toDp() }).padding(horizontal = 4.dp))
             }
         }
         // 有新版本：不弹窗打断，只在这里放一条小提示，点开才显示更新窗口
@@ -261,11 +295,18 @@ private fun ResultList(vm: MainViewModel) {
                 Column(Modifier.weight(1f)) {
                     Text("解析结果", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = P.text)
                     val lists = vm.items.count { it.state == "list" }
-                    val videos = vm.items.size - lists
-                    Text(listOfNotNull(if (videos > 0) "$ok / $videos 个视频" else null,
+                    val total = vm.items.size - lists
+                    val galleries = vm.items.count { it.state == "ok" && it.gallery.isNotEmpty() }
+                    val unit = when {
+                        vm.items.any { it.platform == "Pixiv" || it.loginSite == PIXIV.key } -> "个作品"
+                        galleries == 0 -> "个视频"
+                        galleries == total -> "篇图文"
+                        else -> "个作品"
+                    }
+                    Text(listOfNotNull(if (total > 0) "$ok / $total $unit" else null,
                         if (lists > 0) "$lists 个列表" else null,
-                        shares.count { it.provider != "torrent" }.let { n -> if (n > 0) "$n 个网盘分享" else null },
-                        shares.count { it.provider == "torrent" }.let { n -> if (n > 0) "$n 个种子" else null },
+                        shares.count { it.originalProvider != "torrent" }.let { n -> if (n > 0) "$n 个网盘分享" else null },
+                        shares.count { it.originalProvider == "torrent" }.let { n -> if (n > 0) "$n 个种子" else null },
                         if (channels.isNotEmpty()) "${channels.size} 个 Telegram 对话" else null).joinToString(" · ") +
                         (if (busy > 0) " · 正在解析 $busy 个" else "") + if (failed > 1) " · $failed 个没成功" else "",
                         fontSize = 12.sp, color = P.text3)
@@ -273,8 +314,8 @@ private fun ResultList(vm: MainViewModel) {
                 if (failed > 1) RoundIcon(LineIcons.Refresh, { vm.retryFailed() }, size = 38.dp, iconSize = 19.dp)
                 RoundIcon(LineIcons.Trash, { vm.clearItems() }, size = 38.dp, iconSize = 19.dp)
                 Spacer(Modifier.width(4.dp))
-                PrimaryButton("全部下载", icon = LineIcons.Download, enabled = ok > 0 || shares.any { it.state == "list" } ||
-                    channels.any { it.state == "list" }) { vm.downloadAll() }
+                PrimaryButton("全部下载", icon = LineIcons.Download, enabled = ok > 0 || shares.any { it.readyForBatch } ||
+                    channels.any { it.readyForBatch }) { vm.downloadAll() }
             }
         }
         items(cards, key = { it.cardKey }, contentType = { it::class }) {
@@ -339,16 +380,23 @@ private fun Composer(vm: MainViewModel, focus: FocusRequester) {
                 }
                 Spacer(Modifier.width(8.dp))
                 // 仅音频时不生成弹幕版（弹幕是画在画面上的），胶囊上也不写
-                val summary = listOfNotNull(if (vm.wantAudioOnly) "仅音频" else null, if (vm.wantSubs) "字幕" else null,
+                val quality = when {
+                    vm.wantAudioOnly -> "仅音频"
+                    vm.defaultRes > 0 -> VIDEO_RESOLUTIONS[vm.defaultRes]
+                    else -> null
+                }
+                val summary = listOfNotNull(quality, if (vm.wantSubs) "字幕" else null,
                     if (vm.wantCover) "封面" else null, if (vm.wantDanmaku && !vm.wantAudioOnly) "弹幕版" else null)
                     .joinToString(" · ").ifEmpty { "仅视频" }
-                Row(Modifier.clip(CircleShape).background(P.chip).clickable { sheet = true }
-                    .padding(start = 14.dp, end = 10.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(summary, fontSize = 14.sp, color = P.text2, maxLines = 1)
-                    Spacer(Modifier.width(4.dp))
-                    LIcon(LineIcons.ChevronDown, P.text3, 16.dp)
+                Box(Modifier.weight(1f).padding(end = 8.dp)) {
+                    Row(Modifier.clip(CircleShape).background(P.chip).clickable { sheet = true }
+                        .padding(start = 14.dp, end = 10.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(summary, fontSize = 14.sp, color = P.text2, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false))
+                        Spacer(Modifier.width(4.dp))
+                        LIcon(LineIcons.ChevronDown, P.text3, 16.dp)
+                    }
                 }
-                Spacer(Modifier.weight(1f))
                 if (text.isBlank()) RoundIcon(LineIcons.Clipboard, { pasteAndParse() }, style = "primary", size = 40.dp, iconSize = 20.dp)
                 else RoundIcon(LineIcons.ArrowUp, { vm.submit(text); text = ""; focusManager.clearFocus() }, style = "accent",
                     size = 40.dp, iconSize = 21.dp)

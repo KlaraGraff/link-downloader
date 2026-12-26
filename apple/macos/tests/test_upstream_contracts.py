@@ -54,16 +54,25 @@ class UpstreamContractTests(unittest.TestCase):
         self.assertTrue(callable(core.ffmpeg_dir))
 
     def test_gui_upstream_signatures(self):
-        from app import gui, hotkey, pan, pan_ui, single_instance, update_ui
+        from app import gui, hotkey, pan, single_instance, ui_kit, update_ui
 
         self.assertIn("instance", inspect.signature(gui.run).parameters)
         self.assertEqual(list(inspect.signature(gui.setup_app).parameters), ["argv"])
         self.assertIn("seq", inspect.signature(hotkey.parse).parameters)
         self.assertTrue(hasattr(hotkey, "GlobalHotkey"))
-        self.assertEqual(list(inspect.signature(pan_ui.reveal).parameters), ["path"])
+        self.assertEqual(list(inspect.signature(ui_kit.reveal_in_explorer).parameters), ["path", "inside"])
         self.assertTrue(hasattr(update_ui, "APP_VERSION"))
         self.assertTrue(hasattr(single_instance, "SingleInstance"))
         self.assertTrue(callable(pan.engine_path))
+
+    def test_mac_instance_has_every_upstream_method(self):
+        # The window polls the instance several times a second; a missing method fails on every poll.
+        from app.single_instance import SingleInstance
+        from apple.macos.adapters.single_instance import MacSingleInstance
+
+        wanted = {n for n, f in vars(SingleInstance).items() if callable(f) and not n.startswith("_")}
+        self.assertLessEqual(wanted, set(vars(MacSingleInstance)))
+        self.assertFalse(MacSingleInstance.ai_requested(None))
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS only")
     def test_zero_arg_stay_awake_auto_releases(self):
@@ -160,7 +169,7 @@ class UpstreamContractTests(unittest.TestCase):
         self.assertEqual(theme.DEFAULT_SANS, "PingFang SC")
         self.assertEqual(theme.MONO, "Menlo")
         self.assertEqual(theme.DEFAULT_LATIN, "Helvetica Neue")
-        self.assertTrue(callable(pan._extra_env))
+        self.assertTrue(callable(pan.extra_env))
         self.assertEqual(gui.APP_VERSION, DISPLAY_VERSION)
         self.assertEqual(gui.GITHUB_URL, f"https://github.com/{FORK_REPO}")
         self.assertEqual(settings_dialog.APP_VERSION, DISPLAY_VERSION)

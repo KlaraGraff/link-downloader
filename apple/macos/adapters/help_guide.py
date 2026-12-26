@@ -7,6 +7,7 @@ from apple.macos.wording import wording
 _installed = False
 
 _WIN_SMARTSCREEN_PREFIX = "Windows 提示「已保护你的电脑」"
+_AI_PREFIX = "让 AI 工具帮你下载"          # the helper program exists for Windows only (app/ai_assistant.py)
 _MAC_GATEKEEPER_ITEM = {
     "t": "macOS 提示「无法验证开发者」/ 打不开",
     "pc": (
@@ -15,6 +16,15 @@ _MAC_GATEKEEPER_ITEM = {
         "· 这是非官方的 Mac 移植版，需要 Apple 芯片和 macOS 15 或更新的系统。"
     ),
 }
+
+_UPDATE_PREFIX = "更新软件：在哪里更新？"
+_MAC_UPDATE_TEXT = (
+    "· 在设置 → 关于 → 致谢，点「查看或收起」可离线阅读随包许可原文。\n"
+    "· 有新版本时，左下角头像上面会出现「新版本 … · 查看」；也可以到 设置 → 关于 点「检查更新」。\n"
+    "· Mac 版在浏览器里打开下载页，下载新的 DMG，退出软件后把新版拖进「应用程序」，选「替换」。设置、登录、历史记录都还在。"
+)
+# Lines about parts that only the Windows version has.
+_WIN_ONLY_LINES = ("· 下载时，任务栏的软件图标上显示总进度",)
 
 
 def install() -> None:
@@ -27,14 +37,20 @@ def install() -> None:
 
     def mac_text(e, platform):
         text = orig_text(e, platform)
-        return wording(text) if platform == "pc" else text
+        if platform != "pc":
+            return text
+        return wording("\n".join(x for x in text.split("\n") if not x.startswith(_WIN_ONLY_LINES)))
 
     def mac_items(entries, platform):
         if platform == "pc":
             mapped = []
             for e in entries:
+                if str(e.get("t", "")).startswith(_AI_PREFIX):
+                    continue
                 if str(e.get("t", "")).startswith(_WIN_SMARTSCREEN_PREFIX):
                     mapped.append({**e, **_MAC_GATEKEEPER_ITEM})
+                elif str(e.get("t", "")).startswith(_UPDATE_PREFIX):
+                    mapped.append({**e, "pc": _MAC_UPDATE_TEXT})
                 else:
                     mapped.append(e)
             entries = mapped

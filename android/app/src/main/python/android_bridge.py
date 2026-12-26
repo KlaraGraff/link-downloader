@@ -75,6 +75,7 @@ def init(files_dir, cache_dir, crypto=None):
     from app import core
     from app.history import History
     _core = core
+    core.fragfix.aes_cbc = _part_download._aes_cbc          # 要在第一次用 yt-dlp 之前
     # 导入的登录信息（如 YouTube cookies）放在 App 私有目录，解析核心自动读取（和电脑版的 cookies 文件夹同一机制）
     core.COOKIE_DIR = os.path.join(files_dir, 'cookies')
     os.makedirs(core.COOKIE_DIR, exist_ok=True)
@@ -172,7 +173,8 @@ _page_watch = None                   # 后台打开网页、自动播放，看�
 def set_page_fetcher(f):
     """App 启动时由 Kotlin 传入 PageFetcher：用隐藏的网页组件打开网页，拿源码（抖音实况图）、找视频地址（没有专门解析器的网站）"""
     global _page_watch
-    from app import sniffer
+    from app import douyin_posts, sniffer
+    douyin_posts.phone = f
     _core.page_fetch = lambda url, marks: f.fetch(url, '\n'.join(marks)) or None
     _page_watch = lambda url, note=None: json.loads(f.watch(url, sniffer.AUTOPLAY_JS, 25000, note))
 
@@ -218,6 +220,7 @@ _list_record = _part_parse._list_record
 _list_sheet = _part_parse._list_sheet
 collection_switch = _part_parse.collection_switch
 collection_more = _part_parse.collection_more
+pixiv_verify_private = _part_parse.pixiv_verify_private
 bili_favorites = _part_parse.bili_favorites
 _is_full_video = _part_parse._is_full_video
 _playlist_result = _part_parse._playlist_result
@@ -272,13 +275,17 @@ danmaku_prepare = _part_extras.danmaku_prepare
 _download_subs = _part_extras._download_subs
 
 history_add = _part_history.history_add
+gallery_name = _part_history.gallery_name
 history_item = _part_history.history_item
 video_resume_token = _part_resume.video_resume_token
 video_resume = _part_resume.video_resume
 output_identity = _part_history.output_identity
 history_outputs = _part_history.history_outputs
 history_details = _part_history.history_details
+parsed_details = _part_history.parsed_details
 history_list = _part_history.history_list
+history_targets = _part_history.history_targets
+history_delete_selected = _part_history.history_delete_selected
 history_sections = _part_history.history_sections
 section_create = _part_history.section_create
 parse_add = _part_history.parse_add

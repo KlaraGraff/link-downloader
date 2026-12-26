@@ -175,7 +175,7 @@ final class LivePanEngineTests: XCTestCase {
             case "ping":
                 reply("\"1.1.0\"")
             case "detect":
-                reply(#"{"shares":[{"provider":"baidu","providerName":"百度网盘","url":"https://pan.baidu.com/s/1abc","id":"1abc","pwd":"xy12"}],"direct":[],"unknown":[]}"#)
+                reply(#"{"shares":[{"provider":"baidu","providerName":"百度网盘","url":"https://pan.baidu.com/s/1abc","id":"1abc","pwd":"xy12"},{"provider":"uc","providerName":"UC网盘","url":"https://drive.uc.cn/s/abcdef","id":"abcdef","pwd":""}],"direct":[],"unknown":[]}"#)
             case "openShare":
                 let pwd = params["pwd"] as? String ?? ""
                 reply(#"{"sessionId":"sess-1","provider":"baidu","providerName":"百度网盘","title":"测试合集","entries":[{"id":"e1","name":"video.mp4","isDir":false,"size":1024,"path":"video.mp4","modTime":1700000000}],"needPassword":\#(pwd.isEmpty ? "true" : "false"),"passwordLabel":"提取码","wrongPassword":false,"downloadNote":""}"#)
@@ -192,7 +192,7 @@ final class LivePanEngineTests: XCTestCase {
             case "stageNote":
                 reply(#"{"text":"需要临时转存 2 GB","warn":true,"login":true}"#)
             case "accounts":
-                reply(#"[{"provider":"quark","providerName":"夸克网盘","loggedIn":true,"expired":false,"checked":true,"uid":"u1","nickname":"Maple","vip":"SVIP","isVip":true,"expiresAt":1800000000,"canLogin":true,"note":""}]"#)
+                reply(#"[{"provider":"quark","providerName":"夸克网盘","loggedIn":true,"expired":false,"checked":true,"uid":"u1","nickname":"Maple","vip":"SVIP","isVip":true,"expiresAt":1800000000,"canLogin":true,"note":""},{"provider":"xunlei","providerName":"迅雷云盘","loggedIn":false,"canLogin":true}]"#)
             case "startQR":
                 reply(#"{"id":"qr-1","image":"data:image/png;base64,AAAA","hint":"扫码","link":"https://example.com/auth"}"#)
             case "pollQR":
@@ -295,6 +295,7 @@ final class LivePanEngineTests: XCTestCase {
 
         // Accounts & Captcha
         let accounts = try await engine.accounts()
+        XCTAssertEqual(accounts.map(\.provider), [.quark], "drives without screens must not appear as 直链")
         XCTAssertEqual(accounts.first?.nickname, "Maple")
         XCTAssertEqual(accounts.first?.vipLabel, "SVIP")
 

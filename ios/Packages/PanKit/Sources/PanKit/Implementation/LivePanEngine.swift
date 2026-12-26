@@ -263,7 +263,7 @@ public actor LivePanEngine: PanEngine {
         do {
             let data = try await callRPC(method: "detect", params: Params(text: text), timeout: config.fastRequestTimeout)
             let wire = try PanWireParser.decodeResult(WireDetectResult.self, from: data, method: "detect")
-            return (wire.shares ?? []).map { $0.toDomain() }
+            return (wire.shares ?? []).filter { !isProviderWithoutScreens($0.provider) }.map { $0.toDomain() }
         } catch {
             return []
         }
@@ -386,7 +386,7 @@ public actor LivePanEngine: PanEngine {
         let data = try await callRPC(method: "accounts", params: WireEmptyParams(), timeout: config.defaultRequestTimeout)
         guard let data else { return [] }
         let wire = try PanWireParser.decodeResult([WireAccountView].self, from: data, method: "accounts")
-        return wire.map { $0.toDomain() }
+        return wire.filter { !isProviderWithoutScreens($0.provider) }.map { $0.toDomain() }
     }
 
     public func startQRLogin(provider: PanProvider) async throws -> PanQRLogin {

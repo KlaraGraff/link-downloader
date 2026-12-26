@@ -94,9 +94,10 @@ if HAVE_QT:
     )
 
     from app import (
-        app_update, bili_lists, bilibili, browser, collection, comments, core, core_update, explain, gui, library_ui,
-        page_sniff, pan, pan_ui, runtime_update, secure_store, sniffer, titlebar, ui,
+        ai_assistant, app_update, bili_lists, bilibili, browser, collection, comments, core, core_update, explain, gui, library_ui,
+        page_sniff, pan, runtime_update, secure_store, sniffer, titlebar, ui,
     )
+    WORKER, REVEAL = core.DownloadManager._worker, gui.reveal_in_explorer        # 搭台以后换成了假的；要真的走一遍的测试用它换回来
 
 
 # ------------------------------------------------------------ 收毛病
@@ -289,6 +290,7 @@ def fake_download(*_a, **_k):
 
 def guard():
     """要换掉的：[(对象, 属性, 换成什么)]"""
+    from app import uc_login, xunlei
     net = deny('想连网', lambda *a, **k: a[-1] if a else k)
     out = [
         # 网络：本机地址也拦（系统代理就在本机，连它等于上网了）。curl 不走 Python 的 socket，start() 里让它装作没装
@@ -297,11 +299,11 @@ def guard():
         # 开程序：换 __init__，不换整个类（yt_dlp 会继承它）。QProcess 是另一条路（设置里更新内核用它跑 pip）
         (subprocess.Popen, '__init__', deny('想开程序', lambda _self, args=(), *_a, **_k: args)),
         (QProcess, 'start', deny('想开程序', lambda *a: a[1:])),
+        (QProcess, 'startDetached', deny('想开程序', lambda *a: a)),
         (os, 'startfile', opened('startfile')), (QDesktopServices, 'openUrl', opened('openUrl')),
         # 各页和控件也会直接导入这个函数，逐处替换，真正的进程启动仍由上面拦截。
         *((mod, 'reveal_in_explorer', opened('reveal')) for mod in app_modules().values()
           if vars(mod).get('reveal_in_explorer') is gui.reveal_in_explorer),
-        (pan_ui, 'reveal', opened('reveal')),
         (gui, 'greeting', lambda name='', now=None: f'问候语，{name}' if name else '问候语'),        # 真的是随机挑一句
         (QFileDialog, 'getOpenFileName', lambda *_a, **_k: (FILES[0] if FILES else '', '')),
         (QFileDialog, 'getOpenFileNames', lambda *_a, **_k: (list(FILES), '')),
@@ -319,6 +321,7 @@ def guard():
         (page_sniff, 'sniff_static', lambda _url, **_k: ('网页标题', SNIFFED.get('static', []))),
         (page_sniff, 'sniff_dynamic', fake_sniff), (comments.Fetcher, 'fetch', fake_comments),
         # 浏览器、B站登录
+        (xunlei, 'login', lambda _stop: ''), (uc_login, 'login', lambda _parent: ''),
         (browser, 'available', lambda: True), (browser, 'find_browser', lambda *_a: ('C:/x/msedge.exe', 'Edge')),
         (browser, 'installed', lambda: [('Edge', 'C:/x/msedge.exe'), ('Chrome', 'C:/x/chrome.exe')]),
         (browser, 'open_plain', lambda *_a, **_k: None), (browser, 'plain_open', lambda: True),
@@ -356,6 +359,10 @@ VIDEO = {'id': 'x', 'title': '标题很长' * 20, 'extractor_key': 'BiliBili', '
          'uploader': '作者', 'duration': 4212, 'comment_count': 243000, 'thumbnail': 'https://a/cover.png',
          'subtitles': {'danmaku': _SUB, 'zh-Hans': _SUB, 'en': _SUB}, 'language': 'en',
          'formats': [_format(h) for h in (360, 480, 720, 1080)]}
+SONG = {**VIDEO, 'id': 'song', 'title': '自制歌曲 - 测试（试听片段）', 'extractor_key': 'QishuiTrack', 'webpage_url': 'https://music.douyin.com/qishui/share/track?track_id=1',
+        'duration': 60, 'comment_count': None, 'subtitles': {'歌词': [{'ext': 'lrc', 'data': '[00:01.00]词'}]},
+        'formats': [{'format_id': 'audio', 'url': 'https://a/song', 'ext': 'm4a', 'vcodec': 'none', 'acodec': 'mp4a.40.2', 'abr': 132,
+                     'vd_preview': '试听 1:00 / 整首 3:20'}]}         # 要会员的歌
 PICTURES = [{'url': f'https://a/{i}.jpg', 'urls': [f'https://a/{i}.jpg'], 'thumb': f'https://a/t{i}.jpg', 'ext': 'jpg',
              'width': 1080, 'height': 1440} for i in range(17)]
 INFOS = {           # https://example.com/<名字> 解析出来的样子
@@ -364,6 +371,8 @@ INFOS = {           # https://example.com/<名字> 解析出来的样子
                 'vd_gallery': PICTURES, 'subtitles': {}},
     'page': {**VIDEO, 'id': 'p', 'extractor_key': 'Generic', 'extractor': 'generic', 'webpage_url': 'https://abc.com/v/1',
              'comment_count': None, 'subtitles': {}},
+    'douyin': {**VIDEO, 'id': 'd', 'extractor_key': 'DouyinShare', 'webpage_url': 'https://www.douyin.com/video/812', 'comment_count': 1165,
+               'subtitles': {}},
     'live': {**VIDEO, 'id': 'l', 'is_live': True, 'live_status': 'is_live', 'duration': None, 'subtitles': {}},
 }
 SNIFFED = {}            # 'static' / 'dynamic'：在网页里找到哪些视频
@@ -407,6 +416,8 @@ class FakeEngine:
         self.locked = False         # 分享要不要提取码
         self.qr = 'waiting'         # 网盘扫码的状态
         self.captchas = []
+        self.hold = ''              # 这个方法先不回话（真的引擎读大文件夹要很久），held 里等着
+        self.held, self.stopped = [], []        # 压着的回复，界面叫停过的请求编号
         self.known = {}             # 任务 id → 任务
         self.status = {'loggedIn': True, 'hasApi': True, 'builtinApi': True, 'customApi': False, 'apiId': 0, 'user': self.USER}
 
@@ -423,6 +434,7 @@ class FakeEngine:
         msg = json.loads(json.dumps(msg))           # 真的走一遍 JSON：带了传不过去的东西在这里露馅
         rid, method, params = msg['id'], msg['method'], msg.get('params') or {}
         if not rid:                                  # id=0 是取消，不用回
+            self.stopped.append(params['request'])
             return True
         self.calls.append((method, params))
         reply = {'id': rid}
@@ -436,7 +448,9 @@ class FakeEngine:
             trouble('引擎不认识', f'{method} {params}：{e}\n  {_who()}')
             reply['error'] = str(e)
         waiter = eng._waiters.get(rid)
-        if waiter:                                   # call_sync：正在界面线程里等着
+        if method == self.hold:
+            self.held.append(reply)
+        elif waiter:                                 # call_sync：正在界面线程里等着
             waiter[1].update(reply)
             waiter[0].set()
         else:
@@ -564,7 +578,12 @@ class FakeEngine:
     def do_tgDetect(self, text):
         return [{'url': f'https://t.me/{m}', 'username': m} for m in re.findall(r't\.me/(\w+)', text)]
 
-    def do_tgOpen(self, url):
+    def do_tgOpen(self, url, token=''):
+        if token:
+            if url or token not in ('choiceA', 'choiceB'):
+                raise EngineError('请重新选择私聊')
+            return {'sessionId': 'tg-private', 'title': '测试联系人', 'url': '', 'kind': 'private', 'username': 'test_chat',
+                    'counts': {'photo': 3, 'gif': 3, 'audio': 3, 'voice': 3, 'round': 3, 'file': 3}, 'peerId': 0}
         return {'sessionId': 'tg1', 'title': '频道名字', 'url': url, 'kind': 'channel', 'username': 'some_channel', 'members': 12000,
                 'about': '频道介绍', 'avatar': data_uri(40, 40), 'counts': {'video': 40, 'audio': 3, 'file': 5}, 'postItems': [],
                 'postError': '', 'note': '', 'peerId': 1}
@@ -576,6 +595,9 @@ class FakeEngine:
         n = 8 if kind == 'video' else 3
         items = [{'id': f'{kind}{i}', 'name': f'{kind}_{i}.mp4', 'title': f'说明 {i}', 'caption': f'说明 {i}', 'size': i << 20, 'kind': kind,
                   'msgId': i, 'thumb': data_uri(32, 18) if i < 3 else ''} for i in range(1, n + 1)]
+        if kind == 'photo':
+            for item in items:
+                item.update(name=f'Telegram [{item["msgId"]}].jpg', mime='image/jpeg', width=1280, height=960)
         return {'items': items, 'loaded': n, 'total': 40 if kind == 'video' else n, 'done': kind != 'video'}
 
     def do_tgDownload(self, sessionId, ids, saveDir, repeatBatch=''):
@@ -607,7 +629,10 @@ class FakeEngine:
     def do_tgLogout(self):
         pass
 
-    def do_tgDialogs(self):
+    def do_tgDialogs(self, kind=''):
+        if kind == 'private':
+            return [{'kind': 'private', 'title': '测试联系人', 'token': 'choiceA', 'username': 'test_chat'},
+                    {'kind': 'private', 'title': '无用户名', 'token': 'choiceB'}]
         return [{'kind': k, 'title': f'对话 {i}', 'url': f'https://t.me/chan{i}', 'username': f'chan{i}', 'members': 100,
                  'avatar': data_uri(40, 40) if i else ''} for i, k in enumerate(('saved', 'channel', 'group', 'bot', 'channel'))]
 
@@ -694,6 +719,7 @@ def look(w, name='', now=False):
 
 def _plain(text):
     """每次不一样的去掉：数字写成 N，路径写成 <路径>，几分钟前都算「刚刚」；太长的只留前面"""
+    from app import APP_VERSION
     text = re.sub(r'<[^>]+>', '', text)
     # TEMP 可能有空格。只有本次测试的目录前缀可以跨空格，路径后面的操作文字仍须核对。
     posix = BOX.startswith('/')             # Mac、Linux 的路径没有盘符，只认本次测试的目录
@@ -717,6 +743,8 @@ def _plain(text):
         text = re.sub(box + rf'(?:[\\/][^{stop}]*)?(?=$|[{stop}])', '<路径>', text, flags=re.I)
     text = re.sub(r'\b[A-Za-z]:[\\/]\S*', '<路径>', text)
     text = re.sub(r'\d+ (分钟|小时)前|昨天 \d+:\d+', '刚刚', text)
+    # 只有完整的当前应用版本（含预览序号）能匹配。保留解析内核自己的「当前版本 N.N.N」。
+    text = re.sub(rf'^((?:当前版本|版本|当前) ){re.escape(APP_VERSION)}(?= · |$)', r'\1{APP_VERSION}', text)
     text = ' '.join(re.sub(r'\d+', 'N', text).split())
     return text[:60] + '…' * (len(text) > 60)
 
@@ -765,6 +793,8 @@ def same_as_list(test):
     want = listed()
     if MAC:
         want = {name: MAC_ABOUT | items - {ABOUT} if ABOUT in items else items for name, items in want.items()}
+    if not ai_assistant.AVAILABLE:      # 别的系统上设置里没有「AI 助手」这一页
+        want = {name: {tuple(x.replace(' ¦ AI 助手', '') for x in item) for item in items} for name, items in want.items()}
     # Mac 用系统自己的红绿灯，窗口里没有画出来的这几个按钮
     native = {('MainWindow', '按钮', x) for x in ('最小化', '最大化', '还原', '关闭')} if sys.platform != 'win32' else ()
     gone = [x for x in sorted(want.get(test, ())) if x not in WORDS and x not in native]

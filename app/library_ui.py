@@ -14,14 +14,12 @@ from PySide6.QtCore import QObject, QPoint, QRectF, Qt, QUrl, Signal
 from PySide6.QtGui import (
     QColor, QDesktopServices, QGuiApplication, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QTextLayout, QTextOption,
 )
-from PySide6.QtWidgets import QGridLayout, QLabel, QSizePolicy, QWidget
+from PySide6.QtWidgets import QCheckBox, QGridLayout, QLabel, QSizePolicy, QWidget
 
 from . import details, icons, ui
-from .config import DATA, ffmpeg_dir
+from .config import DATA, ffmpeg_executable
 from .theme import c
 from .widgets import compose_thumb
-
-_EXE = '.exe' if os.name == 'nt' else ''
 
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 _IMAGES = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.bmp')
@@ -29,7 +27,9 @@ _IMAGES = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.bmp')
 
 def probe(path):
     """从文件里读分辨率、编码、时长……（details.rows 的 media）。图文文件夹、读不出来的返回空的。"""
-    ff = os.path.join(ffmpeg_dir() or '', 'ffprobe' + _EXE)
+    if path and os.path.splitext(path)[1].lower() == '.txt':
+        return {}
+    ff = ffmpeg_executable('ffprobe')
     if not os.path.isfile(path or '') or not os.path.isfile(ff) or os.path.splitext(path)[1].lower() in _IMAGES[:4]:
         return {}
     try:
@@ -119,7 +119,7 @@ class LibraryCovers(QObject):
             img = QImage(path)
             if not img.isNull():
                 return img
-        if os.path.isfile(path):
+        if os.path.isfile(path) and not path.lower().endswith('.txt'):
             img = self._from_video(path, meta)
             if img is not None:
                 return img
@@ -127,7 +127,7 @@ class LibraryCovers(QObject):
 
     @staticmethod
     def _from_video(path, meta):
-        ff = os.path.join(ffmpeg_dir() or '', 'ffmpeg' + _EXE)
+        ff = ffmpeg_executable()
         if not os.path.isfile(ff):
             return None
         at = min(10.0, (meta.get('dur') or 0) * 0.1)
@@ -181,7 +181,14 @@ class VideoCard(QWidget):
         self.title = ' '.join(title.split())
         self.setToolTip(ui.plain_tip(f'{title}\n{rec.get("filepath") or ""}' + ('' if self.exists else '\n（文件已被移动或删除）')))
         self.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.customContextMenuRequested.connect(lambda pos: win._item_menu(rec, self.mapToGlobal(pos)))
+        self.pick = QCheckBox(self)
+        self.pick.setAccessibleName('选择下载记录 ' + self.title)
+        self.pick.setObjectName('coverPick')
+        self.pick.setStyleSheet('QCheckBox#coverPick { background: rgba(0,0,0,130); border-radius: 6px; padding: 5px; }')
+        self.pick.adjustSize()
+        self.pick.move(8, 8)
+        self.pick.hide()
+        self.customContextMenuRequested.connect(lambda pos: self.pick.isHidden() and win._item_menu(rec, self.mapToGlobal(pos)))
         self.more = ui.IconButton('more', '打开所在文件夹、详细信息、重命名…', size=28, icon_size=17, parent=self)
         self.more.clicked.connect(lambda: win._item_menu(rec, self.more.mapToGlobal(QPoint(0, self.more.height() + 4))))
         self.more.hide()
@@ -198,7 +205,7 @@ class VideoCard(QWidget):
         self.more.move(self.width() - self.more.width(), self.height() - self.more.height())
 
     def enterEvent(self, e):
-        self.more.show()
+        self.more.setVisible(self.pick.isHidden())
         self.update()
 
     def leaveEvent(self, e):
@@ -210,9 +217,13 @@ class VideoCard(QWidget):
         return self.cover_rect().contains(pos)
 
     def mouseMoveEvent(self, e):
-        self.setCursor(Qt.PointingHandCursor if self.exists and self._on_cover(e.position()) else Qt.ArrowCursor)
+        self.setCursor(Qt.PointingHandCursor if not self.pick.isHidden() or self.exists and self._on_cover(e.position()) else Qt.ArrowCursor)
 
     def mouseReleaseEvent(self, e):
+        if not self.pick.isHidden():
+            if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+                self.pick.click()
+            return
         if e.button() == Qt.LeftButton and self._on_cover(e.position()):
             if self.exists and os.path.exists(self.rec['filepath']):
                 os.startfile(self.rec['filepath'])
@@ -239,7 +250,7 @@ class VideoCard(QWidget):
             p.setPen(QColor(255, 255, 255, 235))
             p.setFont(ui.px_font(13))
             p.drawText(r, int(Qt.AlignCenter), '文件已不在原位置')
-        elif self.underMouse():
+        elif self.underMouse() and self.pick.isHidden():
             p.fillRect(r, QColor(0, 0, 0, 60))
             icons.paint(p, 'play_circle', QRectF(r.center().x() - 22, r.center().y() - 22, 44, 44), QColor(255, 255, 255, 240), 1.4)
         n, dur = self.rec.get('count') or 0, self.meta.get('dur') or 0
@@ -331,13 +342,20 @@ class VideoGrid(QWidget):
 
 # ---------------------------------------------------------------- 详细信息
 class DetailsDialog(ui.Dialog):
-    """一条下载记录的详细信息：下载时记下来的 + 从文件里读出来的。文字都能选中复制。"""
+    """一条下载记录的详细信息：下载时记下来的 + 从文件里读出来的。解析好、还没下载的也用它（details.parsed）。文字都能选中复制。"""
 
     def __init__(self, win, rec, meta):
-        super().__init__(win.central, rec.get('title') or rec.get('url') or '', width=640)
-        from .ui_kit import clear_widget, reveal_in_explorer, scroll_area
+        self.full = rec.get('title') or rec.get('url') or ''
+        super().__init__(win.central, self.full, width=640)
+        from .ui_kit import clear_widget, scroll_area
         self.win, self.rec, self.meta = win, rec, meta
         self.title.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.title.ensurePolished()
+        fm, room = self.title.fontMetrics(), self.pref[0] - 52
+        self.cut = fm.horizontalAdvance(self.full) > room * 2      # 两行放不下（抖音的标题就是整段文案）：上面只留一行，全文放进能滚动的地方
+        if self.cut:
+            self.title.setWordWrap(False)
+            self.title.setText(fm.elidedText(' '.join(self.full.split()), Qt.ElideRight, room))
         box = clear_widget()
         self.grid = QGridLayout(box)
         self.grid.setContentsMargins(0, 2, 8, 4)
@@ -347,17 +365,20 @@ class DetailsDialog(ui.Dialog):
         self.area = scroll_area(box)
         self.body.addSpacing(4)
         self.body.addWidget(self.area)
-        self.copied = self.add_button('复制全部', kind='link', left=True)
-        self.copied.clicked.disconnect()
-        self.copied.clicked.connect(self._copy)
+        self.copies = []
+        self._add_copy('复制全部', lambda: details.as_text(self.full, self.items))
+        self.texts = details.record_texts(rec, meta)
+        for name, text in self.texts:
+            self._add_copy(f'复制{name}', lambda text=text: text)
         path = rec.get('filepath') or ''
         if os.path.exists(path):
             b = self.add_button('打开所在文件夹')
             b.clicked.disconnect()
-            b.clicked.connect(lambda: reveal_in_explorer(path))
+            b.clicked.connect(lambda: win.reveal(path))
         self.add_button('关闭', None, 'primary')
         self.fill({})
-        win._bg(lambda: probe(path), self._probed, '读取视频信息')
+        if path:
+            win._bg(lambda: probe(path), self._probed, '读取视频信息')
 
     def _probed(self, media):
         if media and self.isVisible():
@@ -370,7 +391,10 @@ class DetailsDialog(ui.Dialog):
                 w.hide()
                 w.deleteLater()
         self.items = details.rows(self.rec, self.meta, media)
-        for i, (name, value, kind) in enumerate(self.items):
+        # 图文没有独立标题时，下面的「文字内容」已经包含完整原文。
+        same_text = any(name == '文案' for name, _v, _k in self.items) or len(self.texts) == 1 and self.texts[0][0] == '文字内容'
+        shown = self.items if not self.cut or same_text else [('标题', self.full, 'long'), *self.items]
+        for i, (name, value, kind) in enumerate(shown):
             a = QLabel(name)
             a.setObjectName('meta')
             a.setContentsMargins(0, 2, 0, 0)        # 字比右边的小，往下一点才齐
@@ -380,11 +404,11 @@ class DetailsDialog(ui.Dialog):
             self.grid.addWidget(b, i, 1)
             a.show()                # 窗口已经开着时后加的控件默认是藏着的，下面算高度会当它不存在
             b.show()
-        if not self.meta:
+        if not self.meta and self.rec.get('ts'):
             tip = QLabel('这条是旧版本下载的：那时没有记发布时间、简介这些，只有文件本身的信息。')
             tip.setObjectName('meta')
             tip.setWordWrap(True)
-            self.grid.addWidget(tip, len(self.items), 0, 1, 2)
+            self.grid.addWidget(tip, len(shown), 0, 1, 2)
             tip.show()
         width = min(self.pref[0], self.win.central.width() - 48) - 52 - 14         # 面板宽 - 左右边距 - 滚动条
         want = self.grid.totalHeightForWidth(width) if self.grid.hasHeightForWidth() else self.grid.sizeHint().height()
@@ -393,9 +417,17 @@ class DetailsDialog(ui.Dialog):
             self.panel.layout().activate()          # 高度刚改过：里面那层布局还记着旧的，先让它重算
             self._layout()
 
-    def _copy(self):
-        QGuiApplication.clipboard().setText(details.as_text(self.rec.get('title') or '', self.items))
-        self.copied.setText('已复制')
+    def _add_copy(self, name, text):
+        """左下角的「复制××」。text()：点的时候复制什么"""
+        b = self.add_button(name, kind='link', left=True)
+        b.clicked.disconnect()
+        b.clicked.connect(lambda: self._copy(b, text()))
+        self.copies.append((b, name))
+
+    def _copy(self, button, text):
+        QGuiApplication.clipboard().setText(text)
+        for b, name in self.copies:
+            b.setText('已复制' if b is button else name)
 
 
 class _Value(QLabel):
@@ -427,6 +459,10 @@ class _Value(QLabel):
             m.addAction('复制选中的文字', self._copy)
         m.addAction('复制链接' if self.link else '复制', lambda: self._copy(True))
         m.exec(e.globalPos())
+
+
+def show_parsed(win, video, url):
+    DetailsDialog(win, *details.parsed(video.info, video.platform, url)).exec()
 
 
 def show_details(win, rec):

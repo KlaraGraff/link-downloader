@@ -19,16 +19,23 @@ def update(host, task):
             if task.files.unsaved:      # 连接慢时，隐藏目录和清单在状态变化那次存盘之后才建
                 task.files.unsaved = False
                 host._tasks_save_timer.start()
+        if task.id in host._dropping and task.status not in (core.QUEUED, core.PAUSED, core.RUNNING, core.MERGING):
+            host._dropping.discard(task.id)
+            if task.status == core.CANCELED:        # 来不及停、还是下完了的，或者失败了的，留在列表里
+                host._remove_task(task)
+                return
         if cards.defer:
             cards.ensure(task)
         cards.refresh(task)
 
 
 def remove(host, task):
-    if host.manager.remove(task):
-        host._prev_status.pop(task.id, None)
-        host._tasks_save_timer.start()
-        host._task_cards.remove(task)
+    if not host.manager.remove(task):
+        return False
+    host._prev_status.pop(task.id, None)
+    host._tasks_save_timer.start()
+    host._task_cards.remove(task)
+    return True
 
 
 def advance(previous, task, on_change):

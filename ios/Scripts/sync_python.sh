@@ -44,7 +44,13 @@ PY
 VERSIONS_OUT="$(read_versions)"
 YTDLP_VERSION="$(printf '%s\n' "$VERSIONS_OUT" | sed -n '1p')"
 YTDLP_EJS_VERSION="$(printf '%s\n' "$VERSIONS_OUT" | sed -n '2p')"
-PACKAGES_STAMP="yt-dlp==${YTDLP_VERSION}+yt-dlp-ejs==${YTDLP_EJS_VERSION}+requests+urllib3+idna+charset-normalizer+certifi+segno"
+# Writes song names and lyrics into audio files (app/song_tags.py); same version as Android.
+MUTAGEN_VERSION="$(sed -nE 's/.*install\("mutagen==([0-9.]+)"\).*/\1/p' "$GRADLE_FILE")"
+if [[ -z "$MUTAGEN_VERSION" ]]; then
+  echo "Error: failed to parse the mutagen version from $GRADLE_FILE" >&2
+  exit 1
+fi
+PACKAGES_STAMP="yt-dlp==${YTDLP_VERSION}+yt-dlp-ejs==${YTDLP_EJS_VERSION}+requests+urllib3+idna+charset-normalizer+certifi+segno+mutagen==${MUTAGEN_VERSION}"
 
 DEST_PYTHON_DIR=""
 SOURCES_ONLY=0
@@ -314,7 +320,7 @@ fi
 # 4. Install pure-Python wheels into app_packages (cached with stamp; reuses local coordinator cache if available)
 has_required_packages() {
   local dir="$1"
-  for mod in yt_dlp yt_dlp_ejs requests urllib3 idna charset_normalizer certifi segno; do
+  for mod in yt_dlp yt_dlp_ejs requests urllib3 idna charset_normalizer certifi segno mutagen; do
     if [[ ! -d "$dir/$mod" ]]; then
       return 1
     fi
@@ -361,7 +367,8 @@ if [[ ! -f "$STAMP_FILE" ]] || [[ "$(cat "$STAMP_FILE")" != "$PACKAGES_STAMP" ]]
       idna \
       charset-normalizer \
       certifi \
-      segno
+      segno \
+      "mutagen==${MUTAGEN_VERSION}"
     validate_paths
     rm -rf "$PACKAGES_DIR/bin" "$PACKAGES_DIR/share"
   fi

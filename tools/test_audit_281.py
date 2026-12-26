@@ -212,8 +212,8 @@ class OwnershipTest(Case):
             t.files.finished(t.filepath)
             return t
 
-        self.put('ffmpeg.exe' if os.name == 'nt' else 'ffmpeg', b'')
-        self.swap(queue, ffmpeg_dir=lambda: str(self.d))
+        self.put(config.exe_name('ffmpeg'), b'')
+        self.swap(queue, ffmpeg_executable=lambda: str(self.d / config.exe_name('ffmpeg')))
         self.swap(danmaku, _has_cover=lambda *a: False, _encoder_args=lambda *a: [])
         self.swap(ffmpeg_runner, run_ffmpeg=encode)
         self.swap(gif, run_ffmpeg=encode)
@@ -385,8 +385,9 @@ class OwnershipTest(Case):
             part.write_bytes(b'orig....')
             old = fastdl.FastDownloader(['https://example.invalid/1'], {}, str(part), None, state_path=state,
                                         resource=('site', 'video', '137'))
-            old.total, old.etag, old._segs = 8, '"1"', [fastdl._Seg(0, 8, 4)]
+            old.total, old.done, old.etag, old._segs = 8, 4, '"1"', [fastdl._Seg(0, 8, 4)]
             old._save_state(True)
+            self.assertTrue(os.path.isfile(state))
             # 旧前缀和资源标记都一样时，也不能跨作品或跨音轨接着写。
             def same_prefix(*_):
                 r = io.BytesIO(b'orig')
@@ -430,7 +431,7 @@ class OwnershipTest(Case):
                     state.write_text(json.dumps({'total': 4000, 'segments': [[0, 4000, 2000]]}))
                 elif old == 'current':
                     first = downloader('secret')
-                    first.total, first.etag, first._segs = 4000, old_tag, [fastdl._Seg(0, 4000, 2000)]
+                    first.total, first.done, first.etag, first._segs = 4000, 2000, old_tag, [fastdl._Seg(0, 4000, 2000)]
                     first._save_state(True)
                     self.assertNotIn('secret', state.read_text())
                     self.assertIn('version', json.loads(state.read_text()))
@@ -486,8 +487,11 @@ class OwnershipTest(Case):
     def test_gallery_history_and_batch(self):
         from app.cloud_ui import CloudMixin
         from app.history import History
+        folder = self.d / 'demo'
+        doc = folder / 'private.txt'
 
         def fetch(ydl, urls, headers, path, on_bytes, stopped):
+            doc.write_bytes(b'personal')            # 正在下的时候，用户自己往里放了一个文件
             if path.endswith('_03.jpg'):
                 path = path[:-3] + 'webp'
             Path(path).write_bytes(b'demo')
@@ -512,15 +516,12 @@ class OwnershipTest(Case):
 
         win = Win()
         win.history = history
-        folder = self.d / 'demo'
-        folder.mkdir()
-        doc = self.put('demo/private.txt', b'personal')
         for pick, names in [((1, 9), ['demo_01.jpg', 'demo_09.jpg']),
                             ((3, 8), ['demo_03.webp', 'demo_03.mp4', 'demo_08.jpg'])]:
             t = core.DownloadTask(v, option, str(self.d))
             t.pick = pick
             m = manager()
-            m.get_settings = lambda: config.Settings(filename_template='title')
+            m.get_settings, m.places = lambda: config.Settings(filename_template='title'), history.places
             m._download(t)
             self.assertEqual(t.status, core.DONE, t.error)
             self.assertEqual(Path(t.filepath), folder)
@@ -562,15 +563,13 @@ class OwnershipTest(Case):
         self.own_store()
         self.own_queue()
 
-        def open_image(request):
-            response = io.BytesIO(b'original')
-            response.headers = {'Content-Type': 'image/jpeg'}
-            return response
+        def fetch(ydl, urls, headers, path, on_bytes, stopped):
+            Path(path).write_bytes(b'original')
+            on_bytes(8)
+            return 8, path
 
-        ydl = core.new_ydl({'quiet': True, 'cachedir': False})
-        self.swap(ydl, urlopen=open_image)
-        self.swap(core, new_ydl=lambda *_: ydl)
-        info = {'id': '1', 'title': 'demo', 'vd_gallery': [{'url': 'https://example.invalid/image'}] * 4}
+        self.swap(core, fetch_file=fetch)
+        info = {'id': '1', 'title': 'demo', 'vd_gallery': [{'url': 'url'}] * 4}
         opt = core.gallery_options(info)[0]
         v = core.ParsedVideo('https://example.invalid/1', info, 'demo', 'demo', 0, 'demo', [opt])
         t = core.DownloadTask(v, opt, str(self.d))
@@ -603,12 +602,8 @@ class OwnershipTest(Case):
         self.swap(up, add_many=swapped)
         w.cloud_upload_task(again)
         self.drain(up)
-        # 被用户替换的第一张要另存一份，不能上传或删除替换后的原路径。
-        fresh = again.outputs[0]['path']
-        self.assertNotEqual(fresh, str(first))
-        self.assertEqual(Path(fresh).read_bytes(), b'original')
-        self.assertCountEqual(received, [fresh, str(third)])
-        self.assertCountEqual(recycled, [fresh, str(third)])
+        self.assertEqual(received, [str(third)])
+        self.assertEqual(recycled, [str(third)])
         self.assertEqual(first.read_bytes(), b'personal')
         self.assertEqual(second.read_bytes(), b'replaced')
 
@@ -1289,8 +1284,7 @@ class OwnershipTest(Case):
         other.files.restore(t.files.dump())
         self.assertEqual(other.files.temp(target), path)
         other.files.cleanup()
-        self.assertFalse(part.exists())
-        self.assertEqual([p.read_bytes() for p in part.parent.glob('*.old-*')], [b'old'])
+        self.assertFalse(part.parent.exists())      # 旧的半截也一起清掉，不留在用户的文件夹里
 
     def test_no_unrequested_cover(self):
         t = pc_task(self.d)
@@ -1616,11 +1610,8 @@ class PanClientTest(Case):
         gui.MainWindow._pan_on_ready(win, {'loginWarning': '已备份'})
         self.assertEqual({}, win._pan_receipts)
         win.notice.show_notice.assert_called_once_with('已备份')
-        gui.MainWindow._pan_on_ready(win, {'loginWarning': '已备份', 'cleanup': {'retained': 3, 'pending': 2}})
-        warning = win.notice.show_notice.call_args.args[0]
-        self.assertIn('已备份', warning)
-        self.assertIn('保留 3', warning)
-        self.assertIn('待清理 2', warning)
+        gui.MainWindow._pan_on_ready(win, {'loginWarning': ''})
+        win.notice.show_notice.assert_called_once()     # 没有要说的就不弹。网盘里留着的临时文件，每次打开软件都提醒过
 
     def test_bad_line_then_exit(self):
         from app import pan

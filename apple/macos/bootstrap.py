@@ -18,8 +18,8 @@ _core_installed = False
 _gui_installed = False
 
 # Upstream defines reveal_in_explorer in app/ui_kit.py (Windows `explorer /select`); these modules bind it by
-# name at import time, so each one is patched. library_ui imports it from ui_kit at call time.
-REVEAL_MODULES = ("app.ui_kit", "app.gui", "app.history_page", "app.history_rows", "app.task_views")
+# name at import time, so each one is patched. The other windows call MainWindow.reveal.
+REVEAL_MODULES = ("app.ui_kit", "app.gui")
 
 
 def is_virtual_mac():
@@ -80,7 +80,7 @@ def install_core_adapters() -> None:
 
     secure_store.set_backend(mac_native.encrypt, mac_native.decrypt)
     gdrive.to_recycle_bin = mac_native.trash
-    danmaku.DANMAKU_FONT = "PingFang SC"
+    danmaku.DEFAULT_FONT = "PingFang SC"
     # Settings.load() constructs cls() before applying each saved field. Use real
     # bool types here because the loader checks field types by identity.
     config.Settings = make_dataclass(
@@ -131,13 +131,12 @@ def install_gui_adapters() -> None:
     theme.MONO = "Menlo"
 
     hotkey_adapter.install()
-    pan_ui_adapter.install()
     app_update_adapter.install(gui=True)
     about_terms_adapter.install()
     player_adapter.install(gui.MainWindow)
 
     # Pan engine key injection & non-frozen build/pan-engine lookup.
-    pan._extra_env = lambda: {**os.environ, "PAN_ENGINE_KEY": mac_native.engine_key()}
+    pan.extra_env = lambda: {"PAN_ENGINE_KEY": mac_native.engine_key()}
     orig_engine_path = pan.engine_path
 
     def mac_engine_path():

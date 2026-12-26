@@ -1,10 +1,8 @@
 """图文资源与文件下载。"""
-import hashlib
-import json
 import os
 import re
-import threading
-from .. import core
+import time
+from .. import core, fastdl
 
 
 def gallery_items(info):
@@ -57,6 +55,15 @@ def gallery_paths(ydl, info, title, outtmpl, jobs):
     base = ydl.prepare_filename({**info, 'ext': 'jpg'}, outtmpl=outtmpl)
     base = base[:-4] if base.lower().endswith('.jpg') else os.path.splitext(base)[0]
     count = len((info or {}).get('vd_gallery') or []) or len(jobs)
+    if info.get('extractor_key') == 'Pixiv':
+        # 单张、选页、整本都用同一作品目录。相同标题的作品按编号区分。
+        work = str(info.get('id') or '')
+        if not re.fullmatch('[1-9][0-9]{0,19}', work):
+            raise ValueError('Pixiv 作品编号无效，请重新解析')
+        name = sanitize_filename(title or info.get('title') or 'Pixiv')[:90].strip(' .') or 'Pixiv'
+        folder = os.path.join(os.path.dirname(base), f'{name} [Pixiv {work}]')
+        width = max(3, len(str(count)))
+        return [os.path.join(folder, f'{i:0{width}d}.{ext}') for i, _u, _h, ext, _live in jobs], folder
     if len(jobs) == 1 and count == 1:
         path = f'{base}.{jobs[0][3]}'
         return [path], path
@@ -103,9 +110,6 @@ def existing_variant(path, video=False):
     return ''
 
 
-_gallery_lock = threading.Lock()
-
-
 def _numbered(stem):
     yield stem
     for i in range(2, 10001):
@@ -113,100 +117,33 @@ def _numbered(stem):
     raise OSError('同名文件太多，请更换下载目录')
 
 
-class GalleryReservation:
-    """按输出位置登记帖子和成品签名。只保存摘要，不把网址、标题或登录参数写进数据目录。"""
-    def __init__(self, task, paths, target):
-        from ..history import video_key
-
-        def digest(value):
-            return hashlib.sha256(value.encode('utf-8')).hexdigest()
-
-        info = task.video.info
-        self.owner = digest(video_key({**info, 'webpage_url': info.get('webpage_url') or task.video.url}))
-        self.pending = {}
-        single = paths == [target]
-        base, ext = os.path.splitext(target) if single else (target, '')
-        folder = os.path.join(core.DATA, 'gallery')
-        os.makedirs(folder, exist_ok=True)
-        with _gallery_lock:
-            for stem in _numbered(base):
-                key = digest(os.path.realpath(stem).casefold())
-                self.path = os.path.join(folder, key + '.json')
-                try:
-                    data = self._read()
-                except FileNotFoundError:
-                    # 旧任务没有登记表，只有同一任务保存的签名能证明目录归属。
-                    previous = task._expected_name == stem + ext and any(
-                        task.files.output(p, '', existing=True) for p in task.files.dump()['files']
-                        if (os.path.splitext(p)[0] if single else os.path.dirname(p)) == stem)
-                    if not previous:
-                        if single and existing_variant(stem + ext):
-                            continue
-                        if not single and os.path.lexists(stem) and (
-                                not os.path.isdir(stem) or os.path.islink(stem) or
-                                any(os.path.splitext(p)[1][1:].lower() in IMAGE_EXTS + VIDEO_EXTS
-                                    for p in os.listdir(stem))):
-                            continue
-                    data = {'owner': self.owner, 'files': {}}
-                    try:
-                        with open(self.path, 'x', encoding='utf-8') as f:
-                            json.dump(data, f)
-                    except FileExistsError:
-                        continue
-                if data['owner'] == self.owner:
-                    self.files = data['files']
-                    self.target = stem + ext
-                    self.paths = [self.target] if single else [os.path.join(stem, os.path.basename(p)) for p in paths]
-                    break
-
-    def _read(self):
-        with open(self.path, encoding='utf-8') as f:
-            try:
-                return json.load(f)
-            except json.JSONDecodeError:
-                return {'owner': None}  # 其它进程仍在登记，或上次写入被中断
-
-    def existing(self, job, path, task):
-        from ..task_files import signature
-        entry = self.files.get(f'{job[0]}:{job[4]}')
-        if entry:
-            suffix, stamp = entry
-            if re.fullmatch(r'(?: \(\d+\))?\.[a-zA-Z0-9]+', suffix):
-                candidate = os.path.splitext(path)[0] + suffix
-                if stamp and signature(candidate) == stamp:
-                    return candidate
-        # 旧版或上次被中断的任务仍可凭任务清单认领，不能只看文件名。
-        candidate = existing_variant(path, video=job[4])
-        if candidate and task.files.output(candidate, '', existing=True):
-            return candidate
-        return ''
-
-    def remember(self, job, path, output):
-        if output:
-            suffix = output['path'][len(os.path.splitext(path)[0]):]
-            self.pending[f'{job[0]}:{job[4]}'] = [suffix, output['stamp']]
-
-    def save(self):
-        """一次合并本轮的成品，保留并发任务补下的其它序号。"""
-        from .. import fsutil
-        if not self.pending:
-            return
-        with _gallery_lock:
-            data = self._read()
-            if data['owner'] != self.owner:
-                raise OSError('图文保存位置已变化，请重试')
-            data['files'].update(self.pending)
-            fsutil.write_json(self.path, data, unique=True)
+def _put(tmp, dest, should_stop, move=None):
+    """改成正式的文件名。Windows 上常被杀毒软件，或者同一篇图文的另一个任务短暂占着：等一会儿再试，和下视频时一样"""
+    for wait in (*(core._FILE_RETRY_WAIT if os.name == 'nt' else ()), None):
+        try:
+            return (move or os.replace)(tmp, dest)
+        except PermissionError:
+            if wait is None:
+                raise
+        until = time.monotonic() + wait
+        while time.monotonic() < until:
+            if should_stop and should_stop():
+                raise core._Stopped()
+            time.sleep(0.05)
 
 
-def _publish_new(tmp, dest):
-    """重新下载也只用空闲名称，检查签名后再替换仍可能覆盖刚换入的文件。"""
-    from ..task_files import _move_new, flush
-    flush(tmp)
+def _publish(tmp, dest, should_stop, replace):
+    """电脑版图文存成正式的文件名。replace：(文件, 签名)，重新下载时可以换掉的那一张，后来改过就不换。
+    别的文件一律不盖，换一个空闲的名字。"""
+    from .. import task_files
+    task_files.flush(tmp)
+    if replace and replace[1] and replace == (dest, task_files.signature(dest)):
+        _put(tmp, dest, should_stop)
+        return dest
     stem, ext = os.path.splitext(dest)
     for candidate in _numbered(stem):
         try:
-            _move_new(tmp, candidate + ext)
+            _put(tmp, candidate + ext, should_stop, task_files._move_new)
             return candidate + ext
         except FileExistsError:
             continue
@@ -218,16 +155,23 @@ def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=
     返回 (文件大小, 最终路径)。"""
     from yt_dlp.networking import Request
     tmp = dest + '.part'
+    replaces = getattr(ydl, 'vd_gallery_replace', None)     # 见 _publish
+    replace = replaces.get(dest) if isinstance(replaces, dict) else None
     if getattr(ydl, 'vd_gallery_files', False) is True:
         import uuid
         tmp += '.' + uuid.uuid4().hex
     clean = {k: v for k, v in (headers or {}).items() if k.lower() not in ('cookie', 'range')}
     last = None
+    pixiv_image = getattr(ydl, 'vd_pixiv_images', False) is True
+    if pixiv_image:
+        from .. import pixiv
     for url in urls:
         n = 0
         try:
             resp = ydl.urlopen(Request(url, headers=clean))
             try:
+                if pixiv_image:
+                    size = pixiv.check_image_response(url, resp)
                 ctype = (resp.headers.get('Content-Type') or '').lower()
                 if 'text/html' in ctype or 'application/json' in ctype:
                     raise OSError(f'网站返回的不是文件（{ctype}）')
@@ -242,31 +186,39 @@ def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=
                         n += len(block)
                         if on_bytes:
                             on_bytes(len(block))
+                if pixiv_image and size is not None and n != size:
+                    raise pixiv.PixivError('Pixiv 图片未完整下载，请重试')
             finally:
                 resp.close()
             if not n:
                 raise OSError('下载到的文件是空的')
             with open(tmp, 'rb') as f:
                 real = sniff_ext(f.read(16))
+            if pixiv_image and real not in IMAGE_EXTS:
+                raise pixiv.PixivError('Pixiv 未返回可识别的原图，请重新解析')
+            if pixiv_image and should_stop and should_stop():
+                raise core._Stopped()
             cur = os.path.splitext(dest)[1].lstrip('.').lower().replace('jpeg', 'jpg')
             if real and real != cur:
                 dest = f'{os.path.splitext(dest)[0]}.{real}'
             if getattr(ydl, 'vd_gallery_files', False) is True:
-                dest = _publish_new(tmp, dest)
+                dest = _publish(tmp, dest, should_stop, replace)
             else:
-                os.replace(tmp, dest)
+                _put(tmp, dest, should_stop)
             return n, dest
-        except core._Stopped:
+        except (core._Stopped, fastdl.Cancelled):
             if getattr(ydl, "vd_gallery_files", False) is True:
                 try:
                     os.remove(tmp)
                 except OSError:
                     pass
-            raise
+            raise core._Stopped() from None
         except Exception as e:  # noqa: BLE001 - 换下一个地址
             last = e
             if n and on_bytes:
                 on_bytes(-n)
+            if isinstance(e, PermissionError):      # 存不进去，换个地址也没用
+                break
     try:
         os.remove(tmp)
     except OSError:

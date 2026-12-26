@@ -14,7 +14,7 @@ from .theme import c
 from .titlebar import MAC
 from .ui import Chip, HLine
 from .fmt import fmt_ago
-from .ui_kit import COLUMN, reveal_in_explorer, button, label, clear_widget, centered, scroll_area
+from .ui_kit import COLUMN, button, label, clear_widget, centered, scroll_area
 from .history_rows import HistoryRow, ParseRow
 from .history_bounded import HistoryDelegate, HistoryListView, HistoryModel, prepare_rows, enabled as bounded_history_enabled
 
@@ -29,9 +29,9 @@ class HistoryPage:
         exists = bool(h['filepath']) and os.path.exists(h['filepath'])
         if add_play := getattr(self, '_add_play_action', None):
             add_play(m, 'history', h, exists)
-        a = m.addAction(ic('play_circle'), '打开', lambda: os.startfile(h['filepath']))
+        a = m.addAction(ic('play_circle'), '打开', lambda: self._open_recent(h))
         a.setEnabled(exists)
-        a = m.addAction(ic('folder'), '打开所在文件夹', lambda: reveal_in_explorer(h['filepath']))
+        a = m.addAction(ic('folder'), '打开所在文件夹', lambda: self.reveal(h['filepath']))
         a.setEnabled(exists)
         if h.get('id') and (h.get('kind') or VIDEO) == VIDEO:
             m.addAction(ic('info'), '详细信息…', lambda: self._show_details(h))
@@ -248,11 +248,12 @@ class HistoryPage:
                                       'grid' if self.settings.library_view == 'grid' else 'list')
         self.hist_view.changed.connect(self._set_library_view)
         self.hist_view.hide()               # 只有「已下载的视频」能切换（解析记录没有封面）
-        self.hist_pick = button('多选解析', lambda: self._pick_history(not self.hist_picking))
-        self.hist_send = button('重新解析（0）', self._send_history, 'primary')
+        self.hist_pick = button('多选', lambda: self._pick_history(not self.hist_picking))
+        self.hist_all = button('全选', self._pick_all)
+        self.hist_send = button('全部解析', self._send_history, 'primary')
+        self.hist_delete = button('全部删除', self._delete_picked, 'danger', icon='trash', icon_role='err')
         self.hist_pick.hide()
-        self.hist_send.hide()
-        head = self._page_header('历史记录', [self.hist_view, self.hist_pick, self.hist_send, self.hist_clear_btn], self.hist_count)
+        head = self._page_header('历史记录', [self.hist_view, self.hist_pick, self.hist_clear_btn], self.hist_count)
         hv = head.layout()
         self.hist_search = QLineEdit()
         self.hist_search.setObjectName('search')
@@ -278,6 +279,16 @@ class HistoryPage:
         fsa.setFixedHeight(48)
         hv.addSpacing(4)
         hv.addWidget(fsa)
+        self.hist_actions = clear_widget()
+        actions = QHBoxLayout(self.hist_actions)
+        actions.setContentsMargins(0, 0, 0, 2)
+        actions.setSpacing(8)
+        actions.addWidget(self.hist_all)
+        actions.addStretch(1)
+        actions.addWidget(self.hist_delete)
+        actions.addWidget(self.hist_send)
+        self.hist_actions.hide()
+        hv.addWidget(self.hist_actions)
         v.addWidget(centered(head, COLUMN, (32, 0, 32, 0)))
         col = clear_widget()
         self.hist_list = QVBoxLayout(col)
@@ -298,13 +309,12 @@ class HistoryPage:
             self.hist_bounded_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             self.hist_bounded_model = HistoryModel(self.hist_bounded_view)
             self.hist_bounded_model.watch_cloud(self)
-            self.hist_bounded_selected = set()
             self.hist_bounded_view.setModel(self.hist_bounded_model)
             self.hist_bounded_view.set_history_window(self)
             self.hist_bounded_view.customContextMenuRequested.connect(self._bounded_history_menu)
             self.hist_bounded_view.clicked.connect(self._bounded_history_clicked)
             self.hist_bounded_view.doubleClicked.connect(self._bounded_history_activated)
-            self.hist_bounded_view.selectionModel().selectionChanged.connect(self._pick_count)
+            self.hist_bounded_view.selectionModel().selectionChanged.connect(self._bounded_picked)
             self.hist_bounded_view.verticalScrollBar().valueChanged.connect(self._bounded_history_scrolled)
             self.hist_scroll.hide()
             v.addWidget(self.hist_bounded_view, 1)
@@ -332,21 +342,29 @@ class HistoryPage:
         if row.video is None or not self.history:
             return
         video, token = row.video, row.token
-        self._bg(lambda: self._history_of(video), lambda recs: self._show_badge(token, recs), '查询下载记录')
+        request = row._badge_request = object()
+
+        def ready(recs):
+            # 补页后会再查一次；慢盘上，补页前的结果可能反而最后到。
+            if self.rows.get(token) is row and row.video is video and row._badge_request is request:
+                self._show_badge(token, recs)
+        self._bg(lambda: self._history_of(video), ready, '查询下载记录')
 
     def _show_badge(self, token, recs):
         row = self.rows.get(token)
         if row is None:
             return
         row.hist = recs
+        if row.auto_download and row.video.platform == 'Pixiv' and row.state == 'ok' and row.combo is not None:
+            self._autodownload_ready(row)
         badge = row.badge
         if badge is None or not shiboken6.isValid(badge):
             return
-        recs = [h for h in recs if h['exists']]
+        recs = [h for h in recs if h['exists'] or h.get('partial')]
         if not recs:
             badge.hide()
             return
-        qualities = list(dict.fromkeys(h['quality'].replace('] [', ' · ') for h in recs))
+        qualities = list(dict.fromkeys((h.get('partial') or h['quality']).replace('] [', ' · ') for h in recs))
         badge.setText('已下载 ' + '、'.join(qualities[:2]) + (f' 等 {len(qualities)} 个' if len(qualities) > 2 else ''))
         badge.setToolTip('\n'.join(
             f'{datetime.datetime.fromtimestamp(h["ts"]).strftime("%Y-%m-%d %H:%M")}  {h["filepath"]}' for h in recs))
@@ -361,67 +379,136 @@ class HistoryPage:
         self._hist_timer.start()
 
     def _pick_history(self, active):
-        ready = self.hist_scope == self._history_scope() and self.hist_mode == 'parses'
-        rows = getattr(self, 'hist_rows', [])
-        model_rows = getattr(getattr(self, 'hist_bounded_model', None), 'rows', [])
-        has_rows = bool(model_rows if getattr(self, 'hist_bounded_view', None) is not None else rows)
+        # 虚拟列表的行不是控件，没有控件的行时才用它
+        view = None if self.hist_rows else getattr(self, 'hist_bounded_view', None)
+        ready = self.hist_scope == self._history_scope() and bool(self.hist_rows or view and self.hist_bounded_model.rows)
         was_picking = self.hist_picking
-        self.hist_picking = active and ready and has_rows
-        self.hist_pick.setVisible(ready and has_rows)
+        self.hist_picking = active and ready
+        self.hist_pick.setVisible(ready)
         self.hist_pick.setEnabled(not self.hist_submitting)
-        self.hist_pick.setText('取消多选' if self.hist_picking else '多选解析')
-        self.hist_clear_btn.setVisible(not self.hist_picking)
-        for row in rows:
-            row.pick.setVisible(self.hist_picking)
-            if self.hist_picking:
-                row.ops.hide()
-            else:
-                row.pick.setChecked(False)
-        if getattr(self, 'hist_bounded_view', None) is not None:
+        self.hist_clear_btn.setEnabled(not self.hist_submitting)
+        self.hist_pick.setText('取消多选' if self.hist_picking else '多选')
+        self.hist_clear_btn.setVisible(ready and not self.hist_picking and self.hist_section is None
+                                       and not self.hist_search.text().strip())
+        if not self.hist_picking:
+            self.hist_selected.clear()
+        if view is not None:
             if self.hist_picking or self.hist_scope != self._history_scope():
-                self.hist_bounded_view.invalidate_actions()
-            self.hist_bounded_view.setSelectionMode(QListView.SelectionMode.MultiSelection if self.hist_picking
-                                                     else QListView.SelectionMode.SingleSelection)
+                view.invalidate_actions()
+            view.setSelectionMode(QListView.SelectionMode.MultiSelection if self.hist_picking
+                                  else QListView.SelectionMode.SingleSelection)
             if was_picking != self.hist_picking:
-                self.hist_bounded_view.clearSelection()
-                self.hist_bounded_view.viewport().update()
-            if not self.hist_picking:
-                self.hist_bounded_selected.clear()
-        self.hist_send.setVisible(self.hist_picking)
+                view.clearSelection()
+                view.viewport().update()
+        for row in self.hist_rows:
+            row.pick.setVisible(self.hist_picking)
+            row.pick.setChecked(row.rec['id'] in self.hist_selected)
+            if self.hist_picking:
+                (row.ops if hasattr(row, 'ops') else row.more).hide()
+        self.hist_actions.setVisible(self.hist_picking)
         self._pick_count()
 
-    def _pick_count(self, *_args):
-        rows = getattr(self, 'hist_rows', [])
-        if getattr(self, 'hist_picking', False) and getattr(self, 'hist_bounded_view', None) is not None:
-            self.hist_bounded_selected = {i.data(Qt.ItemDataRole.UserRole)['id']
-                                          for i in self.hist_bounded_view.selectionModel().selectedRows()}
-        count = (len(self.hist_bounded_selected) if getattr(self, 'hist_picking', False) and
-                 getattr(self, 'hist_bounded_view', None) is not None else
-                 sum(row.pick.isChecked() for row in rows))
-        self.hist_send.setText(f'重新解析（{count}）')
-        self.hist_send.setEnabled(bool(count) and self.hist_picking and not self.hist_submitting)
+    def _pick_row(self, row_id, checked):
+        if self.hist_picking and row_id in self.hist_targets:
+            if checked:
+                self.hist_selected.add(row_id)
+            else:
+                self.hist_selected.discard(row_id)
+            self._pick_count()
+
+    def _pick_all(self):
+        if not self.hist_picking or self.hist_scope != self._history_scope():
+            return
+        self.hist_selected = set() if len(self.hist_selected) == len(self.hist_targets) else set(self.hist_targets)
+        for row in self.hist_rows:
+            row.pick.setChecked(row.rec['id'] in self.hist_selected)
+        if not self.hist_rows and getattr(self, 'hist_bounded_view', None) is not None:
+            self._reselect_history(self.hist_selected)
+        self._pick_count()
+
+    def _bounded_picked(self, *_):
+        """Records on pages not loaded yet keep their pick; the loaded rows follow the list's own selection."""
+        if self.hist_picking and not self.hist_rows:
+            loaded = {row['id'] for row in self.hist_bounded_model.rows}
+            chosen = {i.data(Qt.ItemDataRole.UserRole)['id'] for i in self.hist_bounded_view.selectionModel().selectedRows()}
+            self.hist_selected = self.hist_selected - loaded | chosen
+        self._pick_count()
+
+    def _pick_count(self):
+        n, total = len(self.hist_selected), len(self.hist_targets)
+        self.hist_all.setText('取消全选' if n and n == total else f'全选（{total}）')
+        self.hist_send.setText(f'重新解析（{n}）' if n else '全部解析')
+        self.hist_delete.setText(f'删除（{n}）' if n else '全部删除')
+        self.hist_actions.setEnabled(self.hist_picking and not self.hist_submitting and bool(total))
+
+    def _delete_picked(self):
+        self._confirm_history_delete(picking=True)
+
+    def _confirm_history_delete(self, picking):
+        """顶部清空和多选共用同一份删除范围，确认时新到的记录不在其中。"""
+        scope = self.hist_scope
+        if (not self.history or self.page != 'history' or self.hist_submitting or self.hist_picking != picking
+                or scope != self._history_scope()):
+            return
+        mode, kind, section, search = scope
+        if not picking and (section is not None or search):
+            return
+        selected = picking and bool(self.hist_selected)
+        ids = list(self.hist_selected if selected else self.hist_targets)
+        if not ids:
+            return
+        group = '已下载的视频' if mode == 'downloads' else {VIDEO: '视频', PAN: '网盘'}.get(kind, '全部')
+        name = self.sections.get(section, {}).get('name') or group
+        which = '下载记录' if mode == 'downloads' else '解析记录'
+        where = f'「{name}」' + (f'中搜索「{search}」的结果' if search else '')
+        title = '删除' if selected else '删除全部'
+        if not ui.confirm(self, f'{title} {len(ids)} 条{which}？',
+                          f'只删除{where}中的这些记录，已下载的文件会保留。删除后无法恢复记录。',
+                          ok='删除', danger=True):
+            return
+        if self.page != 'history' or scope != self._history_scope() or self.hist_picking != picking:
+            return
+        self.hist_submitting = True
+        self._pick_history(False)
+        h = self.history
+
+        def remove():
+            try:
+                return len(h.delete_selected(*scope, ids))
+            except Exception:
+                log.exception('批量删除历史记录失败')
+                return None
+
+        def done(removed):
+            self.hist_submitting = False
+            self._after_history_change()
+            if removed is None:
+                self.notify('删除失败，请稍后重试', 'error')
+            else:
+                self.notify(f'已删除 {removed} 条{which}，已下载的文件会保留')
+
+        self._bg(remove, done, '删除历史记录')
 
     def _send_history(self):
         if self.hist_submitting or not self.hist_picking or self.hist_scope != self._history_scope():
             return
-        if getattr(self, 'hist_bounded_view', None) is not None:
-            # A move or rename may not have been redrawn yet, so ask the database (by ID only) once more.
-            ids, sec = list(self.hist_bounded_selected), self.hist_section
-            live = self.history.parses(self.hist_scope[3], len(ids), None if sec else self.hist_kind, sec, ids=ids)
-            picked = [row['url'].strip() for row in live]
-            if ids and not picked:
-                self._refresh_history()
-        else:
-            picked = [row.rec['url'].strip() for row in self.hist_rows if row.pick.isChecked()]
+        # 改名、移动、删除以后列表可能还没重画：再查一次，不在这个范围里的不发。
+        live = dict(self.history.targets(*self.hist_scope))
+        picked = [live[i].strip() for i in self.hist_targets if i in live and (not self.hist_selected or i in self.hist_selected)]
         if not picked:
+            self._refresh_history()
             return
-        urls = list(dict.fromkeys(picked))
+        urls = list(dict.fromkeys(u for u in picked if u))
+        if not urls:
+            self.notify('这些记录没有可以重新解析的链接', 'warning')
+            return
         self.hist_submitting = True
         self._pick_history(False)
 
         def finished(res):
             self.hist_submitting = False
             self.hist_pick.setEnabled(True)
+            self.hist_clear_btn.setEnabled(True)
             added, total = res or (0, 0)
             if total and not added:
                 self._back_to_results()
@@ -485,7 +572,10 @@ class HistoryPage:
             if bounded:
                 prepare_rows(cloud, visible, mode == 'downloads', secs)
             cursor = (visible[-1]['ts'], visible[-1]['id']) if visible else None
-            return {'secs': secs, 'recs': recs, 'total': total, 'counts': counts, 'search': search, 'limit': limit,
+            # 页面只建前几百个控件。其余记录只读编号和链接，用于跨页全选。
+            targets = (dict(h.targets(mode, kind_sel, sec_id, search)) if len(recs) > size else
+                       {r['id']: r['url'] or '' for r in recs})
+            return {'secs': secs, 'recs': recs, 'total': total, 'targets': targets, 'counts': counts, 'search': search, 'limit': limit,
                     'page_size': size, 'cursor': cursor, 'has_more': len(recs) > size,
                     'metas': metas if grid else None}
 
@@ -522,16 +612,18 @@ class HistoryPage:
         self.hist_scroll.setVisible(not show)
 
     def _apply_history(self, m):
+        self.hist_targets = m['targets']
+        had_selection = bool(self.hist_selected)
+        self.hist_selected.intersection_update(self.hist_targets)
         if getattr(self, 'hist_bounded_view', None) is not None:
             if m.get('metas') is None:
-                self._apply_bounded_history(m)
+                self._apply_bounded_history(m, had_selection)
                 return
             # 大封面：丢掉列表里的行，切回列表时重新读
             self.hist_bounded_model.set_rows([])
             self.hist_bounded_view.setCurrentIndex(self.hist_bounded_model.index(-1, 0))
             self._hist_bounded_has_more = False
             self._show_bounded_history(False)
-        selected = {row.rec['id'] for row in self.hist_rows if row.pick.isChecked()}
         self.hist_rows = []
         lay = self.hist_list
         self._clear_history_list()
@@ -557,7 +649,9 @@ class HistoryPage:
         self.hist_view.setVisible(downloads)
         i = 0
         if m['metas'] is not None and recs:
-            lay.insertWidget(0, self._video_grid(recs, m['metas']))
+            grid = self._video_grid(recs, m['metas'])
+            self.hist_rows.extend(grid.cards)
+            lay.insertWidget(0, grid)
             i, recs_left = 1, []
         else:
             recs_left = recs
@@ -568,14 +662,14 @@ class HistoryPage:
             row = HistoryRow(self, h) if downloads else ParseRow(self, h)
             if downloads and MAC:
                 row.setFocusPolicy(Qt.ClickFocus)
-            if not downloads:
-                self.hist_rows.append(row)
-                row.pick.setChecked(h['id'] in selected)
-                row.pick.clicked.connect(self._pick_count)
+            self.hist_rows.append(row)
             lay.insertWidget(i, row)
             i += 1
+        for row in self.hist_rows:
+            row.pick.clicked.connect(lambda checked, rid=row.rec['id']: self._pick_row(rid, checked))
         scope = self._history_scope()
-        keep = self.hist_picking and self.hist_scope == scope
+        # 刷新时若最后一条勾选记录已被移走，退出多选，避免「删除」悄悄变成「全部删除」。
+        keep = self.hist_picking and self.hist_scope == scope and (not had_selection or bool(self.hist_selected))
         self.hist_scope = scope
         self._pick_history(keep)
         if more:
@@ -585,7 +679,8 @@ class HistoryPage:
         if not recs:
             self._history_empty(search, downloads)
 
-    def _apply_bounded_history(self, m):
+    def _apply_bounded_history(self, m, had_selection):
+        self.hist_rows = []
         self.sections = m['secs']
         if self.hist_section not in self.sections:
             self.hist_section = None
@@ -614,7 +709,7 @@ class HistoryPage:
             self.hist_bounded_view.clearSelection()
             self.hist_bounded_view.setCurrentIndex(self.hist_bounded_model.index(-1, 0))
         current = self._bounded_current()
-        selected_ids = set(self.hist_bounded_selected) if getattr(self, 'hist_picking', False) else set()
+        selected_ids = set(self.hist_selected)
         # A place belongs to one list: another section, search or kind of record starts at its top.
         anchor = self._bounded_anchor() if self.hist_scope == self._history_scope() else []
         loaded_ids = {row.get('id') for row in recs}
@@ -637,7 +732,7 @@ class HistoryPage:
         if self.hist_picking:
             self._reselect_history(selected_ids)
         self.hist_scope = self._history_scope()
-        self._pick_history(self.hist_picking)
+        self._pick_history(self.hist_picking and (not had_selection or bool(self.hist_selected)))
 
     def _bounded_current(self):
         """The current record's ID, and whether its row is selected."""
@@ -659,14 +754,13 @@ class HistoryPage:
                 view.clearSelection()
 
     def _reselect_history(self, ids):
-        """Select exactly the loaded rows in ids, after rows were moved, added or removed."""
-        picked, found = QItemSelection(), set()
+        """Pick exactly ids and show it on the loaded rows, after rows were moved, added or removed."""
+        picked = QItemSelection()
         for i, row in enumerate(self.hist_bounded_model.rows):
             if row.get('id') in ids:
-                found.add(row['id'])
                 picked.select(self.hist_bounded_model.index(i, 0), self.hist_bounded_model.index(i, 0))
         self.hist_bounded_view.selectionModel().select(picked, QItemSelectionModel.SelectionFlag.ClearAndSelect)
-        self.hist_bounded_selected = found
+        self.hist_selected = set(ids)           # with 全选, also records on pages not loaded yet
 
     def _bounded_history_scrolled(self, value):
         bar = self.hist_bounded_view.verticalScrollBar()
@@ -753,7 +847,7 @@ class HistoryPage:
                 return
             loaded, recs, cursor_next, more, fresh = result
             anchor, current = self._bounded_anchor(), self._bounded_current()
-            picked = set(self.hist_bounded_selected)
+            picked = set(self.hist_selected)
             present = {row['id'] for row in loaded}
             self.hist_bounded_model.remove_ids(row.get('id') for row in self.hist_bounded_model.rows
                                                if row.get('id') not in present)
@@ -765,8 +859,14 @@ class HistoryPage:
             self._hist_bounded_cursor, self._hist_bounded_has_more = cursor_next, more
             self._restore_bounded_current(current)
             self._restore_bounded_anchor(anchor)
+            for gone in loaded_ids - present:
+                self.hist_targets.pop(gone, None)
+            self.hist_targets.update((row['id'], row['url'] or '') for row in loaded + recs)
             if self.hist_picking:
-                self._reselect_history(picked)
+                had = bool(picked)
+                self._reselect_history(picked & self.hist_targets.keys())
+                if had and not self.hist_selected:
+                    self._pick_history(False)       # 「删除」不能悄悄变成「全部删除」
             self._pick_count()
 
         self._hist_bounded_loading = True
@@ -811,7 +911,7 @@ class HistoryPage:
                     break
                 focused = focused.parentWidget()
         if path and os.path.exists(path):
-            reveal_in_explorer(path)
+            self.reveal(path)
 
     def _reveal_bounded_download(self):
         """Compatibility alias for callers that used the bounded-only shortcut."""
@@ -828,7 +928,7 @@ class HistoryPage:
         if not row or self.hist_mode != 'downloads':
             return
         if row.get('filepath') and os.path.exists(row['filepath']):
-            os.startfile(row['filepath'])
+            self._open_recent(row)
 
     def _set_library_view(self, view):
         if view != self.settings.library_view:
@@ -931,21 +1031,7 @@ class HistoryPage:
         self._after_history_change()
 
     def _clear_history(self):
-        if not self.history:
-            return
-        if self.hist_mode == 'downloads':
-            if not ui.confirm(self, '清空全部视频下载记录？', '只删除记录，不会删除已下载的文件。'
-                              '侧边栏「最近下载」和视频分区里的记录也会清空。', ok='清空', danger=True):
-                return
-            self.history.clear()
-        else:
-            kind = self.hist_kind
-            what = {VIDEO: '视频的', PAN: '网盘分享的'}.get(kind, '全部')
-            extra = '（网盘分区里保存的分享链接也会清空）' if kind != VIDEO else ''
-            if not ui.confirm(self, f'清空{what}解析记录？', extra.strip('（）'), ok='清空', danger=True):
-                return
-            self.history.clear_parses(kind)
-        self._after_history_change()
+        self._confirm_history_delete(picking=False)
 
     def _after_history_change(self):
         if self.page == 'history':

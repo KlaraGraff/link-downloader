@@ -3,6 +3,7 @@
 import os
 import subprocess
 from contextlib import contextmanager
+from functools import partial
 from types import SimpleNamespace
 from unittest import mock
 
@@ -27,16 +28,17 @@ def fake_caffeinate():
 @contextmanager
 def browser_children():
     """Opt-in browser tests discover only the Popen handles they own."""
-    from app import browser
+    # The runner keeps the real function: ffmpeg must not get browser switches.
+    from app import browser, ffmpeg_runner, stdio  # noqa: F401
 
     children = []
 
-    def launch(args, **kwargs):
+    def launch(args, start=None, **kwargs):
         # Python's Security denial cannot protect an external Chromium process.
         # Insert the switch before the URL for plain, CDP and headless launches.
         if '--use-mock-keychain' not in args:
             args = [args[0], '--use-mock-keychain', *args[1:]]
-        proc = subprocess.Popen(args, **kwargs)
+        proc = (start or subprocess.Popen)(args, **kwargs)
         children.append(proc)
         return proc
 
@@ -46,6 +48,8 @@ def browser_children():
 
     commands = SimpleNamespace(**vars(subprocess))
     commands.Popen = launch
-    with mock.patch.object(browser, 'subprocess', commands), \
+    # The browser module imports quiet_popen when it starts a browser.
+    quiet = partial(launch, start=stdio.quiet_popen)
+    with mock.patch.object(browser, 'subprocess', commands), mock.patch.object(stdio, 'quiet_popen', quiet), \
             mock.patch.object(browser._platform, 'profile_processes', discover):
         yield

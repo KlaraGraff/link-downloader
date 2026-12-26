@@ -322,8 +322,10 @@ class FinishMoveTest(unittest.TestCase):
         away = self.root.with_name('away')
         self.root.rename(away)
         task.status = core.RUNNING
-        self.manager._download(task)
-        self.assertEqual(task.status, core.FAILED)
+        with patch.object(self.drive, 'makedirs', side_effect=PermissionError(errno.EACCES, '/Volumes'), create=True), \
+                self.assertRaises(PermissionError):        # macOS lets nobody create the missing drive's folder
+            self.manager._download(task)
+        self.assertTrue(task.recovery)
         away.rename(self.root)
         self.repair()
         task.status = core.RUNNING

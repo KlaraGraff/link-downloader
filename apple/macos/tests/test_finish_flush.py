@@ -259,7 +259,7 @@ class FinishFlushTest(unittest.TestCase):
             def fetch(ydl, urls, headers, path, on_bytes, stop):
                 on_bytes(1)
                 Path(path + '.part').write_bytes(b'x')
-                return 1, gallery._publish_new(path + '.part', path)
+                return 1, gallery._publish(path + '.part', path, stop, None)
             jobs = [(1, ['u'], {}, 'jpg', False), (2, ['u'], {}, 'jpg', False)]
             self.seen.clear()
             with patch.object(core, 'gallery_files', return_value=jobs), patch.object(core, 'fetch_file', fetch), \

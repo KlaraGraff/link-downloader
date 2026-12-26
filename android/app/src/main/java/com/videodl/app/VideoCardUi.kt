@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -49,26 +50,31 @@ internal fun VideoCard(item: VideoItem, vm: MainViewModel) {
     }
     val siteLogin = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (it.resultCode == android.app.Activity.RESULT_OK)
-            vm.onSiteLoggedIn(it.data?.getStringExtra(SiteLoginActivity.RESULT_SAID) ?: "登录信息已保存")
+            vm.onSiteLoggedIn(it.data)
     }
     CardBox(padding = 12.dp) {
         Row {
             Box(Modifier.size(width = 124.dp, height = 70.dp).clip(RoundedCornerShape(10.dp)).background(P.subtle)
                 .border(1.dp, P.border, RoundedCornerShape(10.dp))
-                .clickable(enabled = item.state == "ok" && item.thumbnail.isNotEmpty()) { vm.coverItem = item },
+                .clickable(enabled = item.state == "ok" && !item.isText && item.thumbnail.isNotEmpty()) {
+                    if (item.platform == "Pixiv" && item.images.isNotEmpty()) vm.galleryItem = item
+                    else vm.coverItem = item
+                },
                 contentAlignment = Alignment.Center) {
                 when {
-                    item.thumbnail.isNotEmpty() -> AsyncImage(item.thumbnail, null, contentScale = ContentScale.Crop,
+                    item.thumbnail.isNotEmpty() -> AsyncImage(previewImage(item.thumbnail), null, contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize())
                     item.state == "parsing" -> Spark(30.dp, busy = true)
                     item.state == "error" -> Text("解析失败", color = P.text3, fontSize = 12.sp)
                     item.state == "list" -> LIcon(LineIcons.List, P.text3, 28.dp)
+                    item.isText -> LIcon(LineIcons.Book, P.text3, 28.dp)
                     else -> Text(item.platform, color = P.text3, fontSize = 12.sp)
                 }
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(item.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 15.sp, lineHeight = 20.sp,
+                    modifier = Modifier.clip(RoundedCornerShape(6.dp)).clickable(enabled = item.state == "ok") { vm.detailsItem = item },
                     fontWeight = if (item.state == "ok" || item.state == "list") FontWeight.SemiBold else FontWeight.Normal,
                     color = if (item.state == "ok" || item.state == "list") P.text else P.text3)
                 Spacer(Modifier.height(5.dp))
@@ -90,7 +96,10 @@ internal fun VideoCard(item: VideoItem, vm: MainViewModel) {
                     }
                     else -> Row(verticalAlignment = Alignment.CenterVertically) {
                         PlatformTag(item.platform)
-                        if (item.gallery.isNotEmpty()) { Spacer(Modifier.width(6.dp)); Tag("图文", P.tintInfo, P.info) }
+                        if (item.isText || item.gallery.isNotEmpty()) {
+                            Spacer(Modifier.width(6.dp))
+                            Tag(if (item.isText) "小说" else if (item.platform == "Pixiv") "图片" else "图文", P.tintInfo, P.info)
+                        }
                         Text("  " + listOf(item.uploader, item.gallery.ifEmpty { fmtDuration(item.duration) })
                                 .filter { it.isNotEmpty() }.joinToString(" · "),
                             color = P.text3, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -100,23 +109,26 @@ internal fun VideoCard(item: VideoItem, vm: MainViewModel) {
         }
         if (item.state == "error") ErrorNote(item.error, item.errorBody, if (item.help.isEmpty()) null else ({ vm.helpTitle = item.help }))
         if (item.state == "ok") {
-            val canComments = (item.platform.startsWith("B站") || item.platform == "YouTube") && commentSupported(item.url)
-            val hasChips = item.history.isNotEmpty() || item.subs.isNotEmpty() || item.collection != null || item.danmaku || canComments
-            if (hasChips) FlowRow(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
+            val canComments = (item.platform.startsWith("B站") || item.platform in setOf("YouTube", "抖音")) && commentSupported(item.pageUrl)
+            FlowRow(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 // 下过很多种清晰度、好几段的：只写两个，和电脑版一样
                 val had = item.history.map { it.quality }.distinct()
                 if (had.isNotEmpty()) Tag("✓ 已下载 " + had.take(2).joinToString("、") + if (had.size > 2) " 等 ${had.size} 个" else "", P.tintOk, P.ok)
-                if (item.subs.isNotEmpty()) Tag("字幕 " + item.subs.joinToString("/"), P.tintInfo, P.info)
+                if (item.subs.isNotEmpty()) Tag(if (item.subs == listOf("歌词")) "歌词" else "字幕 " + item.subs.joinToString("/"), P.tintInfo, P.info)
                 if (item.danmaku) Tag(if (vm.wantDanmaku) "弹幕版" else "有弹幕", P.tintAccent, P.accent) {
                     vm.toast(if (vm.wantDanmaku) "将生成弹幕版（只保存弹幕版）。不想要可以在输入框的选项里关掉"
                              else "这个视频有弹幕。在输入框的选项里打开「B站弹幕版」可以下载弹幕版")
                 }
-                if (canComments) Row(Modifier.clip(RoundedCornerShape(6.dp)).border(1.dp, P.borderStrong, RoundedCornerShape(6.dp))
-                    .clickable { vm.openComments(item.url, item.title, item.commentCount) }.padding(horizontal = 7.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    LIcon(LineIcons.Chat, P.text2, 13.dp)
-                    Text(" 评论" + if (item.commentCount > 0) " " + fmtCount(item.commentCount) else "", fontSize = 12.sp, color = P.text2)
+                LinkTag(LineIcons.Info, "详细信息") { vm.detailsItem = item }
+                if (item.isText && item.seriesUrl.isNotEmpty()) {
+                    LinkTag(LineIcons.Book, "解析整本") {
+                        // 从私密收藏打开的单章，整本也要核对同一账号并跳过解析历史。
+                        vm.submitUrls(listOf(item.seriesUrl), privatePick = item.privatePick)
+                    }
+                }
+                if (canComments) LinkTag(LineIcons.Chat, "评论" + if (item.commentCount > 0) " " + fmtCount(item.commentCount) else "") {
+                    vm.openComments(item.pageUrl, item.title, item.commentCount)
                 }
                 item.collection?.let { c ->
                     val pos = when {
@@ -125,17 +137,15 @@ internal fun VideoCard(item: VideoItem, vm: MainViewModel) {
                         c.current >= 0 -> " ${c.current + 1}/${c.count}"
                         else -> " ${c.count} 个"
                     }
-                    Row(Modifier.clip(RoundedCornerShape(6.dp)).border(1.dp, P.borderStrong, RoundedCornerShape(6.dp))
-                        .clickable { vm.openCollection(item) }.padding(horizontal = 7.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        LIcon(LineIcons.List, P.text2, 13.dp)
-                        Text(" ${c.kind}$pos · 选集", fontSize = 12.sp, color = P.text2)
-                    }
+                    LinkTag(LineIcons.List, "${c.kind}$pos · 选集") { vm.openCollection(item) }
                 }
             }
             if (item.images.size > 1) GalleryStrip(item) { vm.galleryItem = item }     // 图文帖：选择要哪几张
+            if (item.notice.isNotEmpty()) Text(item.notice, color = P.warn, fontSize = 12.sp, lineHeight = 17.sp,
+                modifier = Modifier.padding(top = 8.dp))
             Spacer(Modifier.height(10.dp))
-            QualitySelector(item, vm)
+            if (item.isText) Text(item.novel.ifEmpty { item.options[item.selected].label }, color = P.text2, fontSize = 14.sp)
+            else QualitySelector(item, vm)
             // 选了 120 帧弹幕、清晰度又很高：提前说这台手机会怎么处理（查编码器能力放在后台线程）
             val hint by produceState("", item.selected, vm.wantDanmaku, vm.danmakuFps, vm.danmakuHevc, vm.danmakuPreferFps) {
                 value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { vm.danmakuHint(item) }
@@ -150,19 +160,20 @@ internal fun VideoCard(item: VideoItem, vm: MainViewModel) {
                     }))
             Spacer(Modifier.height(10.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (item.thumbnail.isNotEmpty() && item.gallery.isEmpty())
+                if (item.thumbnail.isNotEmpty() && item.gallery.isEmpty() && !item.isText)
                     RoundIcon(LineIcons.Image, { vm.coverItem = item }, size = 38.dp, iconSize = 19.dp)
                 if (item.options.getOrNull(item.selected)?.kind.let { it == "video" || it == "audio" })
                     RoundIcon(LineIcons.Scissors, { vm.clipItem = item }, size = 38.dp, iconSize = 19.dp)
                 RoundIcon(LineIcons.X, { vm.remove(item) }, size = 38.dp, iconSize = 19.dp)
                 Spacer(Modifier.weight(1f))
-                PrimaryButton("下载", icon = LineIcons.Download) { vm.download(item) }
+                PrimaryButton(if (item.isText) "下载 TXT" else "下载", icon = LineIcons.Download) { vm.download(item) }
             }
         } else if (item.state == "list") {
             Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 RoundIcon(LineIcons.X, { vm.remove(item) }, size = 38.dp, iconSize = 19.dp)
                 Spacer(Modifier.weight(1f))
-                PrimaryButton("选择视频", icon = LineIcons.List) { vm.openList(item) }
+                PrimaryButton(if (item.sheet?.hasOpus == true || item.sheet?.isPixiv == true) "选择作品" else "选择视频",
+                    icon = LineIcons.List) { vm.openList(item) }
             }
         } else {
             // 按钮多、字体大时一行放不下：换行
@@ -190,6 +201,16 @@ internal fun VideoCard(item: VideoItem, vm: MainViewModel) {
         }
         // 这个视频的下载进度
         vm.tasks.filter { it.card === item.identity }.forEach { TaskLine(it, vm) }
+    }
+}
+
+/** 卡片上点了会打开点什么的小标签：带图标、描边（只是说明的用 Tag） */
+@Composable
+private fun LinkTag(icon: ImageVector, text: String, onClick: () -> Unit) {
+    Row(Modifier.clip(RoundedCornerShape(6.dp)).border(1.dp, P.borderStrong, RoundedCornerShape(6.dp)).clickable(onClick = onClick)
+        .padding(horizontal = 7.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
+        LIcon(icon, P.text2, 13.dp)
+        Text(" $text", fontSize = 12.sp, color = P.text2)
     }
 }
 

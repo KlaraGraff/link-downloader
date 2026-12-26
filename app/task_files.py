@@ -17,6 +17,7 @@ from .config import FILENAME_TEMPLATES
 from .fsutil import same_name
 
 
+_folder_lock = threading.Lock()         # 建文件夹、收回空文件夹：两个任务用同一层时别一个建一个收
 _publish_lock = threading.Lock()
 _OWN_DIR = re.compile(r'\.vd-[a-f0-9]{16}')
 _BOOK = '.vd-files'
@@ -169,7 +170,9 @@ def _stamp(s):
 
 def output_template(task, s, now_name):
     """输出文件名模板（完整路径，yt-dlp 格式）：下载目录 [/平台[/作者]]/文件名模板"""
-    tmpl = FILENAME_TEMPLATES[s.filename_template][1].replace('{quality}', task.tag.replace('%', '%%'))
+    # Pixiv 的「选页 · 1/3 张」只用于显示。斜杠不能进入路径，选页和整部也要使用同一作品目录。
+    tag = task.option.tag if task.video.info.get('extractor_key') == 'Pixiv' and task.option.kind == 'gallery' else task.tag
+    tmpl = FILENAME_TEMPLATES[s.filename_template][1].replace('{quality}', tag.replace('%', '%%'))
     if task.live:
         # yt-dlp 会在标题后面加上现在的时间，但是只到分钟，标题太长时还会被截掉，再录一次就和上次的重名：自己加
         tmpl = re.sub(r'%\(title\)(\.\d+s)', lambda m: f'%(vd_title){m.group(1)} {task.began or now_name()}', tmpl)
@@ -347,9 +350,32 @@ def batch_paths(tasks):
                 yield path, stamp
 
 
+def _real(path):
+    try:
+        return os.path.realpath(path)
+    except OSError:             # 盘在，但是打不开（没联网的 NAS、没解锁的盘）：先照写的记着，打得开了再算
+        return os.path.abspath(path)
+
+
+def away(folder):
+    """盘没插、没解锁，网络盘没连上，进不去。只是文件夹被删了的不算：里面的也一起没了"""
+    while not os.path.lexists(folder) and os.path.dirname(folder) != folder:
+        if os.path.dirname(folder) == '/Volumes':       # Mac：盘拔掉以后这一层就没了，再往上总是在的
+            return True
+        folder = os.path.dirname(folder)
+    return not os.path.isdir(folder)
+
+
+class Torn(Exception):
+    """成品在原来的文件里改，改到一半出错了：不能当成下好的"""
+
+    def __init__(self):
+        super().__init__('写封面写到一半出错了，存下来的后半截放不了：保存位置可能断开过一下。连好以后再重试，会重新下载')
+
+
 class TaskFiles:
     def __init__(self, root):
-        self.root = os.path.realpath(root)
+        self.root = _real(root)
         self._lock = threading.RLock()
         self._dirs = {}
         self._files = {}
@@ -368,12 +394,45 @@ class TaskFiles:
         self._streams = set()
         self._live = set()
         self._active = set()
+        self._folders = set()       # 为了存文件新建的文件夹：取消以后空着的话收回
+        self._lent = set()          # 归了别的任务的文件
+        self._cut = {}              # 下到一半盘不见了、来不及登记的：{「.vd-」文件夹: 里面哪几个名字是自己的}
+        self._editing = ''          # 正在原地改的成品，见 editing
+        self._kept = None           # 移动硬盘没插、网络盘没连上时打开的软件：登记的先原样留着
 
     def _inside(self, path):
-        try:
-            return os.path.commonpath([self.root, os.path.realpath(path)]) == self.root
+        try:        # 网络盘最上面那一层（\\nas\共享名）末尾没有反斜杠，D:\ 这样的有：都加上再比。commonpath 碰到前一种会报错
+            root, real = (os.path.normcase(p).rstrip(os.sep) + os.sep for p in (self.root, os.path.realpath(path)))
         except (ValueError, OSError):
             return False
+        return real.startswith(root)
+
+    def _back(self):
+        """盘插回来了：真实位置再算一次（网络盘连上前后不是一个写法），把留着的登记核对一遍再用"""
+        if os.path.isdir(self.root):
+            self.root = _real(self.root)
+            if self._kept:
+                data, self._kept = self._kept, None
+                self.restore(data)
+
+    def open(self):
+        """开始下之前先调这个，后面读写登记的才都是接回来以后的。保存位置打不开就抛 OSError"""
+        os.makedirs(self.root, exist_ok=True)       # 不拿锁：断了的网络盘要等很久才回话，界面存盘也要用这把锁
+        with self._lock:
+            self._back()
+
+    def makedirs(self, folder, leaf=''):
+        """建文件夹（和里面的 leaf），记下哪几层是新建的。保存位置本身不算"""
+        with self._lock, _folder_lock:
+            self.open()
+            new, at = [], os.path.abspath(folder)
+            while not os.path.lexists(at) and self._inside(at) and os.path.realpath(at) != self.root:
+                new.append(at)
+                at = os.path.dirname(at)
+            os.makedirs(folder, exist_ok=True)
+            self._folders.update(new)
+            if leaf:
+                os.mkdir(leaf)
 
     def output(self, path, kind, index=0, existing=False):
         stamp = signature(path) if path and self._inside(path) else None
@@ -384,6 +443,7 @@ class TaskFiles:
         """yt-dlp 的 temp 和最终输出分开。同名的另一个任务不会复用这些分片。"""
         parent, name = os.path.split(os.path.abspath(target))
         with self._lock:
+            self._back()
             known = {same_name(p): s for p, s in self._files.items()}
             books = self._book_paths()
             shadows = {same_name(x) for x in map(_shadow, [*self._files, *books]) if x}
@@ -395,13 +455,13 @@ class TaskFiles:
                         known.get(same_name(p)) and known[same_name(p)] == signature(p)
                         for p in (os.path.join(folder, x) for x in os.listdir(folder))
                         if same_name(p) not in shadows and p not in books
-                        and not re.search(r'\.old-[0-9a-f]{32}$', p)):  # 留存的旧资源，既不复用也不删
+                        and not re.search(r'\.old-[0-9a-f]{32}$', p)):  # 网站换了文件，旧的半截不接着用
                     self._reuse(folder)
                     self._start(folder)
                     self.stream(os.path.join(folder, name))
                     return os.path.join(folder, name)
             folder = os.path.join(parent, '.vd-' + uuid.uuid4().hex[:16])
-            os.makedirs(folder)
+            self.makedirs(parent, folder)
             self._dirs[folder] = [target, signature(folder, True)]
             self._start(folder)
             path = os.path.join(folder, name)
@@ -522,6 +582,7 @@ class TaskFiles:
         盘上的才换，其余的设备号永久作废（None）：再保存、重开、换回旧编号都不能续传，只能清理。停下来时在的文件少了
         一个，同一目录的 .part 也作废：没有进度文件，预分配的 .part 看起来就是下完的。换了编号的目录同时停用，collect 不会重新认领。"""
         with self._lock:
+            self._back()
             lost = {os.path.dirname(p) for p in self._synced if not signature(p) and p not in self._placed}
             for folder, entry in self._dirs.items():
                 now = renumbered(entry[1], signature(folder, True))
@@ -669,8 +730,11 @@ class TaskFiles:
 
     def reopen(self, path, companions):
         # 只重新启用这一个目录，绝不把邻居或途中换入的文件登记为下载所得。
+        with self._lock:
+            self._back()
         self._undo()        # 要读完整个文件，不能占着锁：主线程存任务列表时也要用
         with self._lock:
+            self._back()
             folder = os.path.dirname(path)
             if (folder not in self._dirs or not self._inside(folder)
                     or signature(folder, True) != self._dirs[folder][1]):
@@ -742,8 +806,8 @@ class TaskFiles:
             if signature(p):        # 两边都看不到，可能是硬盘没接上
                 del self._placed[p]
 
-    def publish(self, task, original):
-        """在同盘一次移出成品。同组视频、字幕、弹幕和封面共用一个空闲名字。"""
+    def publish(self, task, original, rename=''):
+        """在同盘一次移出成品。同组视频、字幕、弹幕和封面共用一个空闲名字。rename：成品换成这个名字（不带扩展名）"""
         folder, name = os.path.split(original)
         stem = os.path.splitext(name)[0]
         root = os.path.dirname(folder)
@@ -766,7 +830,7 @@ class TaskFiles:
             if dest != root:
                 os.makedirs(dest, exist_ok=True)
             self.check(p)
-            parts[p] = (os.path.join(dest, stem), leaf[len(stem):], self._files[p], _content_hash(p))
+            parts[p] = (os.path.join(dest, rename or stem), leaf[len(stem):], self._files[p], _content_hash(p))
         if task.filepath not in parts:
             raise OSError('没有找到本次下载的成品')
         for p in parts:         # 全部写完再开始改名，中途退出时整组都还在临时目录里，重试能接着做
@@ -804,26 +868,48 @@ class TaskFiles:
         task.attachments = {targets[p]: k for p, k in task.attachments.items() if p in targets}
         self.cleanup()
 
+    def owns(self, path):
+        """这个文件是本任务下的，后来也没有被动过"""
+        with self._lock:
+            return bool(self._files.get(path)) and self._files[path] == signature(path)
+
+    def release(self, paths):
+        """这些文件归别的任务了：以后取消、清理都不碰。不去看盘：这个任务的盘可能正连不上，要等很久"""
+        with self._lock:
+            self._lent.update(paths)
+            for path in paths:
+                self._files.pop(path, None)
+            if self._kept:      # 留着的也去掉，不然接回来又成了自己的。换成新的一份：后台可能正在把旧的那份写进文件
+                self._kept = {**self._kept, 'files': {p: s for p, s in self._kept['files'].items() if p not in self._lent}}
+
+    def has_temp(self):
+        """「.vd-」临时文件夹里还留着东西。图文的图直接存在用户的文件夹里，不是临时文件"""
+        with self._lock:
+            had = self._kept or {'dirs': self._dirs, 'files': self._files, 'cut': self._cut}
+            return bool(had.get('cut')) or any(os.path.dirname(path) in had['dirs'] for path in had['files'])
+
     def remember(self, path):
         with self._lock:
             stamp = signature(path)
-            if stamp and self._inside(path):
+            if stamp and self._inside(path) and path not in self._lent:
                 self._files[path] = stamp
 
-    def release(self):
+    def keep_live(self):
         """录好的直播没法重录：不再登记，重试、取消都不能删它。"""
         with self._lock:
             for path in self._live:
                 self._files.pop(path, None)
             self._live = set()
 
-    def collect(self):
-        """只在下载器交还文件时调用。取消、重开软件都不能重新认领。"""
+    def collect(self, last=False):
+        """只在下载器交还文件时调用。取消、重开软件都不能重新认领。
+        last：下载器停下来了。盘这时候不见了就登记不了，先记下名字，等它回来再清。界面存盘时来问的不算：
+        好好暂停的，可能只是正在等网络盘回话"""
         with self._lock:
             for path in self._live:
                 self.remember(path)
             for folder, (original, identity) in self._dirs.items():
-                if folder not in self._active or not identity or signature(folder, True) != identity:
+                if folder not in self._active or not identity:
                     continue
                 base, ext = os.path.splitext(os.path.basename(original))
                 exact = {base + '.temp' + ext}
@@ -831,16 +917,58 @@ class TaskFiles:
                     if os.path.dirname(path) == folder:
                         name = os.path.basename(path)
                         exact.update(name + x for x in ('', '.part', '.part.vdstate', '.part.vdstate.tmp', '.ytdl', '.ytdl.tmp'))
-                ours = {same_name(x): x for x in exact}
-                with contextlib.suppress(OSError):
-                    for listed in map(same_name, os.listdir(folder)):
-                        whole = ours.get(listed)
-                        name = whole or ours.get(re.sub(r'-Frag\d+(?:\.part)?$', '', listed))
-                        if name:
-                            # 登记我们自己的写法，不用硬盘列出来的
-                            path = os.path.join(folder, name if whole else name + re.search(r'-Frag\d+(?:\.part)?$', listed)[0])
-                            if path not in self._sealed | self._foreign and (path not in self._made or self._ours(path)):
-                                self.remember(path)
+                now = signature(folder, True)
+                if now == identity and os.path.dirname(self._editing) != folder:
+                    self._cut.pop(folder, None)
+                    self._claim(folder, exact)
+                elif now == identity or last and now is None and not os.path.isdir(self.root):
+                    self._cut[folder] = sorted(exact | {os.path.basename(self._editing)} - {''})
+
+    @contextlib.contextmanager
+    def editing(self, path):
+        """往 MP4 里写封面是在原来的文件里改：后面的几个 GB 要整个往后挪，慢的盘要好几分钟，退出软件时等不完。
+        挪到一半的放得开头、后面全是花的，不能登记成下好的；记进 _cut，重新打开时清掉重下"""
+        self._editing = path and os.path.abspath(path)
+        try:
+            yield
+        except Torn:            # 改到一半出错的也一样：不登记，重试、取消时清掉
+            raise
+        except BaseException:
+            self._editing = ''
+            raise
+        self._editing = ''
+
+    def _claim(self, folder, exact):
+        # 网站换了文件时改名留下的旧半截（fastdl.park_partial）也是这个任务的：续传不用它，下完、取消时一起清
+        tail = re.compile(r'(?:-Frag\d+(?:\.part)?|\.old-[0-9a-f]{32})$')
+        ours = {same_name(x): x for x in exact}
+        with contextlib.suppress(OSError):
+            for listed in map(same_name, os.listdir(folder)):
+                whole = ours.get(listed)
+                name = whole or ours.get(tail.sub('', listed))
+                if name:
+                    # 登记我们自己的写法，不用硬盘列出来的
+                    path = os.path.join(folder, name if whole else name + tail.search(listed)[0])
+                    if path not in self._sealed | self._foreign and (path not in self._made or self._ours(path)):
+                        self.remember(path)
+
+    def _claim_cut(self):
+        """盘回来了：来不及登记的认回来，只为了清掉。断开前最后那几下写没写进盘说不准，不能接着用。返回是哪几个成品的"""
+        back = set()
+        if self._cut and os.path.isdir(self.root):
+            self.rebind()       # 重新接上的盘，编号可能换过
+            for folder, names in self._cut.items():
+                if folder in self._dirs and signature(folder, True) == self._dirs[folder][1]:       # 还是当初自己建的那个
+                    self._claim(folder, names)
+                    back.add(self._dirs[folder][0])
+            self._cut.clear()
+        return back
+
+    def drop_cut(self):
+        """重新下之前：半路断开留下的那一份清掉。别的（能接着下的、下好的）不动"""
+        with self._lock:
+            for target in self._claim_cut():
+                self.cleanup(target)
 
     def cleanup(self, old=None, keep=None, active=False):
         """old：只清理这个成品名的。keep：留下这个临时目录，其余的都清理。active：只清理这一次下载用的目录。"""
@@ -849,8 +977,10 @@ class TaskFiles:
             return old and self._dirs.get(top, [None])[0] != old or keep and top == keep or active and top not in self._active
 
         with self._lock:
+            self._back()
             self.rebind()
             self._claim_rest()
+            self._claim_cut()
             if not old:
                 self._forget_moves()
             removed = 0
@@ -907,24 +1037,36 @@ class TaskFiles:
                         self._books.pop(folder, None)
                         self._unread.discard(folder)
                         self._open.discard(folder)
+            for folder in sorted(self._folders, key=len, reverse=True):
+                with contextlib.suppress(OSError), _folder_lock:
+                    if self._inside(folder):
+                        _rmdir(folder)  # 里面还有东西就删不掉，正好留着
+                        self._folders.discard(folder)
             return removed
 
     def dump(self):
         with self._lock:
-            return {'dirs': self._dirs.copy(), 'files': self._files.copy(), 'subdirs': self._subdirs.copy(),
-                    'synced': self._synced.copy(), 'placed': self._placed.copy(),
-                    'made': self._made.copy(), 'books': self._books.copy(), 'open': sorted(self._open | self._unread)}
+            return self._kept or {
+                'dirs': self._dirs.copy(), 'files': self._files.copy(), 'subdirs': self._subdirs.copy(),
+                'synced': self._synced.copy(), 'placed': self._placed.copy(),
+                'made': self._made.copy(), 'books': self._books.copy(), 'open': sorted(self._open | self._unread),
+                'folders': sorted(self._folders), 'cut': self._cut.copy()}
 
     def restore(self, data):
         if not isinstance(data, dict):
             return
-        # 移动硬盘还没接上时先留着登记，不然下次存盘就把进度忘了。用之前仍会逐项核对。
-        away = not os.path.lexists(self.root)
+        # 移动硬盘还没接上时先原样留着登记，不然下次存盘就把进度忘了。接回来以后（_back）再逐项核对。
+        if not os.path.isdir(self.root) and all(isinstance(data.get(k), dict) for k in ('dirs', 'files', 'subdirs')):
+            self._kept = data
+            return
 
         def same(path, saved, directory=False):
             now = signature(path, directory)
-            return away or bool(now) and now == renumbered(saved, now)
+            return bool(now) and now == renumbered(saved, now)
 
+        folders = data.get('folders')
+        self._folders.update(p for p in (folders if isinstance(folders, list) else ()) if isinstance(p, str) and self._inside(p)
+                             and os.path.realpath(p) != self.root)
         for key in ('dirs', 'files', 'subdirs'):
             entries = data.get(key)
             if not isinstance(entries, dict):
@@ -963,4 +1105,7 @@ class TaskFiles:
         synced = data.get('synced')
         if isinstance(synced, dict):
             self._synced = synced.copy()        # 文件不在了也留着，rebind 要知道少了哪个
+        cut = data.get('cut')
+        self._cut.update((p, names) for p, names in (cut if isinstance(cut, dict) else {}).items()
+                         if p in self._dirs and isinstance(names, list))
         self.rebind()

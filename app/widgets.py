@@ -9,11 +9,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import QObject, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
 from .config import DATA
 from .theme import c
-from .ui import plain_tip
+from .ui import Modal, plain_tip
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36')
@@ -32,6 +32,7 @@ class ElidedLabel(QLabel):
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.setMinimumWidth(10)
         self._full = self._extra = ''
+        self._line = False
         self.set_full_text(text)
 
     def set_full_text(self, text, tooltip=None, extra=''):
@@ -50,7 +51,9 @@ class ElidedLabel(QLabel):
     def paintEvent(self, e):
         p = QPainter(self)
         p.setPen(self.palette().color(self.foregroundRole()))
-        p.setFont(self.font())
+        font = self.font()
+        font.setUnderline(self._line)
+        p.setFont(font)
         fm, text = self.fontMetrics(), self._full
         if self._extra and fm.horizontalAdvance(text + self._extra) <= self.width():
             text += self._extra
@@ -64,6 +67,35 @@ class ShrinkLabel(ElidedLabel):
     def __init__(self, text='', object_name=None, parent=None):
         super().__init__(text, object_name, parent)
         self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
+
+
+class TitleLink(ShrinkLabel):
+    """能点的标题：鼠标移上去出下划线，点一下发出 clicked。只有字的地方能点"""
+    clicked = Signal()
+
+    def __init__(self, text='', object_name=None, parent=None):
+        super().__init__(text, object_name, parent)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def enterEvent(self, e):
+        self._line = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self._line = False
+        self.update()
+        super().leaveEvent(e)
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton:
+            super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit()
+        else:
+            super().mouseReleaseEvent(e)
 
 
 # ---------------------------------------------------------------- 封面
@@ -237,9 +269,12 @@ class ThumbLoader(QObject):
     def _download(self, url, referer, timeout=15):
         """下载封面原图（最多 20 MB，超过就放弃）。"""
         import requests
+        from . import pixiv
         proxy = (self.get_proxy() or '').strip()
         headers = {'User-Agent': UA}
-        if referer:
+        if pixiv.is_image_url(url):
+            headers['Referer'] = pixiv.REFERER
+        elif referer:
             headers['Referer'] = referer
         with requests.get(url, headers=headers, timeout=timeout, stream=True,
                           proxies={'http': proxy, 'https': proxy} if proxy else None) as r:
@@ -326,7 +361,7 @@ def save_cover_bytes(data, out_dir, title):
     return path
 
 
-class CoverDialog(QDialog):
+class CoverDialog(Modal):
     """封面大图预览，可保存或复制。"""
 
     def __init__(self, data, title, out_dir, parent=None):

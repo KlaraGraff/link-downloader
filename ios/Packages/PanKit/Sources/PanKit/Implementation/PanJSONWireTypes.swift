@@ -180,6 +180,11 @@ struct FlexibleStringID: Decodable, Sendable {
     }
 }
 
+/// Drives the engine knows but this app has no screens for yet. Left in, they would show up as 直链.
+func isProviderWithoutScreens(_ raw: String?) -> Bool {
+    raw == "uc" || raw == "xunlei"
+}
+
 func decodeProvider(_ raw: String?) -> PanProvider {
     guard let raw else { return .direct }
     if let exact = PanProvider(rawValue: raw) {

@@ -1,6 +1,6 @@
 """网盘部分：和后台的网盘下载引擎（pan-engine.exe，Go 编写，源码在 pan/）通信。
 
-引擎负责百度网盘、夸克网盘、123云盘、Mega、PikPak 的分享解析、扫码登录和多连接下载（原 PanDL 网盘下载器的核心），
+引擎负责百度网盘、夸克网盘、UC网盘、迅雷云盘、123云盘、Mega、PikPak 的分享解析、登录和多连接下载，
 还有磁力链接 / BT 种子（打开 = 取种子信息、列文件，一个种子一个下载任务）；
 这里只把界面的操作转成请求，把引擎推来的任务变化、进度转成 Qt 信号。
 
@@ -24,33 +24,32 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from . import APP_VERSION
 from .bilibili import DATA_DIR as USER_DIR
-from .config import ROOT
-
-_EXE = '.exe' if os.name == 'nt' else ''
-_extra_env = None
+from .config import ROOT, exe_name
 
 log = logging.getLogger(__name__)
 
 DATA_DIR = os.path.join(USER_DIR, 'pan')
 OLD_PANDL_DIR = os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~'), 'PanDL')
+extra_env = None            # 可选：callable() -> dict，启动网盘引擎时合并进子进程环境变量
 
 # 平台 ID → 名称（顺序就是界面里的顺序）
 PROVIDERS = {'baidu': '百度网盘', 'quark': '夸克网盘', 'pan123': '123云盘', 'mega': 'Mega',
+             'uc': 'UC网盘', 'xunlei': '迅雷云盘',
              'pikpak': 'PikPak',            # 2.8.0：图片、音频、短视频不用登录，别的登录后先转存再下
              'torrent': 'BT 种子',          # 磁力链接 / .torrent（2.7.0）
              'telegram': 'Telegram'}       # Telegram 频道也由这个引擎解析和下载（界面在 tg_ui.py）
-LOGIN_PROVIDERS = ('baidu', 'quark', 'pan123', 'pikpak')        # Mega 不需要登录
+LOGIN_PROVIDERS = ('baidu', 'quark', 'uc', 'xunlei', 'pan123', 'pikpak')        # Mega 不需要登录
 BROWSER_LOGIN = ('pikpak',)                 # 在浏览器里授权登录的，别的都是手机扫码
 PROVIDER_BY_NAME = {v: k for k, v in PROVIDERS.items()}
 
 # 网盘分享链接的网址（和 pan/internal/share/detect.go 一致）：这些链接交给网盘引擎，不交给视频解析
 _PAN_URL_RE = re.compile(
-    r'^(?:https?://(?:(?:pan|yun)\.baidu\.com/(?:s/|p/s/|share/|wap/)|pan\.quark\.cn/s/'      # p/s/：二维码、新版 App
+    r'^(?:https?://(?:(?:pan|yun)\.baidu\.com/(?:s/|p/s/|share/|wap/)|pan\.quark\.cn/s/|(?:drive\.uc\.cn|pan\.xunlei\.com)/s/[A-Za-z0-9_-]{6,}'      # p/s/：二维码、新版 App
     r'|(?:www\.)?(?:123pan\.com|123pan\.cn|123684\.com|123865\.com|123912\.com|123592\.com)/s/'
     r'|\d+\.share\.123pan\.cn/|mega\.(?:nz|co\.nz|io)/|(?:www\.)?mypikpak\.(?:com|net)/s/)'
     r'|magnet:\?|https?://[^?#\s]+\.torrent(?:[?#]|$))', re.I)
 _PAN_TEXT_RE = re.compile(
-    r'(?:pan|yun)\.baidu\.com/|pan\.quark\.cn/s/|123pan\.c(?:om|n)|123684\.com|123865\.com|123912\.com|123592\.com'
+    r'(?:pan|yun)\.baidu\.com/|pan\.quark\.cn/s/|(?:drive\.uc\.cn|pan\.xunlei\.com)/s/[A-Za-z0-9_-]{6,}|123pan\.c(?:om|n)|123684\.com|123865\.com|123912\.com|123592\.com'
     r'|mega\.(?:nz|co\.nz|io)/|mypikpak\.(?:com|net)/s/|magnet:\?|\.torrent\b', re.I)
 # 磁力链接（剪贴板提示用；识别和提取码这些都交给引擎）
 _MAGNET_RE = re.compile(r'magnet:\?[^\s"\'<>，。；！？、（）【】《》「」]+', re.I)
@@ -59,7 +58,7 @@ _MAGNET_RE = re.compile(r'magnet:\?[^\s"\'<>，。；！？、（）【】《》
 QUEUED, RUNNING, PAUSED, COMPLETED, FAILED = 'queued', 'running', 'paused', 'completed', 'failed'
 
 # 发这些请求之前先看一眼系统代理有没有变（刚打开 VPN 就来点「重试」的很常见）
-_NET_METHODS = {'openShare', 'addShareTasks', 'resume', 'resumeMany', 'resumeAll', 'retryFailed', 'refreshAccount'}
+_NET_METHODS = {'openShare', 'saveMagnet', 'addShareTasks', 'resume', 'resumeMany', 'resumeAll', 'retryFailed', 'refreshAccount'}
 
 
 # 秒。识别只在本地做，扫描、登录和批量添加可能要等网络、用户操作。
@@ -91,8 +90,8 @@ def magnet_links(text):
 def engine_path():
     """打包版在 _internal 里；源码运行时在 pan/bin（用 编译网盘引擎.bat 生成）。"""
     if getattr(sys, 'frozen', False):
-        return os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(sys.executable)), 'pan-engine' + _EXE)
-    return os.path.join(ROOT, 'pan', 'bin', 'pan-engine' + _EXE)
+        return os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(sys.executable)), exe_name('pan-engine'))
+    return os.path.join(ROOT, 'pan', 'bin', exe_name('pan-engine'))
 
 
 def migrate_pandl_accounts():
@@ -156,7 +155,9 @@ class Engine(QObject):
     add_progress = Signal(dict)      # 添加大文件夹时读取目录的进度
     list_progress = Signal(dict)     # 点开大文件夹时读取的进度：{sessionId, dirId, loaded, total, entries?}
     tg_scan_progress = Signal(dict)  # Telegram 频道「全部扫描」的进度：{sessionId, kind, loaded, total}
+    tg_auth_lost = Signal()
     captcha = Signal()               # 有验证码等待输入
+    cleanup_warning = Signal(dict)   # 临时转存的副本没清理掉、留在了网盘里：{provider, pending, retained}，只在发生时来一次
     failed = Signal(str)             # 引擎没能启动或意外退出
     _message = Signal(object)        # 读线程 → 界面线程
 
@@ -182,6 +183,7 @@ class Engine(QObject):
         self._ready_since = None
         self._download_dir = ''
         self.before_net = None       # 见 _NET_METHODS：窗口把「代理变了就告诉引擎」的函数放在这里
+        self._web_reads = {}
         self._message.connect(self._dispatch)
 
     # ---------------------------------------------------------------- 启动 / 停止
@@ -194,7 +196,8 @@ class Engine(QObject):
         try:
             migrate_pandl_accounts()
             os.makedirs(DATA_DIR, exist_ok=True)
-            env = _extra_env() if _extra_env else None
+            added = extra_env() if extra_env else None
+            env = {**os.environ, **added} if added else None
             self.proc = subprocess.Popen(
                 [exe, '-data', DATA_DIR, '-download', download_dir, '-app-version', APP_VERSION],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
@@ -224,6 +227,7 @@ class Engine(QObject):
     def stop(self, timeout=7.5):
         """引擎约 6 秒收尾。发命令、等进程和回收都共用同一个时限。"""
         self._stopping = True
+        self._cancel_web_reads()
         self.alive = False
         p = self.proc
         if p is None or p.poll() is not None:
@@ -262,8 +266,10 @@ class Engine(QObject):
             self._callbacks[rid] = callback
             # 由字典持有；等 deleteLater 处理时，引擎对象可能已销毁。
             timer = self._timers[rid] = QTimer(singleShot=True)
-            timer.timeout.connect(lambda: self._expire(rid))
-            timer.start(int(1000 * REQUEST_TIMEOUT.get(method, 90)))
+            # 让 BT 引擎先返回三分钟内的网络诊断。其他请求仍用各自的超时。
+            bt = method == 'openShare' and ((params or {}).get('link') or {}).get('provider') == 'torrent'
+            timer.timeout.connect(lambda: self._expire(rid, method, bt))
+            timer.start(int(1000 * (200 if bt else REQUEST_TIMEOUT.get(method, 90))))
         if not self._send({'id': rid, 'method': method, 'params': params or {}}):
             self._take(rid)
             if callback is not None:
@@ -297,11 +303,14 @@ class Engine(QObject):
             timer.deleteLater()
         return self._callbacks.pop(rid, None)
 
-    def _expire(self, rid):
+    def _expire(self, rid, method='', bt=False):
         cb = self._take(rid)
         if cb is not None:
             self.interrupt(rid)
-            self._invoke(cb, None, '网盘解析组件没有响应，请重试')
+            reason = ('未能及时取得种子信息，请检查网络和代理，或换一种解析方式' if bt else
+                      '未能确认迅雷云盘是否已接单，请先核对云盘的传输列表' if method == 'saveMagnet' else
+                      '网盘解析组件没有响应，请重试')
+            self._invoke(cb, None, reason)
 
     @staticmethod
     def _invoke(cb, result, error):
@@ -314,6 +323,10 @@ class Engine(QObject):
         self._take(rid)
         self._send({'id': 0, 'method': 'cancel', 'params': {'request': rid}})
 
+    def waiting(self, rid):
+        """这个请求还没有回话"""
+        return rid in self._callbacks
+
     def interrupt(self, rid):
         """让引擎停下一个还在进行的请求，但仍然等它的回复（例如停止扫描频道：已经扫到的还要拿回来）。"""
         self._send({'id': 0, 'method': 'cancel', 'params': {'request': rid}})
@@ -322,19 +335,32 @@ class Engine(QObject):
         p, outgoing = self.proc, self._outgoing
         if p is None or outgoing is None or p.poll() is not None:
             return False
-        outgoing.put((msg, time.monotonic() + REQUEST_TIMEOUT.get(msg['method'], 90)))
+        timeout = REQUEST_TIMEOUT.get(msg['method'], 90)
+        check_callback = False
+        if msg['method'] == 'saveMagnet':
+            # 与安卓一致，五秒只限制接单。写管道本身卡住时，由引擎拒绝迟到的保存指令。
+            timeout = min(5, timeout)
+            msg['sendBy'] = int((time.time() + timeout) * 1000)
+            check_callback = self.waiting(msg['id'])
+        outgoing.put((msg, time.monotonic() + timeout, check_callback))
         return True
 
     def _write_stdin(self, proc, outgoing):
         """每次启动独立的一条队列。按顺序写入，卡住时界面仍能超时、退出。"""
         while (job := outgoing.get()) is not None:
-            msg, deadline = job
+            msg, deadline, check_callback = job
             if proc is not self.proc or proc.poll() is not None:
                 return
             if time.monotonic() > deadline:
+                if check_callback:
+                    self._message.emit({'_proc': proc, 'id': msg['id'], 'error': '保存指令未发出，请稍后重试'})
                 continue
             try:
-                proc.stdin.write((json.dumps(msg, ensure_ascii=False) + '\n').encode('utf-8'))
+                line = (json.dumps(msg, ensure_ascii=False) + '\n').encode('utf-8')
+                # 移除卡片和请求超时都会取走回调。管道恢复后不能先发保存再补发取消。
+                if check_callback and not self.waiting(msg['id']):
+                    continue
+                proc.stdin.write(line)
                 proc.stdin.flush()
             except (OSError, ValueError, TypeError) as exc:
                 log.warning('发送给网盘解析组件失败: %s', exc)
@@ -446,6 +472,33 @@ class Engine(QObject):
             self.list_progress.emit(data)
         elif ev == 'tgScanProgress':
             self.tg_scan_progress.emit(data)
+        elif ev == 'tgAuthLost':
+            self.tg_auth_lost.emit()
+        elif ev == 'xunleiWeb' and isinstance(data, dict) and data.get('id'):
+            from . import xunlei
+            if data.get('op') == 'cancel':
+                stop = self._web_reads.pop(data['id'], None)
+                if stop:
+                    stop.set()
+                return
+            if self._stopping:
+                return
+            stop = self._web_reads[data['id']] = threading.Event()
+            proc = self.proc
+
+            def read():
+                result = xunlei.execute(data, stop)
+                try:
+                    self._message.emit({'_proc': proc, 'event': '_xunleiReply',
+                                        'data': {'id': data['id'], 'webResult': result}})
+                except RuntimeError:     # 退出时窗口已销毁
+                    pass
+            threading.Thread(target=read, name='xunlei-web', daemon=True).start()
+        elif ev == '_xunleiReply':
+            if self._web_reads.pop(data['id'], None) is not None:
+                self.call('xunleiWebReply', {'id': data['id'], 'webResult': data['webResult']})
+        elif ev == 'cleanupWarning' and isinstance(data, dict):
+            self.cleanup_warning.emit(data)
         elif ev == 'captcha':
             self.captcha.emit()
         elif ev == 'fatal':
@@ -478,7 +531,13 @@ class Engine(QObject):
         self.tasks_loaded = True
         self.tasks_changed.emit(list(self.tasks.values()), [])
 
+    def _cancel_web_reads(self):
+        for stop in self._web_reads.values():
+            stop.set()
+        self._web_reads.clear()
+
     def _on_exit(self, code):
+        self._cancel_web_reads()
         if self._ready_since is not None and time.monotonic() - self._ready_since >= 60:
             self._restarts = 0
         self._ready_since = None

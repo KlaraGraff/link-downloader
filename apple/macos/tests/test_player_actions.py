@@ -48,6 +48,7 @@ class Menu:
 class Window:
     _task_menu = gui.MainWindow._task_menu
     _item_menu = gui.MainWindow._item_menu
+    _open_recent = gui.MainWindow._open_recent
     cloud = history = None
 
     def __init__(self):

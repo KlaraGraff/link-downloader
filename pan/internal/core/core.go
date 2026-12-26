@@ -28,6 +28,8 @@ import (
 	"pandl/internal/provider/quark"
 	"pandl/internal/provider/telegram"
 	"pandl/internal/provider/torrent"
+	"pandl/internal/provider/uc"
+	"pandl/internal/provider/xunlei"
 	"pandl/internal/queue"
 	"pandl/internal/share"
 )
@@ -92,6 +94,7 @@ type Core struct {
 	stagers      map[string]stager
 	// Telegram 是 Telegram 频道 / 群组的解析和登录（下载走同一个队列）。
 	Telegram *telegram.Manager
+	Xunlei   *xunlei.Provider
 	torrents *torrent.Manager // 磁力链接 / BT 种子
 
 	dataDir string
@@ -177,11 +180,13 @@ func New(opts Options) (*Core, error) {
 	c.torrents = torrent.New(opts.DataDir, q.Client())
 	pk := pikpak.New(api, accounts)
 	c.pikpak = pk
+	web, _ := opts.Events.(xunlei.WebSink)
+	c.Xunlei = xunlei.New(accounts, web, opts.Protector)
 	for _, p := range []share.Provider{mega.New(api), baidu.New(api, accounts), quark.New(api, accounts), pan123.New(api, accounts),
-		pk, torrent.NewProvider(c.torrents)} {
+		uc.New(api, accounts), c.Xunlei, pk, torrent.NewProvider(c.torrents)} {
 		c.providers[p.ID()] = p
 	}
-	for _, l := range []account.Loginer{pan123.NewLoginer(api), baidu.NewLoginer(api), quark.NewLoginer(api), pk.Loginer()} {
+	for _, l := range []account.Loginer{pan123.NewLoginer(api), baidu.NewLoginer(api), quark.NewLoginer(api), uc.NewLoginer(api), c.Xunlei, pk.Loginer()} {
 		c.loginers[l.Provider()] = l
 		c.asking[l.Provider()] = &sync.Mutex{}
 	}
@@ -191,6 +196,8 @@ func New(opts Options) (*Core, error) {
 	bd, qk := baidu.NewResolver(api, accounts), quark.NewResolver(api, accounts)
 	q.Register(share.Baidu, bd)
 	q.Register(share.Quark, qk)
+	q.Register(share.UC, uc.NewResolver(api, accounts))
+	q.Register(share.Xunlei, c.Xunlei)
 	q.Register(share.PikPak, pk.Resolver())
 	c.stagers = map[string]stager{share.Baidu: bd, share.Quark: qk} // PikPak 的临时文件下完进回收站，不会腾出空间
 	q.Register(share.Torrent, torrent.NewResolver(c.torrents))
@@ -307,6 +314,11 @@ type OpenResult struct {
 // OpenShare 打开分享并列出根目录。pwd 为用户输入的提取码（为空时用链接里自带的）。
 func (c *Core) OpenShare(ctx context.Context, link share.Link, pwd string) (OpenResult, error) {
 	ctx = c.captchaContext(ctx)
+	if link.Provider == share.Xunlei && link.Extra["kind"] == "magnet" {
+		if err := c.torrents.CheckCloudMagnet(link); err != nil {
+			return OpenResult{}, err
+		}
+	}
 	p := c.providers[link.Provider]
 	if p == nil {
 		return OpenResult{}, fmt.Errorf("暂不支持：%s", share.ProviderName(link.Provider))
@@ -498,6 +510,19 @@ func localDir(saveDir, relPath string) string {
 		dir = filepath.Join(dir, fsutil.SanitizeName(part))
 	}
 	return dir
+}
+
+// SaveMagnet 只有在用户确认将整份种子保存到迅雷云盘时才调用，解析、勾选和批量下载都不代为提交。
+func (c *Core) SaveMagnet(ctx context.Context, sid string) (string, error) {
+	s, err := c.session(sid)
+	if err != nil {
+		return "", err
+	}
+	m, ok := s.sess.(*xunlei.Magnet)
+	if !ok {
+		return "", errors.New("请先用迅雷云盘解析磁力链接")
+	}
+	return m.Save(ctx)
 }
 
 // ShareDownloadNote 重新检查分享能否下载（例如刚登录完）。为空表示可以下载。

@@ -304,7 +304,7 @@ class _Pages:
         res = _host_call("page.fetch", {"url": str(url or ""), "marks": mark_list})
         return str(res.get("html") or "")
 
-    def watch(self, url: str, autoplay_script: str = "") -> str:
+    def watch(self, url: str, autoplay_script: str = "", _timeout_ms: int = 25000, _note: Any = None) -> str:
         res = _host_call("page.watch", {"url": str(url or ""), "script": str(autoplay_script or "")})
         return json.dumps(
             {
@@ -507,6 +507,94 @@ def _install_motion_patch() -> None:
     bridge_download._join_motion = _ios_join_motion
     ab._join_motion = _ios_join_motion
     _motion_patched = True
+
+
+def _common_crypto_aes_cbc() -> Callable[[bytes, bytes, bytes], bytes] | None:
+    """AES-CBC decryption for encrypted HLS pieces, in the shape `app/fragfix.py` expects.
+
+    The Android bridge installs a Java cipher that does not exist here. CommonCrypto does the same job; without it
+    (host tests on Linux) None makes yt-dlp use its own, much slower, Python code.
+    """
+    import ctypes
+
+    try:
+        crypt = ctypes.CDLL(None).CCCrypt
+    except (AttributeError, OSError):
+        return None
+    crypt.restype = ctypes.c_int32
+    crypt.argtypes = [
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p,
+        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+    ]
+
+    def decrypt(data: bytes, key: bytes, iv: bytes) -> bytes:
+        # Same checks and exception type as the Android and desktop versions: a cut-off piece must fail, not decrypt.
+        if len(data) % 16:
+            raise ValueError("Data must be padded to 16 byte boundary in CBC mode")
+        if len(key) not in (16, 24, 32):
+            raise ValueError(f"Incorrect AES key length ({len(key)} bytes)")
+        if len(iv) != 16:
+            raise ValueError("Incorrect IV length (it must be 16 bytes long)")
+        if not data:
+            return b""
+        out = ctypes.create_string_buffer(len(data))
+        moved = ctypes.c_size_t(0)
+        # kCCDecrypt = 1, kCCAlgorithmAES = 0, options 0 = CBC without padding
+        status = crypt(1, 0, 0, bytes(key), len(key), bytes(iv), bytes(data), len(data), out, len(data), ctypes.byref(moved))
+        if status != 0 or moved.value != len(data):
+            raise ValueError(f"AES decryption failed ({status})")
+        return out.raw
+
+    return decrypt
+
+
+_DOUYIN_USER_NOTE = "iPhone/iPad 版还不支持抖音作者主页，请复制单个作品的链接"
+_DOUYIN_COMMENTS_NOTE = "iPhone/iPad 版还不支持导出抖音评论"
+
+
+def _install_unsupported_patch() -> None:
+    """Features that need a phone web page this app does not have yet say so, instead of failing half-way."""
+    import bridge_parse  # type: ignore[import-not-found]
+    from app import comments, douyin_comments, douyin_detail, douyin_posts  # type: ignore[import-not-found]
+
+    def no_user_page(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError(_DOUYIN_USER_NOTE)  # DouyinUserIE shows a RuntimeError's text as it is
+
+    def no_comments(*_args: Any, **_kwargs: Any) -> Any:
+        raise comments.CommentError(_DOUYIN_COMMENTS_NOTE, fatal=True)
+
+    def no_pixiv(url: str, _private_pick: str = "") -> Any:
+        return _unsupported_link(url)
+
+    douyin_posts.first = no_user_page
+    douyin_comments.fetch = no_comments
+    douyin_detail.higher = lambda *_args, **_kwargs: []  # the share page's own qualities stay
+    bridge_parse._pixiv_result = no_pixiv
+
+
+_UNSUPPORTED_HOSTS = {"pixiv.net": "Pixiv", "drive.uc.cn": "UC网盘", "pan.xunlei.com": "迅雷云盘"}
+
+
+def _unsupported_link(url: str) -> dict[str, Any] | None:
+    """A site only the computer and Android versions can open so far: a plain card, without a login or retry button."""
+    from urllib.parse import urlsplit
+
+    try:
+        host = (urlsplit(url if "://" in url else "https://" + url).hostname or "").lower()
+    except ValueError:
+        return None
+    for name, label in _UNSUPPORTED_HOSTS.items():
+        if host == name or host.endswith("." + name):
+            return {
+                "error": f"iPhone/iPad 版还不支持{label}",
+                "body": "请在电脑版或安卓版里下载这个链接。",
+                "act": "",
+                "site": name,
+                "dead": True,
+            }
+    return None
 
 
 def _record_ranked_urls(
@@ -1112,6 +1200,8 @@ def _fn_init(args: dict[str, Any]) -> Any:
     _install_rank_urls_patch()
     ab.set_media_caps(_Caps())
     ab.set_page_fetcher(_Pages())
+    ab._core.fragfix.aes_cbc = _common_crypto_aes_cbc()
+    _install_unsupported_patch()
     ab._js_engine = _Js()
     return _fn_diagnostics({})
 
@@ -1239,6 +1329,8 @@ def _fn_parse(args: dict[str, Any]) -> Any:
     ab = _ensure_bridge()
     _ensure_jsc_registered()
     url = str(args.get("url") or "")
+    if refused := _unsupported_link(url.strip()):
+        return refused
     probe = bool(args.get("probe", True))
     card_id = str(args.get("card_id") or "")
     cancel_ev = threading.Event()
@@ -1547,13 +1639,14 @@ def _fn_history_list(args: dict[str, Any]) -> Any:
 
 
 def _fn_history_details(args: dict[str, Any]) -> Any:
-    return _parse_json_str(
+    found = _parse_json_str(
         _ensure_bridge().history_details(
             int(args.get("row_id", args.get("id", 0))),
             str(args.get("media_json") or "{}"),
             str(args.get("where") or ""),
         )
     )
+    return found.get("rows") or []  # the app shows the rows only; `texts` (separately copied parts) is not used yet
 
 
 def _fn_history_rename(args: dict[str, Any]) -> Any:

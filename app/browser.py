@@ -245,8 +245,8 @@ class Browser:
             args += ['--headless=new', '--disable-gpu', '--mute-audio']
         args += [*extra, url]
         # 这个进程在软件的 Job 里：软件退出（包括崩溃）时它跟着结束，不会留下开着调试端口的浏览器
-        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        from .stdio import quiet_popen
+        self.proc = quiet_popen(args, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
             self.cdp = Cdp(self._wait_ws())
         except Exception as fallback:
@@ -329,10 +329,11 @@ _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
 def _kill_pid(pid, force=False):
+    """结束浏览器进程。force=False：像点 × 一样正常关闭；True：强制结束，连它启动的子进程一起。"""
     if _platform:
         return _platform.kill_pid(pid, force=force)
-    subprocess.run(['taskkill', *(['/F', '/T'] if force else []), '/PID', str(pid)], capture_output=True,
-                   creationflags=_NO_WINDOW)
+    cmd = ['taskkill', '/F', '/T', '/PID', str(pid)] if force else ['taskkill', '/PID', str(pid)]
+    subprocess.run(cmd, capture_output=True, creationflags=_NO_WINDOW)
 
 
 def profile_processes():
@@ -371,9 +372,9 @@ def open_plain(url, name=''):
         close_plain()
     if _platform is not None:
         _platform.on_open_plain()
-    subprocess.Popen([exe, f'--user-data-dir={_make_profile(name)}', '--no-first-run', '--no-default-browser-check',
-                      '--disable-background-mode', url],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    from .stdio import quiet_popen
+    quiet_popen([exe, f'--user-data-dir={_make_profile(name)}', '--no-first-run', '--no-default-browser-check',
+                 '--disable-background-mode', url])
 
 
 def plain_open():

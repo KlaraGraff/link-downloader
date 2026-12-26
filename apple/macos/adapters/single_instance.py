@@ -15,5 +15,8 @@ class MacSingleInstance:
     def activation_requested(self) -> bool:
         return self._lock.activation_requested()
 
+    def ai_requested(self) -> bool:
+        return False  # the AI assistant helper exists for Windows only
+
     def close(self) -> None:
         self._lock.close()
