@@ -834,7 +834,11 @@ class SectionTroubleTest(unittest.TestCase):
 
         def quick(formats, *rest):  # 等的时间都改短
             args = real(formats, *rest)
-            return {k: [{'20000000': '2000000', '8': '1'}.get(x, x) for x in v] for k, v in args.items()}
+            args = {k: [{'20000000': '2000000', '8': '1'}.get(x, x) for x in v] for k, v in args.items()}
+            for k, v in args.items():   # 要跳的不比接收缓冲区远，ffmpeg 就用原来的连接读过去，碰不到这里要试的断开。Mac、Linux 的缓冲区大，定小一点
+                if '-reconnect' in v:
+                    v += ['-recv_buffer_size', '65536']
+            return args
         for p in (mock.patch.object(ffdl, 'input_args', quick), mock.patch.object(ffdl._Job, 'SAY', 0.5),
                   mock.patch.object(ffdl._Job, 'STALL', 3), mock.patch.object(core.DownloadManager, 'CUT_GAP', 0.2)):
             p.start()
@@ -979,6 +983,22 @@ class SectionTroubleTest(unittest.TestCase):
         task, data = self.cut(name='list.m3u8', section=None, gone={'s03.ts', 's06.ts', 's09.ts', 's12.ts'})
         self.assertEqual((task.status, task.note, task.error), (core.DONE, '服务器上缺了 4 小段视频，已跳过', ''))
         self.assertGreater(len(data), len(whole[1]) // 2)
+
+    def test_network_and_disk_errors(self):
+        """Mac、Linux 上读网络断了和硬盘坏了，ffmpeg 说的都是 Input/output error：看是哪一头说的"""
+        info = {'section_start': 5, 'section_end': 18, 'duration': 20}
+        for line, disk in (('[in#0/mov,mp4 @ 0x1] Error during demuxing: Input/output error', False),
+                           ('[in#0 @ 0x1] Error opening input: Input/output error', False),
+                           ('Error opening input files: Input/output error', False),
+                           ('[out#0/mp4 @ 0x1] Error muxing a packet: Input/output error', True),
+                           ('[out#0/mp4 @ 0x1] Error writing trailer: Input/output error', True),
+                           ('[out#0/mp4 @ 0x1] Error opening output a [hls].mp4: Input/output error', True),
+                           ('Error opening output files: Input/output error', True)):
+            with self.subTest(line):
+                job = ffdl._Job(mock.Mock(params={}), 'a.mp4', info)
+                job.read_errors([line.encode()])
+                said = core.friendly_error(Exception(f'unable to download video data: {job.why(1)}'))[0]
+                self.assertEqual(said == core.DISK_ERROR, disk, said)
 
     def test_stuck_or_dropped_once(self):
         whole = self.cut()[1]

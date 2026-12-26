@@ -342,8 +342,8 @@
         "app/config.py",
         "tools/test_gui_smoke.py"
       ],
-      "max_changed_lines": 230,
-      "reason": "A failed copy left a partial import that startup silently applied. Stage in a sibling directory, verify a ready manifest and quarantine unmarked or incomplete generations. Includes the P01 executable suffix in config.py and P30 cold-start isolation in the GUI smoke tests, which also pin LD_BOUNDED_HISTORY=0 because their History cases drive the old list widgets (P28), and the P36 widget ownership test, plus the check that reading signal wiring survives a garbage collection. An import also prepares a marked copy of the history and swaps it in with one rename, so a failed import changes nothing and the imported history gets new numbers (P28); 35 lines.",
+      "max_changed_lines": 240,
+      "reason": "A failed copy left a partial import that startup silently applied. Stage in a sibling directory, verify a ready manifest and quarantine unmarked or incomplete generations. Includes the P01 executable suffix in config.py and P30 cold-start isolation in the GUI smoke tests, which also pin LD_BOUNDED_HISTORY=0 because their History cases drive the old list widgets (P28), and the P36 widget ownership test, plus the check that reading signal wiring survives a garbage collection. An import also prepares a marked copy of the history and swaps it in with one rename, so a failed import changes nothing and the imported history gets new numbers (P28); 35 lines. Cases that click task cards open the task page first, because P24 builds cards only when shown; the magnet and notice cases accept the Mac application chooser and wider fonts.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Upstream PR candidate: a failed desktop import must never replace live data on restart."
@@ -417,7 +417,7 @@
         "tools/offline/tasks.py"
       ],
       "max_changed_lines": 300,
-      "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors. GUI smoke also verifies offscreen mode, stubs native effects and runs on macOS and Linux: paths without a drive letter, no drawn caption buttons, the Mac settings text and a stand-in for the Keychain. Reading signal wiring holds automatic garbage collection, so a shared QMetaObject cannot turn stale mid-read. v2.9.8: the settings smoke test expects no AI assistant page where the helper is unavailable.",
+      "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors. GUI smoke also verifies offscreen mode, stubs native effects and runs on macOS and Linux: paths without a drive letter, no drawn caption buttons, the Mac settings text and a stand-in for the Keychain. Reading signal wiring holds automatic garbage collection, so a shared QMetaObject cannot turn stale mid-read. v2.9.8: the settings smoke test expects no AI assistant page where the helper is unavailable. The visible text list accepts a detail title that wider fonts cut earlier.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Avoid quadratic startup work in both desktop clients while preserving live events and failure alerts."
@@ -588,7 +588,7 @@
         "pan/internal/fsutil/publish_other.go"
       ],
       "max_changed_lines": 770,
-      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive. Partial files are reused under a new number only if they were flushed to the disk when the task stopped. Finished files are flushed before they get their final name (call sites in P01 and P16). A move that a disk error stopped halfway is recorded and undone on the retry, also after a restart, so no finished file stays hidden or is saved twice. A finished video is kept when only a companion file was not written completely. Extracted audio is recorded before ffmpeg writes it, so it is found again after the app was killed. The downloaders record every new temporary file of a video in a list inside the hidden folder (one call each in fragfix, ffdl, ffprog and fastfd), so files newer than the saved task list are found again too. A piece that was paused with all its data but without its final name is fetched again from the start when the server has nothing to add, instead of being skipped. v2.9.8: a moved task looks at its new place first, and MP3 conversion checks for a half-made file before it reserves the names.",
+      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive. Partial files are reused under a new number only if they were flushed to the disk when the task stopped. Finished files are flushed before they get their final name (call sites in P01 and P16). A move that a disk error stopped halfway is recorded and undone on the retry, also after a restart, so no finished file stays hidden or is saved twice. A finished video is kept when only a companion file was not written completely. Extracted audio is recorded before ffmpeg writes it, so it is found again after the app was killed. The downloaders record every new temporary file of a video in a list inside the hidden folder (one call each in fragfix, ffdl, ffprog and fastfd), so files newer than the saved task list are found again too. A piece that was paused with all its data but without its final name is fetched again from the start when the server has nothing to add, instead of being skipped. v2.9.8: a moved task looks at its new place first, and MP3 conversion checks for a half-made file before it reserves the names. ffdl.py also tells a broken network read from a disk error: on macOS and Linux ffmpeg uses the same words for both, so a dropped connection while saving a section failed as a disk error and was not retried.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Preserve user files during staged publication on removable volumes."
@@ -945,6 +945,29 @@
       "conflict_risk": "low",
       "verified_by": [
         "python tools/release_check.py --bare 内核接口"
+      ],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P41",
+      "title": "Offline download tests that hold on macOS and Linux",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos"
+      ],
+      "files": [
+        "tools/offline/ffmpeg.py",
+        "tools/offline/fast.py"
+      ],
+      "max_changed_lines": 50,
+      "reason": "With a large socket buffer ffmpeg reads through to the section on its first connection, so the simulated drops never happened; the tests now set a small buffer. The busy server test slows the transfer that it interrupts. A new test covers the network and disk wording handled in app/ffdl.py (P26).",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Run the section download tests on macOS and Linux and tell network errors from disk errors there."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "cd tools && python test_core_offline.py"
       ],
       "removal_condition": "Merged upstream"
     }
