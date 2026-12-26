@@ -355,6 +355,11 @@ def install_test_isolation(
         assert_isolated_path(sub, env_key)
         os.makedirs(sub, exist_ok=True)
         os.environ[env_key] = sub
+    if os.name == "nt":
+        # Windows derives the standard folders from USERPROFILE and finds none while they are missing. The app would
+        # then take the redirected APPDATA for the default location.
+        for sub in ("Local", "Roaming"):
+            os.makedirs(os.path.join(home_dir, "AppData", sub), exist_ok=True)
     drive, home_tail = os.path.splitdrive(home_dir)
     if drive:
         os.environ["HOMEDRIVE"] = drive

@@ -117,11 +117,11 @@ def _numbered(stem):
     raise OSError('同名文件太多，请更换下载目录')
 
 
-def _put(tmp, dest, should_stop, move=os.replace):
+def _put(tmp, dest, should_stop, move=None):
     """改成正式的文件名。Windows 上常被杀毒软件，或者同一篇图文的另一个任务短暂占着：等一会儿再试，和下视频时一样"""
     for wait in (*(core._FILE_RETRY_WAIT if os.name == 'nt' else ()), None):
         try:
-            return move(tmp, dest)
+            return (move or os.replace)(tmp, dest)
         except PermissionError:
             if wait is None:
                 raise

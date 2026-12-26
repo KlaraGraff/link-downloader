@@ -4,7 +4,9 @@ import sys
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path[:0] = [str(Path(__file__).resolve().parents[i]) for i in (1, 2)]
+from apple.shared import test_isolation  # noqa: E402
+test_isolation._TEMP_PARENT = os.environ['TEMP']       # 父进程已经换过用户文件夹，从系统问到的临时文件夹不存在
 import guikit as kit  # noqa: E402
 
 

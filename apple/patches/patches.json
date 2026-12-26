@@ -237,10 +237,11 @@
       "files": [
         "tools/test_app_update.py",
         "tools/test_consistency.py",
-        "tools/offline/__init__.py"
+        "tools/offline/__init__.py",
+        "tools/agent_tests/gui_fixture.py"
       ],
-      "max_changed_lines": 33,
-      "reason": "Ensures standalone unittest runs (test_app_update.py, test_consistency.py from #42 and the tools/offline core suite) redirect APPDATA/HOME/XDG_* into a temp dir before importing app.* and fail fast on real user data paths.",
+      "max_changed_lines": 40,
+      "reason": "Ensures standalone unittest runs (test_app_update.py, test_consistency.py from #42 and the tools/offline core suite) redirect APPDATA/HOME/XDG_* into a temp dir before importing app.* and fail fast on real user data paths. The offscreen window of the agent coexistence test starts in an already redirected profile, so it names its temporary folder itself.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Fork test-isolation guard wired to apple/shared/test_isolation.py."
