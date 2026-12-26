@@ -17,4 +17,4 @@ Register any change to a file that exists upstream, and any new file outside `ap
 python apple/patches/check_upstream_boundary.py --base <commit> --check-budgets
 ```
 
-`<commit>` is the upstream release named by `base_ref` in `patches.json`. This fork has no tag for it; for `v2.9.2` use `3347acc` (a shallow clone needs the full history first).
+`<commit>` is the upstream release named by `base_ref` in `patches.json`. This fork has no tag for it; for `v2.9.8` use `a5bdd54` (a shallow clone needs the full history first).

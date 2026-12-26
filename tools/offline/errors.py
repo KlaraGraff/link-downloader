@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 from testkit import needs, BRIDGE
 from app import comments, core, help_guide
+from app.config import exe_name
 from .support import _Server, core_settings
 from . import _TMP
 
@@ -49,7 +50,7 @@ class FriendlyErrorTest(unittest.TestCase):
     def test_ffmpeg_failure_hints(self):
         """合并、转换失败：说人话，说得出原因的说原因。原来卡片上只有一句英文「Preprocessing: Conversion failed!」"""
         for raw, want in (('Preprocessing: Conversion failed!', '合并 / 转换没有成功'), ('Postprocessing: Conversion failed!', '合并 / 转换没有成功'),
-                          ('Postprocessing: Error opening output files: Permission denied', 'ffmpeg.exe 加进信任'),
+                          ('Postprocessing: Error opening output files: Permission denied', f'{exe_name("ffmpeg")} 加进信任'),
                           ('Postprocessing: Conversion failed!（No space left on device）', '磁盘空间不足')):
             hint, kept = core.friendly_error(Exception('ERROR: ' + raw))
             self.assertIn(want, hint)

@@ -1,5 +1,5 @@
 {
-  "base_ref": "v2.9.2",
+  "base_ref": "v2.9.8",
   "enforce_budgets": true,
   "apple_owned_prefixes": [
     "apple/",
@@ -48,13 +48,8 @@
       ],
       "files": [
         "app/core/manager.py",
-        "app/core/options.py",
-        "app/danmaku.py",
-        "app/gif.py",
-        "app/library_ui.py",
         "tools/testkit.py",
-        "tools/offline/media.py",
-        "tools/offline/updates.py"
+        "tools/offline/media.py"
       ],
       "max_changed_lines": 275,
       "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks. Shared isolation replaces the standalone testkit APPDATA setup. Each download start refreshes saved file identities, and each stop flushes the partial files (P26) before the task is shown as paused or failed, so cancel, retry and quit never see a stopped task whose worker still holds a slot. Extracted audio leaves the hidden folder through the same last step as a video (P26), so a retry only repeats that step.",
@@ -70,13 +65,12 @@
     },
     {
       "id": "P02",
-      "title": "Go pan engine iOS device label and mobile BT established connection cap",
+      "title": "Go pan engine mobile BT established connection cap on iOS",
       "category": "b_upstream_pr",
       "platforms": [
         "ios"
       ],
       "files": [
-        "pan/internal/provider/telegram/telegram.go",
         "pan/internal/provider/torrent/torrent.go"
       ],
       "max_changed_lines": 14,
@@ -92,29 +86,6 @@
       "removal_condition": "Merged upstream (makes pan/ 0 diff)"
     },
     {
-      "id": "P03",
-      "title": "Guard R2 release mirror workflow so forks do not fail without R2 secrets",
-      "category": "b_upstream_pr",
-      "platforms": [
-        "macos",
-        "ios"
-      ],
-      "files": [
-        ".github/workflows/r2-release.yml"
-      ],
-      "max_changed_lines": 5,
-      "reason": "GPL forks lack Cloudflare R2 secrets; creating a fork release triggers failing r2-release workflow.",
-      "upstream_pr": {
-        "status": "prepared_local",
-        "pitch": "1-line github.repository guard protecting all forks."
-      },
-      "conflict_risk": "low",
-      "verified_by": [
-        "python3 apple/patches/check_upstream_boundary.py"
-      ],
-      "removal_condition": "Merged upstream"
-    },
-    {
       "id": "P04",
       "title": "Platform-neutral hooks and constants in core, pan, runtime_update, and theme",
       "category": "b_upstream_pr",
@@ -123,12 +94,12 @@
       ],
       "files": [
         "app/core/errors.py",
-        "app/pan.py",
         "app/runtime_update.py",
-        "app/theme.py"
+        "app/theme.py",
+        "tools/offline/errors.py"
       ],
       "max_changed_lines": 52,
-      "reason": "Desktop capability flag, pan-engine path/env hook, deno executable suffix/chmod/asset hook, and theme font constants.",
+      "reason": "Desktop capability flag, pan-engine path/env hook, deno executable suffix/chmod/asset hook, and theme font constants. The ffmpeg trust message names the program as it is called on this system (test in tools/offline/errors.py).",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Platform-neutral hooks/constants with zero darwin business logic."
@@ -196,8 +167,8 @@
         "app/sidebar.py",
         "app/update_mixin.py"
       ],
-      "max_changed_lines": 168,
-      "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS. Includes the P18 startup save guard and P24/P25 card delegation. P28 adds seven lines of bounded history state in gui.py. Includes optional macOS task Play and confirmed shutdown hooks (LD_MAC_PLAYER=1). Routes Tab on the Downloads page to P35. Also drops work handed to an already closed pool during quit (one line in _shutdown, all platforms). Another five lines tell the user that a damaged history database was set aside (P28).",
+      "max_changed_lines": 180,
+      "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS. Includes the P18 startup save guard and P24/P25 card delegation. P28 adds seven lines of bounded history state in gui.py. Includes optional macOS task Play and confirmed shutdown hooks (LD_MAC_PLAYER=1). Routes Tab on the Downloads page to P35. Also drops work handed to an already closed pool during quit (one line in _shutdown, all platforms). Another five lines tell the user that a damaged history database was set aside (P28). v2.9.8: also leaves out the Windows-only AI assistant pieces (page, timer and quit prompt) where its helper is unavailable.",
       "upstream_pr": {
         "status": "none",
         "pitch": "PySide6 macOS desktop UI only."
@@ -240,10 +211,11 @@
         "macos"
       ],
       "files": [
-        "app/settings_dialog.py"
+        "app/settings_dialog.py",
+        "app/ai_assistant.py"
       ],
-      "max_changed_lines": 22,
-      "reason": "Fork notice in About page, DISPLAY_VERSION formatting, and default CJK font filter.",
+      "max_changed_lines": 45,
+      "reason": "Fork notice in About page, DISPLAY_VERSION formatting, and default CJK font filter. The AI assistant helper exists for Windows only: a stand-in keeps the callers unchanged and its settings page is hidden elsewhere.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Fork copy and PySide6 macOS UI only."
@@ -391,10 +363,10 @@
       ],
       "files": [
         "app/core/gallery.py",
-        "tools/test_audit_281.py"
+        "tools/offline/pixiv_works.py"
       ],
       "max_changed_lines": 190,
-      "reason": "A02 also affects upstream v2.9.2. Title-only paths alias unrelated galleries. Verify post and file ownership, and retry exclusive publication after sniffing the extension. The manager call site counts under P01. Budget 190 includes the verified exclusive-copy fallback for volumes without hard links and exclusive publication on explicit retries.",
+      "reason": "A02 also affects upstream v2.9.2. Title-only paths alias unrelated galleries. Verify post and file ownership, and retry exclusive publication after sniffing the extension. The manager call site counts under P01. Budget 190 includes the verified exclusive-copy fallback for volumes without hard links and exclusive publication on explicit retries. The Pixiv page test names the picture being replaced, because a file the post does not own is never overwritten.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Upstream PR candidate for both desktop platforms. Preserve same-title galleries and user replacements without changing mobile downloads."
@@ -442,8 +414,8 @@
         "tools/guikit.py",
         "tools/offline/tasks.py"
       ],
-      "max_changed_lines": 280,
-      "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors. GUI smoke also verifies offscreen mode, stubs native effects and runs on macOS and Linux: paths without a drive letter, no drawn caption buttons, the Mac settings text and a stand-in for the Keychain. Reading signal wiring holds automatic garbage collection, so a shared QMetaObject cannot turn stale mid-read.",
+      "max_changed_lines": 300,
+      "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors. GUI smoke also verifies offscreen mode, stubs native effects and runs on macOS and Linux: paths without a drive letter, no drawn caption buttons, the Mac settings text and a stand-in for the Keychain. Reading signal wiring holds automatic garbage collection, so a shared QMetaObject cannot turn stale mid-read. v2.9.8: the settings smoke test expects no AI assistant page where the helper is unavailable.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Avoid quadratic startup work in both desktop clients while preserving live events and failure alerts."
@@ -499,29 +471,6 @@
         "QT_QPA_PLATFORM=offscreen python -m unittest apple.macos.tests.test_task_viewport"
       ],
       "removal_condition": "The viewport test moves to an Apple-owned workflow"
-    },
-    {
-      "id": "P21",
-      "title": "Make the temporary transfer lifecycle test deterministic on Windows (#52)",
-      "category": "b_upstream_pr",
-      "platforms": [
-        "windows",
-        "linux"
-      ],
-      "files": [
-        "pan/internal/queue/transfer_test.go"
-      ],
-      "max_changed_lines": 18,
-      "reason": "Task B could finish before the test observed progress and paused it. Hold the final chunk until cancellation and check pause and removal errors.",
-      "upstream_pr": {
-        "status": "none",
-        "pitch": "Remove timing dependence from TestTempTransferLifecycle across Go CI runners."
-      },
-      "conflict_risk": "low",
-      "verified_by": [
-        "go -C pan test ./internal/queue -run TestTempTransferLifecycle"
-      ],
-      "removal_condition": "Merged upstream"
     },
     {
       "id": "P22",
@@ -586,8 +535,8 @@
         "app/widgets.py",
         "app/results_page.py"
       ],
-      "max_changed_lines": 232,
-      "reason": "Keep manager notifications independent of mounted cards. Preserve ordering with netdisk batches and tag settings across deferred mounts. Ignore malformed cover data in saved tasks. Clearing parse results keeps the covers of tasks without a mounted card, and a card title returns to the video title when a retry clears its file. Includes P25 viewport registration. GUI delegation counts under P07 and event dispatch under P18. Tells P35 when a card is added or removed. Also gives pan batches made without a history database random negative numbers, for the same reason as in P28 (three lines in app/pan_ui.py).",
+      "max_changed_lines": 245,
+      "reason": "Keep manager notifications independent of mounted cards. Preserve ordering with netdisk batches and tag settings across deferred mounts. Ignore malformed cover data in saved tasks. Clearing parse results keeps the covers of tasks without a mounted card, and a card title returns to the video title when a retry clears its file. Includes P25 viewport registration. GUI delegation counts under P07 and event dispatch under P18. Tells P35 when a card is added or removed. Also gives pan batches made without a history database random negative numbers, for the same reason as in P28 (three lines in app/pan_ui.py). v2.9.8: pan_ui.py lets a Mac pick the app for magnet links.",
       "upstream_pr": {
         "status": "none",
         "pitch": "On by default on macOS only; LD_DEFER_TASK_CARDS=0 restores the old list."
@@ -636,8 +585,8 @@
         "app/fragfix.py",
         "pan/internal/fsutil/publish_other.go"
       ],
-      "max_changed_lines": 745,
-      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive. Partial files are reused under a new number only if they were flushed to the disk when the task stopped. Finished files are flushed before they get their final name (call sites in P01 and P16). A move that a disk error stopped halfway is recorded and undone on the retry, also after a restart, so no finished file stays hidden or is saved twice. A finished video is kept when only a companion file was not written completely. Extracted audio is recorded before ffmpeg writes it, so it is found again after the app was killed. The downloaders record every new temporary file of a video in a list inside the hidden folder (one call each in fragfix, ffdl, ffprog and fastfd), so files newer than the saved task list are found again too. A piece that was paused with all its data but without its final name is fetched again from the start when the server has nothing to add, instead of being skipped.",
+      "max_changed_lines": 770,
+      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive. Partial files are reused under a new number only if they were flushed to the disk when the task stopped. Finished files are flushed before they get their final name (call sites in P01 and P16). A move that a disk error stopped halfway is recorded and undone on the retry, also after a restart, so no finished file stays hidden or is saved twice. A finished video is kept when only a companion file was not written completely. Extracted audio is recorded before ffmpeg writes it, so it is found again after the app was killed. The downloaders record every new temporary file of a video in a list inside the hidden folder (one call each in fragfix, ffdl, ffprog and fastfd), so files newer than the saved task list are found again too. A piece that was paused with all its data but without its final name is fetched again from the start when the server has nothing to add, instead of being skipped. v2.9.8: a moved task looks at its new place first, and MP3 conversion checks for a half-made file before it reserves the names.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Preserve user files during staged publication on removable volumes."
@@ -703,36 +652,20 @@
       "removal_condition": "Native macOS history list or equivalent upstream support"
     },
     {
-      "id": "P29",
-      "title": "Apple 2.9.3 release metadata ahead of the upstream base",
-      "category": "c_local_only",
-      "platforms": [
-        "macos",
-        "ios"
-      ],
-      "files": [
-        "app/__init__.py",
-        "tools/android_baseline.json",
-        "发布说明/2.9.3.md"
-      ],
-      "max_changed_lines": 16,
-      "reason": "The Apple packages read APP_VERSION. Keep the previous versionCode baseline and release notes aligned with the shared version checks. The Gradle version change is counted under P14.",
-      "upstream_pr": {
-        "status": "none",
-        "pitch": "Fork release metadata only."
-      },
-      "conflict_risk": "high",
-      "verified_by": [
-        "python tools/test_consistency.py"
-      ],
-      "removal_condition": "Reconcile the version, baseline and release notes on the next upstream sync."
-    },
-    {
       "id": "P30",
       "title": "Isolate standalone diagnostics and redact results",
       "category": "c_local_only",
-      "platforms": ["macos", "windows"],
-      "files": ["main.py", "tools/check_links.py", "tools/tg_live.py", "tools/tg_rpc.py", "tools/test_kernel.py"],
+      "platforms": [
+        "macos",
+        "windows"
+      ],
+      "files": [
+        "main.py",
+        "tools/check_links.py",
+        "tools/tg_live.py",
+        "tools/tg_rpc.py",
+        "tools/test_kernel.py"
+      ],
       "max_changed_lines": 715,
       "reason": "The generic frozen entry point imports installed overrides before dispatch. Route selftest through the isolated link checker first. Keep legacy selftest reports offline. Developer diagnostics accept private live inputs only via stdin. Kernel tests reinstall isolation in fresh interpreters.",
       "upstream_pr": {
@@ -740,7 +673,9 @@
         "pitch": "Share the isolated selftest entry point upstream."
       },
       "conflict_risk": "medium",
-      "verified_by": ["python -m unittest apple.macos.tests.test_developer_helpers"],
+      "verified_by": [
+        "python -m unittest apple.macos.tests.test_developer_helpers"
+      ],
       "removal_condition": "Upstream provides isolated offline defaults and redaction."
     },
     {

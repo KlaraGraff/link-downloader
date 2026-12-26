@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from app import core, pixiv, pixiv_novel, task_store
+from app import core, pixiv, pixiv_novel, task_files, task_store
 from testkit import needs
 from . import _TMP
 
@@ -250,6 +250,8 @@ class PixivWorksTest(unittest.TestCase):
             self.assertEqual(0, sum(seen))
             self.assertEqual([path], list(self.temp.iterdir()))
             self.assertEqual(b'keep', path.read_bytes())
+        # 重新下载这一张：换掉的是自己原来那张（没有记下的，会另存一份，不盖掉别的文件）
+        ydl.vd_gallery_replace = {str(path): (str(path), task_files.signature(str(path)))}
         ydl.urlopen.return_value = Response(io.BytesIO(data), url, {'Content-Length': str(len(data))})
         self.assertEqual((len(data), str(path)), core.fetch_file(ydl, [url], {}, str(path)))
         self.assertEqual(data, path.read_bytes())

@@ -21,7 +21,6 @@ from .config import DATA, ffmpeg_executable
 from .theme import c
 from .widgets import compose_thumb
 
-
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 _IMAGES = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.bmp')
 

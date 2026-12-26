@@ -12,7 +12,6 @@ from . import render_files
 from .config import exe_name
 from .proc_job import run_ffmpeg
 
-
 LIMIT = 1_000_000
 MAX_FPS = 25           # GIF 的帧间隔以 1/100 秒计，间隔太短时各家软件放出来的速度不一样；25 帧（4/100 秒）最稳
 MIN_FPS = 10

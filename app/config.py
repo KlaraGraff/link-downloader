@@ -12,7 +12,6 @@ from dataclasses import asdict, dataclass, field, fields
 
 from . import secure_store, fsutil
 
-
 _PRIVATE = ('proxy', 'yt_api_key')
 
 

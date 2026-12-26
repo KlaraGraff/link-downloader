@@ -7,7 +7,6 @@ from .. import runtime_update, core
 from ..config import ROOT, exe_name, ffmpeg_dir, ffmpeg_executable
 
 
-
 _ALREADY_RE = re.compile(r'\[download\] (.+) has already been downloaded')
 _FRAG_FILE_RE = re.compile(r'\.part-Frag\d+ has already been downloaded')     # 接着下时已经下好、还没合并的分片
 _RETRY_RE = re.compile(r'Retrying(?: fragments?(?: \d+)?)? \((\d+)/(\d+)\)')
