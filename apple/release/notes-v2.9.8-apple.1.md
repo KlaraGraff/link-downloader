@@ -43,6 +43,7 @@
 - 下载的最后一步遇到硬盘错误时，任务可能怎么重试都失败，也可能多存一份，或者把文件留在隐藏文件夹里。现在重试会接着做完最后一步，一般不用重新下载。
 - 下载视频或提取音频时，如果 App 被强制退出或闪退，没下完的文件会一直留在隐藏文件夹里占空间。现在重新下载或取消任务时会清理。更新前已经留下的文件不会自动清理。
 - 分段视频下到一半时退出或闪退，下次打开可能误报任务列表「有损坏」。现在不会误报。
+- 只下载视频的其中一段时，断网会被误报成「写入磁盘失败」，也不会重试。现在会按网络问题重试。
 
 - 合并视频、转 MP3 时可以取消。转到一半时退出，重新打开会接着做。
 - 标题一样的几篇图文会分开存，不再混在一个文件夹里。
@@ -65,6 +66,7 @@
 - [Mac 版] 内置播放器只能播放 macOS 系统支持的视频。MKV、WebM 等打不开时，请在任务列表选「打开文件」，或在历史记录选「打开」。
 - [Mac 版] 用旁白朗读下载页时，移到屏幕外的任务，页面不会自动滚动过去。
 - [Mac 版] 下载途中直接拔掉硬盘，任务会从头下载，旧的隐藏文件可能留在硬盘上。请先暂停任务，再推出硬盘。
+- [Mac 版] 硬盘没接上时点任务右边的叉，任务会取消，但没下完的文件会留在硬盘的隐藏文件夹（「.vd-」开头）里。想清理干净，请先接上硬盘，再取消任务。
 - [Mac 版] 网盘和种子下载到 ExFAT 或 FAT32 硬盘时，最后要复制一次，剩余空间最好有文件大小的三倍左右。
 - [Mac 版] 转 GIF 或烧录弹幕时强制退出，会留下隐藏的临时文件夹。
 - [Mac 版] 任务刚开始约 2 秒内被强制退出，临时文件仍可能留在隐藏文件夹里。
@@ -150,6 +152,7 @@ The original project's new AI assistant works on Windows only and is not in the 
 
 - Merging a video or converting to MP3 can be cancelled. If you quit halfway, it goes on the next time you open the app.
 - Picture posts with the same title are saved separately, no longer mixed in one folder.
+- When you download only part of a video, a lost connection is no longer reported as a disk write error. The app now treats it as a network problem and retries.
 
 #### iOS Fixes
 
@@ -169,6 +172,7 @@ These new features need new screens and are not in this version: UC Drive, Xunle
 - **[macOS]** The built-in player only plays formats macOS supports. If an MKV or WebM file does not open, use 「打开文件」 in the task list or 「打开」 in History.
 - **[macOS]** On the Downloads page, the page does not scroll by itself when the VoiceOver cursor moves to a task that is off screen.
 - **[macOS]** If you unplug a drive during a download, the task starts over and old hidden files may stay on the drive. Pause the task and eject the drive first.
+- **[macOS]** If you click the X on a task while its drive is disconnected, the task is canceled, but its unfinished files stay on the drive in a hidden folder whose name starts with `.vd-`. To remove them too, reconnect the drive before you cancel the task.
 - **[macOS]** Cloud-drive and torrent downloads to ExFAT or FAT32 drives are copied once at the end. Keep about three times the file size free.
 - **[macOS]** Force-quitting while a GIF is made or danmaku is burned in leaves a hidden temporary folder.
 - **[macOS]** If the app is force-quit within about 2 seconds after a task starts, temporary files can still stay in a hidden folder.
