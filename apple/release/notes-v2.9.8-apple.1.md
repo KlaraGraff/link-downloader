@@ -83,7 +83,7 @@
 
 ### iOS 安装说明
 
-- 我们已将此前的 iOS 版本提交至 **TestFlight 外部审核**，目前正在审核；按苹果对下载类应用的审核规则，有可能被拒。如果通过审核，我们会第一时间在此补充 TestFlight 链接。
+- 我们已将此前的 iOS 版本提交至 **TestFlight 外部审核**，目前还没有收到通过的结果；按苹果对下载类应用的审核规则，有可能被拒。如果通过审核，我们会第一时间在此补充 TestFlight 链接。
 - 通过之前，本发布提供**未签名 IPA 安装包**（`LinkDownloader-2.9.8-ios.1-unsigned.ipa`）。我们不对 IPA 进行代签分发，因为对外分发已签名的 iOS 安装包存在法律风险，请使用你自己的 Apple ID 自行签名并侧载安装。
 - 签名与侧载安装教程可参考开源社区持续维护的 **[SideStore](https://github.com/SideStore/SideStore)** 项目仓库（README 内附完整的安装、签名与自动续签文档）；安装 SideStore 或 AltStore 后，也可直接订阅本仓库软件源以获取后续更新：
   ```text
@@ -99,8 +99,8 @@
 
 | 平台 | 文件名 | 大小（字节） | SHA-256 |
 | --- | --- | ---: | --- |
-| macOS (Apple Silicon, macOS 15+) | `LinkDownloader-2.9.8-mac.1-macos-arm64.dmg` | 发布时填写 | 发布时填写 |
-| iOS 未签名侧载 IPA (iOS 17+) | `LinkDownloader-2.9.8-ios.1-unsigned.ipa` | 发布时填写 | 发布时填写 |
+| macOS (Apple Silicon, macOS 15+) | `LinkDownloader-2.9.8-mac.1-macos-arm64.dmg` | 125469351 | `a375489773d8b95dc16169bd92bc276ff7aabcfd919ccd5f95f5ca9d2f2cba17` |
+| iOS 未签名侧载 IPA (iOS 17+) | `LinkDownloader-2.9.8-ios.1-unsigned.ipa` | 47886552 | `2c87a664181a3822cfb9a18ae247dc765a911874b1c31582de5e31d4fe182a6d` |
 
 ---
 
@@ -187,7 +187,7 @@ These new features need new screens and are not in this version: UC Drive, Xunle
 
 ### iOS Installation
 
-- We submitted an earlier iOS build for **TestFlight external review**, and it is still in review. It may be rejected under Apple's download-app guidelines; if approved, we will add the TestFlight link here.
+- We submitted an earlier iOS build for **TestFlight external review** and have no approval yet. It may be rejected under Apple's download-app guidelines; if approved, we will add the TestFlight link here.
 - Until then, an **unsigned IPA** (`LinkDownloader-2.9.8-ios.1-unsigned.ipa`) is provided. We do not sign it because distributing pre-signed iOS builds carries legal risk—please sign and sideload it yourself using your own Apple ID.
 - For a step-by-step signing and sideloading guide, see the actively maintained open-source **[SideStore](https://github.com/SideStore/SideStore)** repository (its README links to full installation, signing, and refresh tutorials). You can also add our AltStore / SideStore feed URL for updates:
   ```text
