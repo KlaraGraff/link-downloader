@@ -957,10 +957,12 @@
       ],
       "files": [
         "tools/offline/ffmpeg.py",
-        "tools/offline/fast.py"
+        "tools/offline/fast.py",
+        "tools/offline/stall.py",
+        "tools/offline/comments.py"
       ],
-      "max_changed_lines": 50,
-      "reason": "With a large socket buffer ffmpeg reads through to the section on its first connection, so the simulated drops never happened; the tests now set a short seek limit instead. The busy server test slows the transfer that it interrupts. A new test covers the network and disk wording handled in app/ffdl.py (P26).",
+      "max_changed_lines": 120,
+      "reason": "With a large socket buffer ffmpeg reads through to the section on its first connection, so the simulated drops never happened; the tests now set a short seek limit instead. The busy server test slows the transfer that it interrupts. A new test covers the network and disk wording handled in app/ffdl.py (P26). Six timing tests in stall.py, fast.py and comments.py no longer fail when a slow computer stalls for a few tenths of a second.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Run the section download tests on macOS and Linux and tell network errors from disk errors there."
