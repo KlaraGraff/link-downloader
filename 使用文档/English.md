@@ -4,7 +4,7 @@
 
 Link Downloader is a free, open-source app for Windows and Android. Paste a share link to see the available video qualities, images or files, then choose what to save. You can also import a QR code from a screenshot or open a torrent file.
 
-> The [KlaraGraff fork](https://github.com/KlaraGraff/link-downloader), an unofficial version for Apple devices, syncs upstream updates every week.
+> The [KlaraGraff fork](https://github.com/KlaraGraff/link-downloader), an unofficial version for Apple devices, syncs upstream updates every week. Its iPhone and iPad version did not pass Apple's review and will not be submitted for public testing again, so there will be no public TestFlight link. You can install it through AltStore or SideStore, or sign the unsigned IPA yourself.
 
 The interface is in Chinese. This guide pairs the labels you see with their English meanings. See [what changed in 2.9.8](#whats-new-in-298) or read the [full release notes in Chinese](../发布说明/2.9.8.md).
 

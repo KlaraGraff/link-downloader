@@ -36,4 +36,6 @@
 5. **人工发布**
    工作流只创建一个包含签名 DMG 与未签名 IPA 的草稿。核对两个附件、SHA-256、AltStore 源并补齐发布说明后，手动点击 **Publish release**。不要运行 `make_release.sh` 参与本流程。
 
+iOS 版不再提交苹果审核：不提交 TestFlight 外部测试，也不提交 App Store。TestFlight 只上传给内部测试组，做法不变。发布说明和公开文档不写会有公开的 TestFlight 链接。
+
 TestFlight 仅在本机使用已有 Apple Distribution 证书和主 App、分享扩展各自的 App Store 描述文件手动签名。导出后，维护者同意本次上传，再由代理用 `xcodebuild -exportArchive` 上传；Apple ID 密码和登录由维护者本人处理。详见 [iOS 发布清单](../ios/RELEASE_CHECKLIST.md)。
