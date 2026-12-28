@@ -33,6 +33,11 @@ class MenuBarIconTests(unittest.TestCase):
                     self.assertEqual((color.red(), color.green(), color.blue()), (0, 0, 0))
                     self.assertTrue(0 < x < side - 1 and 0 < y < side - 1, (side, x, y))
 
+    def test_as_high_as_the_system_icons_beside_it(self):
+        image = menu_bar_icon.icon().pixmap(QSize(36, 36), 1.0).toImage()
+        rows = [y for y in range(36) if any(image.pixelColor(x, y).alpha() > 127 for x in range(36))]
+        self.assertTrue(12.5 <= (rows[-1] - rows[0] + 1) / 2 <= 13.5, rows)
+
     def test_install_replaces_only_an_existing_tray_icon(self):
         class Window:
             available = True

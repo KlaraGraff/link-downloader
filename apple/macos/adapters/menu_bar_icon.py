@@ -1,43 +1,43 @@
-"""Single-colour menu bar icon: the app icon's burst, arrow and line without the coloured tile.
+"""Single-colour menu bar icon: the app icon's burst, arrow and line, simplified to outline strokes.
 
-It is a template (mask) image, so macOS picks the colour for light, dark and highlighted menu bars.
+Drawn like the system symbols beside it: one stroke weight, few details, 13.5 pt high. It is a template (mask)
+image, so macOS picks its colour together with the other menu bar icons; the app never chooses one.
 """
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
 
 # Qt fits menu bar icons into 18 pt and picks the pixmap by its pixel height: one per screen scale.
 GRID = 18
 SCALES = (1, 2)
 
-CENTER = QPointF(9, 7.4)
-RAY_WIDTH = 1.3
-# Direction in degrees (clockwise from the right) and length in points, measured on app/icon.ico.
-RAYS = ((270, 6.3), (302, 4.6), (343, 5.8), (18, 4.4), (53, 4.0), (128, 3.8), (163, 5.8), (198, 4.3), (232, 6.2))
-ARROW = QPolygonF([QPointF(6.9, 11.9), QPointF(11.1, 11.9), QPointF(9, 13.9)])
-LINE = QRectF(5.25, 15.5, 7.5, 1.5)
+STROKE = 1.5
+# The stem's centre is off by a quarter point, so its edges fall on whole Retina pixels.
+CENTER = QPointF(9.25, 7)
+# Direction in degrees (clockwise from the right) and length in points.
+RAYS = ((188, 5), (222, 4.9), (270, 5), (318, 4.9), (352, 5))
+TIP = QPointF(9.25, 12.05)
+HEAD = 2.4
+LINE = (QPointF(6, 14.75), QPointF(12.5, 14.75))
 
 
 def _pixmap(scale):
     pixmap = QPixmap(GRID * scale, GRID * scale)
     pixmap.fill(Qt.GlobalColor.transparent)
-    black = QColor(0, 0, 0)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.scale(scale, scale)
-    painter.setPen(QPen(black, RAY_WIDTH, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+    painter.setPen(QPen(QColor(0, 0, 0), STROKE, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap,
+                        Qt.PenJoinStyle.RoundJoin))
     for angle, length in RAYS:
-        reach = length - RAY_WIDTH / 2      # the round cap adds the rest
+        reach = length - STROKE / 2      # the round cap adds the rest
         radians = math.radians(angle)
         painter.drawLine(CENTER, CENTER + QPointF(math.cos(radians), math.sin(radians)) * reach)
-    painter.drawLine(CENTER, QPointF(CENTER.x(), ARROW[0].y()))
-    painter.setBrush(black)
-    painter.setPen(QPen(black, 0.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-    painter.drawPolygon(ARROW)
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.drawRoundedRect(LINE, LINE.height() / 2, LINE.height() / 2)
+    painter.drawLine(CENTER, TIP)
+    painter.drawPolyline(QPolygonF([TIP + QPointF(-HEAD, -HEAD), TIP, TIP + QPointF(HEAD, -HEAD)]))
+    painter.drawLine(*LINE)
     painter.end()
     return pixmap
 
