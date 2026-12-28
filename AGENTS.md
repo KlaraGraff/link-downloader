@@ -8,6 +8,7 @@ Before writing code, read the account skill `maple-dev-rules`, which holds the s
 
 - The repository is public. Never commit credentials, account or device identifiers, client names, local paths or personal data.
 - Releases, tags, TestFlight uploads, spending money, anything posted outside this fork and deleting the maintainer's files need the maintainer's approval first.
+- The iOS app is no longer submitted to Apple's review: no external TestFlight testing and no App Store submission. Uploads to the internal TestFlight group go on as before.
 - Tests use temporary data directories. Never touch real app data, the Photos library, keychains or signed-in accounts.
 - Do not open Edge, Chrome or Brave on a physical Mac. Run browser tests, and tests that take over the mouse, keyboard or foreground, in a disposable VM.
 - Never run code from outside this repository, such as a pull request from another fork, on the maintainer's Mac without their approval. Its tests and build scripts would run with the Mac user's own permissions.
