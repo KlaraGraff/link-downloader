@@ -134,14 +134,15 @@
     },
     {
       "id": "P06",
-      "title": "Unofficial Apple fork notice and GPL-3.0 attribution banner at top of README.md",
+      "title": "Unofficial Apple fork notice and GPL-3.0 attribution banner at top of README.md, weekly sync note in README.md and the English guide",
       "category": "c_local_only",
       "platforms": [
         "macos",
         "ios"
       ],
       "files": [
-        "README.md"
+        "README.md",
+        "使用文档/English.md"
       ],
       "max_changed_lines": 10,
       "reason": "GPL-3.0 fork disclosure and upstream attribution.",
