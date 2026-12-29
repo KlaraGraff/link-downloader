@@ -120,6 +120,7 @@ def install_gui_adapters() -> None:
         about_terms as about_terms_adapter,
         app_update as app_update_adapter,
         hotkey as hotkey_adapter,
+        menu_bar_icon as menu_bar_icon_adapter,
         pan_ui as pan_ui_adapter,
         player as player_adapter,
     )
@@ -134,6 +135,7 @@ def install_gui_adapters() -> None:
     app_update_adapter.install(gui=True)
     about_terms_adapter.install()
     player_adapter.install(gui.MainWindow)
+    menu_bar_icon_adapter.install(gui.MainWindow)
 
     # Pan engine key injection & non-frozen build/pan-engine lookup.
     pan.extra_env = lambda: {"PAN_ENGINE_KEY": mac_native.engine_key()}
