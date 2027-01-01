@@ -1382,7 +1382,8 @@ public actor LiveDownloadQueue: DownloadQueue {
             }
 
             // 5. GIF conversion (X animated GIF).
-            if exportPlan == nil, let gifMaxBytes = response.gif, gifMaxBytes > 0 {
+            // 0 means the original size, without a limit.
+            if exportPlan == nil, let gifMaxBytes = response.gif {
                 await persistTransition(taskID: taskID, to: .converting)
                 updateStageProgress(taskID: taskID, fraction: 0, stage: "转成 GIF")
                 let gifURL = workDir.appendingPathComponent("out.gif", isDirectory: false)

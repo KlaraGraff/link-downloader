@@ -82,6 +82,32 @@ final class ImageIOGifMakerTests: XCTestCase {
         XCTAssertLessThanOrEqual(size, 1_048_576)
     }
 
+    /// 0 is the option 「原尺寸」: no limit, every frame at full size.
+    func testMakeGIFWithoutALimitKeepsSizeAndFrameRate() async throws {
+        let videoURL = workDir.appendingPathComponent("full.mp4")
+        let gifURL = workDir.appendingPathComponent("out_full.gif")
+        try await SyntheticMediaFactory.makeVideoMP4(
+            at: videoURL, codec: .h264, width: 480, height: 270, fps: 20, durationSeconds: 1.5
+        )
+
+        let result = try await ImageIOGifMaker().makeGIFDetailed(
+            GifRequest(sourceVideoURL: videoURL, outputGIFURL: gifURL, maxBytes: 0), onProgress: { _ in }
+        )
+
+        XCTAssertEqual(result.note, "")
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(gifURL as CFURL, nil))
+        XCTAssertEqual(CGImageSourceGetType(source) as String?, UTType.gif.identifier)
+        XCTAssertEqual(Double(CGImageSourceGetCount(source)), 30, accuracy: 1)
+        for index in [0, CGImageSourceGetCount(source) - 1] {
+            let frame = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, index, nil))
+            XCTAssertEqual(frame.width, 480)
+            XCTAssertEqual(frame.height, 270)
+            let properties = CGImageSourceCopyPropertiesAtIndex(source, index, nil) as? [CFString: Any]
+            let gif = properties?[kCGImagePropertyGIFDictionary] as? [CFString: Any]
+            XCTAssertEqual(gif?[kCGImagePropertyGIFUnclampedDelayTime] as? Double ?? 0, 0.05, accuracy: 0.011)
+        }
+    }
+
     func testGifPlanShrinksColorsThenFPSThenScale() {
         let start = ImageIOGifMaker.GifPlan(colors: 256, fps: 25, scale: 1.0)
 

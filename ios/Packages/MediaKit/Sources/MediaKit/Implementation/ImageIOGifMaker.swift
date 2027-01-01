@@ -96,6 +96,8 @@ public struct ImageIOGifMaker: GifMaker, Sendable {
                     fps: plan.fps,
                     maxColors: plan.colors,
                     outputURL: attemptURL,
+                    // Full-size frames of a long clip can need more than 1 GB of memory.
+                    frameDirectory: maxBytes == 0 ? tempDir : nil,
                     onFrameProgress: { fraction in
                         onProgress(min(0.95, progressBase + fraction * progressSpan))
                     }
@@ -221,6 +223,7 @@ public struct ImageIOGifMaker: GifMaker, Sendable {
         fps: Double,
         maxColors: Int,
         outputURL: URL,
+        frameDirectory: URL?,
         onFrameProgress: (Double) -> Void
     ) async throws -> Int64 {
         let frameCount = max(1, Int((duration * fps).rounded()))
@@ -232,7 +235,7 @@ public struct ImageIOGifMaker: GifMaker, Sendable {
         generator.requestedTimeToleranceAfter = .zero
         generator.maximumSize = CGSize(width: width, height: height)
 
-        var frames: [CGImage] = []
+        var frames: [GifFrame] = []
         frames.reserveCapacity(frameCount)
 
         for i in 0..<frameCount {
@@ -241,7 +244,13 @@ public struct ImageIOGifMaker: GifMaker, Sendable {
             let cmTime = CMTime(seconds: seconds, preferredTimescale: 600)
             if let (cgImage, _) = try? await generator.image(at: cmTime) {
                 let processed = Self.prepareFrame(cgImage, targetWidth: width, targetHeight: height, maxColors: maxColors)
-                frames.append(processed)
+                if let frameDirectory {
+                    let url = frameDirectory.appendingPathComponent("frame-\(i).png")
+                    try autoreleasepool { try Self.writePNG(processed, to: url) }
+                    frames.append(.file(url))
+                } else {
+                    frames.append(.image(processed))
+                }
             }
             onFrameProgress(Double(i + 1) / Double(frameCount) * 0.8)
         }
@@ -275,7 +284,16 @@ public struct ImageIOGifMaker: GifMaker, Sendable {
 
         for (index, frame) in frames.enumerated() {
             try Task.checkCancellationOrThrowMediaCancelled()
-            CGImageDestinationAddImage(destination, frame, frameProperties as CFDictionary)
+            switch frame {
+            case .image(let image):
+                CGImageDestinationAddImage(destination, image, frameProperties as CFDictionary)
+            case .file(let url):
+                let options = [kCGImageSourceShouldCache: false] as CFDictionary
+                guard let source = CGImageSourceCreateWithURL(url as CFURL, options) else {
+                    throw MediaKitError.writerFailed("无法读取临时画面帧")
+                }
+                CGImageDestinationAddImageFromSource(destination, source, 0, frameProperties as CFDictionary)
+            }
             onFrameProgress(0.8 + Double(index + 1) / Double(frames.count) * 0.2)
         }
 
@@ -285,6 +303,23 @@ public struct ImageIOGifMaker: GifMaker, Sendable {
 
         let attrs = try FileManager.default.attributesOfItem(atPath: outputURL.path)
         return (attrs[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    private enum GifFrame {
+        case image(CGImage)
+        case file(URL)
+    }
+
+    private static func writePNG(_ image: CGImage, to url: URL) throws {
+        guard let destination = CGImageDestinationCreateWithURL(
+            url as CFURL, UTType.png.identifier as CFString, 1, nil
+        ) else {
+            throw MediaKitError.writerFailed("无法保存临时画面帧")
+        }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw MediaKitError.writerFailed("无法保存临时画面帧")
+        }
     }
 
     /// Resizes frame to exact `(targetWidth, targetHeight)` and applies 5×5×5 (125-color) ordered

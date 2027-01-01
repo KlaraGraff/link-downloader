@@ -1207,7 +1207,14 @@ def _fn_init(args: dict[str, Any]) -> Any:
         # Anything else, such as a locked file, is raised again and changes nothing.
         from app.history import History  # type: ignore[import-not-found]
 
-        History.open(os.path.join(files_dir, "history.db"))[0].conn.close()
+        db = os.path.join(files_dir, "history.db")
+        history, kept = History.open(db)
+        history.conn.close()
+        if kept:
+            try:
+                open(db + ".lost-notice", "wb").close()  # the app tells the user, then deletes it
+            except OSError:
+                pass
         ab.init(files_dir, cache_dir, _Crypto())
     _install_motion_patch()
     _install_proxy_settings_patch()

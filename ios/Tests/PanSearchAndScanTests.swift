@@ -156,9 +156,13 @@ final class PanSearchAndScanTests: XCTestCase {
             if method == "listTree" { go.reply(id, #"{"dirs":{"A":\#(listA)},"truncated":true}"#) }
         }
         await vm.searchInShare(shareID: share.id, query: "kee")
+        XCTAssertEqual(share.treeSearchNote, "文件太多，只搜了前 2 万个")
         await vm.searchInShare(shareID: share.id, query: "keep")
         XCTAssertEqual(vm.searchHitCount(for: share), 1)
         XCTAssertEqual(go.calls("listTree").count, 1)
+        XCTAssertEqual(share.treeSearchNote, "文件太多，只搜了前 2 万个")
+        await vm.searchInShare(shareID: share.id, query: "")
+        XCTAssertEqual(share.treeSearchNote, "")
     }
 
     /// The engine answers a stopped scan with what it has read, and the next scan goes on behind it.

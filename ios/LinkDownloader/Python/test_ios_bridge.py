@@ -149,6 +149,8 @@ db = files / "history.db"
 before = b""
 if sys.argv[3] == "damaged":
     db.write_bytes(b"not a database" * 100)
+elif sys.argv[3] == "new":
+    pass
 elif sys.argv[3] == "damaged-later":  # found only after the upgrade of an old web key has taken the lock
     from app.history import History
     with contextlib.closing(History(str(db)).conn) as conn, conn:
@@ -170,9 +172,10 @@ except sqlite3.OperationalError as exc:
     print("raised", db.is_dir(), len(list(files.glob("history.db.*"))))
 else:
     kept = [p.read_bytes() == before for p in files.glob("history.db.broken-*") if p.name[-4:] not in ("-wal", "-shm")]
-    print(json.loads(ios_bridge.dispatch("parse_counts", "{}"))["ok"], kept)
+    print(json.loads(ios_bridge.dispatch("parse_counts", "{}"))["ok"], kept, (files / "history.db.lost-notice").exists())
 """
-        for state, expected in (("damaged", "True [True]"), ("damaged-later", "True [True]"), ("unusable", "raised True 0")):
+        for state, expected in (("damaged", "True [True] True"), ("damaged-later", "True [True] True"),
+                                ("new", "True [] False"), ("unusable", "raised True 0")):
             with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
                 out = subprocess.run([sys.executable, "-X", "utf8", "-c", code, json.dumps(sys.path), tmp + "/files", state],
                                      capture_output=True, text=True, timeout=60)

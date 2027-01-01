@@ -1162,6 +1162,8 @@ public struct StoragePaths: Sendable, Equatable {
     public var pythonAppDataRoot: URL { applicationSupport }
     public var pythonVideoDownloaderDir: URL { applicationSupport.appendingPathComponent("VideoDownloader", isDirectory: true) }
     public var pythonHistoryDB: URL { applicationSupport.appendingPathComponent("history.db", isDirectory: false) }
+    /// Written by `ios_bridge.py` when a damaged history was set aside; exists until the user has seen the message.
+    public var pythonHistoryNotice: URL { applicationSupport.appendingPathComponent("history.db.lost-notice", isDirectory: false) }
     public var pythonCookiesDir: URL { applicationSupport.appendingPathComponent("cookies", isDirectory: true) }
     public var panDataDir: URL { applicationSupport.appendingPathComponent("pan", isDirectory: true) }
     public var iosDatabaseURL: URL { applicationSupport.appendingPathComponent("ios.sqlite", isDirectory: false) }

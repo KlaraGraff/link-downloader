@@ -648,6 +648,38 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertTrue(didRemux)
     }
 
+    func testAnimatedImageBecomesAGIFWithAndWithoutASizeLimit() async throws {
+        for limit in [nil, 0, 1_000_000] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let paths = StoragePaths.temporary(root: root)
+            let usedLimit = ActorBox<Int?>(nil)
+            let queue = LiveDownloadQueue(
+                store: try GRDBDownloadStore(paths: paths), progressStore: LiveProgressStore(),
+                pythonRuntime: TSStreamMockRuntime(gif: limit),
+                mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()),
+                library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .files)),
+                paths: paths,
+                postProcessor: MediaPostProcessor(makeGIF: { _, output, maxBytes, _ in
+                    await usedLimit.mutate { $0 = maxBytes }
+                    try Data("GIF89a".utf8).write(to: output)
+                    return (output, "")
+                }),
+                notifier: NoopNotifier()
+            )
+            let media = ParsedMedia(id: "gif", key: "key", title: "动图", platform: "test",
+                                    sourceURL: "https://example.org/gif", options: [])
+            _ = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+            try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .done }
+            let saved = await queue.tasks().first?.savedURI
+            XCTAssertEqual(saved?.lowercased().hasSuffix(".gif"), limit != nil, "\(String(describing: limit)) \(saved ?? "")")
+            let used = await usedLimit.value
+            XCTAssertEqual(used, limit)
+        }
+    }
+
     /// iOS can move the container on an update: rows and manifests keep the old absolute paths.
     func testRemovingTaskKeepsFoldersThatAreNotItsOwn() async throws {
         let fm = FileManager.default
@@ -2174,7 +2206,11 @@ private actor DualStreamMockRuntime: PythonRuntime {
 
 private actor TSStreamMockRuntime: PythonRuntime {
     let extractAudio: Bool
-    init(extractAudio: Bool = false) { self.extractAudio = extractAudio }
+    let gif: Int?
+    init(extractAudio: Bool = false, gif: Int? = nil) {
+        self.extractAudio = extractAudio
+        self.gif = gif
+    }
     func start() async throws {}
     func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
     func diagnostics() async -> RuntimeDiagnostics {
@@ -2195,6 +2231,7 @@ private actor TSStreamMockRuntime: PythonRuntime {
             "ok": true,
             "data": [
                 "files": [tsPath], "extractAudio": extractAudio,
+                "gif": gif.map { $0 as Any } ?? NSNull(),
                 "subs": [],
                 "title": "HLS 视频",
                 "tag": "720P",

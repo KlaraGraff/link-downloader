@@ -110,6 +110,10 @@ targets:
           export ARCHS="${ARCHS%% *}"
           source "$PROJECT_DIR/Build/Python.xcframework/build/utils.sh"
           install_python "Build/Python.xcframework"
+          # About 34 MB that the app never imports: Python's own tests and its desktop windows, which iOS doesn't have.
+          for name in test idlelib tkinter turtledemo; do
+            rm -rf "$CODESIGNING_FOLDER_PATH/python/lib/python3.13/$name"
+          done
 
   ShareExtension:
     type: app-extension
