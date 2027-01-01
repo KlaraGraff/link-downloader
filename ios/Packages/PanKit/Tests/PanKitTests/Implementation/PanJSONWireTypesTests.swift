@@ -128,11 +128,4 @@ final class PanJSONWireTypesTests: XCTestCase {
         XCTAssertEqual(poll.status, .error)
         XCTAssertEqual(poll.message, "用户取消登录")
     }
-
-    func testWireTreeResultFlattensDeterministically() throws {
-        let json = #"{"dirs":{"d2":[{"id":"f2","name":"b.mp4","isDir":false,"size":20,"path":"d2/b.mp4","modTime":0}],"d1":[{"id":"f1","name":"a.mp4","isDir":false,"size":10,"path":"d1/a.mp4","modTime":0}]},"failed":0}"#
-        let tree = try JSONDecoder().decode(WireTreeResult.self, from: Data(json.utf8))
-        let entries = tree.flattenedEntries(preferredOrder: ["d1", "d2"])
-        XCTAssertEqual(entries.map(\.id), ["f1", "f2"])
-    }
 }

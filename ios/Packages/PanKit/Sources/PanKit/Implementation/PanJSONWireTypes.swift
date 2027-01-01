@@ -300,25 +300,6 @@ struct WireTreeResult: Decodable, Sendable {
     let dirs: [String: [WireShareEntry]]?
     let failed: Int?
     let truncated: Bool?
-
-    func flattenedEntries(preferredOrder ids: [String]) -> [PanShareEntry] {
-        guard let dirs else { return [] }
-        var seenKeys = Set<String>()
-        var result: [PanShareEntry] = []
-
-        for key in ids where dirs[key] != nil {
-            seenKeys.insert(key)
-            if let list = dirs[key] {
-                result.append(contentsOf: list.map { $0.toDomain() })
-            }
-        }
-        for key in dirs.keys.sorted() where !seenKeys.contains(key) {
-            if let list = dirs[key] {
-                result.append(contentsOf: list.map { $0.toDomain() })
-            }
-        }
-        return result
-    }
 }
 
 struct WireStageNote: Decodable, Sendable {

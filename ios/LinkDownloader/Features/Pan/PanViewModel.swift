@@ -67,7 +67,9 @@ final class PanShareSessionModel: Identifiable {
     var downloadNote: String = ""
     var stageNote: PanStageNote = PanStageNote()
     var searchQuery: String = ""
-    var isSearchingTree: Bool = false
+    /// The running `listTree` request of a search.
+    var treeScan: Task<Void, Never>?
+    var isSearchingTree: Bool { treeScan != nil }
     var treeSearchNote: String = ""
     var isAddingTasks: Bool = false
     var addProgressNote: String = ""
@@ -212,6 +214,7 @@ final class PanViewModel {
     func closeShare(shareID: String, animation: Animation? = nil) async {
         guard let idx = shares.firstIndex(where: { $0.id == shareID }) else { return }
         let sid = shares[idx].sessionID
+        shares[idx].treeScan?.cancel()
         if let animation {
             withAnimation(animation) {
                 _ = shares.remove(at: idx)
@@ -249,13 +252,7 @@ final class PanViewModel {
 
         do {
             let childrenEntries = try await panEngine.listDir(sessionID: share.sessionID, dirID: node.id)
-            let existingByID = Dictionary(uniqueKeysWithValues: node.children.map { ($0.id, $0) })
-            let nextChildren = childrenEntries.map { entry in
-                if let existing = existingByID[entry.id] {
-                    return existing
-                }
-                return PanTreeNode(entry: entry, depth: node.depth + 1, parent: node, initialState: node.restCheckState)
-            }
+            let nextChildren = childNodes(childrenEntries, of: node)
             let applyChildren = {
                 node.children = nextChildren
                 node.isLoaded = true
@@ -269,6 +266,7 @@ final class PanViewModel {
             syncSelectedEntryIDs(for: share)
             await refreshStageNoteIfNeeded(for: share)
         } catch {
+            guard !node.isLoaded else { return } // a search has read this folder meanwhile
             let rollback = {
                 node.isExpanded = false
                 node.children = []
@@ -341,22 +339,37 @@ final class PanViewModel {
             return
         }
 
-        let unloadedIDs = collectUnloadedDirIDs(in: share.rootNodes).filter { !share.treeAskedDirIDs.contains($0) }
-        if !unloadedIDs.isEmpty, !share.sessionID.isEmpty, !share.isSearchingTree {
-            share.treeAskedDirIDs.formUnion(unloadedIDs)
-            share.isSearchingTree = true
+        // Typing another letter cancels the caller, not the scan: it goes on, and the newer search waits for it.
+        while let scan = share.treeScan {
             share.treeSearchNote = "正在扫描子目录…"
-            do {
-                let flattened = try await panEngine.listTree(sessionID: share.sessionID, ids: unloadedIDs)
-                attachTreeEntries(flattened, unloadedDirIDs: unloadedIDs, into: share)
-                share.treeSearchNote = ""
-            } catch {
-                share.treeSearchNote = "部分目录扫描失败：\(error.localizedDescription)"
-            }
-            share.isSearchingTree = false
+            await scan.value
+            guard !Task.isCancelled else { return }
+        }
+        let unloadedIDs = collectUnloadedDirIDs(in: share.rootNodes).filter { !share.treeAskedDirIDs.contains($0) }
+        if !unloadedIDs.isEmpty, !share.sessionID.isEmpty {
+            share.treeSearchNote = "正在扫描子目录…"
+            let scan = Task { await scanTree(of: share, dirIDs: unloadedIDs) }
+            share.treeScan = scan
+            await scan.value
         }
 
         autoExpandMatchingFolders(in: share)
+    }
+
+    private func scanTree(of share: PanShareSessionModel, dirIDs: [String]) async {
+        let sessionID = share.sessionID
+        defer { share.treeScan = nil }
+        do {
+            let dirs = try await panEngine.listTree(sessionID: sessionID, ids: dirIDs)
+            guard share.sessionID == sessionID else { return } // the share was opened again meanwhile
+            attachTree(dirs, to: share.rootNodes)
+            share.treeAskedDirIDs.formUnion(dirIDs)
+            share.treeAskedDirIDs.formUnion(collectUnloadedDirIDs(in: share.rootNodes))
+            share.treeSearchNote = ""
+        } catch {
+            guard share.sessionID == sessionID else { return }
+            share.treeSearchNote = share.trimmedLowerQuery.isEmpty ? "" : "部分目录扫描失败：\(error.localizedDescription)"
+        }
     }
 
     func visibleNodes(for share: PanShareSessionModel) -> [PanTreeNode] {
@@ -733,25 +746,28 @@ final class PanViewModel {
         return ids
     }
 
-    private func attachTreeEntries(_ entries: [PanShareEntry], unloadedDirIDs: [String], into share: PanShareSessionModel) {
-        // Group entries by matching unloaded directory (prefix on relativePath or fallback first unloaded dir).
-        for dirID in unloadedDirIDs {
-            guard let dirNode = findNode(in: share.rootNodes, id: dirID), !dirNode.isLoaded else { continue }
-            let dirPrefix = dirNode.entry.relativePath.hasSuffix("/")
-                ? dirNode.entry.relativePath
-                : "\(dirNode.entry.relativePath)/"
-
-            let matchingByPath = entries.filter { entry in
-                entry.id != dirID && (entry.relativePath.hasPrefix(dirPrefix) || entry.id.hasPrefix("\(dirID)-"))
+    /// Puts the entries of each folder read by `listTree` under that folder, level by level.
+    /// A folder missing from `dirs` could not be read: it stays unloaded, and opening it reads it.
+    private func attachTree(_ dirs: [String: [PanShareEntry]], to nodes: [PanTreeNode]) {
+        var unused = dirs
+        func walk(_ nodes: [PanTreeNode]) {
+            for node in nodes where node.isDirectory {
+                if !node.isLoaded, let entries = unused.removeValue(forKey: node.id) {
+                    node.children = childNodes(entries, of: node)
+                    node.isLoaded = true
+                }
+                walk(node.children)
             }
-            let assigned = !matchingByPath.isEmpty
-                ? matchingByPath
-                : (unloadedDirIDs.count == 1 ? entries.filter { $0.id != dirID } : [])
+        }
+        walk(nodes)
+    }
 
-            dirNode.children = assigned.map { entry in
-                PanTreeNode(entry: entry, depth: dirNode.depth + 1, parent: dirNode, initialState: dirNode.restCheckState)
-            }
-            dirNode.isLoaded = true
+    /// Nodes already listed keep what the user ticked; new ones start like their folder.
+    private func childNodes(_ entries: [PanShareEntry], of node: PanTreeNode) -> [PanTreeNode] {
+        let existing = Dictionary(node.children.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return entries.map { entry in
+            existing[entry.id]
+                ?? PanTreeNode(entry: entry, depth: node.depth + 1, parent: node, initialState: node.restCheckState)
         }
     }
 
