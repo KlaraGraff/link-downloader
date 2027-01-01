@@ -49,6 +49,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P43** | `b_upstream_pr` | `app/core/extractors_api.py`, `app/extractors.py` | 12 | low | not prepared yet (pasted playlists read up to 1000 entries) | Merged upstream |
 | **P44** | `b_upstream_pr` | `pan/internal/queue/load.go`, new `pan/internal/queue/torrent_pause_kill_test.go`, new `pan/internal/engine/wrong_answer_test.go` | 560 | low | not prepared yet (torrent progress after a kill, wrong answers from a download server; the other lines are in P23, P27 and P37) | Merged upstream |
 | **P45** | `b_upstream_pr` | `app/comments.py` | 26 | low | not prepared yet (comments read before an error are kept, half emoji dropped) | Merged upstream |
+| **P46** | `b_upstream_pr` | `app/gdrive.py` | 15 | low | not prepared yet (queued Drive uploads and uploaded marks follow a renumbered volume) | Merged upstream |
 
 ### P30 notes
 
