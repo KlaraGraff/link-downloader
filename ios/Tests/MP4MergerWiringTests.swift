@@ -30,6 +30,7 @@ final class MP4MergerWiringTests: XCTestCase {
     private struct SpyMuxer: Muxer {
         let inspectResult: @Sendable (URL) async throws -> MediaFileInfo
         let onMerge: @Sendable (MuxRequest, @escaping @Sendable (Double) -> Void) async throws -> URL
+        var tsFiles = false
 
         func merge(_ request: MuxRequest, onProgress: @escaping @Sendable (Double) -> Void) async throws -> URL {
             try await onMerge(request, onProgress)
@@ -48,13 +49,24 @@ final class MP4MergerWiringTests: XCTestCase {
             try await inspectResult(url)
         }
 
-        func isMPEGTS(at url: URL) -> Bool { false }
+        func isMPEGTS(at url: URL) -> Bool { tsFiles }
     }
 
-    private func makeMediaServices(muxer: any Muxer) -> MediaServices {
+    private struct SpyTSRemuxer: TSRemuxer {
+        func remuxTS(inputURL: URL, outputURL: URL) async throws -> URL {
+            throw MediaKitError.remuxFailed("one file alone loses the offset")
+        }
+
+        func remuxTSPair(videoURL: URL, audioURL: URL, outputURL: URL) async throws -> URL {
+            try Data("\(videoURL.lastPathComponent)+\(audioURL.lastPathComponent)".utf8).write(to: outputURL)
+            return outputURL
+        }
+    }
+
+    private func makeMediaServices(muxer: any Muxer, tsRemuxer: any TSRemuxer = FakeTSRemuxer()) -> MediaServices {
         MediaServices(
             muxer: muxer,
-            tsRemuxer: FakeTSRemuxer(),
+            tsRemuxer: tsRemuxer,
             mediaCaps: FakeMediaCaps(),
             gifMaker: FakeGifMaker(),
             livePhotoWriter: FakeLivePhotoWriter(),
@@ -332,6 +344,29 @@ final class MP4MergerWiringTests: XCTestCase {
         XCTAssertFalse(fallbackCalled.withLock { $0 })
         XCTAssertEqual(progressEvents.withLock { $0.last }, 1.0)
         XCTAssertEqual(try String(contentsOf: outputURL, encoding: .utf8), "go-merged")
+    }
+
+    /// HLS with a separate sound playlist: two MPEG-TS files go through one conversion, never through the mergers.
+    func testTwoTSFilesAreConvertedTogether() async throws {
+        let dir = try makeTempDir(prefix: "wiring-ts")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let output = dir.appendingPathComponent("merged.mp4")
+        for playable in [true, false] {
+            let muxer = SpyMuxer(inspectResult: { _ in MediaFileInfo(isPlayable: playable) },
+                                 onMerge: { _, _ in throw MediaKitError.unsupportedFormat("ts") }, tsFiles: true)
+            let processor = MediaPostProcessorFactory.make(
+                media: makeMediaServices(muxer: muxer, tsRemuxer: SpyTSRemuxer()),
+                pythonRuntime: FakePythonRuntime(),
+                mp4Merger: GomobileMP4Merger { _, _, _, _ in throw MediaKitError.unsupportedFormat("ts") }
+            )
+            do {
+                let merged = try await processor.merge(dir.appendingPathComponent("v.ts"), dir.appendingPathComponent("a.ts"), output) { _ in }
+                XCTAssertTrue(playable, "an MP4 that cannot be played must not count as a result")
+                XCTAssertEqual(try String(contentsOf: merged, encoding: .utf8), "v.ts+a.ts")
+            } catch {
+                XCTAssertFalse(playable, "\(error)")
+            }
+        }
     }
 
     func testFallsBackToAVFoundationMuxerWhenGoMergerThrowsAndPreservesSources() async throws {

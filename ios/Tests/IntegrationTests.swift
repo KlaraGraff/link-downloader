@@ -367,6 +367,14 @@ final class IntegrationTests: XCTestCase {
         let vDur = try await videoTracks[0].load(.timeRange).duration.seconds
         let aDur = try await audioTracks[0].load(.timeRange).duration.seconds
         XCTAssertEqual(vDur, aDur, accuracy: 0.25, "Remuxed video and audio durations should match")
+
+        // Pictures of one file and sound of another, as in HLS with a separate sound playlist.
+        let pairURL = try await remuxer.remuxTSPair(
+            videoURL: repoSample, audioURL: repoSample, outputURL: tempRoot.appendingPathComponent("pair.mp4")
+        )
+        let pair = try await muxer.inspectMedia(at: pairURL)
+        XCTAssertTrue(pair.isPlayable)
+        XCTAssertEqual(pair.durationSeconds, info.durationSeconds, accuracy: 0.1)
         #else
         throw XCTSkip("Pan.xcframework (WO-04) not yet merged into ios; PanEngine seam verified separately.")
         #endif

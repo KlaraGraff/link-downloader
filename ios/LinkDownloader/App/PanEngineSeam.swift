@@ -18,6 +18,10 @@ struct PanTSRemuxerAdapter: TSRemuxer, Sendable {
     func remuxTS(inputURL: URL, outputURL: URL) async throws -> URL {
         try await underlying.remuxTS(inputURL: inputURL, outputURL: outputURL)
     }
+
+    func remuxTSPair(videoURL: URL, audioURL: URL, outputURL: URL) async throws -> URL {
+        try await underlying.remuxTSPair(videoURL: videoURL, audioURL: audioURL, outputURL: outputURL)
+    }
 }
 
 /// Integration seam for WO-04 (`Pan.xcframework` / `LivePanEngine` / `GomobilePanTransport` / `GomobileTSRemuxer`).
@@ -137,6 +141,13 @@ enum PanEngineSeam {
                 let ok = RemuxRemuxTS(inputPath, outputPath, &err)
                 if !ok {
                     throw PanEngineError.transportError(err?.localizedDescription ?? "RemuxRemuxTS failed")
+                }
+            },
+            remuxPair: { videoPath, audioPath, outputPath in
+                var err: NSError?
+                let ok = RemuxRemuxTSPair(videoPath, audioPath, outputPath, &err)
+                if !ok {
+                    throw PanEngineError.transportError(err?.localizedDescription ?? "RemuxRemuxTSPair failed")
                 }
             },
             isFragmentedMP4: { path in
