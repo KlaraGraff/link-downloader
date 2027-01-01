@@ -546,7 +546,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             button('全部暂停', self._pause_all, icon='pause'), button('全部继续', self._resume_all, icon='play'),
             button('全部取消', self._cancel_all, icon='x', tip='没下完的都停下，从列表移除'),
             button('清除已结束', self._clear_finished, icon='trash')], self.tasks_status)
-        v.addWidget(centered(head, COLUMN, (32, 0, 32, 0)))
+        v.addWidget(centered(head, COLUMN, (24, 0, 24, 0)))
         col = clear_widget()
         self.task_list = QVBoxLayout(col)
         self.task_list.setContentsMargins(0, 4, 0, 24)
@@ -555,7 +555,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.task_list.addWidget(self.tasks_empty)
         self.task_list.addStretch(1)
         lane = ui.SCROLL_LANE           # 和上面的标题左右对齐（见解析结果页的说明）
-        area = scroll_area(centered(col, COLUMN, (32 - lane, 0, 32 - lane, 0)), bar='fluent_center')
+        area = scroll_area(centered(col, COLUMN, (24 - lane, 0, 24 - lane, 0)), bar='fluent_center')
         v.addWidget(area, 1)
         if self._task_cards.defer:
             from .task_viewport import TaskViewport
