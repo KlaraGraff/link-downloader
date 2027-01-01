@@ -23,10 +23,10 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P15** | `b_upstream_pr` | `app/config.py`, `tools/test_gui_smoke.py` | 240 | low | upstream PR candidate (A03, publish only complete desktop imports) | Merged upstream |
 | **P16** | `b_upstream_pr` | `app/core/gallery.py`, `app/core/tasks.py`, `tools/offline/pixiv_works.py` | 190 | low | upstream PR candidate (A02 desktop gallery collisions) | Merged upstream |
 | **P17** | `b_upstream_pr` | `android/app/src/main/python/bridge_download.py` | 12 | low | upstream PR candidate for media identity checks on URL refresh | Merged upstream |
-| **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 300 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
+| **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 315 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
 | **P19** | `b_upstream_pr` | `app/task_store.py`, `tools/offline/boundaries.py` | 115 | low | desktop task snapshot batching, estimated sizes in saved lists | Merged upstream |
 | **P20** | `c_local_only` | `.github/workflows/ci.yml` | 4 | low | none (P25 offscreen test) | Equivalent Apple-owned workflow |
-| **P22** | `b_upstream_pr` | `app/fastdl.py`, `app/clip.py`, `android/app/src/main/python/bridge_clip.py` | 65 | low | upstream PR candidate for strict iOS range validation | Merged upstream |
+| **P22** | `b_upstream_pr` | `app/fastdl.py`, `app/clip.py`, `android/app/src/main/python/bridge_clip.py` | 80 | low | upstream PR candidate for strict iOS range validation | Merged upstream |
 | **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 350 | low | system-owned mobile pauses (A14, plus A18 publication retries) | Merged upstream |
 | **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py`, `app/results_page.py` | 245 | medium | on by default on macOS, `LD_DEFER_TASK_CARDS=0` restores the old list (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
 | **P25** | `c_local_only` | new `app/task_viewport.py` | 280 | medium | macOS viewport, on by default with P24 (integration in P07 and P24) | Native macOS list or upstream equivalent |
@@ -46,6 +46,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P40** | `b_upstream_pr` | `app/core_update.py` | 20 | low | none (stop the startup update check from breaking the yt-dlp preload) | Merged upstream |
 | **P41** | `b_upstream_pr` | `tools/offline/ffmpeg.py`, `tools/offline/fast.py`, `tools/offline/stall.py`, `tools/offline/comments.py` | 120 | low | not prepared yet (offline section and timing tests on macOS and Linux; the fix is in P26) | Merged upstream |
 | **P42** | `b_upstream_pr` | `app/core/session.py`, `app/core/redaction.py` | 20 | low | not prepared yet (the chosen cookies.txt is only read, macOS account name masked in logs) | Merged upstream |
+| **P43** | `b_upstream_pr` | `app/core/extractors_api.py`, `app/extractors.py` | 12 | low | not prepared yet (pasted playlists read up to 1000 entries) | Merged upstream |
 
 ### P30 notes
 

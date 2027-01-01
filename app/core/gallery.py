@@ -193,9 +193,12 @@ def fetch_file(ydl, urls, headers, dest, on_bytes=None, should_stop=None, chunk=
             if not n:
                 raise OSError('下载到的文件是空的')
             with open(tmp, 'rb') as f:
-                real = sniff_ext(f.read(16))
+                head = f.read(1024)
+            real = sniff_ext(head)
             if pixiv_image and real not in IMAGE_EXTS:
                 raise pixiv.PixivError('Pixiv 未返回可识别的原图，请重新解析')
+            if not real and fastdl.is_reply(head):      # 类型写着图片、纯文本，内容是一句报错
+                raise OSError('网站返回的不是文件')
             if pixiv_image and should_stop and should_stop():
                 raise core._Stopped()
             cur = os.path.splitext(dest)[1].lstrip('.').lower().replace('jpeg', 'jpg')
