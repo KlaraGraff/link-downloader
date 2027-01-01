@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import urllib.request
 import uuid
@@ -33,12 +34,21 @@ from .config import DATA, ROOT
 OVERRIDE_DIR = os.path.join(DATA, 'core_update')
 PENDING_DIR = OVERRIDE_DIR + '.next'          # 已下载、下次启动时换上的新内核
 RESET_MARK = OVERRIDE_DIR + '.reset'          # 「恢复为内置版本」：下次启动时删掉更新包
+HOLD_MARK = OVERRIDE_DIR + '.hold'            # 恢复内置之后不再自动换掉它：只提示有新版本，等用户自己更新
 _PACKAGES = ('yt_dlp', 'yt_dlp_ejs')
 CHANNELS = {'stable': '稳定版', 'nightly': '预览版（每天更新，网站改版后修得最快，偶尔会有新问题）'}
 
 
 class NeedsNewApp(RuntimeError):
     """新内核需要的依赖库比软件自带的新：只换内核不够，要装新版软件。"""
+
+
+class Restored(RuntimeError):
+    """下载途中用户恢复了内置版本：新内核不换上。"""
+
+    def __init__(self, new):
+        super().__init__('已恢复为内置版本，没有换上新内核')
+        self.new = new
 
 
 class _OverrideFinder:
@@ -505,9 +515,29 @@ def _extract(whl, package, dest):
         z.extractall(dest, members)
 
 
+_update_lock = threading.Lock()         # 后台自动下载和「检查并更新」共用一个临时文件夹：后来的等前一个下完再看
+_swap_lock = threading.Lock()           # 放好新内核、恢复内置：都很快，不等下载
+_resets = 0                             # 这次运行里恢复过几次内置：下载途中变了就作罢
+
+
+def auto_held():
+    """用户恢复过内置版本：后台不再自动下载。自己更新过，或者装了自带别的内核的新版软件后，照常自动更新。"""
+    try:
+        with open(HOLD_MARK, encoding='utf-8') as f:
+            return f.read().strip() == (bundled_version() or '')
+    except (OSError, UnicodeError):
+        return False
+
+
 def update_frozen(progress=None, channel='stable'):
+    resets = _resets
+    with _update_lock:
+        return _update_frozen(progress, channel, resets)
+
+
+def _update_frozen(progress, channel, resets):
     """下载最新 yt-dlp（和配套的 yt-dlp-ejs），重启后生效。返回 (当前版本, 新版本, 是否有更新)。
-    已经下载过同一版本（还没重启）时不重复下载，也算「有更新」。依赖对不上时抛 NeedsNewApp。"""
+    已经下载过同一版本（还没重启）时不重复下载，也算「有更新」。依赖对不上时抛 NeedsNewApp，中途恢复了内置版本抛 Restored。"""
     old = current_version()
     new, requires, wheel, sha = _pypi_release('yt-dlp', channel=channel)
     known = old not in ('未知', '（加载中）')
@@ -540,15 +570,19 @@ def update_frozen(progress=None, channel='stable'):
             _extract(whl, pkg, tmp)
             os.remove(whl)
         _write_manifest(tmp, {'yt-dlp': new, 'yt-dlp-ejs': ejs, 'channel': channel})
-        shutil.rmtree(PENDING_DIR, ignore_errors=True)
-        os.replace(tmp, PENDING_DIR)            # versions.json 最后写、整个文件夹一次改名：不会留下半截的更新包
+        with _swap_lock:
+            if resets != _resets:
+                raise Restored(new)
+            shutil.rmtree(PENDING_DIR, ignore_errors=True)
+            os.replace(tmp, PENDING_DIR)        # versions.json 最后写、整个文件夹一次改名：不会留下半截的更新包
+            for mark in (RESET_MARK, HOLD_MARK):
+                try:
+                    os.remove(mark)
+                except OSError:
+                    pass
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
-    try:
-        os.remove(RESET_MARK)
-    except OSError:
-        pass
     if progress:
         progress(1.0)
     return old, new, True
@@ -556,6 +590,18 @@ def update_frozen(progress=None, channel='stable'):
 
 def reset_frozen():
     """回到打包时内置的版本（重启后生效）。正在使用的更新包留到下次启动再删，免得这次运行新旧混用。"""
+    with _swap_lock:
+        _reset_frozen()
+
+
+def _reset_frozen():
+    global _resets
+    _resets += 1
+    try:
+        with open(HOLD_MARK, 'w', encoding='utf-8') as f:
+            f.write(bundled_version() or '')
+    except OSError:
+        logging.getLogger(__name__).warning('没有记下「恢复为内置版本」，之后可能又自动更新内核')
     shutil.rmtree(PENDING_DIR, ignore_errors=True)
     if override_active():
         try:

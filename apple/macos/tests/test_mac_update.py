@@ -365,6 +365,34 @@ class MacUpdateTests(unittest.TestCase):
         self.assertEqual(rel["version"], "2.8.2")
         self.assertEqual(rel["name"], "LinkDownloader-unsigned.ipa")
 
+    def test_notes_show_only_lines_of_the_own_platform(self):
+        body = (
+            "## 更新内容\n"
+            "### Mac 和 iOS 都有\n"
+            "- [Mac 版] one\n"
+            "  more of one\n"
+            "- [iOS 版] two\n"
+            "  more of two\n"
+            "\n"
+            "  last of two\n"
+            "- three\n"
+            "  more of three\n"
+            "### Mac 版修复\n"
+            "- four\n"
+            "### iOS 版修复\n"
+            "- five\n"
+            "  more of five\n"
+        )
+        both = "Mac 和 iOS 都有"
+        self.assertEqual(app_update_apple.parse_notes(body, "macos"), [
+            {"title": both, "items": ["one more of one", "three more of three"]},
+            {"title": "Mac 版修复", "items": ["four"]},
+        ])
+        self.assertEqual(app_update_apple.parse_notes(body, "ios"), [
+            {"title": both, "items": ["two more of two last of two", "three more of three"]},
+            {"title": "iOS 版修复", "items": ["five more of five"]},
+        ])
+
     def test_notes_platform_tags_macos_and_ios(self):
         body = (
             "## 更新内容\n"

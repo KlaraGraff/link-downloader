@@ -111,10 +111,11 @@ def parse_notes(body: str | None, platform: str) -> list[dict[str, Any]]:
     cur = ""
     plain: list[str] = []
 
-    def add_line(target: list[str], raw: str) -> None:
+    def add_line(target: list[str], raw: str) -> bool:
+        """False when the line is for another platform."""
         item = raw.strip()
         if not item:
-            return
+            return True
         tm = re.match(r"^\[([^\]]+)\]\s*(.*)$", item)
         if tm:
             tag = tm.group(1).strip().lower()
@@ -122,27 +123,38 @@ def parse_notes(body: str | None, platform: str) -> list[dict[str, Any]]:
             if tag in mine:
                 target.append(rest)
             elif tag in others:
-                return
+                return False
             else:
                 target.append(item)
         else:
             target.append(item)
+        return True
 
+    skip_section = skip_item = False
     for line in part.splitlines():
         hm = re.match(r"^###\s+(.+?)\s*$", line)
         if hm:
             cur = hm.group(1).strip()
-            groups.setdefault(cur, [])
+            # "### Mac 版新功能" is for one platform only. "### Mac 和 iOS 都有" names both.
+            low = cur.lower()
+            skip_section = low.startswith(tuple(others)) and not any(t in low for t in mine)
+            skip_item = False
+            if not skip_section:
+                groups.setdefault(cur, [])
+            continue
+        if skip_section:
             continue
         bm = re.match(r"^\s*[-*•]\s+(.*)$", line)
         if bm:
-            add_line(groups[cur] if cur else plain, bm.group(1))
+            skip_item = not add_line(groups[cur] if cur else plain, bm.group(1))
         elif line.strip():
+            if skip_item and line[0].isspace():     # the rest of an item for another platform
+                continue
             target = groups[cur] if cur else plain
             if target and re.match(r"^\s{2,}\S", line):
                 target[-1] = target[-1] + " " + line.strip()
             elif not cur:
-                add_line(plain, line)
+                skip_item = not add_line(plain, line)
 
     if groups:
         ordered = [g for g in app_update.GROUPS if g in groups and groups[g]]
