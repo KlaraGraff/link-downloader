@@ -678,6 +678,16 @@ public actor LiveDownloadQueue: DownloadQueue {
         tasksByID[taskID]?.status == .backgroundDownloading && !isBeingStopped(taskID)
     }
 
+    /// Pauses and resumes may overlap. Makes the system download follow the status the task ended up with.
+    private func settleSystemDownload(_ taskID: String) async {
+        var goesOn: Bool
+        repeat {
+            goesOn = isHandoffWanted(taskID)
+            if goesOn { _ = await backgroundTransfer.continueSystemDownload(taskID: taskID) }
+            else { await backgroundTransfer.holdSystemDownload(taskID: taskID) }
+        } while goesOn != isHandoffWanted(taskID)
+    }
+
     /// The handoff ended without a system download, for example because the user came back at once.
     private func takeBackDroppedHandoff(_ taskID: String) async {
         await transitionToQueuedForForeground(
@@ -1974,12 +1984,8 @@ public actor LiveDownloadQueue: DownloadQueue {
               isEligible(latest.status),
               DownloadStateMachine.canTransition(from: latest.status, to: .queued),
               !isBeingStopped(taskID) else {
-            // The user stopped it while it was being continued.
-            if systemGoesOn, tasksByID[taskID]?.status == .paused {
-                await backgroundTransfer.holdSystemDownload(taskID: taskID)
-                // Resumed once more in between.
-                if !isBeingStopped(taskID) { _ = await backgroundTransfer.continueSystemDownload(taskID: taskID) }
-            }
+            // It was stopped while it was being continued.
+            if systemGoesOn, tasksByID[taskID]?.status == .paused { await settleSystemDownload(taskID) }
             // Another call may have left it to the system meanwhile, so don't lose what this one found out.
             if systemIsDone { await backgroundTransfer.finishSystemDownloadIfOver(taskID: taskID) }
             return false
@@ -2036,6 +2042,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         }
         // Wi-Fi may have dropped again meanwhile, and no worker checks that for a system download.
         if systemGoesOn, !exempt, await netGuard.isBlocked { await pause(taskID: taskID, reason: .meteredNetwork) }
+        if systemGoesOn { await settleSystemDownload(taskID) }
         // Its end was ignored until the new status was set.
         if systemGoesOn { await backgroundTransfer.finishSystemDownloadIfOver(taskID: taskID) }
         return !systemGoesOn

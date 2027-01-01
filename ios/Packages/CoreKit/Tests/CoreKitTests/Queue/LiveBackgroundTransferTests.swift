@@ -959,6 +959,46 @@ final class LiveBackgroundTransferTests: XCTestCase {
         }
     }
 
+    /// The setting for mobile data changes during the pause. iOS must not go on with the old permission.
+    func testAHeldSystemDownloadFollowsTheNewMobileDataSetting() async throws {
+        try await exerciseUnfinishedDownloadAfterRestart(delayMs: 1_000, parts: 8, open: { queue, transfer in
+            let netGuard = try XCTUnwrap(relaunchGuard)
+            func permissions() async -> Set<Bool> {
+                Set(await transfer.sessionTasks().filter { $0.state == .running }
+                    .compactMap { $0.originalRequest?.allowsCellularAccess })
+            }
+            var allowed = await permissions()
+            XCTAssertEqual(allowed, [true])
+            for policy in [MeteredNetworkPolicy.wifiOnly, .allow] {
+                await queue.pauseAll(reason: .meteredNetwork)
+                allowed = await permissions()
+                XCTAssertEqual(allowed, [])
+                await netGuard.setPolicy(policy)
+                await queue.resumeHeldByNetwork()
+                allowed = await permissions()
+                XCTAssertEqual(allowed, [policy == .allow])
+            }
+        })
+    }
+
+    /// Wi-Fi drops while the opened app takes a running system download over.
+    func testANetworkPauseDuringOpeningTheAppHoldsTheSystemDownload() async throws {
+        for _ in 0..<5 {
+            try await exerciseUnfinishedDownloadAfterRestart(delayMs: 300, parts: 8, open: { queue, transfer in
+                let opening = Task { await Self.openApp(queue, transfer) }
+                await Task.yield()
+                await queue.pauseAll(reason: .meteredNetwork)
+                await opening.value
+                let status = await queue.tasks().first?.status
+                let running = await transfer.sessionTasks().filter { $0.state == .running }.count
+                if status == .paused {
+                    XCTAssertEqual(running, 0)
+                    await queue.resumeHeldByNetwork()
+                }
+            })
+        }
+    }
+
     /// Wi-Fi comes back only for a moment: it is gone again before the download is under way.
     func testWiFiDroppingWhileASystemDownloadIsContinuedHoldsItAgain() async throws {
         try await exerciseUnfinishedDownloadAfterRestart(delayMs: 300, parts: 8, open: { queue, _ in
