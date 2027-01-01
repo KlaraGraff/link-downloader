@@ -83,10 +83,20 @@ def is_page(head):
 def is_reply(head):
     """该是画面、声音的，给的却是网页，或者一句出错的话：服务器忙、地址过期时，有的照样回 200，内容是一句 JSON。
     画面、声音里总有读不成文字的字节；不到 1 KB、全是文字的就是一句话（只有一个字节的看不出来）。字幕、普通文件不能这样看"""
-    try:
-        return is_page(head) or 1 < len(head) < 1024 and not re.search('[\x00-\x08\x0b\x0c\x0e-\x1f]', head.decode())
-    except UnicodeDecodeError:
+    if is_page(head):
+        return True
+    if re.match(rb'(?:\xef\xbb\xbf)?\s*(?:<[?!][^>]*>\s*)*<(?:svg|MPD)\b', head):      # 矢量图、分片清单也是文字
         return False
+    try:
+        text = head.decode()
+    except UnicodeDecodeError as e:
+        if len(head) < 1024 or len(head) - e.start > 3:
+            return False
+        text = head[:e.start].decode()      # 只读了开头，最后一个字切断了
+    if len(head) < 2 or re.search('[\x00-\x08\x0b\x0c\x0e-\x1f]', text):
+        return False
+    # 满 1 KB 的：全是文字、又以 <、{ 或 [ 开头，是注释、XML 声明打头的网页，或者一大段 JSON
+    return len(head) < 1024 or text.lstrip('\ufeff \t\r\n').startswith(('<', '{', '['))
 
 
 def maybe_page(resp):

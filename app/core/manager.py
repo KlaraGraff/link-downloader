@@ -1182,10 +1182,13 @@ class DownloadManager:
             retired.set()
         if task._stop:
             raise fastdl.Cancelled()
+        expected = old.get('vd_source_id') or old.get('id')
+        # 一条推文里有好几个视频：找回原来那个。「网页名-2」只是第几个，网页改了就不是它了，不能认
+        if result.get('_type') == 'playlist' and expected is not None and not re.search(r'[-_]\d+$', str(expected)):
+            result = next((e for e in result.get('entries') or [] if e and str(e.get('id')) == str(expected)), result)
         new = clean_text(y.YoutubeDL.sanitize_info(result, True))
         if new.get('_type') == 'playlist' or not (new.get('formats') or new.get('url')):
             raise y.DownloadError(f'重新解析 {url} 没有拿到下载地址')
-        expected = old.get('vd_source_id') or old.get('id')
         douyin = old.get('extractor_key') == 'DouyinShare'
         if (task.refresh_source or douyin) and expected is not None and str(new.get('id')) != str(expected):
             raise y.DownloadError('重新解析得到的作品与原任务不同，已保留旧文件，请重新选择')

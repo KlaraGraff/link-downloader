@@ -349,35 +349,16 @@ struct PanAccountsSheet: View {
     private func beginLogin(for provider: PanProvider) {
         stopPolling()
         isStartingLogin = true
-        Task {
-            defer { isStartingLogin = false }
+        pollTask = Task { // one task from fetching the code to the last check, so that closing the sheet stops it all
             do {
+                defer { isStartingLogin = false }
                 try await viewModel.startQRLogin(provider: provider)
-                startPolling()
             } catch {
-                router.showToast("启动登录失败：\(error.localizedDescription)")
+                if !Task.isCancelled { router.showToast("启动登录失败：\(error.localizedDescription)") }
+                return
             }
-        }
-    }
-
-    private func startPolling() {
-        stopPolling()
-        pollTask = Task {
-            while !Task.isCancelled && viewModel.activeQRLogin != nil {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                guard !Task.isCancelled else { break }
-                do {
-                    if let res = try await viewModel.pollQRLogin() {
-                        if res.status == .confirmed {
-                            router.showToast("网盘账号登录成功")
-                            break
-                        } else if res.status == .expired || res.status == .error {
-                            break
-                        }
-                    }
-                } catch {
-                    break
-                }
+            if await viewModel.waitForQRLogin() {
+                router.showToast("网盘账号登录成功")
             }
         }
     }

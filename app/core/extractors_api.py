@@ -3,11 +3,12 @@ import logging
 import re
 import time
 import urllib.parse
-from .. import explain, login_check, core
+from .. import collection, explain, login_check, core
 
 
 _NO_LOGIN_KEY = '_vd_no_login'          # 这一次不带哪些网站的登录信息（域名）
 _YT_LOGIN = ('youtube.com', 'google.com')
+_PLAYLIST_RE = re.compile(r'youtube\.com/playlist\?', re.I)
 _NO_PICTURE_RE = re.compile(r'Requested format is not available|Only images are available|No video formats found|'
                             r'page needs to be reloaded|player response', re.I)
 
@@ -150,6 +151,8 @@ def _extract(opts, url, cookies, log):
     别的网站：保存的登录早就失效了，网站连公开的内容也不给看（X 说「Could not authenticate you」）。失败时问一下登录还认不认，
     不认就不带登录再试一次；还不行就报这一次的错：说的才是这个链接本身的问题。"""
     def run(o):
+        if _PLAYLIST_RE.search(url):        # 内核默认只取前 200 个：播放列表和点「选集」时一样，最多 1000 个
+            o = {**o, 'playlistend': collection.MAX_ENTRIES}
         with core.new_ydl(dict(o), cookies) as ydl:
             state['login'] = bool(_site_cookies(ydl, _YT_LOGIN))
             had = bool(login_check.login_cookies(login_check.key_of(url), ydl.cookiejar))

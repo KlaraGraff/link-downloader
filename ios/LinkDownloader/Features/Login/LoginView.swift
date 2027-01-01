@@ -521,6 +521,7 @@ private struct BiliQRLoginSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var qrImage: UIImage?
+    @State private var refreshTask: Task<Void, Never>?
     @State private var savedPhotoFeedback = 0
 
     var body: some View {
@@ -533,7 +534,8 @@ private struct BiliQRLoginSheet: View {
 
                     HStack(spacing: 12) {
                         Button {
-                            Task { await refreshQR() }
+                            refreshTask?.cancel()
+                            refreshTask = Task { await refreshQR() }
                         } label: {
                             Label("刷新二维码", systemImage: "arrow.clockwise")
                                 .frame(maxWidth: .infinity)
@@ -608,6 +610,7 @@ private struct BiliQRLoginSheet: View {
                 await refreshQR()
             }
             .onDisappear {
+                refreshTask?.cancel()
                 viewModel.stopBiliQRPolling()
             }
         }
@@ -695,7 +698,7 @@ private struct BiliQRLoginSheet: View {
             }.value
             qrImage = loaded
         }
-        if viewModel.biliQRPollStatus?.state == .waiting {
+        if !Task.isCancelled, viewModel.biliQRPollStatus?.state == .waiting {
             viewModel.startBiliQRPolling()
         }
     }
