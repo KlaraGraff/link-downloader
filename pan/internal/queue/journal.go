@@ -99,7 +99,7 @@ func (j *taskJournal) writeWhole(path string, s *savedList, journal bool) error 
 	}
 	// 新的一份已经换上，旧日志都不再有效。
 	if !j.cleaned || j.size > 0 {
-		j.cleaned = removeJournals(path)
+		j.cleaned = eachJournal(path, func(old, _ string) error { return os.Remove(old) }) == nil
 	}
 	j.id, j.base, j.size, j.list = id, int64(len(data)), 0, nil
 	if id != "" { // 列表小时不用留着比较
@@ -178,24 +178,26 @@ func (j *taskJournal) append(path string, line []byte) error {
 	return err
 }
 
-func removeJournals(path string) bool {
+func eachJournal(path string, do func(file, id string) error) error {
 	entries, err := os.ReadDir(filepath.Dir(path))
-	prefix := filepath.Base(journalPath(path, ""))
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), prefix) {
-			if rerr := os.Remove(filepath.Join(filepath.Dir(path), e.Name())); rerr != nil {
-				err = rerr
-			}
+		if id, ok := strings.CutPrefix(e.Name(), filepath.Base(journalPath(path, ""))); ok {
+			err = errors.Join(err, do(journalPath(path, id), id))
 		}
 	}
-	return err == nil
+	return err
 }
 
-// ReadSaved 读出存盘文件，tasks.json 已经合并好日志里的修改。不改磁盘上的文件。
+// ReadSaved 读出存盘文件，tasks.json 已经合并好日志里的修改。只在启动时、存盘之前用：遇到损坏会把日志另存。
 func ReadSaved(path string) ([]byte, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
+	}
+	if !json.Valid(raw) { // 整份读不懂，不知道日志是不是它的：改名留着，下次存盘时不删
+		if err := eachJournal(path, func(old, id string) error { return os.Rename(old, path+".broken-"+id) }); err != nil {
+			return nil, fmt.Errorf("无法备份损坏的文件：%w", err)
+		}
 	}
 	var obj map[string]json.RawMessage
 	var id string

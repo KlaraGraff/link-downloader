@@ -181,6 +181,19 @@ func TestJournalFailuresAndDamage(t *testing.T) {
 	if kept, err := os.ReadFile(path + ".broken-" + j.id); err != nil || !bytes.Equal(kept, raw) {
 		t.Fatalf("损坏的日志没有备份：%v", err)
 	}
+
+	// 整份本身坏了：日志也留一份，之后存盘不能把它删掉。
+	if err := os.WriteFile(path, []byte(`{"tasks":[`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(path + ".broken-" + j.id)
+	if _, err := ReadSaved(path); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, &taskJournal{}, path, a)
+	if kept, err := os.ReadFile(path + ".broken-" + j.id); err != nil || !bytes.Equal(kept, raw) {
+		t.Fatalf("整份损坏时日志没有留下：%v", err)
+	}
 }
 
 type startProbe struct{ check func(json.RawMessage) }
