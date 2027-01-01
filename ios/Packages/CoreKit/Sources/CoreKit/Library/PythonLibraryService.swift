@@ -66,6 +66,25 @@ public actor PythonLibraryService: Library {
         }
     }
 
+    public func historyOutputs(ids: [Int64]) async throws -> [Int64: [SavedOutput]] {
+        struct Row: Decodable {
+            let id: Int64
+            let outputs: [SavedOutput]?
+
+            enum CodingKeys: CodingKey { case id, outputs }
+
+            init(from decoder: Decoder) throws {
+                let values = try decoder.container(keyedBy: CodingKeys.self)
+                id = try values.decode(Int64.self, forKey: .id)
+                // A list this version can't read counts as unknown.
+                outputs = try? values.decode([SavedOutput].self, forKey: .outputs)
+            }
+        }
+        let raw = try await callBridge(PythonBridgeFunction.historyOutputs, args: ["ids": ids])
+        let rows = try BridgeJSONCodec.decodePayload([Row].self, from: raw)
+        return Dictionary(rows.compactMap { row in row.outputs.map { (row.id, $0) } }, uniquingKeysWith: { $1 })
+    }
+
     public func renameHistory(id: Int64, title: String) async throws {
         let raw = try await callBridge(PythonBridgeFunction.historyRename, args: [
             "row_id": id,

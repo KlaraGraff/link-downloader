@@ -707,6 +707,13 @@ public actor FakeNetGuard: NetGuard {
 
 // MARK: - FakeMediaSaver & FakeLibrary
 
+public struct FakePhotoDeleter: PhotoDeleting {
+    public init() {}
+    public func requestAccess() async -> PhotoDeleteAccess { .full }
+    public func lookup(_ ids: [String]) async -> [String: Bool] { Dictionary(ids.map { ($0, true) }, uniquingKeysWith: { $1 }) }
+    public func delete(_ ids: [String]) async throws {}
+}
+
 public struct FakeMediaSaver: MediaSaver {
     public init() {}
 
@@ -752,13 +759,16 @@ public actor FakeLibrary: Library {
     private var parseList: [ParseRecord]
     private var sectionList: [LibrarySection]
     private var nextID: Int64 = 100
+    private var outputs: [Int64: [SavedOutput]] = [:]
 
     public init(
         history: [HistoryItem] = [],
         parseRecords: [ParseRecord] = [],
-        sections: [LibrarySection] = []
+        sections: [LibrarySection] = [],
+        outputs: [Int64: [SavedOutput]] = [:]
     ) {
         self.history = history
+        self.outputs = outputs
         self.parseList = parseRecords
         self.sectionList = sections
     }
@@ -790,6 +800,11 @@ public actor FakeLibrary: Library {
             quality: qualitySuffix
         )
         history.insert(item, at: 0)
+        self.outputs[nextID] = outputs
+    }
+
+    public func historyOutputs(ids: [Int64]) async throws -> [Int64: [SavedOutput]] {
+        outputs.filter { ids.contains($0.key) }
     }
 
     public func historyDetails(id: Int64, mediaInfoJSON: String, locationLabel: String) async throws -> [HistoryDetailRow] {

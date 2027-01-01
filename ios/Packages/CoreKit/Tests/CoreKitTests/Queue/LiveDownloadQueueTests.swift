@@ -2265,6 +2265,7 @@ private actor SlowHistoryLibrary: Library {
     func historyDetails(id: Int64, mediaInfoJSON: String, locationLabel: String) async throws -> [HistoryDetailRow] {
         try await inner.historyDetails(id: id, mediaInfoJSON: mediaInfoJSON, locationLabel: locationLabel)
     }
+    func historyOutputs(ids: [Int64]) async throws -> [Int64: [SavedOutput]] { try await inner.historyOutputs(ids: ids) }
     func renameHistory(id: Int64, title: String) async throws { try await inner.renameHistory(id: id, title: title) }
     func moveHistory(id: Int64, sectionID: Int64?) async throws { try await inner.moveHistory(id: id, sectionID: sectionID) }
     func deleteHistory(id: Int64) async throws { try await inner.deleteHistory(id: id) }
