@@ -103,6 +103,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
     /// Tasks the system goes on with while the app is open. No system event tells when such a download is over.
     private var followedTaskIDs: Set<String> = []
+    /// Paused downloads that only the system can go on with. Their session tasks are suspended, not cancelled.
+    private var heldTaskIDs: Set<String> = []
     private var mayFollow = true // not while the app is in the background
     private var onFollowedDownloadEnded: (@Sendable (String) async -> Void)?
 
@@ -637,7 +639,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         initialPendingChunks: [BackgroundChunkRecord]?,
         fallbackMeta: ChunkTaskMetadata?
     ) async throws -> Int {
-        guard !isReclaiming(taskID) else { return 0 }
+        guard !isReclaiming(taskID), !isHeld(taskID) else { return 0 }
 
         let slots: Int
         let pendingRows: [BackgroundChunkRecord]
@@ -709,7 +711,26 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         return tasksToResume.count
     }
 
+    /// Keeps the rows and the plan: without a selection they are all the system can go on with.
+    public func holdSystemDownload(taskID: String) async {
+        stateLock.withLock {
+            heldTaskIDs.insert(taskID)
+            followedTaskIDs.remove(taskID)
+        }
+        await pumpGate.withLock(for: taskID) {
+            for task in await getOrCreateURLSession().allTasks
+            where isHeld(taskID) && task.state == .running && Self.taskID(from: task) == taskID {
+                task.suspend()
+            }
+        }
+    }
+
     public func continueSystemDownload(taskID: String) async -> Bool {
+        _ = stateLock.withLock { heldTaskIDs.remove(taskID) }
+        return await followSystemDownload(taskID: taskID)
+    }
+
+    private func followSystemDownload(taskID: String) async -> Bool {
         // A new session first hands over what ended while the app was closed.
         _ = await getOrCreateURLSession().allTasks
         for delay in [100, 200, 400, 800, 0] {
@@ -734,7 +755,9 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         guard !isReclaiming(taskID), loadOrCacheHandoffPlan(forTaskID: taskID) != nil else { return false }
         let live = Set(await getOrCreateURLSession().allTasks.compactMap { task -> Int64? in
             guard task.state == .running || task.state == .suspended, let meta = Self.metadata(of: task) else { return nil }
-            return meta.taskID == taskID ? meta.chunkID : nil
+            guard meta.taskID == taskID else { return nil }
+            if task.state == .suspended, !isHeld(taskID) { task.resume() } // held earlier, maybe before a restart
+            return meta.chunkID
         })
         guard let rows = try? await store.fetchChunks(taskID: taskID, states: nil) else { return nil }
         guard !rows.contains(where: { $0.state == .failed }) else { return false }
@@ -753,7 +776,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
 
     public func finishSystemDownloadIfOver(taskID: String) async {
-        guard stateLock.withLock({ mayFollow }), await !continueSystemDownload(taskID: taskID),
+        guard stateLock.withLock({ mayFollow }), await !followSystemDownload(taskID: taskID),
               let handler = stateLock.withLock({ mayFollow ? onFollowedDownloadEnded : nil }) else { return }
         await handler(taskID)
     }
@@ -761,6 +784,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     public func cancelAndReclaim(taskID: String, flushCompleted: Bool) async -> Bool {
         stateLock.withLock {
             followedTaskIDs.remove(taskID)
+            heldTaskIDs.remove(taskID)
             reclaimingTaskIDs.insert(taskID)
             if !flushCompleted { discardingTaskIDs.insert(taskID) }
         }
@@ -1411,7 +1435,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
                         try await self.store.markChunksDownloading([
                             (chunkID: meta.chunkID, sessionTaskIdentifier: retryTask.taskIdentifier)
                         ])
-                        retryTask.resume()
+                        if !self.isHeld(meta.taskID) { retryTask.resume() }
                         return
                     } catch {
                         retryTask.cancel()
@@ -1431,6 +1455,10 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
     private func isReclaiming(_ taskID: String) -> Bool {
         stateLock.withLock { reclaimingTaskIDs.contains(taskID) }
+    }
+
+    private func isHeld(_ taskID: String) -> Bool {
+        stateLock.withLock { heldTaskIDs.contains(taskID) }
     }
 
     private func isDiscarding(_ taskID: String) -> Bool {

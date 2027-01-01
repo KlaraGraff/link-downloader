@@ -229,6 +229,8 @@ public protocol BackgroundTransfer: Sendable {
     func reconcilePendingChunks(forTaskID taskID: String) async throws -> Int
     /// Whether the system still downloads the rest of this task. Starts parts that were waiting for a free slot.
     func continueSystemDownload(taskID: String) async -> Bool
+    /// Pauses a system download that only the system can go on with. `continueSystemDownload` lets it go on.
+    func holdSystemDownload(taskID: String) async
     /// Has the queue finish a download that `continueSystemDownload` left to the system, if it is over by now.
     func finishSystemDownloadIfOver(taskID: String) async
     func handleAppDidEnterBackground(
@@ -254,6 +256,10 @@ public extension BackgroundTransfer {
 
     func continueSystemDownload(taskID: String) async -> Bool {
         false
+    }
+
+    func holdSystemDownload(taskID: String) async {
+        _ = await cancelAndReclaim(taskID: taskID, flushCompleted: true)
     }
 
     func finishSystemDownloadIfOver(taskID: String) async {}

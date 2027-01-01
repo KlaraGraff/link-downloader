@@ -445,14 +445,16 @@ public actor LiveDownloadQueue: DownloadQueue {
         await stopWorker(taskID)
     }
 
-    /// Stops the system download for a pause. A finished one without a live selection keeps its rows and plan:
-    /// they are all that is left to merge and save it. The same goes for one whose parts could not be put together,
-    /// for example because the disk is full.
+    /// Stops the system download for a pause. Without a live selection it keeps its rows and plan: they are all that
+    /// is left to go on with it, or to merge and save a finished one. The same goes for one whose parts could not be
+    /// put together, for example because the disk is full.
     private func stopBackgroundDownload(_ taskID: String) async {
         if liveHandles[taskID] == nil {
             _ = try? await backgroundTransfer.reconcilePendingChunks(forTaskID: taskID)
             if let chunks = try? await store.fetchChunks(taskID: taskID, states: nil), !chunks.isEmpty,
                chunks.allSatisfy({ $0.state == .completed || $0.state == .reconciled }) { return }
+            await backgroundTransfer.holdSystemDownload(taskID: taskID)
+            return
         }
         _ = await backgroundTransfer.cancelAndReclaim(taskID: taskID, flushCompleted: true)
     }
@@ -1972,6 +1974,12 @@ public actor LiveDownloadQueue: DownloadQueue {
               isEligible(latest.status),
               DownloadStateMachine.canTransition(from: latest.status, to: .queued),
               !isBeingStopped(taskID) else {
+            // The user stopped it while it was being continued.
+            if systemGoesOn, tasksByID[taskID]?.status == .paused {
+                await backgroundTransfer.holdSystemDownload(taskID: taskID)
+                // Resumed once more in between.
+                if !isBeingStopped(taskID) { _ = await backgroundTransfer.continueSystemDownload(taskID: taskID) }
+            }
             // Another call may have left it to the system meanwhile, so don't lose what this one found out.
             if systemIsDone { await backgroundTransfer.finishSystemDownloadIfOver(taskID: taskID) }
             return false
@@ -2026,6 +2034,8 @@ public actor LiveDownloadQueue: DownloadQueue {
         if scheduleImmediately {
             await scheduleNextIfNeeded()
         }
+        // Wi-Fi may have dropped again meanwhile, and no worker checks that for a system download.
+        if systemGoesOn, !exempt, await netGuard.isBlocked { await pause(taskID: taskID, reason: .meteredNetwork) }
         // Its end was ignored until the new status was set.
         if systemGoesOn { await backgroundTransfer.finishSystemDownloadIfOver(taskID: taskID) }
         return !systemGoesOn
