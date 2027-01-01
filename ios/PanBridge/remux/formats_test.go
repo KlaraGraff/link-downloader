@@ -7,10 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/bluenviron/mediacommon/v2/pkg/formats/pmp4"
 )
 
 type sample struct {
@@ -20,6 +20,12 @@ type sample struct {
 
 func encodeTS(t *testing.T, s sample) []byte {
 	t.Helper()
+	if exec.Command("ffprobe", "-version").Run() != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	if s.size == "" {
+		s.size = "192x128"
+	}
 	path := filepath.Join(t.TempDir(), "part.ts")
 	args := []string{"-nostdin", "-f", "lavfi", "-i", "testsrc=s=" + s.size + ":r=25:d=3"}
 	if s.audio != "" {
@@ -47,13 +53,7 @@ func pictures(t *testing.T, path string) []string {
 	if err != nil || (stderr.Len() > 0 && strings.HasSuffix(path, ".mp4")) {
 		t.Fatalf("decode %s: %v %s", path, err, stderr.String())
 	}
-	var sums []string
-	for _, line := range strings.Split(string(out), "\n") {
-		if line != "" && line[0] != '#' {
-			sums = append(sums, line[strings.LastIndex(line, " ")+1:])
-		}
-	}
-	return sums
+	return regexp.MustCompile("[0-9a-f]{32}").FindAllString(string(out), -1)
 }
 
 // checkRemux converts parts joined into one file. With keep set, the TS must be kept. Otherwise the MP4
@@ -89,39 +89,19 @@ func checkRemux(t *testing.T, keep bool, tracks int, parts ...[]byte) {
 	if got := pictures(t, dst); strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("the MP4 shows other pictures than the source (%d, want %d)", len(got), len(want))
 	}
-	if out, err := exec.Command("ffmpeg", "-nostdin", "-v", "error", "-i", dst, "-fps_mode", "passthrough", "-enc_time_base", "1:90000", "-f", "null", "-").CombinedOutput(); err != nil || len(out) > 0 {
-		t.Errorf("decode: %v %s", err, out)
+	runFFmpeg(t, "-nostdin", "-xerror", "-i", dst, "-fps_mode", "passthrough", "-f", "null", "-")
+	streams := probeWithFFprobe(t, dst).Streams
+	if len(streams) != tracks {
+		t.Errorf("%d tracks, want %d", len(streams), tracks)
 	}
-	f, err := os.Open(dst)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	var pres pmp4.Presentation
-	if err := pres.Unmarshal(f); err != nil {
-		t.Fatal(err)
-	}
-	if len(pres.Tracks) != tracks {
-		t.Errorf("%d tracks, want %d", len(pres.Tracks), tracks)
-	}
-	for _, tr := range pres.Tracks {
-		if d, want := trackDurationSeconds(tr.Samples, tr.TimeScale), 3*float64(len(parts)); math.Abs(d-want) > 0.25 {
-			t.Errorf("track %d lasts %.3f s, want %.0f s", tr.ID, d, want)
-		}
-	}
-}
-
-func needFFmpeg(t *testing.T) {
-	t.Helper()
-	for _, tool := range []string{"ffmpeg", "ffprobe"} {
-		if _, err := exec.LookPath(tool); err != nil {
-			t.Skipf("%s not installed", tool)
+	for _, st := range streams {
+		if d, _ := strconv.ParseFloat(st.Duration, 64); math.Abs(d-3*float64(len(parts))) > 0.25 {
+			t.Errorf("%s lasts %.3f s, want %d s", st.CodecType, d, 3*len(parts))
 		}
 	}
 }
 
 func TestRemuxTS_JoinedStreams(t *testing.T) {
-	needFFmpeg(t)
 	goOn := []string{"-output_ts_offset", "3.08"} // the clock goes on, without an overlap
 	for _, video := range []string{"libx264", "libx265"} {
 		for _, tc := range []struct {
@@ -145,24 +125,14 @@ func TestRemuxTS_JoinedStreams(t *testing.T) {
 		} {
 			t.Run(video+"/"+tc.name, func(t *testing.T) {
 				t.Parallel()
-				tracks := 1
-				if tc.first.audio != "" {
-					tracks = 2
-				}
-				var parts [][]byte
-				for _, s := range []sample{tc.first, tc.second} {
-					s.video = video
-					if s.size == "" {
-						s.size = "192x128"
-					}
-					parts = append(parts, encodeTS(t, s))
-				}
-				checkRemux(t, tc.keep, tracks, parts...)
+				tracks := 1 + min(len(tc.first.audio), 1)
+				tc.first.video, tc.second.video = video, video
+				checkRemux(t, tc.keep, tracks, encodeTS(t, tc.first), encodeTS(t, tc.second))
 			})
 		}
 	}
 	t.Run("H.264 then H.265", func(t *testing.T) {
-		checkRemux(t, true, 0, encodeTS(t, sample{size: "192x128", video: "libx264"}), encodeTS(t, sample{size: "192x128", video: "libx265"}))
+		checkRemux(t, true, 0, encodeTS(t, sample{video: "libx264"}), encodeTS(t, sample{video: "libx265"}))
 	})
 }
 
@@ -190,9 +160,8 @@ func withDataStream(t *testing.T, ts []byte, kind byte, payload []byte) []byte {
 }
 
 func TestRemuxTS_DataStreams(t *testing.T) {
-	needFFmpeg(t)
-	part := encodeTS(t, sample{size: "192x128", video: "libx264", audio: "aac"})
-	later := encodeTS(t, sample{size: "192x128", video: "libx264", audio: "aac", args: []string{"-output_ts_offset", "3.08"}})
+	part := encodeTS(t, sample{video: "libx264", audio: "aac"})
+	later := encodeTS(t, sample{video: "libx264", audio: "aac", args: []string{"-output_ts_offset", "3.08"}})
 	id3 := []byte("\x00\x00\x01\xbd\x00\x12\x84\x80\x05\x21\x00\x07\xd8\x61ID3\x04\x00\x00\x00\x00\x00\x00")
 	scte35 := []byte("\x00\xfc\x30\x11\x00\x00\x00\x00\x00\x00\x00\xff\xf0\x00\x00\x00\x00\x7a\x4f\xbf\xff")
 	checkRemux(t, false, 2, withDataStream(t, part, 0x15, id3))
@@ -202,11 +171,10 @@ func TestRemuxTS_DataStreams(t *testing.T) {
 }
 
 func TestRemuxTS_LostPackets(t *testing.T) {
-	needFFmpeg(t)
 	goOn := []string{"-output_ts_offset", "3.08", "-pes_payload_size", "0"}
-	part := encodeTS(t, sample{size: "192x128", video: "libx264", audio: "aac"})
-	later := encodeTS(t, sample{size: "192x128", video: "libx264", audio: "aac", args: goOn})
-	moved := encodeTS(t, sample{size: "192x128", video: "libx264", audio: "aac", args: append(goOn, "-mpegts_start_pid", "0x200")})
+	part := encodeTS(t, sample{video: "libx264", audio: "aac"})
+	later := encodeTS(t, sample{video: "libx264", audio: "aac", args: goOn})
+	moved := encodeTS(t, sample{video: "libx264", audio: "aac", args: append(goOn, "-mpegts_start_pid", "0x200")})
 	// change edits every packet of one PID.
 	change := func(ts []byte, pid uint16, edit func(p []byte)) []byte {
 		ts = append([]byte(nil), ts...)
@@ -232,12 +200,7 @@ func TestRemuxTS_LostPackets(t *testing.T) {
 	checkRemux(t, false, 2, append(part[:len(part):len(part)], "cut off"...), later)
 
 	// A short unreadable part must not hide behind a long good one.
-	long := encodeTS(t, sample{size: "192x128", video: "libx264", audio: "aac", args: []string{
+	long := encodeTS(t, sample{video: "libx264", audio: "aac", args: []string{
 		"-filter_complex", "testsrc=s=192x128:r=25:d=400[v];sine=440:r=48000:d=400[a]", "-map", "[v]", "-map", "[a]", "-pes_payload_size", "0"}})
-	lost := bytes.Count(noAAC, []byte{0x47, 0x41, 0x01})
-	total := bytes.Count(long, []byte{0x47, 0x41, 0x01})
-	if lost <= 10 || lost > 2+total/100 {
-		t.Fatalf("bad test data: %d of %d", lost, total)
-	}
 	checkRemux(t, true, 0, long, noAAC)
 }

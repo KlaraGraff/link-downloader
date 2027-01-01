@@ -40,7 +40,6 @@ type tsWatch struct {
 	starts   map[uint16]int      // payloads that started, per PID
 	pes      map[uint16]int      // those that are PES packets
 	skipped  int                 // bytes that belong to no packet
-	skipRun  int
 	err      error
 }
 
@@ -65,15 +64,12 @@ func (w *tsWatch) Read(p []byte) (int, error) {
 		for len(data) >= tsPacketSize {
 			if data[0] != 0x47 {
 				data = data[1:]
-				w.skipRun++
+				w.skipped++
 				continue
 			}
-			if w.skipRun != 4 { // Blu-ray puts 4 bytes before each packet
-				w.skipped += w.skipRun
+			if !w.packet(data[:tsPacketSize]) {
+				w.ready = append(w.ready, data[:tsPacketSize]...)
 			}
-			w.skipRun = 0
-			w.packet(data[:tsPacketSize])
-			w.ready = append(w.ready, data[:tsPacketSize]...)
 			data = data[tsPacketSize:]
 		}
 		w.raw = w.raw[:copy(w.raw, data)]
@@ -116,29 +112,32 @@ func (w *tsWatch) check() error {
 	if w.err != nil {
 		return w.err
 	}
-	if w.skipped+w.skipRun > 5*tsPacketSize {
+	if w.skipped > 5*tsPacketSize {
 		return errNotTS
 	}
 	for pid, n := range w.pes {
-		if _, known := w.streams[pid]; !known && n > 2 {
+		if _, known := w.streams[pid]; !known && n > 2 && w.streams != nil {
 			return errStreamsChange
 		}
 	}
 	return nil
 }
 
-func (w *tsWatch) packet(p []byte) {
+// packet looks at one packet and reports whether it only repeats the one before it.
+func (w *tsWatch) packet(p []byte) (repeated bool) {
 	pid, start := uint16(p[1]&0x1f)<<8|uint16(p[2]), p[1]&0x40 != 0
 	pos := 4
 	if p[3]&0x20 != 0 {
 		pos += 1 + int(p[4])
 	}
 	if p[3]&0x10 == 0 {
-		return
+		return false
 	}
-	repeated := w.count(pid, p, start)
-	if repeated || pos >= len(p) {
-		return
+	if w.count(pid, p, start) {
+		return true
+	}
+	if pos >= len(p) {
+		return false
 	}
 	payload := p[pos:]
 	if start {
@@ -146,25 +145,26 @@ func (w *tsWatch) packet(p []byte) {
 		w.starts[pid]++
 		if bytes.HasPrefix(payload, []byte{0, 0, 1}) {
 			w.pes[pid]++
-			return
+			return false
 		}
 		pointer := 1 + int(payload[0])
 		if pointer >= len(payload) || payload[pointer] != 2 {
-			return
+			return false
 		}
 		payload = payload[pointer:]
 	} else if w.sections[pid] == nil {
-		return
+		return false
 	}
 	section := append(w.sections[pid], payload...)
 	w.sections[pid] = section
 	if len(section) < 3 {
-		return
+		return false
 	}
 	if size := 3 + int(section[1]&0x0f)<<8 + int(section[2]); len(section) >= size {
 		delete(w.sections, pid)
 		w.programMap(section[:size])
 	}
+	return false
 }
 
 func (w *tsWatch) programMap(s []byte) {
