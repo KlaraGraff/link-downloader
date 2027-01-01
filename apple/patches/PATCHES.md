@@ -13,7 +13,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P04** | `b_upstream_pr` | `app/core/errors.py`, `app/runtime_update.py`, `app/theme.py`, `tools/offline/errors.py` | 52 | medium | prepared locally (`upstream-prs/`) | Hooks merged upstream |
 | **P05** | `b_upstream_pr` | `app/browser.py` | 39 | medium | prepared locally, plus `launch_allowed` for plain and CDP launches | Hook merged upstream |
 | **P06** | `c_local_only` | `README.md`, `使用文档/English.md` | 10 | low | none (fork notice) | Permanent |
-| **P07** | `c_local_only` | `app/gui.py`, `app/sidebar.py`, `app/update_mixin.py` | 185 | high | none (PySide6 macOS UI, including seven lines of P28 window state in `app/gui.py`) optional task Play and shutdown hooks, and one line that drops late pool work during quit | Stage 2 native SwiftUI macOS |
+| **P07** | `c_local_only` | `app/gui.py`, `app/sidebar.py`, `app/update_mixin.py` | 200 | high | none (PySide6 macOS UI, including seven lines of P28 window state in `app/gui.py`) optional task Play and shutdown hooks, and one line that drops late pool work during quit | Stage 2 native SwiftUI macOS |
 | **P08** | `c_local_only` | `app/titlebar.py` | 42 | low | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P09** | `c_local_only` | `app/settings_dialog.py`, `app/ai_assistant.py` | 45 | medium | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P11** | `c_local_only` | `tools/test_app_update.py`, `tools/test_consistency.py`, `tools/offline/__init__.py`, `tools/agent_tests/gui_fixture.py` | 40 | low | none (test isolation guard) | Upstream adopts equivalent isolation |
