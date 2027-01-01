@@ -36,15 +36,17 @@ public actor PythonLibraryService: Library {
         optionIndex: Int,
         savedURI: String,
         sizeBytes: Int64,
-        qualitySuffix: String
+        qualitySuffix: String,
+        outputs: [SavedOutput]?
     ) async throws {
-        let args: [String: Any] = [
+        var args: [String: Any] = [
             "key": mediaKey,
             "index": optionIndex,
             "uri": savedURI,
             "size": sizeBytes,
             "suffix": qualitySuffix
         ]
+        if let outputs { args["outputs"] = String(decoding: try JSONEncoder().encode(outputs), as: UTF8.self) }
         let raw = try await callBridge(PythonBridgeFunction.historyAdd, args: args)
         try BridgeJSONCodec.verifySuccess(from: raw)
     }

@@ -397,6 +397,10 @@ final class NativeMediaSaverTests: XCTestCase {
         XCTAssertTrue(bothResult.primaryURI.hasPrefix("photos://"))
         XCTAssertNotNil(bothResult.secondaryFileURL)
         XCTAssertTrue(FileManager.default.fileExists(atPath: bothResult.secondaryFileURL!.path))
+        XCTAssertEqual(bothResult.outputs?.map(\.role), [.main, .copy])
+        XCTAssertEqual(bothResult.outputs?.map(\.uri), [bothResult.primaryURI, bothResult.secondaryFileURL!.absoluteString])
+        XCTAssertEqual(bothResult.outputs?.first?.identity, "")
+        XCTAssertEqual(bothResult.outputs?.last?.identity.isEmpty, false)
     }
 
     /// iOS can move the container on an update. History keeps the old absolute URI.
@@ -471,6 +475,9 @@ final class NativeMediaSaverTests: XCTestCase {
         )
         XCTAssertTrue(galleryRes.primaryURI.hasPrefix("photos://"))
         XCTAssertEqual(galleryRes.fileSizeBytes, 14)
+        // Every picture is listed, not only the first.
+        XCTAssertEqual(galleryRes.outputs?.map(\.uri), [galleryRes.primaryURI, "photos://live-asset-1"])
+        XCTAssertEqual(galleryRes.outputs?.map(\.number), [1, 2])
         let liveCount = await liveCalled.value
         XCTAssertEqual(liveCount, 1)
 

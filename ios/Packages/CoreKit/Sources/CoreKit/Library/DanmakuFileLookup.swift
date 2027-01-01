@@ -50,10 +50,7 @@ public struct DanmakuFileLookup: Sendable {
     // Files can reuse a path after deletion. Include creation time and inode, independent of sandbox root.
     private static func identity(_ uri: String) -> String? {
         if uri.hasPrefix("photos://") { return uri }
-        guard let url = URL(string: uri), url.isFileURL,
-              let info = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let inode = info[.systemFileNumber] as? NSNumber, let created = info[.creationDate] as? Date else { return nil }
-        return "\(url.lastPathComponent):\(inode):\(created.timeIntervalSince1970)"
+        return SavedOutput.fileIdentity(uri)
     }
 
     private func link(for uri: String) -> URL? {
