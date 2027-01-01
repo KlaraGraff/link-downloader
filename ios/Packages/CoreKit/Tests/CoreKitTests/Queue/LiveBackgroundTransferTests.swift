@@ -658,6 +658,9 @@ final class LiveBackgroundTransferTests: XCTestCase {
     /// A new queue on the same saved data, as after a restart; the test puts it into `relaunched`.
     private var makeApp: (() -> (LiveDownloadQueue, LiveBackgroundTransfer))?
     private var relaunched: LiveDownloadQueue?
+    private var relaunchGuard: LiveNetGuard?
+    /// How often the last parts were asked for so far.
+    private var lastPartRequests: (() -> Int)?
 
     private static let matchingFinish = BackgroundFinishPlan(
         videoKey: "BiliBili:BVLaunch", title: "重启后自动收尾任务", tag: "1080P", index: 0, audioOnly: false,
@@ -800,7 +803,11 @@ final class LiveBackgroundTransferTests: XCTestCase {
             RangeMockURLProtocol.register(url: url, data: answer == "works" ? payload : payload.prefix(100), delayMs: delayMs,
                                           error: answer == "cancelled" ? .cancelled : nil)
         }
-        defer { urls.forEach(RangeMockURLProtocol.unregister) }
+        lastPartRequests = { urls.reduce(0) { $0 + RangeMockURLProtocol.metrics(for: $1).totalRequests } }
+        defer {
+            lastPartRequests = nil
+            urls.forEach(RangeMockURLProtocol.unregister)
+        }
         try await exerciseRelaunchAfterBackgroundFinish(
             finish: Self.matchingFinish, saves: true, lastPartURLs: urls, lastPartCount: parts, launch: { queue, transfer in
                 await queue.recoverAfterLaunch()
@@ -925,6 +932,116 @@ final class LiveBackgroundTransferTests: XCTestCase {
                     throw Ended()
                 })
             } catch is Ended {}
+        }
+    }
+
+    /// Wi-Fi drops, or the user pauses, while the app is open. The selection is gone, so only the system can go on.
+    func testPausingAContinuedSystemDownloadKeepsIt() async throws {
+        for byUser in [false, true] {
+            for (parts, waitMs) in [(1, 0), (8, 0), (8, 450)] { // the last one has finished parts already
+                try await exerciseUnfinishedDownloadAfterRestart(delayMs: 300, parts: parts, open: { queue, transfer in
+                    try await Task.sleep(for: .milliseconds(waitMs))
+                    let netGuard = try XCTUnwrap(relaunchGuard)
+                    if !byUser { // without this, a download whose last part arrives meanwhile may be saved at once
+                        await netGuard.setPolicy(.wifiOnly)
+                        await netGuard.simulatePathState(.cellular)
+                    }
+                    if byUser { await queue.pause(taskID: "bg-launch-task", reason: .user) }
+                    else { await queue.pauseAll(reason: .meteredNetwork) }
+                    let asked = try XCTUnwrap(lastPartRequests)()
+                    try await Task.sleep(for: .milliseconds(700))
+                    await Self.openApp(queue, transfer) // must not wake it up
+                    let paused = await queue.tasks().first
+                    XCTAssertEqual(paused?.status, .paused, "byUser \(byUser), \(parts) parts, after \(waitMs) ms")
+                    XCTAssertEqual(paused?.heldByNetwork, !byUser)
+                    XCTAssertEqual(lastPartRequests?(), asked, "a paused download must not ask for more")
+                    if !byUser { await netGuard.simulatePathState(.wifi) }
+                    if byUser { await queue.resume(taskID: "bg-launch-task") } else { await queue.resumeHeldByNetwork() }
+                    try await waitForStatus(.done, in: queue)
+                    // Only parts that were under way may be asked for again.
+                    XCTAssertLessThanOrEqual(lastPartRequests?() ?? .max, parts + 4)
+                })
+            }
+        }
+    }
+
+    /// The setting for mobile data changes during the pause. iOS must not go on with the old permission.
+    func testAHeldSystemDownloadFollowsTheNewMobileDataSetting() async throws {
+        try await exerciseUnfinishedDownloadAfterRestart(delayMs: 1_000, parts: 8, open: { queue, transfer in
+            let netGuard = try XCTUnwrap(relaunchGuard)
+            func permissions() async -> Set<Bool> {
+                Set(await transfer.sessionTasks().filter { $0.state == .running }
+                    .compactMap { $0.originalRequest?.allowsCellularAccess })
+            }
+            var allowed = await permissions()
+            XCTAssertEqual(allowed, [true])
+            for policy in [MeteredNetworkPolicy.wifiOnly, .allow] {
+                await queue.pauseAll(reason: .meteredNetwork)
+                allowed = await permissions()
+                XCTAssertEqual(allowed, [])
+                await netGuard.setPolicy(policy)
+                await queue.resumeHeldByNetwork()
+                allowed = await permissions()
+                XCTAssertEqual(allowed, [policy == .allow])
+            }
+        })
+    }
+
+    /// Wi-Fi drops while the opened app takes a running system download over.
+    func testANetworkPauseDuringOpeningTheAppHoldsTheSystemDownload() async throws {
+        for _ in 0..<5 {
+            try await exerciseUnfinishedDownloadAfterRestart(delayMs: 300, parts: 8, open: { queue, transfer in
+                let opening = Task { await Self.openApp(queue, transfer) }
+                await Task.yield()
+                await queue.pauseAll(reason: .meteredNetwork)
+                await opening.value
+                let status = await queue.tasks().first?.status
+                let running = await transfer.sessionTasks().filter { $0.state == .running }.count
+                if status == .paused {
+                    XCTAssertEqual(running, 0)
+                    await queue.resumeHeldByNetwork()
+                }
+            })
+        }
+    }
+
+    /// Wi-Fi comes back only for a moment: it is gone again before the download is under way.
+    func testWiFiDroppingWhileASystemDownloadIsContinuedHoldsItAgain() async throws {
+        try await exerciseUnfinishedDownloadAfterRestart(delayMs: 300, parts: 8, open: { queue, _ in
+            await queue.pauseAll(reason: .meteredNetwork)
+            let netGuard = try XCTUnwrap(relaunchGuard)
+            await netGuard.setPolicy(.wifiOnly)
+            await netGuard.simulatePathState(.cellular)
+            await queue.resumeHeldByNetwork()
+            let asked = lastPartRequests?()
+            try await Task.sleep(for: .milliseconds(700))
+            let held = await queue.tasks().first
+            XCTAssertEqual(held?.status, .paused)
+            XCTAssertEqual(held?.heldByNetwork, true)
+            XCTAssertEqual(lastPartRequests?(), asked)
+            await netGuard.simulatePathState(.wifi)
+            await queue.resumeHeldByNetwork()
+        })
+    }
+
+    /// The user pauses, resumes and pauses again at once. The last tap counts.
+    func testPausingWhileASystemDownloadIsContinuedHoldsIt() async throws {
+        for resumesAgain in [false, true] {
+            try await exerciseUnfinishedDownloadAfterRestart(delayMs: 300, parts: 8, open: { queue, _ in
+                await queue.pause(taskID: "bg-launch-task", reason: .user)
+                let resume = Task { await queue.resume(taskID: "bg-launch-task") }
+                while await queue.tasks().first?.flags.pausedByUser == true { await Task.yield() } // it has begun
+                await queue.pause(taskID: "bg-launch-task", reason: .user)
+                if resumesAgain { await queue.resume(taskID: "bg-launch-task") }
+                await resume.value
+                if resumesAgain { return }
+                let asked = lastPartRequests?()
+                try await Task.sleep(for: .milliseconds(700))
+                let status = await queue.tasks().first?.status
+                XCTAssertEqual(status, .paused)
+                XCTAssertEqual(lastPartRequests?(), asked)
+                await queue.resume(taskID: "bg-launch-task")
+            })
         }
     }
 
@@ -1101,6 +1218,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
         let store = try GRDBDownloadStore(paths: paths)
         let progressStore = LiveProgressStore()
         let netGuard = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        relaunchGuard = netGuard
         let prefsStore = HookedPreferences(onLoad: onLoadPreferences)
         let mediaSaver = NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend())
         let library = FakeLibrary()
@@ -1166,7 +1284,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
             }
         }
         partFile = partURL
-        defer { (deliverLastPart, partFile, makeApp, relaunched) = (nil, nil, nil, nil) }
+        defer { (deliverLastPart, partFile, makeApp, relaunched, relaunchGuard) = (nil, nil, nil, nil, nil) }
 
         try Data("audio".utf8).write(to: workDir.appendingPathComponent("audio.m4a"))
         try saveTestPlan(id: taskID, part: partURL, total: Int64(totalSize), pre: 16_000, finish: finish,

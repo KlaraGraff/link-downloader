@@ -103,6 +103,8 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
     /// Tasks the system goes on with while the app is open. No system event tells when such a download is over.
     private var followedTaskIDs: Set<String> = []
+    /// Paused downloads that only the system can go on with. Their session tasks are suspended, not cancelled.
+    private var heldTaskIDs: Set<String> = []
     private var mayFollow = true // not while the app is in the background
     private var onFollowedDownloadEnded: (@Sendable (String) async -> Void)?
 
@@ -637,7 +639,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         initialPendingChunks: [BackgroundChunkRecord]?,
         fallbackMeta: ChunkTaskMetadata?
     ) async throws -> Int {
-        guard !isReclaiming(taskID) else { return 0 }
+        guard !isReclaiming(taskID), !isHeld(taskID) else { return 0 }
 
         let slots: Int
         let pendingRows: [BackgroundChunkRecord]
@@ -709,7 +711,26 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         return tasksToResume.count
     }
 
+    /// Keeps the rows and the plan: without a selection they are all the system can go on with.
+    public func holdSystemDownload(taskID: String) async {
+        stateLock.withLock {
+            heldTaskIDs.insert(taskID)
+            followedTaskIDs.remove(taskID)
+        }
+        await pumpGate.withLock(for: taskID) {
+            for task in await getOrCreateURLSession().allTasks
+            where isHeld(taskID) && task.state == .running && Self.taskID(from: task) == taskID {
+                task.suspend()
+            }
+        }
+    }
+
     public func continueSystemDownload(taskID: String) async -> Bool {
+        _ = stateLock.withLock { heldTaskIDs.remove(taskID) }
+        return await followSystemDownload(taskID: taskID)
+    }
+
+    private func followSystemDownload(taskID: String) async -> Bool {
         // A new session first hands over what ended while the app was closed.
         _ = await getOrCreateURLSession().allTasks
         for delay in [100, 200, 400, 800, 0] {
@@ -732,10 +753,21 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     /// an app that the user closed in the app switcher. Nil when a part is over but its row does not say so (yet).
     private func hasLiveSystemDownload(_ taskID: String) async -> Bool? {
         guard !isReclaiming(taskID), loadOrCacheHandoffPlan(forTaskID: taskID) != nil else { return false }
-        let live = Set(await getOrCreateURLSession().allTasks.compactMap { task -> Int64? in
-            guard task.state == .running || task.state == .suspended, let meta = Self.metadata(of: task) else { return nil }
-            return meta.taskID == taskID ? meta.chunkID : nil
-        })
+        let allowsCellular = await netGuard.allowsCellularAccess
+        var live: Set<Int64> = []
+        for task in await getOrCreateURLSession().allTasks where task.state == .running || task.state == .suspended {
+            guard let meta = Self.metadata(of: task), meta.taskID == taskID else { continue }
+            live.insert(meta.chunkID)
+            guard task.state == .suspended, !isHeld(taskID) else { continue }
+            // Held earlier, maybe before a restart. The setting for mobile data may have changed since, and a
+            // request cannot be changed: ask for this part again.
+            if let old = task.originalRequest?.allowsCellularAccess, old != allowsCellular,
+               await requestPart(meta, urlIndex: meta.urlIndex) {
+                task.cancel()
+            } else {
+                task.resume()
+            }
+        }
         guard let rows = try? await store.fetchChunks(taskID: taskID, states: nil) else { return nil }
         guard !rows.contains(where: { $0.state == .failed }) else { return false }
         let missing = rows.filter { $0.state == .downloading }
@@ -753,7 +785,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
 
     public func finishSystemDownloadIfOver(taskID: String) async {
-        guard stateLock.withLock({ mayFollow }), await !continueSystemDownload(taskID: taskID),
+        guard stateLock.withLock({ mayFollow }), await !followSystemDownload(taskID: taskID),
               let handler = stateLock.withLock({ mayFollow ? onFollowedDownloadEnded : nil }) else { return }
         await handler(taskID)
     }
@@ -761,6 +793,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     public func cancelAndReclaim(taskID: String, flushCompleted: Bool) async -> Bool {
         stateLock.withLock {
             followedTaskIDs.remove(taskID)
+            heldTaskIDs.remove(taskID)
             reclaimingTaskIDs.insert(taskID)
             if !flushCompleted { discardingTaskIDs.insert(taskID) }
         }
@@ -1384,39 +1417,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
                 // Retry on the next candidate URL if available (keeping this slot bounded).
                 let nextIndex = meta.urlIndex + 1
-                if !Self.carriesLogin(meta.headers), nextIndex < meta.urlCandidates.count,
-                   let nextURL = URL(string: meta.urlCandidates[nextIndex]) {
-                    let allowsCellular = await self.netGuard.allowsCellularAccess
-                    let urlSession = self.getOrCreateURLSession()
-                    let chunkRecord = BackgroundChunkRecord(
-                        id: meta.chunkID,
-                        taskID: meta.taskID,
-                        streamIndex: meta.streamIndex,
-                        partFilePath: meta.partFilePath,
-                        startOffset: meta.startOffset,
-                        endOffset: meta.endOffset,
-                        state: .downloading
-                    )
-                    let retryTask = self.createDownloadTask(
-                        in: urlSession,
-                        url: nextURL,
-                        headers: meta.headers,
-                        chunk: chunkRecord,
-                        expectedTotal: meta.expectedTotal,
-                        urlCandidates: meta.urlCandidates,
-                        urlIndex: nextIndex,
-                        allowsCellular: allowsCellular
-                    )
-                    do {
-                        try await self.store.markChunksDownloading([
-                            (chunkID: meta.chunkID, sessionTaskIdentifier: retryTask.taskIdentifier)
-                        ])
-                        retryTask.resume()
-                        return
-                    } catch {
-                        retryTask.cancel()
-                    }
-                }
+                if await self.requestPart(meta, urlIndex: nextIndex) { return }
 
                 // Slot freed: pump next pending slice so remaining chunks do not stall.
                 _ = try? await self.pumpPendingChunksLocked(
@@ -1429,8 +1430,46 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         }
     }
 
+    /// Asks for one part again. Call it with the pump lock held.
+    private func requestPart(_ meta: ChunkTaskMetadata, urlIndex: Int) async -> Bool {
+        guard !Self.carriesLogin(meta.headers), urlIndex < meta.urlCandidates.count,
+              let url = URL(string: meta.urlCandidates[urlIndex]) else { return false }
+        let allowsCellular = await netGuard.allowsCellularAccess
+        let chunk = BackgroundChunkRecord(
+            id: meta.chunkID,
+            taskID: meta.taskID,
+            streamIndex: meta.streamIndex,
+            partFilePath: meta.partFilePath,
+            startOffset: meta.startOffset,
+            endOffset: meta.endOffset,
+            state: .downloading
+        )
+        let task = createDownloadTask(
+            in: getOrCreateURLSession(),
+            url: url,
+            headers: meta.headers,
+            chunk: chunk,
+            expectedTotal: meta.expectedTotal,
+            urlCandidates: meta.urlCandidates,
+            urlIndex: urlIndex,
+            allowsCellular: allowsCellular
+        )
+        do {
+            try await store.markChunksDownloading([(chunkID: meta.chunkID, sessionTaskIdentifier: task.taskIdentifier)])
+        } catch {
+            task.cancel()
+            return false
+        }
+        if !isHeld(meta.taskID) { task.resume() }
+        return true
+    }
+
     private func isReclaiming(_ taskID: String) -> Bool {
         stateLock.withLock { reclaimingTaskIDs.contains(taskID) }
+    }
+
+    private func isHeld(_ taskID: String) -> Bool {
+        stateLock.withLock { heldTaskIDs.contains(taskID) }
     }
 
     private func isDiscarding(_ taskID: String) -> Bool {
@@ -1493,6 +1532,9 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             return taskID
         }
     }
+
+    /// For tests.
+    func sessionTasks() async -> [URLSessionTask] { await getOrCreateURLSession().allTasks }
 
     private func cancelSessionTasks(forTaskID taskID: String, reattachIfNeeded: Bool = false) async -> Int {
         var targetSession = stateLock.withLock { session }
