@@ -42,10 +42,13 @@ final class AppEnvironment {
     var isOnboardingPresented = false
     /// Also true while the sheet slides away, which `isOnboardingPresented` is not.
     private var isOnboardingOnScreen = false
-    /// The first-launch sheet and the alert can't be on screen together; the alert waits, or iOS may drop it.
-    var isLaunchProblemAlertPresented: Bool { isLaunchProblemPending && !isOnboardingOnScreen }
+    /// The first-launch sheet or a failed delete can't be on screen with this alert; it waits, or iOS may drop it.
+    var isLaunchProblemAlertPresented: Bool {
+        isLaunchProblemPending && !isOnboardingOnScreen && !historyRemoval.isAlertOnScreen
+    }
     var activeTaskCount: Int = 0
     var recentDownloads: [HistoryItem] = []
+    var historyRemoval = HistoryRemovalState()
     var sections: [LibrarySection] = []
     var runtimeDiagnostics: RuntimeDiagnostics?
     var activeCaptcha: PanCaptchaChallenge?

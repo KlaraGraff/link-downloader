@@ -64,6 +64,9 @@ struct LibraryView: View {
     @State private var renameDraft: String = ""
 
     @State private var isClearConfirmPresented: Bool = false
+    @State private var removalPlan: HistoryRemovalPlan?
+    @State private var confirmedRemoval: (plan: HistoryRemovalPlan, originals: Bool)?
+    @State private var isPlanningRemoval = false
     @State private var feedbackTrigger: Int = 0
 
     var body: some View {
@@ -79,49 +82,10 @@ struct LibraryView: View {
         .navigationTitle(navigationTitleText)
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
-            if showsMenuButton {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
-                            router.isSidebarOpen = true
-                        }
-                    } label: {
-                        Image(systemName: "line.3.horizontal")
-                            .foregroundStyle(palette.text)
-                    }
-                    .accessibilityLabel("打开侧边栏")
-                }
-            }
-
-            ToolbarItem(placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        isSectionEditorPresented = true
-                    } label: {
-                        Label("管理分区", systemImage: "folder.badge.gearshape")
-                    }
-
-                    Button {
-                        Task { await reloadAndSync() }
-                    } label: {
-                        Label("刷新", systemImage: "arrow.clockwise")
-                    }
-
-                    Divider()
-
-                    Button(role: .destructive) {
-                        isClearConfirmPresented = true
-                    } label: {
-                        Label(
-                            (viewModel?.mode ?? .downloads) == .downloads ? "清空下载记录" : "清空解析记录",
-                            systemImage: "trash"
-                        )
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .foregroundStyle(palette.text)
-                }
-                .accessibilityLabel("更多操作")
+            if let vm = viewModel, vm.isSelecting {
+                selectionToolbar(vm)
+            } else {
+                browsingToolbar
             }
         }
         .quickLookPreview($quickLookURL)
@@ -218,6 +182,9 @@ struct LibraryView: View {
         } message: {
             Text("仅清除历史列表记录，不会删除已保存到相册或「文件」App 的视频。")
         }
+        .sheet(item: $removalPlan, onDismiss: runConfirmedRemoval) { plan in
+            HistoryDeleteSheet(plan: plan) { confirmedRemoval = (plan, $0) }
+        }
         .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
         .task {
             if viewModel == nil {
@@ -225,6 +192,9 @@ struct LibraryView: View {
                     library: env.core.library,
                     mediaSaver: env.core.mediaSaver,
                     muxer: env.media.muxer,
+                    photoDeleter: LinkDownloaderApp.isUITestIsolated ? FakePhotoDeleter() : SystemPhotoDeleter(),
+                    paths: env.core.paths,
+                    removal: env.historyRemoval,
                     initialSectionID: initialSectionID
                 )
                 viewModel = vm
@@ -249,7 +219,89 @@ struct LibraryView: View {
         }
     }
 
+    @ToolbarContentBuilder
+    private var browsingToolbar: some ToolbarContent {
+        if showsMenuButton {
+            ToolbarItem(placement: .topBarLeading) {
+                Button {
+                    withAnimation(Motion.resolve(Motion.drawerSpring, reduceMotion: reduceMotion)) {
+                        router.isSidebarOpen = true
+                    }
+                } label: {
+                    Image(systemName: "line.3.horizontal")
+                        .foregroundStyle(palette.text)
+                }
+                .accessibilityLabel("打开侧边栏")
+            }
+        }
+
+        ToolbarItem(placement: .topBarTrailing) {
+            Menu {
+                if let vm = viewModel, vm.mode == .downloads, !vm.historyItems.isEmpty {
+                    Button {
+                        vm.beginSelecting()
+                    } label: {
+                        Label("选择", systemImage: "checkmark.circle")
+                    }
+                    .disabled(vm.isRemoving)
+                }
+
+                Button {
+                    isSectionEditorPresented = true
+                } label: {
+                    Label("管理分区", systemImage: "folder.badge.gearshape")
+                }
+
+                Button {
+                    Task { await reloadAndSync() }
+                } label: {
+                    Label("刷新", systemImage: "arrow.clockwise")
+                }
+
+                Divider()
+
+                Button(role: .destructive) {
+                    isClearConfirmPresented = true
+                } label: {
+                    Label(
+                        (viewModel?.mode ?? .downloads) == .downloads ? "清空下载记录" : "清空解析记录",
+                        systemImage: "trash"
+                    )
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .foregroundStyle(palette.text)
+            }
+            .accessibilityLabel("更多操作")
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func selectionToolbar(_ vm: LibraryViewModel) -> some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button(vm.isEverythingSelected ? "取消全选" : "全选") { vm.toggleSelectAll() }
+        }
+        ToolbarItem(placement: .topBarTrailing) {
+            Button("完成") {
+                withAnimation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)) { vm.endSelecting() }
+            }
+            .fontWeight(.semibold)
+        }
+        ToolbarItemGroup(placement: .bottomBar) {
+            Spacer()
+            Button(role: .destructive) {
+                askToDelete(vm.selectedItems, vm: vm)
+            } label: {
+                Label("删除", systemImage: "trash").labelStyle(.titleAndIcon)
+            }
+            .tint(.red)
+            .disabled(vm.selectedIDs.isEmpty || vm.isRemoving || isPlanningRemoval)
+            .accessibilityIdentifier("history.deleteSelected")
+        }
+    }
+
     private var navigationTitleText: String {
+        if let vm = viewModel, vm.isSelecting { return "已选 \(vm.selectedIDs.count) 项" }
         if let active = viewModel?.activeSection {
             return active.name
         }
@@ -268,6 +320,7 @@ struct LibraryView: View {
                         Text("解析记录 (\(vm.counts.all))").tag(LibraryDisplayMode.parses)
                     }
                     .pickerStyle(.segmented)
+                    .disabled(vm.isSelecting)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
                 }
@@ -392,28 +445,35 @@ struct LibraryView: View {
             Section {
                 ForEach(vm.historyItems) { item in
                     Button {
-                        openHistoryItem(item, vm: vm)
+                        if vm.isSelecting { vm.toggleSelection(item) } else { openHistoryItem(item, vm: vm) }
                     } label: {
                         downloadRow(item, vm: vm)
                     }
-                    .listRowBackground(palette.surface)
+                    .accessibilityAddTraits(vm.selectedIDs.contains(item.id) ? .isSelected : [])
+                    .listRowBackground(vm.selectedIDs.contains(item.id) ? palette.selected : palette.surface)
                     .contextMenu {
-                        downloadContextMenu(item, vm: vm)
+                        if !vm.isSelecting { downloadContextMenu(item, vm: vm) }
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button(role: .destructive) {
-                            deleteHistoryItem(item, vm: vm)
-                        } label: {
-                            Label("删除记录", systemImage: "trash")
+                        if !vm.isSelecting {
+                            Button {
+                                askToDelete([item], vm: vm)
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                            .tint(.red)
+                            .disabled(vm.isRemoving)
                         }
                     }
                     .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                        Button {
-                            showDetails(for: item, vm: vm)
-                        } label: {
-                            Label("详情", systemImage: "info.circle")
+                        if !vm.isSelecting {
+                            Button {
+                                showDetails(for: item, vm: vm)
+                            } label: {
+                                Label("详情", systemImage: "info.circle")
+                            }
+                            .tint(palette.accent)
                         }
-                        .tint(palette.accent)
                     }
                 }
             } header: {
@@ -425,6 +485,12 @@ struct LibraryView: View {
 
     private func downloadRow(_ item: HistoryItem, vm: LibraryViewModel) -> some View {
         HStack(spacing: 12) {
+            if vm.isSelecting {
+                let isSelected = vm.selectedIDs.contains(item.id)
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? palette.accent : palette.textQuaternary)
+            }
             ZStack {
                 RoundedRectangle(cornerRadius: 10)
                     .fill(item.exists ? palette.tintAccent : palette.subtle)
@@ -576,11 +642,19 @@ struct LibraryView: View {
 
         Divider()
 
-        Button(role: .destructive) {
-            deleteHistoryItem(item, vm: vm)
+        Button {
+            withAnimation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion)) { vm.beginSelecting(item) }
         } label: {
-            Label("删除记录", systemImage: "trash")
+            Label("选择", systemImage: "checkmark.circle")
         }
+        .disabled(vm.isRemoving)
+
+        Button(role: .destructive) {
+            askToDelete([item], vm: vm)
+        } label: {
+            Label("删除", systemImage: "trash")
+        }
+        .disabled(vm.isRemoving)
     }
 
     @ViewBuilder
@@ -836,15 +910,29 @@ struct LibraryView: View {
         }
     }
 
-    private func deleteHistoryItem(_ item: HistoryItem, vm: LibraryViewModel) {
+    private func askToDelete(_ items: [HistoryItem], vm: LibraryViewModel) {
+        guard !items.isEmpty, !isPlanningRemoval else { return }
+        isPlanningRemoval = true
         Task {
+            defer { isPlanningRemoval = false }
             do {
-                try await vm.deleteHistory(id: item.id)
-                syncEnvironment(from: vm)
-                router.showToast("已删除记录")
+                removalPlan = try await vm.removalPlan(for: items)
             } catch {
                 router.showToast("删除失败：\(error.localizedDescription)")
             }
+        }
+    }
+
+    /// Runs after the sheet is gone, so the system's question and the result don't meet it on screen.
+    private func runConfirmedRemoval() {
+        guard let vm = viewModel, let confirmed = confirmedRemoval else { return }
+        confirmedRemoval = nil
+        Task {
+            guard let outcome = await vm.remove(confirmed.plan, originals: confirmed.originals) else { return }
+            syncEnvironment(from: vm)
+            env.refreshSidebarMetadata()   // also right when a search or section hides the rest
+            let result = HistoryDeleteSheet.result(outcome)
+            if result.isAlert { env.historyRemoval.report(outcome) } else { router.showToast(result.message) }
         }
     }
 

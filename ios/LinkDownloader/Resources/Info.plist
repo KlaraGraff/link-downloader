@@ -83,7 +83,7 @@
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>用于将下载的视频、图片和实况照片保存到系统「照片」相册</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>用于从相册选择二维码图片、设置头像以及播放已保存到相册的视频</string>
+	<string>用于从相册选择二维码图片、设置头像、播放已保存到相册的视频，以及删除你选中的下载内容</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
