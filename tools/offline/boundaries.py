@@ -188,6 +188,24 @@ class BiliOpusPageTest(unittest.TestCase):
                 else:
                     self.assertEqual(get.call_args.args[1], '/x/space/wbi/arc/search')
 
+    def test_space_lists_all_pages(self):
+        def page(pn, total=45, size=20):
+            metas = [{'meta': {'season_id': n, 'name': f'合集{n}', 'total': 3}} for n in range(pn * 20 - 19, min(pn * 20, total) + 1)][:size]
+            return {'items_lists': {'page': {'page_num': pn, 'page_size': 20, 'total': total}, 'seasons_list': metas[:-1],
+                                    'series_list': [{'meta': {'series_id': m['meta']['season_id'], 'name': '系列'}} for m in metas[-1:]]}}
+
+        error = bili_lists.ListError('超时')
+        favs = {'list': [{'id': 7, 'title': '收藏'}]}
+        for pages, want in (([page(1), page(2), page(3)], 45), ([page(1), error], 20), ([page(1), page(1)], 20), ([page(1, 20)], 20),
+                            ([error], 0), ([{}], 0)):
+            with self.subTest(want=want, pages=len(pages)), patch.object(bili_lists, '_get', side_effect=[
+                    {'card': {'name': '作者'}}, *pages, favs]) as get:
+                sources = bili_lists.space_sources('12', object())[1]
+                self.assertEqual(sum(s['kind'] in ('合集', '系列') for s in sources), want)
+                self.assertEqual(len({s['key'] for s in sources}), len(sources))
+                self.assertEqual(sources[-1]['kind'], '收藏夹')         # 合集没读全也照常列出后面的
+                self.assertEqual([c.args[2]['page_num'] for c in get.call_args_list[1:-1]], list(range(1, len(pages) + 1)))
+
     def test_video_login_does_not_hide_other_tabs(self):
         limit = bili_lists.Restricted(bili_lists._ERRORS[-101])
         with patch.object(bili_lists, '_get', side_effect=[limit, self.page(8)]) as get:
