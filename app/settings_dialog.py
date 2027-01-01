@@ -956,7 +956,7 @@ class SettingsPanel(ui.Overlay):
             self.core_desc.setText(f'新版本 {pending} 已下载，重启软件后生效。')
             self.update_btn.setText('立即重启')
         if frozen:      # 恢复过内置版本：开关开着也只提示有新版本
-            self.core_auto_desc.set_status('恢复内置版本后，只提示有新版本，不自动下载。点「检查并更新」装上新版本后，恢复自动下载'
+            self.core_auto_desc.set_status('恢复内置版本后，只提示有新版本，不自动下载，直到点「检查并更新」装上新版本'
                                            if core_update.auto_held() else '')
         self.about_ver.setText(f'版本 {APP_VERSION} · 解析内核 yt-dlp {ver}')
         self._refresh_deno()
