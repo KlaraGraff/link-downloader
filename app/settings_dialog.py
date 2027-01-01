@@ -938,8 +938,8 @@ class SettingsPanel(ui.Overlay):
                   self._combo('core_channel', [('stable', '稳定版'), ('nightly', '预览版')], 220))
         self._row(lay, '启动时检查新版本', '解析失败、看起来像是内核过期时也会马上检查一次', self._toggle('check_core_update'))
         if frozen:
-            self._row(lay, '自动下载新内核', '检查到新版本就在后台下载好，窗口底部提示「重启后生效」；关闭则只提示有新版本',
-                      self._toggle('auto_core_update'))
+            self.core_auto_desc = self._row(lay, '自动下载新内核', '检查到新版本就在后台下载好，窗口底部提示「重启后生效」；关闭则只提示有新版本',
+                                            self._toggle('auto_core_update'))
             self.core_reset_row = self._row(lay, '恢复为内置版本', '在线更新后反而出问题时使用，重启后生效',
                                             _btn('恢复', self._reset_core))
         self._section(lay, 'YouTube 组件（Deno）')
@@ -955,6 +955,9 @@ class SettingsPanel(ui.Overlay):
         if pending:
             self.core_desc.setText(f'新版本 {pending} 已下载，重启软件后生效。')
             self.update_btn.setText('立即重启')
+        if frozen:      # 恢复过内置版本：开关开着也只提示有新版本
+            self.core_auto_desc.set_status('恢复内置版本后，只提示有新版本，不自动下载。点「检查并更新」装上新版本后，恢复自动下载'
+                                           if core_update.auto_held() else '')
         self.about_ver.setText(f'版本 {APP_VERSION} · 解析内核 yt-dlp {ver}')
         self._refresh_deno()
 
@@ -965,6 +968,7 @@ class SettingsPanel(ui.Overlay):
 
     def _reset_core(self):
         core_update.reset_frozen()
+        self._refresh_core_version()
         self.update_btn.setText('检查并更新')
         self.core_desc.setText('已恢复为内置版本，重启软件后生效。')
         self.win._core_pending, self.win._core_new = False, ''
