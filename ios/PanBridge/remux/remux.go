@@ -106,6 +106,11 @@ type trackBuilder struct {
 	defaultSampleDur   uint32
 	codec              mp4codecs.Codec
 	samples            []storedSample
+	pid                uint16
+	pes                int // PES packets that arrived
+	aac                mpeg4audio.AudioSpecificConfig
+	adtsRest           []byte
+	adtsRestPTS        int64
 	ptsDecoder         mpegts.TimeDecoder
 	dtsDecoder         mpegts.TimeDecoder
 	audioFrameSamples  int64
@@ -113,6 +118,7 @@ type trackBuilder struct {
 	h265VPS            []byte
 	h265SPS, h265PPS   []byte
 	mpeg1AudioDetected bool
+	mpeg1Layer         uint8
 	ac3Detected        bool
 	ac3Codec           mp4codecs.AC3
 }
@@ -194,8 +200,9 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 	}
 	defer store.closeAndRemove()
 
+	watch := newTSWatch(inFile)
 	reader := &mpegts.Reader{
-		R: bufio.NewReaderSize(inFile, 256<<10),
+		R: watch,
 	}
 	if err := reader.Initialize(); err != nil {
 		return false, fmt.Errorf("remux: initialize mpegts reader: %w", err)
@@ -210,6 +217,7 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 		case *tscodecs.H264:
 			tb := &trackBuilder{
 				id:               nextTrackID,
+				pid:              tsTrack.PID,
 				timeScale:        mpegtsClock,
 				defaultSampleDur: 3000, // 30 fps fallback for trailing sample
 			}
@@ -222,6 +230,7 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 		case *tscodecs.H265:
 			tb := &trackBuilder{
 				id:               nextTrackID,
+				pid:              tsTrack.PID,
 				timeScale:        mpegtsClock,
 				defaultSampleDur: 3000,
 			}
@@ -242,6 +251,8 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 			}
 			tb := &trackBuilder{
 				id:                nextTrackID,
+				pid:               tsTrack.PID,
+				aac:               c.Config,
 				timeScale:         uint32(sr),
 				defaultSampleDur:  uint32(frameSamples),
 				codec:             &mp4codecs.MPEG4Audio{Config: c.Config},
@@ -249,13 +260,15 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 			}
 			nextTrackID++
 			builders = append(builders, tb)
-			reader.OnDataMPEG4Audio(tsTrack, func(pts int64, aus [][]byte) error {
-				return tb.handleMPEG4Audio(store, pts, aus)
+			// The MPEG-1 video callback hands over the PES payload as it is.
+			reader.OnDataMPEG1Video(tsTrack, func(pts int64, data []byte) error {
+				return tb.handleADTS(store, pts, data)
 			})
 
 		case *tscodecs.MPEG1Audio:
 			tb := &trackBuilder{
 				id:               nextTrackID,
+				pid:              tsTrack.PID,
 				timeScale:        mpegtsClock,
 				defaultSampleDur: 2160,
 			}
@@ -275,6 +288,7 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 			}
 			tb := &trackBuilder{
 				id:               nextTrackID,
+				pid:              tsTrack.PID,
 				timeScale:        48000,
 				defaultSampleDur: 960,
 				codec:            &mp4codecs.Opus{ChannelCount: channels},
@@ -292,6 +306,7 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 			}
 			tb := &trackBuilder{
 				id:               nextTrackID,
+				pid:              tsTrack.PID,
 				timeScale:        uint32(sr),
 				defaultSampleDur: 1536,
 				ac3Codec: mp4codecs.AC3{
@@ -310,6 +325,9 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 			continue
 
 		default:
+			if s, ok := watch.streams[tsTrack.PID]; ok && s.isData() {
+				continue
+			}
 			// Unknown streams may carry audio or video. Keep the TS for fallback.
 			return false, fmt.Errorf("remux: unsupported MPEG-TS codec %T on PID %d", c, tsTrack.PID)
 		}
@@ -326,6 +344,20 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 				break
 			}
 			return false, fmt.Errorf("remux: read mpegts: %w", err)
+		}
+		if watch.err != nil {
+			return false, watch.err
+		}
+	}
+	if watch.err != nil {
+		return false, watch.err
+	}
+	// The reader skips packets it cannot parse. A few damaged ones are normal in a recording; more than
+	// that means that a part of the sound or picture is missing.
+	for _, tb := range builders {
+		total := watch.pesCount[tb.pid]
+		if lost := total - tb.pes; lost > 2+total/100 {
+			return false, fmt.Errorf("remux: %d of %d packets on PID %d could not be read", lost, total, tb.pid)
 		}
 	}
 
@@ -384,6 +416,7 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 }
 
 func (tb *trackBuilder) handleH264(store *payloadStore, pts90, dts90 int64, au [][]byte) error {
+	tb.pes++
 	filtered := make([][]byte, 0, len(au))
 	isRandomAccess := false
 
@@ -394,13 +427,13 @@ func (tb *trackBuilder) handleH264(store *payloadStore, pts90, dts90 int64, au [
 		typ := h264.NALUType(nalu[0] & 0x1F)
 		switch typ {
 		case h264.NALUTypeSPS:
-			if tb.h264SPS == nil {
-				tb.h264SPS = append([]byte(nil), nalu...)
+			if err := keepSet(&tb.h264SPS, nalu); err != nil {
+				return err
 			}
 			continue
 		case h264.NALUTypePPS:
-			if tb.h264PPS == nil {
-				tb.h264PPS = append([]byte(nil), nalu...)
+			if err := keepSet(&tb.h264PPS, nalu); err != nil {
+				return err
 			}
 			continue
 		case h264.NALUTypeAccessUnitDelimiter:
@@ -442,6 +475,7 @@ func (tb *trackBuilder) handleH264(store *payloadStore, pts90, dts90 int64, au [
 }
 
 func (tb *trackBuilder) handleH265(store *payloadStore, pts90, dts90 int64, au [][]byte) error {
+	tb.pes++
 	filtered := make([][]byte, 0, len(au))
 	isRandomAccess := false
 
@@ -452,18 +486,18 @@ func (tb *trackBuilder) handleH265(store *payloadStore, pts90, dts90 int64, au [
 		typ := h265.NALUType((nalu[0] >> 1) & 0x3F)
 		switch typ {
 		case h265.NALUType_VPS_NUT:
-			if tb.h265VPS == nil {
-				tb.h265VPS = append([]byte(nil), nalu...)
+			if err := keepSet(&tb.h265VPS, nalu); err != nil {
+				return err
 			}
 			continue
 		case h265.NALUType_SPS_NUT:
-			if tb.h265SPS == nil {
-				tb.h265SPS = append([]byte(nil), nalu...)
+			if err := keepSet(&tb.h265SPS, nalu); err != nil {
+				return err
 			}
 			continue
 		case h265.NALUType_PPS_NUT:
-			if tb.h265PPS == nil {
-				tb.h265PPS = append([]byte(nil), nalu...)
+			if err := keepSet(&tb.h265PPS, nalu); err != nil {
+				return err
 			}
 			continue
 		case h265.NALUType_AUD_NUT:
@@ -529,6 +563,7 @@ func (tb *trackBuilder) handleMPEG4Audio(store *payloadStore, pts90 int64, aus [
 }
 
 func (tb *trackBuilder) handleMPEG1Audio(store *payloadStore, pts90 int64, frames [][]byte) error {
+	tb.pes++
 	basePTS90 := tb.ptsDecoder.Decode(pts90)
 	var offset90 int64
 	for _, frame := range frames {
@@ -548,6 +583,10 @@ func (tb *trackBuilder) handleMPEG1Audio(store *payloadStore, pts90 int64, frame
 					SampleRate:   h.SampleRate,
 					ChannelCount: channels,
 				}
+				tb.mpeg1Layer = h.Layer
+			} else if c := tb.codec.(*mp4codecs.MPEG1Audio); h.SampleRate != c.SampleRate || h.Layer != tb.mpeg1Layer ||
+				(h.ChannelMode == mpeg1audio.ChannelModeMono) != (c.ChannelCount == 1) {
+				return errAudioFormatChange
 			}
 			if h.SampleRate > 0 {
 				frameDur90 = int64(h.SampleCount()) * mpegtsClock / int64(h.SampleRate)
@@ -575,6 +614,7 @@ func (tb *trackBuilder) handleMPEG1Audio(store *payloadStore, pts90 int64, frame
 }
 
 func (tb *trackBuilder) handleOpus(store *payloadStore, pts90 int64, packets [][]byte) error {
+	tb.pes++
 	basePTS90 := tb.ptsDecoder.Decode(pts90)
 	baseTS := scaleTimestamp(basePTS90, mpegtsClock, int64(tb.timeScale))
 	for i, pkt := range packets {
@@ -598,15 +638,22 @@ func (tb *trackBuilder) handleOpus(store *payloadStore, pts90 int64, packets [][
 }
 
 func (tb *trackBuilder) handleAC3(store *payloadStore, pts90 int64, frames [][]byte) error {
+	tb.pes++
 	basePTS90 := tb.ptsDecoder.Decode(pts90)
 	baseTS := scaleTimestamp(basePTS90, mpegtsClock, int64(tb.timeScale))
 	for i, frame := range frames {
 		if len(frame) == 0 {
 			continue
 		}
-		if !tb.ac3Detected {
-			var si ac3.SyncInfo
-			if err := si.Unmarshal(frame); err == nil {
+		var si ac3.SyncInfo
+		if err := si.Unmarshal(frame); err == nil {
+			var bsi ac3.BSI
+			if tb.ac3Detected {
+				if si.SampleRate() != tb.ac3Codec.SampleRate ||
+					(bsi.Unmarshal(frame[5:]) == nil && bsi.ChannelCount() != tb.ac3Codec.ChannelCount) {
+					return errAudioFormatChange
+				}
+			} else {
 				tb.ac3Detected = true
 				tb.ac3Codec = mp4codecs.AC3{
 					SampleRate:   si.SampleRate(),
@@ -717,6 +764,15 @@ func finalizeTracks(builders []*trackBuilder) []*finalizedTrack {
 				samples[j].duration = lastDur
 			}
 		}
+
+		// The MP4 ends after the sum of the durations. Reordered pictures are shown later than they are
+		// decoded, so without this the last ones would be cut off.
+		last := &samples[len(samples)-1]
+		end := last.dts + int64(last.duration)
+		for _, s := range samples[max(0, len(samples)-32):] {
+			end = max(end, s.pts+int64(lastDur))
+		}
+		last.duration = uint32(min(end-last.dts, math.MaxUint32))
 
 		result = append(result, &finalizedTrack{
 			id:         i + 1,
