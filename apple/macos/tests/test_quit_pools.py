@@ -1,4 +1,4 @@
-"""Work handed to a background pool after quit is dropped instead of raising.
+"""Work handed to a background pool after quit is dropped instead of raising, and finished downloads reach the history.
 
 A timer or queued signal that was already pending when the window quit still runs, and
 `ThreadPoolExecutor.submit` raises after `shutdown()`. Offline; no real app data.
@@ -6,13 +6,14 @@ A timer or queued signal that was already pending when the window quit still run
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from unittest import mock
 
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation
 
 install_test_isolation()
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from app import gui
+from app import core, gui
 
 assert_runtime_isolated()
 
@@ -42,6 +43,29 @@ class QuitPoolsTest(unittest.TestCase):
         self.assertEqual(ran, [])
         win._save_tasks.assert_called_once_with()
         win._save_settings.assert_called_once_with()
+
+    def test_downloads_that_finish_during_quit_reach_the_history(self):
+        def task(status, **more):
+            return SimpleNamespace(status=status, filepath="/x/a.mp4", **more)
+        late, broken = task(core.RUNNING, recorded=60), task(core.EXISTS)       # recorded: seconds of a live stream
+        tasks = [broken, late, task(core.DONE, in_history=True), task(core.PAUSED), SimpleNamespace(status=core.DONE, filepath="")]
+        win = mock.MagicMock()
+        win._shutting_down = win._guard_exit = win._restart_pending = win._system_quit = False
+        win.tray = win.cloud = None
+        win.saveGeometry.return_value.toBase64.return_value = b""
+        win.manager.tasks = tasks
+        win._save_tasks.side_effect = lambda: setattr(late, "status", core.DONE)       # it waits for the download threads
+        added = []
+
+        def add(t):
+            if t is broken:
+                raise OSError("disk")
+            added.append(t)
+        win.history.add = add
+        with mock.patch.object(gui.QApplication, "instance"):
+            gui.MainWindow._shutdown(win)
+        self.assertEqual(added, [late])
+        self.assertEqual((late.in_history, late.recorded), (True, 60))
 
 
 if __name__ == "__main__":

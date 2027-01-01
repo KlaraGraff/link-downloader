@@ -740,6 +740,8 @@ class DouyinMixIE(InfoExtractor):
     MAX_ENTRIES = 1000      # 和选集窗口的上限一样（合集接口一页只给 15 个，1000 个要翻 67 页）
 
     def _real_extract(self, url):
+        if self.get_param('playlistend') == 200:        # 解析时内核只留前 200 个，后面的会不声不响地少掉
+            self._downloader.params['playlistend'] = self.MAX_ENTRIES
         m = self._match_valid_url(url)
         if m.group('kind') == 'playlet':
             return self._playlet(m.group('id'))

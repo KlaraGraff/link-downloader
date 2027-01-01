@@ -1480,6 +1480,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         for thread in threads:
             thread.start()
         finish(self._save_tasks)
+        # 保存任务时等过下载线程了。文件在慢盘上也不能拖住退出，和上面的一起等到截止时间
+        threads.append(threading.Thread(target=finish, args=(lambda: task_events.record_finished(self),), daemon=True, name='shutdown'))
+        threads[-1].start()
         finish(self._save_settings)
         for thread in threads:
             thread.join(max(0, deadline - time.monotonic()))

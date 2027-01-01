@@ -52,12 +52,13 @@ def on_status_changed(host, task, prev, warning):
         pending.discard(task.id)
     host._tasks_save_timer.start()
     s = task.status
+    task.in_history = False             # 重新下的，写过的是上一次的
     if s in (core.DONE, core.EXISTS) and prev is not None and prev not in (core.DONE, core.EXISTS):
         host._first_time_hint(task)
     if s in (core.DONE, core.EXISTS) and prev not in (core.DONE, core.EXISTS):
         if host.history and task.filepath:
             # 写历史（要读文件大小、写数据库）放到后台，写完再更新「已下载」标记、侧边栏和历史页
-            host._bg(lambda: host.history.add(task), lambda _r: host._download_recorded(task), '写入下载历史')
+            host._bg(lambda: _record(host, task), lambda _r: host._download_recorded(task), '写入下载历史')
         if getattr(task, 'cloud', False) and task.cloud_account and task.cloud_account == host.cloud_account():
             host.cloud_upload_task(task)
         if s == core.DONE:
@@ -68,6 +69,21 @@ def on_status_changed(host, task, prev, warning):
         _notify_failed(host, task, warning)
     if s in (core.DONE, core.EXISTS, core.FAILED, core.CANCELED, core.PAUSED):
         host._check_all_done()
+
+
+def _record(host, task):
+    host.history.add(task)
+    task.in_history = True
+
+
+def record_finished(host):
+    """退出时：最后几秒才下完的，界面收不到通知；还排着没写的历史也不会再写。补上，不然任务列表和下载历史里都没有它。"""
+    for task in list(host.manager.tasks):
+        if host.history and task.status in (core.DONE, core.EXISTS) and task.filepath and not getattr(task, 'in_history', False):
+            try:
+                _record(host, task)
+            except Exception as exc:
+                log.warning('退出时写入下载历史失败：%s', type(exc).__name__)
 
 
 def _notify_failed(host, task, warning):
