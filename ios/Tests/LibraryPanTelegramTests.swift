@@ -464,6 +464,43 @@ final class LibraryPanTelegramTests: XCTestCase {
         XCTAssertTrue(vm.parseRecords.isEmpty)
     }
 
+    func testHistorySelectionFollowsTheVisibleRowsAndSurvivesCancel() async throws {
+        let items = (1...3).map { HistoryItem(id: Int64($0), title: "视频\($0)", platform: "X", sourceURL: "",
+                                              savedURI: "photos://\($0)", sizeBytes: 1) }
+        let state = HistoryRemovalState()
+        let vm = LibraryViewModel(library: FakeLibrary(history: items), photoDeleter: CancellingPhotoDeleter(state: state),
+                                  removal: state)
+        await vm.reload()
+        vm.beginSelecting(items[0])
+        vm.toggleSelectAll()
+        XCTAssertEqual(vm.selectedIDs, [1, 2, 3])
+        vm.searchQuery = "视频2"
+        await vm.reload()
+        XCTAssertEqual(vm.selectedIDs, [2])
+
+        let plan = try await vm.removalPlan(for: vm.selectedItems)
+        let outcome = await vm.remove(plan, originals: true)
+        XCTAssertEqual(outcome?.stopped, .cancelled)
+        XCTAssertEqual(vm.selectedIDs, [2])
+        XCTAssertTrue(vm.isSelecting)
+        XCTAssertFalse(vm.isRemoving)
+        vm.searchQuery = ""
+        await vm.reload()
+        XCTAssertEqual(vm.historyItems.count, 3)
+    }
+
+    /// The user says no to the system's question. While it is open, another page must see a delete running.
+    private struct CancellingPhotoDeleter: PhotoDeleting {
+        let state: HistoryRemovalState
+        func requestAccess() async -> PhotoDeleteAccess { .full }
+        func lookup(_ ids: [String]) async -> [String: Bool] { Dictionary(uniqueKeysWithValues: ids.map { ($0, true) }) }
+        func delete(_ ids: [String]) async throws {
+            let running = await state.isRunning
+            XCTAssertTrue(running)
+            throw PhotoDeletionCancelled()
+        }
+    }
+
     // MARK: - Pan Tests
 
     func testPanPasswordUnlockLazyTreeTriStateAndSearch() async throws {

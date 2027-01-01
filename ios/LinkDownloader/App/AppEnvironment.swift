@@ -39,6 +39,7 @@ final class AppEnvironment {
     var taskListProblem: GRDBDownloadStore.OpenProblem?
     var activeTaskCount: Int = 0
     var recentDownloads: [HistoryItem] = []
+    let historyRemoval = HistoryRemovalState()
     var sections: [LibrarySection] = []
     var runtimeDiagnostics: RuntimeDiagnostics?
     var activeCaptcha: PanCaptchaChallenge?

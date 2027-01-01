@@ -66,7 +66,7 @@ struct LibraryView: View {
     @State private var isClearConfirmPresented: Bool = false
     @State private var removalPlan: HistoryRemovalPlan?
     @State private var confirmedRemoval: (plan: HistoryRemovalPlan, originals: Bool)?
-    @State private var removalProblem: HistoryRemovalOutcome?
+    @State private var isPlanningRemoval = false
     @State private var feedbackTrigger: Int = 0
 
     var body: some View {
@@ -185,20 +185,6 @@ struct LibraryView: View {
         .sheet(item: $removalPlan, onDismiss: runConfirmedRemoval) { plan in
             HistoryDeleteSheet(plan: plan) { confirmedRemoval = (plan, $0) }
         }
-        .alert(
-            removalProblem?.stopped == nil ? "没有全部删除" : "没有删除",
-            isPresented: Binding(get: { removalProblem != nil }, set: { if !$0 { removalProblem = nil } }),
-            presenting: removalProblem
-        ) { outcome in
-            if outcome.stopped == .noPhotoAccess {
-                Button("打开设置") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                }
-            }
-            Button("好", role: .cancel) {}
-        } message: { outcome in
-            Text(HistoryDeleteSheet.result(outcome).message)
-        }
         .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
         .task {
             if viewModel == nil {
@@ -208,6 +194,7 @@ struct LibraryView: View {
                     muxer: env.media.muxer,
                     photoDeleter: LinkDownloaderApp.isUITestIsolated ? FakePhotoDeleter() : SystemPhotoDeleter(),
                     paths: env.core.paths,
+                    removal: env.historyRemoval,
                     initialSectionID: initialSectionID
                 )
                 viewModel = vm
@@ -308,7 +295,7 @@ struct LibraryView: View {
                 Label("删除", systemImage: "trash").labelStyle(.titleAndIcon)
             }
             .tint(.red)
-            .disabled(vm.selectedIDs.isEmpty || vm.isRemoving)
+            .disabled(vm.selectedIDs.isEmpty || vm.isRemoving || isPlanningRemoval)
             .accessibilityIdentifier("history.deleteSelected")
         }
     }
@@ -924,8 +911,10 @@ struct LibraryView: View {
     }
 
     private func askToDelete(_ items: [HistoryItem], vm: LibraryViewModel) {
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty, !isPlanningRemoval else { return }
+        isPlanningRemoval = true
         Task {
+            defer { isPlanningRemoval = false }
             do {
                 removalPlan = try await vm.removalPlan(for: items)
             } catch {
@@ -941,8 +930,9 @@ struct LibraryView: View {
         Task {
             guard let outcome = await vm.remove(confirmed.plan, originals: confirmed.originals) else { return }
             syncEnvironment(from: vm)
+            env.refreshSidebarMetadata()   // also right when a search or section hides the rest
             let result = HistoryDeleteSheet.result(outcome)
-            if result.isAlert { removalProblem = outcome } else { router.showToast(result.message) }
+            if result.isAlert { env.historyRemoval.problem = outcome } else { router.showToast(result.message) }
         }
     }
 

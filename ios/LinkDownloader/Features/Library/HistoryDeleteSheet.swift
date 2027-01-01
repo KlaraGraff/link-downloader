@@ -1,5 +1,6 @@
 import CoreKit
 import SwiftUI
+import UIKit
 
 /// Asks before records are deleted. The system's own alert can't hold a switch, so this is a small sheet.
 struct HistoryDeleteSheet: View {
@@ -55,8 +56,9 @@ struct HistoryDeleteSheet: View {
             lines.append("旧版本下载的，或重复下载过的，可能还有另一份，不会一起删。")
         }
         if plan.incompleteCount > 0 {
-            lines.append("有 \(plan.incompleteCount) 条是旧版本存的多张图片，只能删除记录，图片请到相册里删。")
+            lines.append("有 \(plan.incompleteCount) 条是旧版本存的图片帖子，只能删除记录，图片请到相册里删。")
         }
+        if !plan.hasOriginals, plan.incompleteCount == 0 { lines.append("找不到这些记录的原文件，只能删除记录。") }
         return lines.joined(separator: "\n")
     }
 
@@ -76,5 +78,25 @@ struct HistoryDeleteSheet: View {
         }
         let gone = outcome.alreadyGoneCount > 0 ? "，其中 \(outcome.alreadyGoneCount) 条有原文件没找到" : ""
         return ("已删除 \(outcome.removedCount) 条\(gone)", false)
+    }
+}
+
+extension View {
+    /// What a delete could not do. Attached to the root view, because the history page may be closed by then.
+    func historyRemovalAlert(_ state: HistoryRemovalState) -> some View {
+        alert(
+            state.problem?.stopped == nil ? "没有全部删除" : "没有删除",
+            isPresented: Binding(get: { state.problem != nil }, set: { if !$0 { state.problem = nil } }),
+            presenting: state.problem
+        ) { outcome in
+            if outcome.stopped == .noPhotoAccess {
+                Button("打开设置") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                }
+            }
+            Button("好", role: .cancel) {}
+        } message: { outcome in
+            Text(HistoryDeleteSheet.result(outcome).message)
+        }
     }
 }

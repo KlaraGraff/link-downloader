@@ -274,6 +274,7 @@ struct RootView: View {
                 }
             }
         )
+        .historyRemovalAlert(env.historyRemoval)
         .sheet(isPresented: $isOnboardingPresented, onDismiss: {
             env.markOnboardingShown()
         }) {

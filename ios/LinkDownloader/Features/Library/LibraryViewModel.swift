@@ -27,6 +27,15 @@ struct PreparedMediaExport: Identifiable, Sendable {
     }
 }
 
+/// Outlives the history page: a delete goes on after the user leaves it.
+@Observable
+@MainActor
+final class HistoryRemovalState {
+    fileprivate(set) var isRunning = false
+    /// Shown by the root view as an alert.
+    var problem: HistoryRemovalOutcome?
+}
+
 /// ViewModel contract for `LibraryView` (owned and completed by WO-06).
 @Observable
 @MainActor
@@ -35,6 +44,7 @@ final class LibraryViewModel {
     private let mediaSaver: any MediaSaver
     private let muxer: any Muxer
     private let remover: HistoryRemover
+    private let removal: HistoryRemovalState
 
     var mode: LibraryDisplayMode = .downloads
     var selectedSectionID: Int64?
@@ -56,7 +66,7 @@ final class LibraryViewModel {
     private(set) var isSelecting = false
     /// Only ever holds records the user can see in the list.
     private(set) var selectedIDs: Set<Int64> = []
-    private(set) var isRemoving = false
+    var isRemoving: Bool { removal.isRunning }
 
     private var previousActiveSectionKind: SectionKind?
 
@@ -66,11 +76,13 @@ final class LibraryViewModel {
         muxer: any Muxer = FakeMuxer(),
         photoDeleter: any PhotoDeleting = FakePhotoDeleter(),
         paths: StoragePaths = .temporary(root: FileManager.default.temporaryDirectory),
+        removal: HistoryRemovalState? = nil,
         initialSectionID: Int64? = nil
     ) {
         self.library = library
         self.mediaSaver = mediaSaver
         self.muxer = muxer
+        self.removal = removal ?? HistoryRemovalState()
         remover = HistoryRemover(library: library, photos: photoDeleter, paths: paths)
         self.selectedSectionID = initialSectionID
     }
@@ -92,6 +104,7 @@ final class LibraryViewModel {
     func selectSection(_ sectionID: Int64?) {
         selectedSectionID = sectionID
         applySectionModeIfNeeded()
+        if mode != .downloads { endSelecting() }
     }
 
     private func applySectionModeIfNeeded() {
@@ -258,9 +271,9 @@ final class LibraryViewModel {
 
     /// Nil while another delete is still running.
     func remove(_ plan: HistoryRemovalPlan, originals: Bool) async -> HistoryRemovalOutcome? {
-        guard !isRemoving else { return nil }
-        isRemoving = true
-        defer { isRemoving = false }
+        guard !removal.isRunning else { return nil }
+        removal.isRunning = true
+        defer { removal.isRunning = false }
         let outcome = await remover.remove(plan, originals: originals)
         await reload()
         if outcome.stopped == nil, outcome.kept.isEmpty { endSelecting() }
