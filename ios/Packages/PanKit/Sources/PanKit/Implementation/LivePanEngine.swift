@@ -310,7 +310,7 @@ public actor LivePanEngine: PanEngine {
         return wire.map { $0.toDomain() }
     }
 
-    public func listTree(sessionID: String, ids: [String]) async throws -> [PanShareEntry] {
+    public func listTree(sessionID: String, ids: [String]) async throws -> PanShareTree {
         struct Params: Encodable {
             let sessionId: String
             let ids: [String]
@@ -320,12 +320,12 @@ public actor LivePanEngine: PanEngine {
             params: Params(sessionId: sessionID, ids: ids),
             timeout: config.longRequestTimeout
         )
-        guard let data else { return [] }
-        if let tree = try? JSONDecoder().decode(WireTreeResult.self, from: data), tree.dirs != nil {
-            return tree.flattenedEntries(preferredOrder: ids)
-        }
-        let directList = try PanWireParser.decodeResult([WireShareEntry].self, from: data, method: "listTree")
-        return directList.map { $0.toDomain() }
+        let tree = try PanWireParser.decodeResult(WireTreeResult.self, from: data, method: "listTree")
+        return PanShareTree(
+            folders: (tree.dirs ?? [:]).mapValues { $0.map { $0.toDomain() } },
+            hasFailures: (tree.failed ?? 0) > 0,
+            isTruncated: tree.truncated ?? false
+        )
     }
 
     public func addShareTasks(sessionID: String, entries: [PanShareEntry], saveDir: String) async throws -> PanAddTasksResult {
@@ -709,7 +709,8 @@ public actor LivePanEngine: PanEngine {
         let data = try await callRPC(
             method: "tgScan",
             params: Params(sessionId: sessionID, kind: kind.rawValue, limit: limit),
-            timeout: config.longRequestTimeout
+            timeout: max(config.longRequestTimeout, .seconds(3600)), // same as the desktop app
+            keepsPartialResult: true
         )
         let wire = try PanWireParser.decodeResult(WireTelegramScanResult.self, from: data, method: "tgScan")
         return wire.toDomain()
@@ -804,10 +805,12 @@ public actor LivePanEngine: PanEngine {
         return id
     }
 
+    /// `keepsPartialResult`: when the caller is cancelled, ask Go to stop but still return its answer (what it has so far).
     private func callRPC<P: Encodable>(
         method: String,
         params: P,
-        timeout: Duration
+        timeout: Duration,
+        keepsPartialResult: Bool = false
     ) async throws -> Data? {
         guard started && !stopping else {
             throw PanEngineError.notRunning
@@ -829,7 +832,13 @@ public actor LivePanEngine: PanEngine {
         return try await withTaskCancellationHandler {
             try await sendAndAwaitReply(id: requestID, method: method, line: line, timeout: timeout)
         } onCancel: {
-            Task { await self.cancelRequest(requestID) }
+            Task {
+                if keepsPartialResult {
+                    await self.interruptRequest(requestID)
+                } else {
+                    await self.cancelRequest(requestID)
+                }
+            }
         }
     }
 

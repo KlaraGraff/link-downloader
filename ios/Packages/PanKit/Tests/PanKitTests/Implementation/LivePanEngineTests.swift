@@ -279,7 +279,7 @@ final class LivePanEngineTests: XCTestCase {
         XCTAssertEqual(dirEntries.first?.id, "e2")
 
         let treeEntries = try await engine.listTree(sessionID: "sess-1", ids: ["d1"])
-        XCTAssertEqual(treeEntries.first?.id, "e3")
+        XCTAssertEqual(treeEntries.folders["d1"]?.map(\.id), ["e3"])
 
         let added = try await engine.addShareTasks(sessionID: "sess-1", entries: opened.entries, saveDir: "/dl")
         XCTAssertEqual(added.added.first?.id, "task-1")
@@ -796,6 +796,10 @@ final class LivePanEngineTests: XCTestCase {
             remux: { _, outPath in
                 try Data("fmp4-bytes".utf8).write(to: URL(fileURLWithPath: outPath))
             },
+            remuxPair: { videoPath, audioPath, outPath in
+                XCTAssertEqual([videoPath, audioPath], [inputURL.path, inputURL.path + ".audio"])
+                try Data("fmp4-bytes".utf8).write(to: URL(fileURLWithPath: outPath))
+            },
             isFragmentedMP4: { _ in true },
             fmp4Finalizer: { fmp4URL, finalURL in
                 lock.lock(); finalizerCalled = true; lock.unlock()
@@ -811,5 +815,11 @@ final class LivePanEngineTests: XCTestCase {
         XCTAssertTrue(finalizerCalled)
         let finalData = try Data(contentsOf: outputURL)
         XCTAssertEqual(String(data: finalData, encoding: .utf8), "standard-mp4-bytes")
+
+        try FileManager.default.removeItem(at: outputURL)
+        let pairURL = try await remuxer.remuxTSPair(
+            videoURL: inputURL, audioURL: URL(fileURLWithPath: inputURL.path + ".audio"), outputURL: outputURL
+        )
+        XCTAssertEqual(try String(contentsOf: pairURL, encoding: .utf8), "standard-mp4-bytes")
     }
 }

@@ -507,6 +507,12 @@ final class BackgroundWholeFileHandoffTests: XCTestCase {
         // Real MP4/fMP4 header (ftyp box) must not be flagged.
         let mp4Header = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D])
         XCTAssertFalse(LiveBackgroundTransfer.looksLikeErrorPage(head: mp4Header))
+        // A busy server answers with one sentence, and a Wi-Fi login page can start in other ways.
+        for reply in [#"{"code":-503,"message":"系统繁忙"}"#, "Too many requests", "<head><title>Wi-Fi</title>"] {
+            XCTAssertTrue(LiveBackgroundTransfer.looksLikeErrorPage(head: Data(reply.utf8)), reply)
+        }
+        XCTAssertFalse(LiveBackgroundTransfer.looksLikeErrorPage(head: Data("#".utf8)))
+        XCTAssertFalse(LiveBackgroundTransfer.looksLikeErrorPage(head: Data(String(repeating: "x", count: 1_024).utf8)))
     }
 
     // MARK: - Helpers

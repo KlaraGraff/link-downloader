@@ -269,6 +269,9 @@ func (m *Manager) recordTorrent(t *Task, complete bool, guard *engine.OutputGuar
 	if complete {
 		t.BTPart = false
 	}
+	if !changed {
+		t.Recheck = false // 登记的已是关掉写入后的大小和时间
+	}
 	m.mu.Unlock()
 	if changed || complete && (len(outputs) == 0 || size != t.Size) {
 		return torrentChanged()

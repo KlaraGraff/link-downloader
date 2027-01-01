@@ -74,6 +74,7 @@ enum MediaPostProcessorFactory {
                         audioURL: audioURL,
                         outputURL: outputURL,
                         mp4Merger: mp4Merger,
+                        tsRemuxer: media.tsRemuxer,
                         fallbackMuxer: media.muxer,
                         onProgress: onProgress
                     )
@@ -176,10 +177,22 @@ enum MediaPostProcessorFactory {
         audioURL: URL,
         outputURL: URL,
         mp4Merger: GomobileMP4Merger?,
+        tsRemuxer: any TSRemuxer,
         fallbackMuxer: any Muxer,
         onProgress: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
         try Task.checkCancellation()
+
+        // HLS with a separate sound playlist gives two MPEG-TS files. Neither merger below can open those.
+        if fallbackMuxer.isMPEGTS(at: videoURL), fallbackMuxer.isMPEGTS(at: audioURL) {
+            let merged = try await tsRemuxer.remuxTSPair(videoURL: videoURL, audioURL: audioURL, outputURL: outputURL)
+            try Task.checkCancellation()
+            guard try await fallbackMuxer.inspectMedia(at: merged).isPlayable else {
+                throw MediaKitError.remuxFailed("合并后的视频无法播放")
+            }
+            onProgress(1.0)
+            return merged
+        }
 
         if let mp4Merger,
            GomobileMP4Merger.isISOBMFF(at: videoURL),

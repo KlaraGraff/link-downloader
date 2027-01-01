@@ -3,10 +3,14 @@ import hashlib
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from unittest import mock
 from unittest.mock import patch
@@ -46,7 +50,9 @@ class ComponentUpdateTest(unittest.TestCase):
         self.pending = root / 'pending'
         self.deno = root / 'deno.exe'
         self.enterContext(patch.multiple(cu, OVERRIDE_DIR=str(self.active), PENDING_DIR=str(self.pending),
-                                         RESET_MARK=str(root / 'reset'), current_version=lambda: '2025.1.1'))
+                                         RESET_MARK=str(root / 'reset'),
+                                         HOLD_MARK=str(root / 'hold'), bundled_version=lambda: '2025.1.1',
+                                         current_version=lambda: '2025.1.1'))
         self.enterContext(patch.multiple(rt, RUNTIME_DIR=str(root), DENO=str(self.deno),
                                          META=str(root / 'meta.json'), _verified=None))
 
@@ -85,6 +91,62 @@ class ComponentUpdateTest(unittest.TestCase):
         self.assertEqual(cu.update_frozen(), ('2025.1.1', '2026.1.1', True))
         self.assertEqual(service.call_count, 1)
 
+    def paused_download(self):
+        """第一次下载 yt_dlp 时停住：返回（已经停住、放行）"""
+        service = self.pypi()
+        serve, waiting, go = service.side_effect, threading.Event(), threading.Event()
+
+        def slow(url, timeout):
+            if url.endswith('/yt_dlp.whl') and not waiting.is_set():
+                waiting.set()
+                go.wait(10)
+            return serve(url, timeout)
+        service.side_effect = slow
+        return waiting, go
+
+    def test_two_updates_at_once(self):
+        """后台正在自动下载，又点了「检查并更新」：都要成功，更新包要完整"""
+        waiting, go = self.paused_download()
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(cu.update_frozen)
+            self.assertTrue(waiting.wait(10))
+            second = pool.submit(cu.update_frozen)
+            wait([second], timeout=0.5)
+            go.set()
+            self.assertEqual([first.result(10), second.result(10)], [('2025.1.1', '2026.1.1', True)] * 2)
+        want = cu._manifest(str(self.pending))
+        self.assertEqual({k.split('/')[0] for k in want}, {'yt_dlp', 'yt_dlp_ejs'})
+        self.assertEqual(cu._changed(str(self.pending), want), [])
+
+    def restore(self):
+        # 真的恢复内置会删掉在用的更新包，这里的 active 是别的用例共用的，放回去
+        cu.reset_frozen()
+        self.active.mkdir(exist_ok=True)
+        (self.active / 'original').write_bytes(b'old')
+
+    def test_restored_kernel_is_not_replaced_by_itself(self):
+        self.pypi()
+        self.assertFalse(cu.auto_held())
+        self.restore()
+        self.assertTrue(cu.auto_held())
+        with patch.object(cu, 'bundled_version', lambda: '2025.6.6'):       # 装了新版软件
+            self.assertFalse(cu.auto_held())
+        self.assertTrue(cu.update_frozen()[2])                              # 自己点的更新
+        self.assertFalse(cu.auto_held())
+
+    def test_restore_during_a_download(self):
+        waiting, go = self.paused_download()
+        with ThreadPoolExecutor(1) as pool:
+            running = pool.submit(cu.update_frozen)
+            self.assertTrue(waiting.wait(10))
+            self.restore()
+            go.set()
+            with self.assertRaises(cu.Restored):
+                running.result(10)
+        self.assertIsNone(cu.pending_version())
+        self.assertTrue(cu.auto_held())
+        self.assertFalse((self.root / 'core.download').exists())
+
     def test_missing_second_digest_preserves_previous_pending(self):
         self.pypi(broken=True)
         self.pending.mkdir()
@@ -117,6 +179,31 @@ class ComponentUpdateTest(unittest.TestCase):
         self.deno.write_bytes(b'damaged')
         self.assertIsNone(rt.deno_path())
         self.assertFalse(self.deno.exists())
+
+    def test_deno_through_a_socks_proxy(self):
+        server = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(server.close)
+        asked = []
+
+        def proxy():
+            conn, _ = server.accept()
+            with conn, conn.makefile('rb') as f:
+                f.read(f.read(2)[1])                        # 支持的登录方式
+                conn.sendall(b'\x05\x00')
+                kind = f.read(4)[3]
+                asked.append(f.read(f.read(1)[0] if kind == 3 else 4))
+                f.read(2)
+                conn.sendall(b'\x05\x00\x00\x01' + bytes(6))
+                while f.readline() not in (b'\r\n', b''):
+                    pass
+                conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\ndeno data')
+        thread = threading.Thread(target=proxy, daemon=True)
+        thread.start()
+        opener = rt._opener(f'socks5h://127.0.0.1:{server.getsockname()[1]}')
+        with opener.open(urllib.request.Request('http://deno.invalid/a', headers=rt._UA), timeout=10) as r:
+            self.assertEqual((r.headers.get('Content-Length'), r.read(4), r.read(99)), ('9', b'deno', b' data'))
+        thread.join(10)
+        self.assertEqual(asked, [b'deno.invalid'])
 
     def test_reject_bad_deno_keeps_installed_version(self):
         self.deno_service(corrupt=True)

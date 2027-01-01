@@ -168,7 +168,7 @@
         "app/sidebar.py",
         "app/update_mixin.py"
       ],
-      "max_changed_lines": 180,
+      "max_changed_lines": 185,
       "reason": "Traffic-light sidebar margins, fullscreen restore, Dock reactivation, .app relaunch, and Cmd+Q quit handling for PySide6 macOS. Includes the P18 startup save guard and P24/P25 card delegation. P28 adds seven lines of bounded history state in gui.py. Includes optional macOS task Play and confirmed shutdown hooks (LD_MAC_PLAYER=1). Routes Tab on the Downloads page to P35. Also drops work handed to an already closed pool during quit (one line in _shutdown, all platforms). Another five lines tell the user that a damaged history database was set aside (P28). v2.9.8: also leaves out the Windows-only AI assistant pieces (page, timer and quit prompt) where its helper is unavailable.",
       "upstream_pr": {
         "status": "none",
@@ -867,7 +867,7 @@
         "pan/internal/queue/volume_other.go",
         "pan/internal/queue/volume_test.go"
       ],
-      "max_changed_lines": 640,
+      "max_changed_lines": 720,
       "reason": "Saved file IDs include the device number, which can change for the same volume after a restart or reconnect. Unfinished tasks then failed for good. A drive pulled out during a download left a newer file without saved progress, which also failed for good; it now starts over in a new file. The same goes for any file that can't be recognized after a reconnect. On macOS an empty ExFAT or FAT file has a placeholder number, so the number is saved again once the file holds data, and the system's ._ files there don't block a torrent folder. The calls in manager.go are counted under P23.",
       "upstream_pr": {
         "status": "none",
@@ -928,17 +928,18 @@
     },
     {
       "id": "P40",
-      "title": "Read the bundled yt-dlp version without importing it",
+      "title": "yt-dlp kernel: read the bundled version safely, keep a restored kernel, one update at a time",
       "category": "b_upstream_pr",
       "platforms": [
         "macos",
         "windows"
       ],
       "files": [
-        "app/core_update.py"
+        "app/core_update.py",
+        "tools/offline/updates.py"
       ],
-      "max_changed_lines": 20,
-      "reason": "Packaged apps have no version.py on disk, so the background update check imported yt_dlp.version while the preload thread was importing yt_dlp. Python broke the lock cycle with _DeadlockError in the preload. The version now comes from the file written at build time, and the last fallback goes through the shared import lock.",
+      "max_changed_lines": 190,
+      "reason": "Packaged apps have no version.py on disk, so the background update check imported yt_dlp.version while the preload thread was importing yt_dlp. Python broke the lock cycle with _DeadlockError in the preload. The version now comes from the file written at build time, and the last fallback goes through the shared import lock. After the built-in kernel is restored the background check only tells about a new one, and two updates no longer share one temporary folder at the same time. The tests also cover the SOCKS proxy for Deno (P04).",
       "upstream_pr": {
         "status": "none",
         "pitch": "Stop the startup update check from breaking the yt-dlp preload in packaged builds."
@@ -1026,6 +1027,32 @@
     },
     {
       "id": "P44",
+      "title": "Torrent progress after a kill, and wrong answers from a download server",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos",
+        "ios",
+        "windows"
+      ],
+      "files": [
+        "pan/internal/queue/load.go",
+        "pan/internal/queue/torrent_pause_kill_test.go",
+        "pan/internal/engine/wrong_answer_test.go"
+      ],
+      "max_changed_lines": 560,
+      "reason": "A torrent whose app ended while it was pausing, or after a crash and a manual resume, looked like a changed file and started over. The saved task now says that its pieces must be checked again. The engine refuses a 206 for a file of another size and a 200 that is not the file. The lines in manager.go and types.go are counted under P23, torrent_files.go under P27, files.go and download.go under P37.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Continue a torrent after the app ended during a pause, and don't save an error page as file data."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "cd pan && go test ./internal/queue ./internal/engine"
+      ],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P45",
       "title": "Keep the comments already read when an export breaks",
       "category": "b_upstream_pr",
       "platforms": [

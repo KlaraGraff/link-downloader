@@ -1549,7 +1549,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     internal static func looksLikeErrorPage(at fileURL: URL) -> Bool {
         guard let handle = try? FileHandle(forReadingFrom: fileURL) else { return false }
         defer { try? handle.close() }
-        guard let head = try? handle.read(upToCount: 512), !head.isEmpty else { return false }
+        guard let head = try? handle.read(upToCount: 1024), !head.isEmpty else { return false }
         return looksLikeErrorPage(head: head)
     }
 
@@ -1565,9 +1565,11 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x0B || byte == 0x0C
         }
         let prefix = String(decoding: trimmed.prefix(16), as: UTF8.self).lowercased()
-        return prefix.hasPrefix("<!doctype")
-            || prefix.hasPrefix("<html")
-            || prefix.hasPrefix("<?xml")
+        if ["<!doctype", "<html", "<?xml", "<head", "<body", "<script", "<meta"].contains(where: prefix.hasPrefix) { return true }
+        // Like `is_reply` in app/fastdl.py: a busy server can answer 200 with one sentence. Pictures and sound always
+        // hold bytes that are not text.
+        guard (2..<1024).contains(head.count), let text = String(data: head, encoding: .utf8) else { return false }
+        return !text.unicodeScalars.contains { $0.value < 0x20 && ![0x09, 0x0A, 0x0D].contains($0.value) }
     }
 
     private static func moveWholeFileToFinal(from sourceURL: URL, partFilePath: String) throws -> String {
