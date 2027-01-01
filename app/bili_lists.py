@@ -27,6 +27,7 @@ from .fsutil import clean_text
 
 API = 'https://api.bilibili.com'
 MAX_ENTRIES = 1000          # 一个列表最多取多少个（和其它选集一样）
+LIST_PAGES = 25             # 主页的合集和系列最多翻几页（每页 20 个，接口不让更多）
 POST_KINDS = ('投稿视频', '图文投稿')
 
 _MIXIN_TAB = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14,
@@ -210,6 +211,31 @@ def _fav_source(f, owner=''):
             'label': f'收藏夹 · {f.get("title") or ""}' + ('（私密）' if private else '')}
 
 
+def _space_lists(s, mid):
+    """主页的全部合集和系列。第一页读不到时抛 ListError；后面的页读不到，保留前面已经读到的"""
+    out, seen = {'seasons_list': [], 'series_list': []}, set()
+    for pn in range(1, LIST_PAGES + 1):
+        try:
+            items = _get(s, '/x/polymer/web-space/seasons_series_list', {'mid': mid, 'page_num': pn, 'page_size': 20}).get('items_lists') or {}
+        except ListError:
+            if pn == 1:
+                raise
+            break
+        had, got = len(seen), 0
+        for key, rows in out.items():
+            for x in items.get(key) or []:
+                got += 1
+                m = x.get('meta') or {}
+                sid = key, m.get('season_id') or m.get('series_id')
+                if sid not in seen:
+                    seen.add(sid)
+                    rows.append(x)
+        total = (items.get('page') or {}).get('total') or 0
+        if len(seen) == had or (pn * 20 >= total if total else got < 20):
+            break
+    return out
+
+
 def space_sources(mid, s=None):
     """UP 主主页：投稿视频 + 图文投稿 + 合集 + 系列 + 公开的收藏夹。返回 (UP 主名字, [来源])"""
     s = s or _session()
@@ -220,8 +246,7 @@ def space_sources(mid, s=None):
                {'key': f'opus:{mid}', 'kind': '图文投稿', 'mid': str(mid), 'title': name,
                 'count': 0, 'label': '图文投稿（含动态）'}]  # article_count 只数专栏
     try:
-        lists = _get(s, '/x/polymer/web-space/seasons_series_list', {'mid': mid, 'page_num': 1, 'page_size': 20})
-        items = lists.get('items_lists') or {}
+        items = _space_lists(s, mid)
         for x in items.get('seasons_list') or []:
             m = x.get('meta') or {}
             if m.get('season_id'):
