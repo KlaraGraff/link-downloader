@@ -941,15 +941,21 @@ final class LiveBackgroundTransferTests: XCTestCase {
             for (parts, waitMs) in [(1, 0), (8, 0), (8, 450)] { // the last one has finished parts already
                 try await exerciseUnfinishedDownloadAfterRestart(delayMs: 300, parts: parts, open: { queue, transfer in
                     try await Task.sleep(for: .milliseconds(waitMs))
+                    let netGuard = try XCTUnwrap(relaunchGuard)
+                    if !byUser { // without this, a download whose last part arrives meanwhile may be saved at once
+                        await netGuard.setPolicy(.wifiOnly)
+                        await netGuard.simulatePathState(.cellular)
+                    }
                     if byUser { await queue.pause(taskID: "bg-launch-task", reason: .user) }
                     else { await queue.pauseAll(reason: .meteredNetwork) }
                     let asked = try XCTUnwrap(lastPartRequests)()
                     try await Task.sleep(for: .milliseconds(700))
                     await Self.openApp(queue, transfer) // must not wake it up
                     let paused = await queue.tasks().first
-                    XCTAssertEqual(paused?.status, .paused)
+                    XCTAssertEqual(paused?.status, .paused, "byUser \(byUser), \(parts) parts, after \(waitMs) ms")
                     XCTAssertEqual(paused?.heldByNetwork, !byUser)
                     XCTAssertEqual(lastPartRequests?(), asked, "a paused download must not ask for more")
+                    if !byUser { await netGuard.simulatePathState(.wifi) }
                     if byUser { await queue.resume(taskID: "bg-launch-task") } else { await queue.resumeHeldByNetwork() }
                     try await waitForStatus(.done, in: queue)
                     // Only parts that were under way may be asked for again.
