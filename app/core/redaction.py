@@ -31,6 +31,7 @@ _HEADER = re.compile(r'(?i)\b((?:set-)?cookie|authorization)\b(["\']?\s*[:=]\s*)
 _FRAGMENT = re.compile(r"""(?i)(https?://[^\s'"<>#]+)#[^\s'"<>]*""")
 _USERINFO = re.compile(r"""(?i)((?:https?|socks[45]h?)://)[^\s/'"<>@]+@""")
 _HOME = re.compile(r'(?i)\b[a-z]:[\\/]+users[\\/]+[^\\/\s:*?"<>|]+')
+_MAC_HOME = re.compile(r"""/Users/(?!Shared(?:[/\s:'"<>|]|$))[^/\s:'"<>|]+""")
 
 
 def redact(text):
@@ -48,4 +49,6 @@ def redact(text):
         if '@' in text:
             text = _USERINFO.sub(r'\1***@', text)
         text = _HOME.sub('%USERPROFILE%', text)
+    if '/Users/' in text:
+        text = _MAC_HOME.sub('/Users/***', text)
     return text
