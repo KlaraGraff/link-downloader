@@ -684,6 +684,32 @@ else:
             with real_lock:
                 parse_results._infos.pop(key, None)
 
+    def test_handoff_export_never_hands_over_a_login(self) -> None:
+        """iOS would send the same headers to every backup address and along every redirect."""
+        ab = ios_bridge._ensure_bridge()
+        from http.cookiejar import Cookie, CookieJar
+        from unittest import mock
+        jar = CookieJar()
+        jar.set_cookie(Cookie(0, "session", "fake", None, False, ".site.example", True, True, "/", True, True, None, False, None, None, {}))
+        core = SimpleNamespace(new_ydl=lambda _: SimpleNamespace(cookiejar=jar, close=lambda: None),
+                               _Logger=lambda: None, base_options=lambda *_: {})
+        key = "TestLogin:1"
+        opt = SimpleNamespace(kind="video", tag="", convert="", limit=0, streams=[("v", 8)])
+        own, other = "https://media.site.example/v", "https://cdn.other.example/v"
+        self.addCleanup(lambda: parse_results._infos.pop(key, None))
+        for urls, size, sent in (([own, other], 8, [other]), ([other, own], 0, [other]), ([other], 0, [other]),
+                                 ([own], 8, []), ([own], 0, [])):
+            fmt = {"format_id": "v", "url": urls[0], "url_candidates": urls, "protocol": "https", "ext": "mp4",
+                   "filesize": size, "http_headers": {"Referer": "https://site.example/", "Cookie": "session=fake"}}
+            with self.subTest(urls=urls, size=size), tempfile.TemporaryDirectory() as tmp, \
+                 mock.patch.object(ab, "_core", core), mock.patch.object(ab, "_settings", lambda: None):
+                with parse_results._lock:
+                    parse_results._infos[key] = ({"id": "1", "formats": [fmt]}, [opt])
+                res = ios_bridge.handoff_export("t-login", work_dir=tmp, key=key, index=0)
+                self.assertEqual(res["supportsBackgroundHandoff"], bool(sent))
+                self.assertEqual([s["urlCandidates"] for s in res["streams"]], [sent] if sent else [])
+                self.assertNotIn("fake", json.dumps(res))
+
     def test_handoff_export_describes_the_result_for_a_later_launch(self) -> None:
         """The app merges and saves from `finish` when it was closed before the background download ended."""
         ios_bridge._ensure_bridge()

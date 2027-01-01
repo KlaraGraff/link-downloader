@@ -8,6 +8,8 @@ import Photos
 @MainActor
 final class LoginViewModel {
     private let authService: any AuthService
+    /// Signs out in the browser inside the app, which keeps its own cookies.
+    private let clearBrowserLogins: @MainActor (BrowserLoginScope) async -> Void
 
     var biliAccount: BiliAccountStatus = BiliAccountStatus()
     var biliQRImageURL: URL?
@@ -31,8 +33,12 @@ final class LoginViewModel {
 
     @ObservationIgnored nonisolated(unsafe) private var biliQRPollTask: Task<Void, Never>?
 
-    init(authService: any AuthService = FakeAuthService()) {
+    init(
+        authService: any AuthService = FakeAuthService(),
+        clearBrowserLogins: @escaping @MainActor (BrowserLoginScope) async -> Void = { await $0.clearAppBrowser() }
+    ) {
         self.authService = authService
+        self.clearBrowserLogins = clearBrowserLogins
     }
 
     deinit {
@@ -167,6 +173,7 @@ final class LoginViewModel {
 
     func logoutBili() async {
         stopBiliQRPolling()
+        await clearBrowserLogins(.only(Self.browserDomains(for: "bilibili.com")))
         biliAccount = await authService.logoutBili()
         biliQRImageURL = nil
         biliQRPollStatus = nil
@@ -190,6 +197,12 @@ final class LoginViewModel {
     }
 
     func clearCookies(site: String? = nil) async throws {
+        // Otherwise the next web login finds the old session, saves it again and closes by itself.
+        if let site, !site.isEmpty {
+            await clearBrowserLogins(.only(Self.browserDomains(for: site)))
+        } else {
+            await clearBrowserLogins(.allExcept(Self.browserDomains(for: "bilibili.com"))) // it has its own log out button
+        }
         cookieSites = try await authService.clearCookies(site: site)
         if let site, !site.isEmpty {
             loginCheckResults.removeValue(forKey: site)
@@ -259,6 +272,33 @@ final class LoginViewModel {
         default:
             return [normalized]
         }
+    }
+
+    /// Every domain that keeps a site's login in the browser, as in SITES in app/login_check.py.
+    nonisolated static func browserDomains(for site: String) -> [String] {
+        switch site.lowercased() {
+        case "weibo.com":
+            return ["weibo.com", "weibo.cn", "sina.com.cn"]
+        case "youtube.com", "youtube":
+            return ["youtube.com", "google.com"]
+        default:
+            return domains(for: site)
+        }
+    }
+
+    /// True for endings such as "com.br" that many sites share. A key like that would hand one site's cookies to all others.
+    nonisolated static func isSharedEnding(_ domain: String) -> Bool {
+        let parts = domain.split(separator: ".")
+        let kinds: Set<Substring> = ["ac", "co", "com", "edu", "go", "gob", "gov", "mil", "ne", "net", "nom", "or", "org"]
+        return parts.count == 2 && parts[1].count == 2 && kinds.contains(parts[0])
+    }
+
+    /// The site whose cookies a web login saves or clears. WebKit knows every shared ending and names its records by the
+    /// real site ("example.me.uk", never "me.uk"). Nil when it has nothing for a typed address: better than guessing.
+    nonisolated static func browserSite(for preset: WebLoginSitePreset, in browserSites: [String]) -> String? {
+        if WebLoginSitePreset.presets.contains(where: { $0.site == preset.site }) { return preset.site }
+        guard let host = preset.loginURL.host?.lowercased() else { return nil }
+        return browserSites.first { host == $0 || host.hasSuffix(".\($0)") }
     }
 
     /// Cookie names whose presence indicates a completed login for auto-detection.
@@ -363,13 +403,30 @@ final class LoginViewModel {
         let parts = host.split(separator: ".").map(String.init)
         guard parts.count >= 2 else { return nil }
         let lastTwo = parts.suffix(2).joined(separator: ".")
-        let secondLevelTLDs: Set<String> = ["co.uk", "com.cn", "com.hk", "com.tw", "co.jp", "co.kr", "com.au"]
         let siteKey: String
-        if parts.count >= 3, secondLevelTLDs.contains(lastTwo) {
+        if isSharedEnding(lastTwo) {
+            guard parts.count >= 3 else { return nil }
             siteKey = parts.suffix(3).joined(separator: ".")
         } else {
             siteKey = lastTwo
         }
         return WebLoginSitePreset(site: siteKey, displayName: siteKey, loginURL: url)
+    }
+}
+
+/// Which websites to sign out of in the browser inside the app.
+enum BrowserLoginScope: Equatable, Sendable {
+    case only([String])
+    case allExcept([String])
+
+    func contains(_ domain: String) -> Bool {
+        let domain = domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        func belongs(to sites: [String]) -> Bool {
+            sites.contains { domain == $0 || domain.hasSuffix(".\($0)") }
+        }
+        switch self {
+        case .only(let sites): return belongs(to: sites)
+        case .allExcept(let sites): return !belongs(to: sites)
+        }
     }
 }

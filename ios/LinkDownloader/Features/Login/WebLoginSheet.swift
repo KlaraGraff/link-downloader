@@ -42,7 +42,7 @@ struct WebLoginSheet: View {
 
                 WebLoginWebView(
                     initialURL: startURL,
-                    domainsToClear: clearExistingCookies ? LoginViewModel.domains(for: preset.site) : [],
+                    presetToClear: clearExistingCookies ? preset : nil,
                     controller: webController
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -96,7 +96,7 @@ struct WebLoginSheet: View {
 
                     Button {
                         Task {
-                            await webController.clearCookies(forDomains: LoginViewModel.domains(for: preset.site))
+                            await webController.clearLogin(for: preset)
                             webController.load(url: startURL)
                             bannerText = "已清除网页旧登录缓存，请重新登录"
                         }
@@ -203,8 +203,9 @@ struct WebLoginSheet: View {
             return
         }
 
-        let domains = LoginViewModel.domains(for: preset.site)
-        let grouped = LoginViewModel.filterAndGroupCookies(cookies, forDomains: domains)
+        let site = await webController.browserSite(for: preset) ?? ""
+        let domains = LoginViewModel.domains(for: site)
+        let grouped = LoginViewModel.filterAndGroupCookies(cookies, forDomains: domains) // nothing for an empty site
         let hasRequired = keyCookieNames.isEmpty || LoginViewModel.hasKeyLoginCookie(in: grouped, site: preset.site)
         guard !grouped.isEmpty && hasRequired else {
             if manual {
@@ -215,8 +216,8 @@ struct WebLoginSheet: View {
 
         bannerText = "正在加密保存 \(preset.displayName) 的 Cookie…"
         do {
-            try await viewModel.saveSiteCookies(site: preset.site, cookiesByDomain: grouped)
-            let check = await viewModel.testLogin(site: preset.site)
+            try await viewModel.saveSiteCookies(site: site, cookiesByDomain: grouped)
+            let check = await viewModel.testLogin(site: site)
             if check.state == .bad {
                 bannerText = "\(preset.displayName) 提示尚未完成登录（\(check.text)），请确认页面验证后再点「完成」。"
                 return
@@ -272,26 +273,45 @@ private final class WebLoginController {
         }
     }
 
-    func clearCookies(forDomains domains: [String]) async {
-        guard let store = webView?.configuration.websiteDataStore.httpCookieStore else { return }
-        let normalized = domains.map { $0.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
-        let cookies = await fetchAllCookies()
-        for cookie in cookies {
-            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            if normalized.contains(where: { domain == $0 || domain.hasSuffix(".\($0)") }) {
-                await withCheckedContinuation { continuation in
-                    store.delete(cookie) {
-                        continuation.resume()
-                    }
-                }
-            }
+    func browserSite(for preset: WebLoginSitePreset) async -> String? {
+        guard let store = webView?.configuration.websiteDataStore else { return nil }
+        return LoginViewModel.browserSite(for: preset, in: await store.siteNames())
+    }
+
+    func clearLogin(for preset: WebLoginSitePreset) async {
+        guard let store = webView?.configuration.websiteDataStore, let site = await browserSite(for: preset) else { return }
+        await BrowserLoginScope.only(LoginViewModel.browserDomains(for: site)).clear(in: store)
+    }
+}
+
+extension WKWebsiteDataStore {
+    func siteNames() async -> [String] {
+        await dataRecords(ofTypes: Self.allWebsiteDataTypes()).map { $0.displayName.lowercased() }
+    }
+}
+
+extension BrowserLoginScope {
+    @MainActor
+    func clearAppBrowser() async {
+        guard AppLaunchMode.current == .live else { return } // tests use a store of their own
+        await clear(in: .default())
+    }
+
+    /// Some sites also keep their login in local storage, so cookies alone are not enough.
+    @MainActor
+    func clear(in store: WKWebsiteDataStore) async {
+        for cookie in await store.httpCookieStore.allCookies() where contains(cookie.domain) {
+            await store.httpCookieStore.deleteCookie(cookie)
         }
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        let records = await store.dataRecords(ofTypes: types).filter { contains($0.displayName) }
+        await store.removeData(ofTypes: types, for: records)
     }
 }
 
 private struct WebLoginWebView: UIViewRepresentable {
     let initialURL: URL
-    let domainsToClear: [String]
+    let presetToClear: WebLoginSitePreset?
     let controller: WebLoginController
 
     func makeCoordinator() -> Coordinator {
@@ -311,15 +331,14 @@ private struct WebLoginWebView: UIViewRepresentable {
         context.coordinator.observe(webView)
         controller.webView = webView
 
-        if domainsToClear.isEmpty {
-            webView.load(URLRequest(url: initialURL))
-        } else {
+        if let presetToClear {
             let url = initialURL
-            let domains = domainsToClear
             Task { @MainActor in
-                await controller.clearCookies(forDomains: domains)
+                await controller.clearLogin(for: presetToClear)
                 webView.load(URLRequest(url: url))
             }
+        } else {
+            webView.load(URLRequest(url: initialURL))
         }
         return webView
     }

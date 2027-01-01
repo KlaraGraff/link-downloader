@@ -13,9 +13,10 @@ private struct HookedPreferences: PreferencesStore {
 
 final class LiveBackgroundTransferTests: XCTestCase {
     private func saveTestPlan(id: String, part: URL, total: Int64, pre: Int64 = 0,
-                              finish: BackgroundFinishPlan? = nil, urls: [String] = [], paths: StoragePaths) throws {
+                              finish: BackgroundFinishPlan? = nil, urls: [String] = [],
+                              headers: [String: String] = [:], paths: StoragePaths) throws {
         let stream = BackgroundHandoffStreamMeta(
-            streamIndex: 0, urlCandidates: urls, partFilePath: part.path, stateFilePath: part.path + ".vdstate",
+            streamIndex: 0, urlCandidates: urls, headers: headers, partFilePath: part.path, stateFilePath: part.path + ".vdstate",
             totalBytes: total, preHandoffDownloadedBytes: pre
         )
         try BackgroundHandoffPlanStore.save(BackgroundHandoffPlan(
@@ -877,6 +878,25 @@ final class LiveBackgroundTransferTests: XCTestCase {
         } catch is Ended {}
     }
 
+    func testAPlanWithALoginFromAnOlderVersionAsksForNothingMore() async throws {
+        let url = try XCTUnwrap(URL(string: "https://cdn.example.test/old-login-\(UUID().uuidString).mp4"))
+        RangeMockURLProtocol.register(url: url, data: Data(count: 32_000), delayMs: 0)
+        defer { RangeMockURLProtocol.unregister(url: url) }
+        do {
+            try await exerciseRelaunchAfterBackgroundFinish(
+                finish: Self.matchingFinish, saves: true, lastPartURLs: [url], headers: ["Cookie": "session=fake"],
+                launch: { queue, _ in
+                    await queue.recoverAfterLaunch()
+                    await queue.resume(taskID: "bg-launch-task")
+                    try await waitForStatus(.failed, in: queue)
+                    let message = await queue.tasks().first?.errorMessage
+                    XCTAssertEqual(message?.contains("重新解析"), true)
+                    throw Ended()
+                })
+        } catch is Ended {}
+        XCTAssertEqual(RangeMockURLProtocol.metrics(for: url).totalRequests, 0)
+    }
+
     #if canImport(Darwin)
     /// The only relaunch test with a real background session, under its own name. Another process answers for it, which
     /// can take minutes on a busy Mac, so this says nothing about speed.
@@ -1061,6 +1081,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
         lastPartIsLate: Bool = false,
         lastPartURLs: [URL] = [],
         lastPartCount: Int = 1,
+        headers: [String: String] = [:],
         session: URLSessionConfiguration? = nil,
         freeSpace: @escaping LiveDownloadQueue.AvailableDiskSpaceProvider = { _ in nil },
         onImport: @escaping @Sendable () async -> Void = {},
@@ -1149,7 +1170,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
 
         try Data("audio".utf8).write(to: workDir.appendingPathComponent("audio.m4a"))
         try saveTestPlan(id: taskID, part: partURL, total: Int64(totalSize), pre: 16_000, finish: finish,
-                         urls: lastPartURLs.map(\.absoluteString), paths: paths)
+                         urls: lastPartURLs.map(\.absoluteString), headers: headers, paths: paths)
         let runtime = Tier2EndToEndMockRuntime(
             fullPayload: fullPayload,
             initialDownloadedBytes: 16_000,

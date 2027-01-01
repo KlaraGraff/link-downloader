@@ -677,7 +677,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             } else {
                 continue
             }
-            guard let firstURL = candidates.first.flatMap(URL.init(string:)) else { continue }
+            guard !Self.carriesLogin(headers), let firstURL = candidates.first.flatMap(URL.init(string:)) else { continue }
 
             let downloadTask = createDownloadTask(
                 in: urlSession,
@@ -1153,6 +1153,12 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         return newSession
     }
 
+    /// Plans from older versions may hold a login cookie, which would go to every backup address and along redirects.
+    /// Nothing new is asked for with such a plan: the download ends, and the app goes on with it or asks for a new parse.
+    private static func carriesLogin(_ headers: [String: String]) -> Bool {
+        headers.keys.contains { $0.lowercased() == "cookie" }
+    }
+
     private func createDownloadTask(
         in urlSession: URLSession,
         url: URL,
@@ -1378,7 +1384,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
                 // Retry on the next candidate URL if available (keeping this slot bounded).
                 let nextIndex = meta.urlIndex + 1
-                if nextIndex < meta.urlCandidates.count,
+                if !Self.carriesLogin(meta.headers), nextIndex < meta.urlCandidates.count,
                    let nextURL = URL(string: meta.urlCandidates[nextIndex]) {
                     let allowsCellular = await self.netGuard.allowsCellularAccess
                     let urlSession = self.getOrCreateURLSession()
