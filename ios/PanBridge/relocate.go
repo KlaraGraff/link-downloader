@@ -3,13 +3,13 @@ package panmobile
 import (
 	"encoding/json"
 	"log"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
 	"pandl/internal/fsutil"
+	"pandl/internal/queue"
 )
 
 var containerID = regexp.MustCompile(`^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$`)
@@ -46,7 +46,7 @@ func relocateSavedPaths(dataDir, downloadDir string) {
 }
 
 func rewriteSaved(path string, change func(map[string]json.RawMessage) bool) {
-	raw, err := os.ReadFile(path)
+	raw, err := queue.ReadSaved(path) // 被强制结束后，最近的修改还在日志里：合并好再换路径
 	if err != nil {
 		return
 	}
