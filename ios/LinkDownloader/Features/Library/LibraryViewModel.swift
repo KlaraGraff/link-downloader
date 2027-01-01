@@ -34,6 +34,7 @@ final class LibraryViewModel {
     private let library: any Library
     private let mediaSaver: any MediaSaver
     private let muxer: any Muxer
+    private let remover: HistoryRemover
 
     var mode: LibraryDisplayMode = .downloads
     var selectedSectionID: Int64?
@@ -52,17 +53,25 @@ final class LibraryViewModel {
     var isPreparingExport: Bool = false
     var errorMessage: String?
 
+    private(set) var isSelecting = false
+    /// Only ever holds records the user can see in the list.
+    private(set) var selectedIDs: Set<Int64> = []
+    private(set) var isRemoving = false
+
     private var previousActiveSectionKind: SectionKind?
 
     init(
         library: any Library = FakeLibrary(),
         mediaSaver: any MediaSaver = FakeMediaSaver(),
         muxer: any Muxer = FakeMuxer(),
+        photoDeleter: any PhotoDeleting = FakePhotoDeleter(),
+        paths: StoragePaths = .temporary(root: FileManager.default.temporaryDirectory),
         initialSectionID: Int64? = nil
     ) {
         self.library = library
         self.mediaSaver = mediaSaver
         self.muxer = muxer
+        remover = HistoryRemover(library: library, photos: photoDeleter, paths: paths)
         self.selectedSectionID = initialSectionID
     }
 
@@ -122,6 +131,8 @@ final class LibraryViewModel {
         counts = await fetchedCounts
         historyItems = await fetchedHistory
         parseRecords = await fetchedParses
+        selectedIDs.formIntersection(historyItems.map(\.id))
+        if mode != .downloads { endSelecting() }
         errorMessage = nil
     }
 
@@ -218,9 +229,42 @@ final class LibraryViewModel {
         await reload()
     }
 
-    func deleteHistory(id: Int64) async throws {
-        try await library.deleteHistory(id: id)
+    // MARK: - Selecting and deleting downloads
+
+    var selectedItems: [HistoryItem] { historyItems.filter { selectedIDs.contains($0.id) } }
+    var isEverythingSelected: Bool { !historyItems.isEmpty && selectedIDs.count == historyItems.count }
+
+    func beginSelecting(_ item: HistoryItem? = nil) {
+        isSelecting = true
+        selectedIDs = item.map { [$0.id] } ?? []
+    }
+
+    func endSelecting() {
+        isSelecting = false
+        selectedIDs = []
+    }
+
+    func toggleSelection(_ item: HistoryItem) {
+        if selectedIDs.remove(item.id) == nil { selectedIDs.insert(item.id) }
+    }
+
+    func toggleSelectAll() {
+        selectedIDs = isEverythingSelected ? [] : Set(historyItems.map(\.id))
+    }
+
+    func removalPlan(for items: [HistoryItem]) async throws -> HistoryRemovalPlan {
+        try await remover.plan(for: items)
+    }
+
+    /// Nil while another delete is still running.
+    func remove(_ plan: HistoryRemovalPlan, originals: Bool) async -> HistoryRemovalOutcome? {
+        guard !isRemoving else { return nil }
+        isRemoving = true
+        defer { isRemoving = false }
+        let outcome = await remover.remove(plan, originals: originals)
         await reload()
+        if outcome.stopped == nil, outcome.kept.isEmpty { endSelecting() }
+        return outcome
     }
 
     func clearHistory() async throws {

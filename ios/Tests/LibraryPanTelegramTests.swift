@@ -454,7 +454,11 @@ final class LibraryPanTelegramTests: XCTestCase {
         XCTAssertEqual(vm.parseRecords.first?.sectionID, 5)
 
         // Delete both
-        try await vm.deleteHistory(id: 1)
+        vm.beginSelecting(historyItem)
+        let plan = try await vm.removalPlan(for: vm.selectedItems)
+        let outcome = await vm.remove(plan, originals: false)
+        XCTAssertEqual(outcome?.removedCount, 1)
+        XCTAssertFalse(vm.isSelecting)
         try await vm.deleteParseRecord(id: 2)
         XCTAssertTrue(vm.historyItems.isEmpty)
         XCTAssertTrue(vm.parseRecords.isEmpty)
