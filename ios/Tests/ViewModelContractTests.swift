@@ -6,6 +6,18 @@ import XCTest
 
 @MainActor
 final class ViewModelContractTests: XCTestCase {
+    /// Python writes the history record while it parses (bridge_parse.py), under the video's own key.
+    func testHomeParseLeavesTheHistoryRecordToPython() async throws {
+        let library = FakeLibrary()
+        let vm = HomeViewModel(
+            parseService: FakeParseService(), downloadQueue: FakeDownloadQueue(), panEngine: FakePanEngine(), library: library)
+        await vm.submitVideoURLs(["https://example.com/video/1"])
+        try await Task.sleep(for: .milliseconds(300))
+        let records = await library.listParseRecords(query: "", kind: nil, sectionID: nil, limit: 10)
+        XCTAssertFalse(vm.cards.isEmpty)
+        XCTAssertTrue(records.isEmpty)
+    }
+
     func testHomeViewModelClassifiesAndEnqueuesLinks() async throws {
         let queue = FakeDownloadQueue()
         let vm = HomeViewModel(parseService: FakeParseService(), downloadQueue: queue, panEngine: FakePanEngine())

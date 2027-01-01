@@ -250,6 +250,32 @@ final class LoginSettingsQRHelpTests: XCTestCase {
         XCTAssertNil(vm.biliQRImageURL)
     }
 
+    /// Python reports a lost request as "error"; the user is in the Bilibili app at that moment.
+    func testLoginBiliQRPollingGoesOnAfterANetworkErrorAndStops() async {
+        let lost = QRLoginPollStatus(state: .error, message: "网络抖动")
+        let account = BiliAccountStatus(loggedIn: true, name: "小电视用户")
+        for (answers, loggedIn) in [([lost, lost, QRLoginPollStatus(state: .success, message: "", account: account)], true),
+                                    ([lost, QRLoginPollStatus(state: .expired, message: "")], false)] {
+            let auth = MockAuthService(pollSequence: answers)
+            let vm = LoginViewModel(authService: auth)
+            vm.startBiliQRPolling(intervalNanoseconds: 5_000_000)
+            for _ in 0..<100 where vm.isBiliQRPolling {
+                try? await Task.sleep(nanoseconds: 15_000_000)
+            }
+            let asked = await auth.pollCallCount
+            XCTAssertFalse(vm.isBiliQRPolling)
+            XCTAssertEqual(vm.biliAccount.loggedIn, loggedIn)
+            XCTAssertEqual(asked, answers.count)
+        }
+
+        // An answer that comes after the stop must not mark a new code as failed.
+        let vm = LoginViewModel(authService: MockAuthService(pollSequence: [lost]))
+        let late = Task { await vm.pollBiliQR() }
+        late.cancel()
+        _ = await late.value
+        XCTAssertNil(vm.biliQRPollStatus)
+    }
+
     func testLoginCookieExtractionFilteringAndManagement() async throws {
         let xCookie = HTTPCookie(properties: [
             .domain: ".x.com",

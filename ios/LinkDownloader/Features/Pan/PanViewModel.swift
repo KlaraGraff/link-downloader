@@ -544,6 +544,7 @@ final class PanViewModel {
         isActiveQRExpired = false
         activeQRStatusMessage = Self.browserAuthProviders.contains(provider) ? "请在浏览器完成授权…" : "正在获取二维码…"
         let qr = try await panEngine.startQRLogin(provider: provider)
+        try Task.checkCancellation() // the sheet was closed meanwhile
         activeQRLogin = (provider, qr)
         activeQRStatusMessage = qr.hint.isEmpty ? "等待扫码确认" : qr.hint
     }
@@ -560,6 +561,24 @@ final class PanViewModel {
             await refreshAccounts()
         }
         return res
+    }
+
+    /// Asks until the login is confirmed (true), or the code expired, was rejected or cancelled, or errors last (false).
+    func waitForQRLogin(interval: Duration = .seconds(2)) async -> Bool {
+        var failures = 0
+        while !Task.isCancelled, activeQRLogin != nil, failures < maxFailedLoginChecks {
+            try? await Task.sleep(for: interval)
+            guard !Task.isCancelled else { return false }
+            do {
+                guard let result = try await pollQRLogin() else { return false }
+                if result.status == .confirmed { return true }
+                if result.status == .expired || result.status == .error { return false }
+                failures = 0
+            } catch {
+                failures += 1
+            }
+        }
+        return false
     }
 
     func cancelQRLogin() {

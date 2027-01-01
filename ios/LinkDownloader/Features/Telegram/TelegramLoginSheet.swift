@@ -396,25 +396,21 @@ struct TelegramLoginSheet: View {
         stopQRPolling()
         localError = nil
         isBusy = true
-        Task {
-            defer { isBusy = false }
+        qrPollTask = Task { // one task from fetching the code to the last check, so that closing the sheet stops it all
             do {
+                defer { isBusy = false }
                 try await viewModel.startQRLogin()
-                startQRPolling()
             } catch {
-                localError = "获取二维码失败：\(error.localizedDescription)"
+                if !Task.isCancelled { localError = "获取二维码失败：\(error.localizedDescription)" }
+                return
             }
-        }
-    }
-
-    private func startQRPolling() {
-        stopQRPolling()
-        qrPollTask = Task {
-            while !Task.isCancelled && !viewModel.status.loggedIn {
+            var failures = 0
+            while !Task.isCancelled && !viewModel.status.loggedIn && failures < maxFailedLoginChecks {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
                 guard !Task.isCancelled else { break }
                 do {
                     let state = try await viewModel.pollLoginState()
+                    failures = 0
                     if viewModel.status.loggedIn || state.stage == "done" {
                         router.showToast("已登录 Telegram")
                         onLoggedIn()
@@ -429,7 +425,7 @@ struct TelegramLoginSheet: View {
                         break
                     }
                 } catch {
-                    break
+                    failures += 1
                 }
             }
         }
