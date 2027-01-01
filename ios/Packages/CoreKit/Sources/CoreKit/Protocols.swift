@@ -333,6 +333,8 @@ public protocol Library: Sendable {
     func searchHistory(query: String, sectionID: Int64?) async -> [HistoryItem]
     func recordDownload(mediaKey: String, optionIndex: Int, savedURI: String, sizeBytes: Int64, qualitySuffix: String, outputs: [SavedOutput]?) async throws
     func historyDetails(id: Int64, mediaInfoJSON: String, locationLabel: String) async throws -> [HistoryDetailRow]
+    /// Everything each download saved. Records from older versions are left out.
+    func historyOutputs(ids: [Int64]) async throws -> [Int64: [SavedOutput]]
     func renameHistory(id: Int64, title: String) async throws
     func moveHistory(id: Int64, sectionID: Int64?) async throws
     func deleteHistory(id: Int64) async throws

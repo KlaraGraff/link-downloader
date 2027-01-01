@@ -225,6 +225,23 @@ else:
         self.assertEqual([c.args for c in add.call_args_list],
                          [("k", 2, "photos://1", 3, "", outputs), ("k", 0, "photos://1", 0, "", "")])
 
+    def test_history_outputs_keep_old_records_readable(self):
+        from unittest.mock import patch
+        from app.history import History
+        ab = ios_bridge._ensure_bridge()
+        outputs = [{"uri": "photos://1", "role": "image"}, {"uri": "photos://2", "role": "image"}]
+        with tempfile.TemporaryDirectory() as folder:
+            history = History(os.path.join(folder, "history.db"))
+            with patch.object(ab, "_history", history):
+                old = history.add_record("k1", "t", "X", "", "", "720P", "photos://0", 1, meta={"desc": "d"})
+                new = history.add_record("k2", "t", "X", "", "", "720P", "photos://1", 1, count=2, meta={"outputs": outputs})
+                self.assertEqual(ios_bridge._fn_history_outputs({"ids": [old, new, 999]}),
+                                 [{"id": old, "outputs": None}, {"id": new, "outputs": outputs}, {"id": 999, "outputs": None}])
+                # The address older versions read stays in its own column.
+                self.assertEqual({r["id"]: r["filepath"] for r in ios_bridge._fn_history_list({})},
+                                 {old: "photos://0", new: "photos://1"})
+            history.conn.close()
+
     def test_history_details_returns_rows(self):
         from unittest.mock import patch
         ab = ios_bridge._ensure_bridge()

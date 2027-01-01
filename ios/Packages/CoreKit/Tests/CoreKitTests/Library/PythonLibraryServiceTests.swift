@@ -26,6 +26,8 @@ final class PythonLibraryServiceTests: XCTestCase {
         XCTAssertEqual(history[0].originalTitle, "原标题")
         XCTAssertEqual(history[0].savedURI, "photos://local-1")
         XCTAssertTrue(history[0].exists)
+        // Python writes seconds since 1970, so no time zone is involved.
+        XCTAssertEqual(history[0].createdAt, Date(timeIntervalSince1970: 1_700_000_000))
 
         let recent = await service.recentDownloads(limit: 1)
         XCTAssertEqual(recent.count, 1)

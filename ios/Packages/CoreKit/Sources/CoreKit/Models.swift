@@ -114,6 +114,7 @@ public enum PythonBridgeFunction {
     public static let historyAdd = "history_add"
     public static let historyList = "history_list"
     public static let historyDetails = "history_details"
+    public static let historyOutputs = "history_outputs"
     public static let historyRename = "history_rename"
     public static let historyMove = "history_move"
     public static let historyDelete = "history_delete"

@@ -1677,6 +1677,11 @@ def _fn_history_move(args: dict[str, Any]) -> Any:
     return {"ok": True}
 
 
+def _fn_history_outputs(args: dict[str, Any]) -> Any:
+    bridge = _ensure_bridge()
+    return [{"id": int(i), "outputs": json.loads(bridge.history_outputs(int(i)))} for i in args.get("ids") or []]
+
+
 def _fn_history_delete(args: dict[str, Any]) -> Any:
     _ensure_bridge().history_delete(int(args.get("row_id", args.get("id", 0))))
     return {"ok": True}
@@ -1963,6 +1968,7 @@ DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
     "history_details": _fn_history_details,
     "history_rename": _fn_history_rename,
     "history_move": _fn_history_move,
+    "history_outputs": _fn_history_outputs,
     "history_delete": _fn_history_delete,
     "history_clear": _fn_history_clear,
     "history_sections": _fn_history_sections,
