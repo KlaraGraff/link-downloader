@@ -109,21 +109,16 @@ struct LinkDownloaderApp: App {
                 .environment(environment)
                 .syncProxyLifecycle(environment: environment)
                 .alert(
-                    "下载任务列表有问题",
+                    environment.launchProblem?.title ?? "",
                     isPresented: Binding(
-                        get: { environment.taskListProblem != nil },
-                        set: { if !$0 { environment.dismissTaskListProblem() } }
+                        get: { environment.isLaunchProblemAlertPresented },
+                        set: { if !$0 { environment.hideLaunchProblem() } }
                     ),
-                    presenting: environment.taskListProblem
+                    presenting: environment.launchProblem
                 ) { _ in
-                    Button("好", role: .cancel) {}
+                    Button("好", role: .cancel) { environment.confirmLaunchProblem() }
                 } message: { problem in
-                    switch problem {
-                    case .damagedFileKept:
-                        Text("任务列表文件已损坏，部分或全部任务可能已丢失。原文件已保留。已保存的视频和下载记录不受影响。")
-                    case .unavailable:
-                        Text("暂时打不开任务列表，以前的任务没有显示。请检查存储空间，然后重新打开 App。")
-                    }
+                    Text(problem.message)
                 }
                 .onOpenURL { url in
                     router.handleIncomingURL(url)

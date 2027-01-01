@@ -352,7 +352,7 @@ final class PanViewModel {
             share.treeScan = scan
             await scan.value
         } else {
-            share.treeSearchNote = ""
+            share.treeSearchNote = partialSearchNote(for: share)
         }
 
         autoExpandMatchingFolders(in: share)
@@ -368,12 +368,20 @@ final class PanViewModel {
             if tree.isTruncated { // too big to read as a whole: don't start again on every letter
                 share.treeAskedDirIDs.formUnion(collectUnloadedDirIDs(in: share.rootNodes))
             }
-            let hasQuery = !share.trimmedLowerQuery.isEmpty
-            share.treeSearchNote = tree.hasFailures && hasQuery ? "部分目录扫描失败" : ""
+            let note = partialSearchNote(for: share)
+            share.treeSearchNote = share.trimmedLowerQuery.isEmpty ? "" :
+                note.isEmpty && tree.hasFailures ? "部分目录扫描失败" : note
         } catch {
             guard share.sessionID == sessionID else { return }
             share.treeSearchNote = share.trimmedLowerQuery.isEmpty ? "" : "部分目录扫描失败：\(error.localizedDescription)"
         }
+    }
+
+    /// Not empty while folders are left that the engine didn't reach before its limit of 20,000 entries.
+    private func partialSearchNote(for share: PanShareSessionModel) -> String {
+        guard !share.treeAskedDirIDs.isEmpty,
+              collectUnloadedDirIDs(in: share.rootNodes).contains(where: share.treeAskedDirIDs.contains) else { return "" }
+        return "文件太多，只搜了前 2 万个"
     }
 
     func visibleNodes(for share: PanShareSessionModel) -> [PanTreeNode] {
