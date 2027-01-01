@@ -917,7 +917,7 @@ class BoundedHistoryTest(unittest.TestCase):
         self.assertEqual(model.rows[view.currentIndex().row()]['id'], current)
 
     def test_list_sits_in_the_old_list_column(self):
-        for width in (700, 900, 1400):
+        for width in (700, 720, 900, 927, 1400):
             columns = []
             for flag in ('0', '1'):
                 os.environ['LD_BOUNDED_HISTORY'] = flag

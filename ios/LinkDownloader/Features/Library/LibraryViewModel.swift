@@ -27,15 +27,6 @@ struct PreparedMediaExport: Identifiable, Sendable {
     }
 }
 
-/// Outlives the history page: a delete goes on after the user leaves it.
-@Observable
-@MainActor
-final class HistoryRemovalState {
-    fileprivate(set) var isRunning = false
-    /// Shown by the root view as an alert.
-    var problem: HistoryRemovalOutcome?
-}
-
 /// ViewModel contract for `LibraryView` (owned and completed by WO-06).
 @Observable
 @MainActor

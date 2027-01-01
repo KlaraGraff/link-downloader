@@ -932,7 +932,7 @@ struct LibraryView: View {
             syncEnvironment(from: vm)
             env.refreshSidebarMetadata()   // also right when a search or section hides the rest
             let result = HistoryDeleteSheet.result(outcome)
-            if result.isAlert { env.historyRemoval.problem = outcome } else { router.showToast(result.message) }
+            if result.isAlert { env.historyRemoval.report(outcome) } else { router.showToast(result.message) }
         }
     }
 

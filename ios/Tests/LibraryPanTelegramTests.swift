@@ -2,6 +2,7 @@ import CoreKit
 import MediaKit
 import PanKit
 import Photos
+import UIKit
 import XCTest
 import os
 @testable import LinkDownloader
@@ -487,6 +488,61 @@ final class LibraryPanTelegramTests: XCTestCase {
         vm.searchQuery = ""
         await vm.reload()
         XCTAssertEqual(vm.historyItems.count, 3)
+    }
+
+    func testFailedDeleteWaitsForAnotherAlertAndComesBackUntilConfirmed() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let root = UIViewController()
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        func waitUntil(_ what: String, until done: () -> Bool) async throws {
+            for _ in 0..<100 where !done() { try await Task.sleep(for: .milliseconds(50)) }
+            XCTAssertTrue(done(), what)
+        }
+        func shown() -> UIAlertController? { root.presentedViewController as? UIAlertController }
+
+        let other = UIAlertController(title: "other", message: nil, preferredStyle: .alert)
+        root.present(other, animated: false)
+        try await waitUntil("other alert") { shown() === other && !other.isBeingPresented }
+
+        let state = HistoryRemovalState { root.presentedViewController ?? root }
+        let item = HistoryItem(id: 1, title: "视频", platform: "X", sourceURL: "", savedURI: "photos://1", sizeBytes: 1)
+        let vm = LibraryViewModel(library: FakeLibrary(history: [item]), photoDeleter: CancellingPhotoDeleter(state: state),
+                                  removal: state)
+        let plan = try await vm.removalPlan(for: [item])
+        let removed = await vm.remove(plan, originals: true)
+        let env = AppEnvironment()
+        env.historyRemoval = state
+        env.showLaunchProblem(LaunchProblem(taskList: nil, historyLost: true))
+        XCTAssertTrue(env.isLaunchProblemAlertPresented)
+
+        let task = state.report(try XCTUnwrap(removed))
+        state.report(try XCTUnwrap(removed)) // a second one is not lost
+        try await Task.sleep(for: .milliseconds(700))
+        XCTAssertTrue(shown() === other)
+        XCTAssertFalse(state.isAlertOnScreen)
+
+        other.dismiss(animated: false)
+        try await waitUntil("failed delete") { shown()?.title == "没有删除" && shown()?.isBeingPresented == false }
+        XCTAssertFalse(env.isLaunchProblemAlertPresented) // the message after the start waits now
+
+        let first = shown()
+        first?.dismiss(animated: false) // closed by iOS, not by a button
+        try await waitUntil("shown again") { shown() != nil && shown() !== first && shown()?.isBeingPresented == false }
+        XCTAssertEqual(state.problems.count, 2)
+
+        let second = shown()
+        second?.dismiss(animated: false)
+        state.confirm()
+        try await waitUntil("second failure") { shown() != nil && shown() !== second && shown()?.isBeingPresented == false }
+        state.confirm()
+        XCTAssertTrue(state.problems.isEmpty)
+        XCTAssertTrue(env.isLaunchProblemAlertPresented)
+        await task.value
+        shown()?.dismiss(animated: false)
     }
 
     /// The user says no to the system's question. While it is open, another page must see a delete running.

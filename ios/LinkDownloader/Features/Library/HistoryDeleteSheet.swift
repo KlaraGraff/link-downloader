@@ -1,6 +1,5 @@
 import CoreKit
 import SwiftUI
-import UIKit
 
 /// Asks before records are deleted. The system's own alert can't hold a switch, so this is a small sheet.
 struct HistoryDeleteSheet: View {
@@ -78,25 +77,5 @@ struct HistoryDeleteSheet: View {
         }
         let gone = outcome.alreadyGoneCount > 0 ? "，其中 \(outcome.alreadyGoneCount) 条有原文件没找到" : ""
         return ("已删除 \(outcome.removedCount) 条\(gone)", false)
-    }
-}
-
-extension View {
-    /// What a delete could not do. Attached to the root view, because the history page may be closed by then.
-    func historyRemovalAlert(_ state: HistoryRemovalState) -> some View {
-        alert(
-            state.problem?.stopped == nil ? "没有全部删除" : "没有删除",
-            isPresented: Binding(get: { state.problem != nil }, set: { if !$0 { state.problem = nil } }),
-            presenting: state.problem
-        ) { outcome in
-            if outcome.stopped == .noPhotoAccess {
-                Button("打开设置") {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                }
-            }
-            Button("好", role: .cancel) {}
-        } message: { outcome in
-            Text(HistoryDeleteSheet.result(outcome).message)
-        }
     }
 }
