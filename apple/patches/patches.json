@@ -512,8 +512,8 @@
         "pan/internal/queue/types.go",
         "pan/internal/queue/system_pause_test.go"
       ],
-      "max_changed_lines": 350,
-      "reason": "Only the queue can atomically distinguish user pauses from running transfers still cancelling and preserve failed jobs. The shared manager budget also covers A18 publication collision retries.",
+      "max_changed_lines": 385,
+      "reason": "Only the queue can atomically distinguish user pauses from running transfers still cancelling and preserve failed jobs. The shared manager budget also covers A18 publication collision retries. The saved list is handed over row by row to the journal of P47.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Provide durable system pause and resume operations for mobile network and lifecycle interruptions."
@@ -1095,6 +1095,31 @@
       "conflict_risk": "low",
       "verified_by": [
         "python -B -m unittest apple.macos.tests.test_cloud_renumber"
+      ],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P47",
+      "title": "Append changed Pan tasks instead of rewriting a long list",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos",
+        "ios",
+        "windows"
+      ],
+      "files": [
+        "pan/internal/queue/journal.go",
+        "pan/internal/queue/journal_test.go"
+      ],
+      "max_changed_lines": 570,
+      "reason": "Every task start, transfer record and cleanup rewrote the whole tasks.json, so the bytes written grew with the square of the number of tasks. Lists over 64 KB now append the changed rows, flushed, to a journal that belongs to one snapshot, and are rewritten when the journal outgrows it. The call in load.go is counted under P44, manager.go under P23. iOS reads the list through the same function when its container moved.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Keep the disk writes of big batches linear without weakening recovery after a kill."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python tools/release_check.py go"
       ],
       "removal_condition": "Merged upstream"
     }

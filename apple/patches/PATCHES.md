@@ -27,7 +27,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P19** | `b_upstream_pr` | `app/task_store.py`, `tools/offline/boundaries.py` | 150 | low | desktop task snapshot batching, estimated sizes in saved lists; test for P38 | Merged upstream |
 | **P20** | `c_local_only` | `.github/workflows/ci.yml` | 4 | low | none (P25 offscreen test) | Equivalent Apple-owned workflow |
 | **P22** | `b_upstream_pr` | `app/fastdl.py`, `app/clip.py`, `android/app/src/main/python/bridge_clip.py` | 80 | low | upstream PR candidate for strict iOS range validation | Merged upstream |
-| **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 350 | low | system-owned mobile pauses (A14, plus A18 publication retries) | Merged upstream |
+| **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 385 | low | system-owned mobile pauses (A14, plus A18 publication retries) | Merged upstream |
 | **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py`, `app/results_page.py` | 245 | medium | on by default on macOS, `LD_DEFER_TASK_CARDS=0` restores the old list (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
 | **P25** | `c_local_only` | new `app/task_viewport.py` | 280 | medium | macOS viewport, on by default with P24 (integration in P07 and P24) | Native macOS list or upstream equivalent |
 | **P26** | `b_upstream_pr` | `app/task_files.py`, `app/fastfd.py`, `app/ffdl.py`, `app/ffprog.py`, `app/fragfix.py`, `pan/internal/fsutil/publish_other.go` | 770 | low | A18 exclusive publication on unsupported volumes, plus saved file identities that follow a renumbered volume and finished files flushed before their final name and moves undone after a disk error and temporary files found again after a kill and pieces paused at their very end fetched again (start and stop hooks in P01, exit wait in P19) | Merged upstream |
@@ -50,6 +50,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P44** | `b_upstream_pr` | `pan/internal/queue/load.go`, new `pan/internal/queue/torrent_pause_kill_test.go`, new `pan/internal/engine/wrong_answer_test.go` | 560 | low | not prepared yet (torrent progress after a kill, wrong answers from a download server; the other lines are in P23, P27 and P37) | Merged upstream |
 | **P45** | `b_upstream_pr` | `app/comments.py` | 26 | low | not prepared yet (comments read before an error are kept, half emoji dropped) | Merged upstream |
 | **P46** | `b_upstream_pr` | `app/gdrive.py` | 15 | low | not prepared yet (queued Drive uploads and uploaded marks follow a renumbered volume) | Merged upstream |
+| **P47** | `b_upstream_pr` | new `pan/internal/queue/journal.go`, new `pan/internal/queue/journal_test.go` | 570 | low | not prepared yet (changed Pan tasks are appended to a journal instead of rewriting a long list; calls in P23 and P44) | Merged upstream |
 
 ### P30 notes
 
