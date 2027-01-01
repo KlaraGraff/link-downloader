@@ -1676,7 +1676,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                 optionIndex: usedIndex,
                 savedURI: saved.primaryURI,
                 sizeBytes: saved.fileSizeBytes,
-                qualitySuffix: qualitySuffix
+                qualitySuffix: qualitySuffix,
+                outputs: saved.outputs
             )
         }
 
@@ -1758,7 +1759,8 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         if let handle {
             try? await library.recordDownload(mediaKey: handle, optionIndex: usedIndex,
-                                              savedURI: saved.primaryURI, sizeBytes: saved.fileSizeBytes, qualitySuffix: "")
+                                              savedURI: saved.primaryURI, sizeBytes: saved.fileSizeBytes, qualitySuffix: "",
+                                              outputs: saved.outputs)
         }
 
         await cleanupWorkArtifacts(for: record)

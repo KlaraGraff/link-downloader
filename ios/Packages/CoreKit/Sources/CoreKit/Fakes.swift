@@ -778,7 +778,7 @@ public actor FakeLibrary: Library {
         }
     }
 
-    public func recordDownload(mediaKey: String, optionIndex: Int, savedURI: String, sizeBytes: Int64, qualitySuffix: String) async throws {
+    public func recordDownload(mediaKey: String, optionIndex: Int, savedURI: String, sizeBytes: Int64, qualitySuffix: String, outputs: [SavedOutput]?) async throws {
         nextID += 1
         let item = HistoryItem(
             id: nextID,

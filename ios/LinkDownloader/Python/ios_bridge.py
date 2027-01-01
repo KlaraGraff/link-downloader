@@ -1642,6 +1642,7 @@ def _fn_history_add(args: dict[str, Any]) -> Any:
         str(args.get("uri") or ""),
         int(args.get("size", 0)),
         str(args.get("suffix") or ""),
+        str(args.get("outputs") or ""),
     )
     return {"ok": True}
 
