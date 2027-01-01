@@ -92,12 +92,12 @@ private actor MockPanEngine: PanEngine {
         ]
     }
 
-    func listTree(sessionID: String, ids: [String]) async throws -> [String: [PanShareEntry]] {
+    func listTree(sessionID: String, ids: [String]) async throws -> PanShareTree {
         listTreeCallCount += 1
-        return ["dir-videos": [
+        return PanShareTree(folders: ["dir-videos": [
             PanShareEntry(id: "dir-videos-ep1", name: "Episode_01.mp4", isDirectory: false, sizeBytes: 50_000_000, relativePath: "高清视频/Episode_01.mp4"),
             PanShareEntry(id: "dir-videos-special", name: "Special_Bonus.mkv", isDirectory: false, sizeBytes: 80_000_000, relativePath: "高清视频/Special_Bonus.mkv")
-        ]]
+        ]])
     }
 
     func addShareTasks(sessionID: String, entries: [PanShareEntry], saveDir: String) async throws -> PanAddTasksResult {

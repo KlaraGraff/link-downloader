@@ -193,7 +193,8 @@ struct PanShareCardView: View {
                 Text(share.treeSearchNote)
                     .font(.caption)
                     .foregroundStyle(palette.textTertiary)
-            } else if !share.trimmedLowerQuery.isEmpty {
+            }
+            if !share.isSearchingTree, !share.trimmedLowerQuery.isEmpty {
                 let hits = viewModel.searchHitCount(for: share)
                 HStack(spacing: 10) {
                     Text("找到 \(hits) 个匹配项")

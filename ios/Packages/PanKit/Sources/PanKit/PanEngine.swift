@@ -31,8 +31,8 @@ public protocol PanEngine: Sendable {
     func openShare(link: PanLink, password: String?) async throws -> PanOpenShareResult
     func listShare(url: String, code: String?) async throws -> [PanShareEntry]
     func listDir(sessionID: String, dirID: String) async throws -> [PanShareEntry]
-    /// The entries of every folder below `ids` (and of `ids`), by folder id. Folders that could not be read are missing.
-    func listTree(sessionID: String, ids: [String]) async throws -> [String: [PanShareEntry]]
+    /// Reads the folders `ids` and every level below them.
+    func listTree(sessionID: String, ids: [String]) async throws -> PanShareTree
     func addShareTasks(sessionID: String, entries: [PanShareEntry], saveDir: String) async throws -> PanAddTasksResult
     func closeShare(sessionID: String) async
     func downloadNote(sessionID: String) async throws -> String
@@ -241,9 +241,9 @@ public actor FakePanEngine: PanEngine {
         ]
     }
 
-    public func listTree(sessionID: String, ids: [String]) async throws -> [String: [PanShareEntry]] {
-        guard let id = ids.first else { return [:] }
-        return [id: try await listDir(sessionID: sessionID, dirID: id)]
+    public func listTree(sessionID: String, ids: [String]) async throws -> PanShareTree {
+        guard let id = ids.first else { return PanShareTree() }
+        return PanShareTree(folders: [id: try await listDir(sessionID: sessionID, dirID: id)])
     }
 
     public func addShareTasks(sessionID: String, entries: [PanShareEntry], saveDir: String) async throws -> PanAddTasksResult {

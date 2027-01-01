@@ -310,7 +310,7 @@ public actor LivePanEngine: PanEngine {
         return wire.map { $0.toDomain() }
     }
 
-    public func listTree(sessionID: String, ids: [String]) async throws -> [String: [PanShareEntry]] {
+    public func listTree(sessionID: String, ids: [String]) async throws -> PanShareTree {
         struct Params: Encodable {
             let sessionId: String
             let ids: [String]
@@ -321,7 +321,11 @@ public actor LivePanEngine: PanEngine {
             timeout: config.longRequestTimeout
         )
         let tree = try PanWireParser.decodeResult(WireTreeResult.self, from: data, method: "listTree")
-        return (tree.dirs ?? [:]).mapValues { $0.map { $0.toDomain() } }
+        return PanShareTree(
+            folders: (tree.dirs ?? [:]).mapValues { $0.map { $0.toDomain() } },
+            hasFailures: (tree.failed ?? 0) > 0,
+            isTruncated: tree.truncated ?? false
+        )
     }
 
     public func addShareTasks(sessionID: String, entries: [PanShareEntry], saveDir: String) async throws -> PanAddTasksResult {

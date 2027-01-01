@@ -351,6 +351,8 @@ final class PanViewModel {
             let scan = Task { await scanTree(of: share, dirIDs: unloadedIDs) }
             share.treeScan = scan
             await scan.value
+        } else {
+            share.treeSearchNote = ""
         }
 
         autoExpandMatchingFolders(in: share)
@@ -360,12 +362,14 @@ final class PanViewModel {
         let sessionID = share.sessionID
         defer { share.treeScan = nil }
         do {
-            let dirs = try await panEngine.listTree(sessionID: sessionID, ids: dirIDs)
+            let tree = try await panEngine.listTree(sessionID: sessionID, ids: dirIDs)
             guard share.sessionID == sessionID else { return } // the share was opened again meanwhile
-            attachTree(dirs, to: share.rootNodes)
-            share.treeAskedDirIDs.formUnion(dirIDs)
-            share.treeAskedDirIDs.formUnion(collectUnloadedDirIDs(in: share.rootNodes))
-            share.treeSearchNote = ""
+            attachTree(tree.folders, to: share.rootNodes)
+            if tree.isTruncated { // too big to read as a whole: don't start again on every letter
+                share.treeAskedDirIDs.formUnion(collectUnloadedDirIDs(in: share.rootNodes))
+            }
+            let hasQuery = !share.trimmedLowerQuery.isEmpty
+            share.treeSearchNote = tree.hasFailures && hasQuery ? "部分目录扫描失败" : ""
         } catch {
             guard share.sessionID == sessionID else { return }
             share.treeSearchNote = share.trimmedLowerQuery.isEmpty ? "" : "部分目录扫描失败：\(error.localizedDescription)"

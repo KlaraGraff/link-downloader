@@ -98,6 +98,20 @@ public struct PanDetectResult: Sendable, Equatable, Codable {
     }
 }
 
+/// What `listTree` has read, by folder id. A folder missing from `folders` could not be read.
+public struct PanShareTree: Sendable, Equatable {
+    public let folders: [String: [PanShareEntry]]
+    public let hasFailures: Bool
+    /// Too many entries: the engine stopped before the end.
+    public let isTruncated: Bool
+
+    public init(folders: [String: [PanShareEntry]] = [:], hasFailures: Bool = false, isTruncated: Bool = false) {
+        self.folders = folders
+        self.hasFailures = hasFailures
+        self.isTruncated = isTruncated
+    }
+}
+
 public struct PanShareEntry: Identifiable, Sendable, Equatable, Codable {
     public let id: String
     public let name: String

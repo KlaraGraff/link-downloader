@@ -52,6 +52,7 @@ private func entry(_ path: String, folder: Bool = false) -> String {
 private let opened = #"{"sessionId":"s","provider":"mega","title":"A","entries":[\#(entry("A", folder: true))]}"#
 private let listA = "[\(entry("A/keep.txt")),\(entry("A/B", folder: true)),\(entry("A/empty", folder: true)),\(entry("A/unread", folder: true))]"
 private let tree = #"{"dirs":{"A":\#(listA),"B":[\#(entry("A/B/1.mp4")),\#(entry("A/B/2.mp4"))],"empty":[]},"failed":1}"#
+private let wholeTree = tree.replacingOccurrences(of: #""empty":[]},"failed":1"#, with: #""empty":[],"unread":[]}"#)
 
 @MainActor
 final class PanSearchAndScanTests: XCTestCase {
@@ -79,7 +80,7 @@ final class PanSearchAndScanTests: XCTestCase {
         }
         await vm.searchInShare(shareID: share.id, query: "mp4")
         XCTAssertEqual(vm.searchHitCount(for: share), 2)
-        XCTAssertEqual(share.treeSearchNote, "")
+        XCTAssertEqual(share.treeSearchNote, "部分目录扫描失败")
         await vm.toggleCheck(shareID: share.id, nodeID: "2.mp4")
         await vm.searchInShare(shareID: share.id, query: "")
         _ = try await vm.enqueueSelected(shareID: share.id)
@@ -94,9 +95,10 @@ final class PanSearchAndScanTests: XCTestCase {
         _ = try await vm.enqueueSelected(shareID: share.id)
         XCTAssertEqual(sentIDs(go), ["keep.txt", "empty"])
 
-        // What the scan has read, or could not read, is not asked again.
+        // Everything is read now: no second scan, and no old error.
         await vm.searchInShare(shareID: share.id, query: "late")
         XCTAssertEqual(vm.searchHitCount(for: share), 1)
+        XCTAssertEqual(share.treeSearchNote, "")
         XCTAssertEqual(go.calls("listTree").count, 1)
     }
 
@@ -116,7 +118,7 @@ final class PanSearchAndScanTests: XCTestCase {
     func testTypingDuringAScanStillFindsFilesAndReadsTheShareOnce() async throws {
         let (go, vm, share) = try await openShare { go, id, method, _ in
             guard method == "listTree" else { return }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { go.reply(id, tree) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { go.reply(id, wholeTree) }
         }
         let first = Task { await vm.searchInShare(shareID: share.id, query: "m") }
         try await Task.sleep(for: .milliseconds(100))
@@ -125,7 +127,6 @@ final class PanSearchAndScanTests: XCTestCase {
 
         XCTAssertEqual(vm.searchHitCount(for: share), 2)
         XCTAssertTrue(vm.visibleNodes(for: share).contains { $0.id == "1.mp4" })
-        XCTAssertEqual(share.treeSearchNote, "")
         XCTAssertFalse(share.isSearchingTree)
         XCTAssertEqual(go.calls("listTree").count, 1)
     }
@@ -133,14 +134,31 @@ final class PanSearchAndScanTests: XCTestCase {
     func testSearchAfterAFailedScanReadsTheFoldersAgain() async throws {
         let (go, vm, share) = try await openShare { go, id, method, _ in
             guard method == "listTree" else { return }
-            if go.calls(method).count == 1 { go.fail(id) } else { go.reply(id, tree) }
+            switch go.calls(method).count {
+            case 1: go.fail(id) // the whole request
+            case 2: go.reply(id, #"{"dirs":{},"failed":1}"#) // how the engine reports unreadable folders
+            default: go.reply(id, tree)
+            }
         }
+        await vm.searchInShare(shareID: share.id, query: "m")
+        XCTAssertTrue(share.treeSearchNote.hasPrefix("部分目录扫描失败"))
         await vm.searchInShare(shareID: share.id, query: "mp")
         XCTAssertTrue(share.treeSearchNote.hasPrefix("部分目录扫描失败"))
         await vm.searchInShare(shareID: share.id, query: "mp4")
         XCTAssertEqual(vm.searchHitCount(for: share), 2)
+        XCTAssertEqual(go.calls("listTree").count, 3)
+        await vm.searchInShare(shareID: share.id, query: "")
         XCTAssertEqual(share.treeSearchNote, "")
-        XCTAssertEqual(go.calls("listTree").count, 2)
+    }
+
+    func testAShareTooBigToReadIsNotReadAgainOnEveryLetter() async throws {
+        let (go, vm, share) = try await openShare { go, id, method, _ in
+            if method == "listTree" { go.reply(id, #"{"dirs":{"A":\#(listA)},"truncated":true}"#) }
+        }
+        await vm.searchInShare(shareID: share.id, query: "kee")
+        await vm.searchInShare(shareID: share.id, query: "keep")
+        XCTAssertEqual(vm.searchHitCount(for: share), 1)
+        XCTAssertEqual(go.calls("listTree").count, 1)
     }
 
     /// The engine answers a stopped scan with what it has read, and the next scan goes on behind it.
