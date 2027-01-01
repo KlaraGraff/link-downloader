@@ -12,7 +12,7 @@ import (
 
 // 每个文件读一次。能认出的记录照常用，坏的部分随整个原件另存；备份失败时不能让空表覆盖原件。
 func readSaved(path string, load func(map[string]json.RawMessage) bool) error {
-	raw, err := os.ReadFile(path)
+	raw, err := ReadSaved(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}

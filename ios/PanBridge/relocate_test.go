@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
@@ -213,6 +214,16 @@ func TestRelocateKeepsEverythingElse(t *testing.T) {
 	decode(strings.ReplaceAll(save, oldID, newID), &want)
 	if fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("改动了别的内容：\n%v\n%v", got, want)
+	}
+
+	// 被强制结束后，最近的修改还在日志里：换路径时不能丢。
+	record := `{"set":[{"id":"b","saveDir":"` + old + `","status":"running"}]}`
+	line := fmt.Sprintf("%08x %s\n", crc32.ChecksumIEEE([]byte(record)), record)
+	_ = os.WriteFile(tasks, []byte(`{"tasks":[{"id":"a","saveDir":"`+old+`"},{"id":"b","saveDir":"`+old+`","status":"queued"}],"journal":"x1"}`), 0o600)
+	_ = os.WriteFile(tasks+".journal-x1", []byte(line), 0o600)
+	relocateSavedPaths(dir, current)
+	if got := read(); strings.Contains(got, oldID) || !strings.Contains(got, "running") || strings.Contains(got, "journal") {
+		t.Errorf("日志里的修改没有合并：%s", got)
 	}
 
 	// 已经是现在的位置、读不懂的文件：一个字节都不改。

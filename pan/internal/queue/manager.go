@@ -89,6 +89,7 @@ type Manager struct {
 	saveMu      sync.Mutex    // 串行写 tasks.json，不能拿着 mu 等它
 	generation  uint64        // 每次修改递增，写入期间的新修改不能被提前确认
 	dirty       bool          // 有还没存盘的修改
+	journal     taskJournal   // 由 saveMu 保护
 	saverDone   chan struct{}
 	stopTick    chan struct{}
 	tickDone    chan struct{}
@@ -276,7 +277,7 @@ func (m *Manager) shutdown() {
 	}
 	if data != nil {
 		m.saveMu.Lock() // 停止接收写入以后，串行写最后一份快照。
-		if err := fsutil.WriteFileAtomic(m.tasksPath(), data); err != nil {
+		if err := m.journal.writeWhole(m.tasksPath(), data, false); err != nil {
 			log.Printf("保存任务列表失败：%v", err)
 		}
 		m.saveMu.Unlock()
@@ -1756,8 +1757,8 @@ func (m *Manager) tick(checkpoint bool) {
 	}
 }
 
-func (m *Manager) marshalLocked() []byte {
-	list := make([]*Task, 0, len(m.order))
+func (m *Manager) marshalLocked() *savedList {
+	list := &savedList{ids: slices.Clone(m.order), rows: make([]json.RawMessage, 0, len(m.order)), cleanups: json.RawMessage("[]")}
 	for _, id := range m.order {
 		t := m.tasks[id]
 		// A resolver can outlive the pause request. Persist the accepted intent
@@ -1768,17 +1769,21 @@ func (m *Manager) marshalLocked() []byte {
 			snapshot.Recheck = t.FilePath != ""
 			t = &snapshot
 		}
-		list = append(list, t)
+		row, err := json.Marshal(t)
+		if err != nil {
+			log.Printf("序列化任务列表失败：%v", err)
+			return nil
+		}
+		list.rows = append(list.rows, row)
 	}
-	data, err := json.Marshal(struct {
-		Tasks    []*Task   `json:"tasks"`
-		Cleanups []Cleanup `json:"cleanups,omitempty"`
-	}{list, m.cleanups})
-	if err != nil {
-		log.Printf("序列化任务列表失败：%v", err)
-		return nil
+	if len(m.cleanups) > 0 {
+		var err error
+		if list.cleanups, err = json.Marshal(m.cleanups); err != nil {
+			log.Printf("序列化任务列表失败：%v", err)
+			return nil
+		}
 	}
-	return data
+	return list
 }
 
 // saveInterval 是两次写盘之间的最短间隔：期间的多次修改合并成一次写盘（任务很多时很重要）。
@@ -1812,7 +1817,7 @@ func (m *Manager) writeLatest() error {
 	if data == nil {
 		return errors.New("无法序列化任务列表")
 	}
-	if err := fsutil.WriteFileAtomic(m.tasksPath(), data); err != nil {
+	if err := m.journal.write(m.tasksPath(), data); err != nil {
 		return err
 	}
 	m.mu.Lock()
