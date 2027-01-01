@@ -289,14 +289,14 @@ class HistoryPage:
         actions.addWidget(self.hist_send)
         self.hist_actions.hide()
         hv.addWidget(self.hist_actions)
-        v.addWidget(centered(head, COLUMN, (32, 0, 32, 0)))
+        v.addWidget(centered(head, COLUMN, (24, 0, 24, 0)))
         col = clear_widget()
         self.hist_list = QVBoxLayout(col)
         self.hist_list.setContentsMargins(0, 0, 0, 24)
         self.hist_list.setSpacing(0)
         self.hist_list.addStretch(1)
         lane = ui.SCROLL_LANE           # 和上面的标题、搜索框左右对齐
-        self.hist_scroll = scroll_area(centered(col, COLUMN, (32 - lane, 0, 32 - lane, 0)), bar='fluent_center')
+        self.hist_scroll = scroll_area(centered(col, COLUMN, (24 - lane, 0, 24 - lane, 0)), bar='fluent_center')
         self.hist_bounded_view = None
         if bounded_history_enabled(MAC):
             self.hist_bounded_view = HistoryListView()
