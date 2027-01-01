@@ -973,6 +973,30 @@
         "cd tools && python test_core_offline.py"
       ],
       "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P42",
+      "title": "Keep saved logins and the Mac account name private",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos",
+        "windows"
+      ],
+      "files": [
+        "app/core/session.py",
+        "app/core/redaction.py"
+      ],
+      "max_changed_lines": 20,
+      "reason": "yt-dlp wrote every cookie of a session, including logins saved in the app, back to the cookies.txt chosen in Settings; the file is now only read. Logs mask /Users/name like C:\\Users\\name.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Only read the user's cookies.txt, and mask the account name in macOS paths."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python -B -m unittest apple.macos.tests.test_login_privacy"
+      ],
+      "removal_condition": "Merged upstream"
     }
   ]
 }

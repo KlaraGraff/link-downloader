@@ -56,15 +56,8 @@ def new_ydl(opts, cookies=()):
     from_browser = opts.pop(core._BROWSER_KEY, None)
     no_login = opts.pop(core._NO_LOGIN_KEY, ())
     ydl = y.YoutubeDL(opts, auto_init=False)
-    stopped = opts.get('vd_reparse_stop')
-    if stopped and opts.get('cookiefile'):
-        # yt-dlp 关闭时会回写文件。迟到的旧会话不能覆盖暂停后新导入的登录。
-        save = ydl.save_cookies
-
-        def save_if_current():
-            if not stopped():
-                save()
-        ydl.save_cookies = save_if_current
+    # yt-dlp 关闭时会把所有 Cookie 写回用户选的 cookies.txt，下面加进来的已保存登录就成了明文。这个文件只读不写。
+    ydl.save_cookies = lambda: None
     try:
         if hasattr(y.extractors, 'check_patch'):
             y.extractors.check_patch('urlopen')

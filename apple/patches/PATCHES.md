@@ -45,6 +45,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P39** | `b_upstream_pr` | `app/render_files.py` | 40 | low | not prepared yet (own GIF and danmaku output recognized on ExFAT and FAT; one more line in P26) | Merged upstream |
 | **P40** | `b_upstream_pr` | `app/core_update.py` | 20 | low | none (stop the startup update check from breaking the yt-dlp preload) | Merged upstream |
 | **P41** | `b_upstream_pr` | `tools/offline/ffmpeg.py`, `tools/offline/fast.py`, `tools/offline/stall.py`, `tools/offline/comments.py` | 120 | low | not prepared yet (offline section and timing tests on macOS and Linux; the fix is in P26) | Merged upstream |
+| **P42** | `b_upstream_pr` | `app/core/session.py`, `app/core/redaction.py` | 20 | low | not prepared yet (the chosen cookies.txt is only read, macOS account name masked in logs) | Merged upstream |
 
 ### P30 notes
 
