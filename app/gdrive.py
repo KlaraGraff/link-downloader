@@ -31,6 +31,7 @@ import webbrowser
 
 from .config import DATA
 from . import fastdl, fsutil, secure_store
+from .task_files import renumbered
 from .secure_store import dpapi as _dpapi      # 2.5 及以前的令牌文件格式（Windows），读旧文件用
 
 DIR = os.path.join(DATA, 'gdrive')
@@ -708,7 +709,8 @@ class Uploader:
             return None
         if not os.path.lexists(path):
             return rec                    # 本地文件已经不在了：照旧显示传过
-        return rec if rec.get('identity') and _identity(path) == rec['identity'] else None
+        now = _identity(path)
+        return rec if now and renumbered(rec.get('identity'), now) == now else None
 
     def add(self, path, folder, title='', group='', keep_local=True, force=False, *, owner=None):
         """加入上传队列。同一个文件已经在队列里或已经传过（force=True 时不管传没传过）就不重复加，返回 None。"""
@@ -758,7 +760,7 @@ class Uploader:
                     # 另一组尚未完成，本组不能替它宣布成功。
                     other_pending += active[key]['group'] != group
                     continue
-                if not force and rec and rec.get('identity') == identity:
+                if not force and rec and renumbered(rec.get('identity'), identity) == identity:
                     report.known += 1
                     continue
                 j = {'id': self._next, 'account': account, 'path': path, 'folder': list(folder),
@@ -919,6 +921,10 @@ class Uploader:
             drive = drive.for_account(account)
             drive._blocked = self.blocked
 
+        # Mac 重启、重新接上硬盘后设备号会变。编号、大小、时间和内容取样都和排队时一样，才换成现在的设备号接着传。
+        now = _identity(path)
+        if now and renumbered(j.get('identity'), now) == now:
+            j['identity'] = now
         identity = j.get('identity')
         changed = '本地文件已变动，请重新选择要上传的文件'
 
