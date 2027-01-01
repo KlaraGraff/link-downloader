@@ -1016,7 +1016,7 @@ class SettingsPanel(ui.Overlay):
         self.update_btn.setEnabled(True)
         self.update_btn.setText('检查并更新')
         if not ok:
-            self.core_desc.setText(f'更新失败：{error}' + ('' if '新版软件' in error else '（请检查网络或代理设置）'))
+            self.core_desc.setText(f'更新失败：{error}' + ('' if '新版软件' in error or '内置版本' in error else '（请检查网络或代理设置）'))
         elif updated:
             self.win._on_core_ready(new)        # 窗口底部出现「重启后生效 · 立即重启」
         else:

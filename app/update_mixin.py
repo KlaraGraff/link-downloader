@@ -20,7 +20,7 @@ class UpdateMixin:
         启动后查一次；解析失败、报错像是内核过期时再马上查一次。顺便每周检查一次 YouTube 组件（Deno）。"""
         s = self.settings
         self._core_checked = time.time()
-        auto = s.auto_core_update and getattr(sys, 'frozen', False)
+        auto = s.auto_core_update and getattr(sys, 'frozen', False) and not core_update.auto_held()
         channel, proxy = s.core_channel, (s.proxy or '').strip()
 
         def work():
@@ -40,6 +40,8 @@ class UpdateMixin:
                         self.bridge.core_update.emit(new, cur)
                     elif cur != '未知':
                         self.bridge.core_latest.emit()
+            except core_update.Restored as e:
+                self.bridge.core_update.emit(e.new, cur)
             except core_update.NeedsNewApp as e:
                 self.bridge.log.emit('warning', str(e))
             except Exception as e:  # noqa: BLE001 - 检查失败不打扰，只记日志

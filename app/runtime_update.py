@@ -58,7 +58,23 @@ def supported():
     return os.name == 'nt' and platform.machine().upper() in ('AMD64', 'X86_64', 'ARM64', 'AARCH64')
 
 
+class _SocksOpener:
+    """urllib 不支持 socks 代理，借用解析内核自带的。"""
+
+    def __init__(self, proxy):
+        self.proxy = proxy
+
+    def open(self, req, timeout):
+        from . import core
+        ydl = core.yt().YoutubeDL({'quiet': True, 'no_warnings': True, 'cachedir': False,
+                                   'proxy': self.proxy, 'socket_timeout': timeout}, auto_init=False)
+        from yt_dlp.networking import Request
+        return ydl.urlopen(Request(req.full_url, headers=dict(req.header_items())))
+
+
 def _opener(proxy=''):
+    if proxy.lower().startswith('socks'):
+        return _SocksOpener(proxy)
     if proxy:
         return urllib.request.build_opener(urllib.request.ProxyHandler({'http': proxy, 'https': proxy}))
     return urllib.request.build_opener()
