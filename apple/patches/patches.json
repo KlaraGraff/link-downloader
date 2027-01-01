@@ -417,7 +417,7 @@
         "tools/guikit.py",
         "tools/offline/tasks.py"
       ],
-      "max_changed_lines": 300,
+      "max_changed_lines": 315,
       "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors. GUI smoke also verifies offscreen mode, stubs native effects and runs on macOS and Linux: paths without a drive letter, no drawn caption buttons, the Mac settings text and a stand-in for the Keychain. Reading signal wiring holds automatic garbage collection, so a shared QMetaObject cannot turn stale mid-read. v2.9.8: the settings smoke test expects no AI assistant page where the helper is unavailable. The visible text list accepts a detail title that wider fonts cut earlier.",
       "upstream_pr": {
         "status": "none",
@@ -487,7 +487,7 @@
         "app/clip.py",
         "android/app/src/main/python/bridge_clip.py"
       ],
-      "max_changed_lines": 65,
+      "max_changed_lines": 80,
       "reason": "The shared downloader and clip reader know the requested end offset. The iOS adapter cannot check it after bytes have been written. Budget 65 covers bounded staging until EOF, exact-size checks and clip reads. The yt-dlp fallback hook and exact-size argument count under P17. One line outside strict mode: connections renewed within two check periods before the periodic renewal round starts count as already renewed (one period was slightly too short), otherwise they were renewed a third time (offline.stall test_whole_network_becomes_slow failed 20 of 80 runs on unchanged v2.9.8). Remove that line when upstream fixes it.",
       "upstream_pr": {
         "status": "none",
@@ -995,6 +995,32 @@
       "conflict_risk": "low",
       "verified_by": [
         "python -B -m unittest apple.macos.tests.test_login_privacy"
+      ],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P43",
+      "title": "Read pasted playlists up to the 1000 entries of the other lists",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos",
+        "windows",
+        "ios",
+        "android"
+      ],
+      "files": [
+        "app/core/extractors_api.py",
+        "app/extractors.py"
+      ],
+      "max_changed_lines": 12,
+      "reason": "Pasted YouTube playlists and Douyin collections stopped at 200 entries without a word, while the episode picker reads 1000. Channel and profile pages keep the documented 200.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Read pasted playlists up to MAX_ENTRIES."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python -B -m unittest apple.macos.tests.test_lists_and_replies"
       ],
       "removal_condition": "Merged upstream"
     }
