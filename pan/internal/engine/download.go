@@ -65,6 +65,8 @@ type Download struct {
 	flushErr error // 第一次刷盘错误不能被后续一次成功掩盖
 	stopIO   context.CancelFunc
 
+	partialOK atomic.Bool // 收到过正常的 206（随进度保存），说明服务器支持分段
+
 	downloaded atomic.Int64 // 已写入磁盘的字节数
 	active     atomic.Int32 // 正在传输的连接数
 
@@ -245,6 +247,7 @@ func New(opts Options, getSource SourceFunc, st State) *Download {
 		d.segs = append(d.segs, &segment{start: s.Start, end: s.End, done: s.Done})
 	}
 	d.downloaded.Store(d.countDownloaded())
+	d.partialOK.Store(st.Ranged)
 	return d
 }
 
@@ -322,7 +325,7 @@ func (d *Download) Run(ctx context.Context) (runErr error) {
 func (d *Download) State() State {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	st := State{Size: d.size, Started: d.started}
+	st := State{Size: d.size, Started: d.started, Ranged: d.partialOK.Load()}
 	for _, s := range d.segs {
 		if s.remaining() > 0 {
 			st.Segments = append(st.Segments, Segment{Start: s.start, End: s.end, Done: s.done})
@@ -402,7 +405,14 @@ func (d *Download) prepare(size int64, ranges bool, stopIO context.CancelFunc) e
 	defer d.mu.Unlock()
 
 	resumable := d.started && size > 0 && d.size == size && ranges && fileSizeIs(d.opts.Path, size)
+	// 本来就不知道大小的，下完才记下大小，再来一次时探测不到是正常的。
+	neverKnown := size < 0 && len(d.segs) == 0 && !d.partialOK.Load()
+	if d.started && d.size > 0 && size != d.size && !neverKnown && d.downloaded.Load() > 0 && fileSizeIs(d.opts.Path, d.size) {
+		// 失效的链接常常返回网页，探测到的是网页的长度。不能为它清掉已经下好的部分。
+		return Permanent(errors.New("服务器上的文件已经变化或链接已失效，原来的进度已保留，请稍后重试或删除任务后重新下载"))
+	}
 	if !resumable {
+		d.partialOK.Store(false)
 		d.started = false
 		d.segs = nil
 	}
@@ -498,6 +508,7 @@ func (d *Download) resetToSingle() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.ranges = false
+	d.partialOK.Store(false)
 	end := d.size
 	if end < 0 {
 		end = unknownEnd
@@ -934,6 +945,24 @@ func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte, afterCut
 		}
 	}
 	defer body.Close()
+	if _, unsure := body.(unsureBody); unsure {
+		defer func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if err == nil && seg.end == d.size {
+				return
+			}
+			// 没收齐，或者后面已经交给别的连接：不能当作文件的开头，再用 206 接着往后下。
+			d.downloaded.Add(-seg.done)
+			seg.done = 0
+			if err == nil {
+				err = errPrematureEOF
+			}
+			if errors.Is(err, errPrematureEOF) {
+				progressed = false // 一直返回网页时要能数够次数停下
+			}
+		}()
+	}
 
 	var stream cipher.Stream
 	if src.Decrypt != nil {
@@ -1000,7 +1029,10 @@ func (d *Download) fetch(ctx context.Context, seg *segment, buf []byte, afterCut
 	}
 }
 
-// request 发一个 HTTP（Range）请求，返回从 pos 开始的数据流。
+// unsureBody 是整个文件的 200 回答，但没写长度：收齐之前不知道是不是网页。
+type unsureBody struct{ io.ReadCloser }
+
+// request 发一个 HTTP（Range）请求，返回从 pos 开始的数据流。unsure：用 200 回答又没写长度，可能是网页。
 func (d *Download) request(ctx context.Context, src *Source, pos, end, limit int64, ranges, whole bool) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.URL, nil)
 	if err != nil {
@@ -1020,13 +1052,29 @@ func (d *Download) request(ctx context.Context, src *Source, pos, end, limit int
 	if err != nil {
 		return nil, err
 	}
+	size := d.Size()
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
-		if start, _, ok := parseContentRange(resp.Header.Get("Content-Range")); !ok || start != pos {
+		start, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		if !ok || start != pos {
 			resp.Body.Close()
 			return nil, fmt.Errorf("服务器返回的数据范围不对（应从 %d 开始）", pos)
 		}
+		if size > 0 && total >= 0 && total != size {
+			resp.Body.Close()
+			return nil, Permanent(errors.New("服务器上的文件已经变化，请删除任务后重新下载"))
+		}
+		if size > 0 {
+			d.partialOK.Store(true)
+		}
 	case http.StatusOK:
+		// 长度对不上的 200 多半是登录页、错误页，不是文件，也不能说明服务器不支持分段。按网络抖动重试，保留进度。
+		// 没写长度时，只有刚才还能分段的服务器才这样判断。长度正好的照旧当作整个文件，改成单连接。
+		if size > 0 && resp.ContentLength != size &&
+			(resp.ContentLength >= 0 || ranges && !(pos == 0 && whole) && d.partialOK.Load()) {
+			resp.Body.Close()
+			return nil, errors.New("服务器返回的不是要下载的文件，请稍后重试")
+		}
 		if pos != 0 || (ranges && !whole) {
 			resp.Body.Close()
 			return nil, ErrNoRange
@@ -1037,6 +1085,9 @@ func (d *Download) request(ctx context.Context, src *Source, pos, end, limit int
 			return nil, errSourceRedirect
 		}
 		return nil, &HTTPError{Code: resp.StatusCode, Status: resp.Status}
+	}
+	if size > 0 && resp.StatusCode == http.StatusOK && resp.ContentLength < 0 {
+		return unsureBody{resp.Body}, nil
 	}
 	return resp.Body, nil
 }
