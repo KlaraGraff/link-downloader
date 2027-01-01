@@ -210,6 +210,14 @@ public protocol Muxer: Sendable {
 /// MPEG-TS → MP4 remuxer backed by Go `mediacommon` inside `Pan.xcframework` (PLAN.md §5.2 / §5.4 / M5).
 public protocol TSRemuxer: Sendable {
     func remuxTS(inputURL: URL, outputURL: URL) async throws -> URL
+    /// Pictures and sound of an HLS stream in two MPEG-TS files → one MP4, in step.
+    func remuxTSPair(videoURL: URL, audioURL: URL, outputURL: URL) async throws -> URL
+}
+
+public extension TSRemuxer {
+    func remuxTSPair(videoURL: URL, audioURL: URL, outputURL: URL) async throws -> URL {
+        throw MediaKitError.remuxFailed("无法合并两个 MPEG-TS 文件")
+    }
 }
 
 /// VideoToolbox hardware decode capability check (PLAN.md §4 / §5.1 / §5.4 / §15.6).

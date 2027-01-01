@@ -24,6 +24,12 @@ func joined(t *testing.T, parts ...[]byte) (path string, video, sound []float64)
 	if err := RemuxTS(src, path); err != nil {
 		t.Fatal(err)
 	}
+	video, sound = trackTimes(t, path)
+	return path, video, sound
+}
+
+func trackTimes(t *testing.T, path string) (video, sound []float64) {
+	t.Helper()
 	f, err := os.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +52,7 @@ func joined(t *testing.T, parts ...[]byte) (path string, video, sound []float64)
 			sound = times
 		}
 	}
-	return path, video, sound
+	return video, sound
 }
 
 // soundFirst moves the first sound packets of a part in front of its first picture, as some packagers do.
@@ -173,8 +179,8 @@ func TestRemuxTS_JumpWithUnevenEnds(t *testing.T) {
 	}
 }
 
-// earlier moves all times back on the 33-bit clock.
-func earlier(ts []byte, by int64) []byte {
+// eachTime gives every time in the stream to change and writes back what it returns.
+func eachTime(ts []byte, change func(v int64) int64) []byte {
 	ts = append([]byte(nil), ts...)
 	for i := 0; i < len(ts); i += tsPacketSize {
 		p := ts[i : i+tsPacketSize]
@@ -185,11 +191,16 @@ func earlier(ts []byte, by int64) []byte {
 		for at := pes + 9; at < pes+9+int(p[pes+8]); at += 5 {
 			b := p[at:]
 			v := int64(b[0]&0x0e)<<29 | int64(b[1])<<22 | int64(b[2]&0xfe)<<14 | int64(b[3])<<7 | int64(b[4])>>1
-			v = (v - by) & (1<<33 - 1)
+			v = change(v) & (1<<33 - 1)
 			b[0], b[1], b[2], b[3], b[4] = b[0]&0xf1|byte(v>>29)&0x0e, byte(v>>22), byte(v>>14)|1, byte(v>>7), byte(v<<1)|1
 		}
 	}
 	return ts
+}
+
+// earlier moves all times back on the 33-bit clock.
+func earlier(ts []byte, by int64) []byte {
+	return eachTime(ts, func(v int64) int64 { return v - by })
 }
 
 // A long pause in the sound alone is no jump, and sound without pictures may overlap.
@@ -218,5 +229,57 @@ func TestRemuxTS_ClocksThatAreFine(t *testing.T) {
 	_, _, sound = joined(t, soundOnly(t, 0), soundOnly(t, 2.7), soundOnly(t, 5.4))
 	if len(sound) != 3*len(one) || math.Abs(sound[len(sound)-1]-9) > 0.2 {
 		t.Errorf("%d frames up to %.2f s, want %d", len(sound), sound[len(sound)-1], 3*len(one))
+	}
+}
+
+// Pictures and sound of an HLS stream in two files: the offset between them is kept, and sound in the picture
+// file is left out. Without a common clock nothing is written.
+func TestRemuxTSPair(t *testing.T) {
+	full, silent, sound := partAt(t, 0), encodeTS(t, sample{video: "libx264"}), soundOnly(t, 0)
+	_, _, one := joined(t, sound)
+	lowest := func(ts []byte) int64 {
+		low := int64(math.MaxInt64)
+		eachTime(ts, func(v int64) int64 { low = min(low, v); return v })
+		return low
+	}
+	gap := lowest(sound) - lowest(silent)
+	for _, tc := range []struct {
+		name            string
+		pictures, sound []byte
+		shift           float64
+		err             error
+	}{
+		{"same start", silent, sound, 0, nil},
+		{"picture file has sound", full, sound, 0, nil},
+		{"sound starts later", full, soundOnly(t, 0.5), 0.5, nil},
+		{"clock starts again between them", full, earlier(sound, 126000), -1.4, nil},
+		{"other clock", full, soundOnly(t, 500), 0, errClock},
+		{"no pictures", sound, sound, 0, errNoPair},
+		{"no sound", full, silent, 0, errNoPair},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			v, a, out := filepath.Join(dir, "v.ts"), filepath.Join(dir, "a.ts"), filepath.Join(dir, "out.mp4")
+			if err := errors.Join(os.WriteFile(v, tc.pictures, 0o644), os.WriteFile(a, tc.sound, 0o644)); err != nil {
+				t.Fatal(err)
+			}
+			if err := RemuxTSPair(v, a, out); !errors.Is(err, tc.err) {
+				t.Fatalf("got %v, want %v", err, tc.err)
+			}
+			if tc.err != nil {
+				if left, _ := filepath.Glob(filepath.Join(dir, "*")); len(left) != 2 {
+					t.Errorf("files left behind: %v", left)
+				}
+				return
+			}
+			if strings.Join(pictures(t, out), " ") != strings.Join(pictures(t, v), " ") {
+				t.Error("the MP4 shows other pictures than the source")
+			}
+			runFFmpeg(t, "-nostdin", "-xerror", "-i", out, "-f", "null", "-")
+			gotVideo, gotSound := trackTimes(t, out)
+			if d := gotSound[0] - gotVideo[0] - float64(gap)/mpegtsClock; math.Abs(d-tc.shift) > 0.03 || len(gotSound) != len(one) {
+				t.Errorf("sound moved by %.3f s (want %.1f), %d frames (want %d)", d, tc.shift, len(gotSound), len(one))
+			}
+		})
 	}
 }

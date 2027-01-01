@@ -98,3 +98,14 @@ func checkTimes(tracks []*finalizedTrack, source []sourceTimes) error {
 	}
 	return nil
 }
+
+// startTogether reports whether the tracks of two files begin at about the same time. If not, the files have
+// clocks of their own and cannot be lined up.
+func startTogether(tracks []*finalizedTrack) bool {
+	for _, track := range tracks {
+		if scaleTimestamp(int64(track.timeOffset), int64(track.timeScale), mpegtsClock) > maxHole90 {
+			return false
+		}
+	}
+	return true
+}
