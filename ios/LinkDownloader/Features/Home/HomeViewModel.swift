@@ -299,6 +299,7 @@ final class HomeViewModel {
     private var parseService: any ParseService
     private var downloadQueue: any DownloadQueue
     private var panEngine: any PanEngine
+    /// Not used to record a parse: Python does that, under the video's own key.
     private var library: (any Library)?
     private var preferencesStore: (any PreferencesStore)?
     private var mediaSaver: (any MediaSaver)?
@@ -985,12 +986,10 @@ final class HomeViewModel {
             case .video(let media):
                 card.state = .video(media, selectedOptionIndex: 0, pickedImages: nil)
                 prefetchCovers(for: [media])
-                recordParseIfNeeded(media: media)
             case .multipleVideos(let list):
                 prefetchCovers(for: list)
                 if let first = list.first {
                     card.state = .video(first, selectedOptionIndex: 0, pickedImages: nil)
-                    recordParseIfNeeded(media: first)
                 }
                 if let anchorIndex = cards.firstIndex(where: { $0.id == cardID }) {
                     var extras: [HomeResultCard] = []
@@ -1003,7 +1002,6 @@ final class HomeViewModel {
                         )
                         activeCardRegistry.insert(extraCard.id)
                         extras.append(extraCard)
-                        recordParseIfNeeded(media: extra)
                     }
                     cards.insert(contentsOf: extras, at: anchorIndex + 1)
                 }
@@ -1013,7 +1011,6 @@ final class HomeViewModel {
                 prefetchCovers(for: list)
                 if let first = list.first {
                     card.state = .video(first, selectedOptionIndex: 0, pickedImages: nil)
-                    recordParseIfNeeded(media: first)
                 } else {
                     card.state = .playlist(sheet)
                 }
@@ -1042,25 +1039,6 @@ final class HomeViewModel {
         }
         if !stripThumbURLs.isEmpty {
             CoverImagePipeline.startPrefetching(urls: stripThumbURLs, targetSize: CGSize(width: 36, height: 36))
-        }
-    }
-
-    private func recordParseIfNeeded(media: ParsedMedia) {
-        guard let library else { return }
-        let summary = media.options.first?.shortLabel ?? media.gallerySummary
-        let sizeBytes = media.options.first?.sizeBytes ?? 0
-        Task.detached(priority: .utility) {
-            _ = try? await library.addParseRecord(
-                kind: .video,
-                parseKey: media.key,
-                title: media.title,
-                platform: media.platform,
-                uploader: media.uploader,
-                sourceURL: media.sourceURL,
-                summaryInfo: summary,
-                count: media.galleryImages.count,
-                sizeBytes: sizeBytes
-            )
         }
     }
 }

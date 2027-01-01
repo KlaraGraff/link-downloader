@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -136,6 +137,46 @@ class IosBridgeUnitTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         ios_bridge._set_host_call_for_test(lambda *_: "{}")
         ios_bridge._fn_init({"files_dir": tmp.name + "/files", "cache_dir": tmp.name + "/cache"})
+
+    def test_init_survives_a_damaged_history(self):
+        code = """
+import contextlib, json, sqlite3, sys
+from pathlib import Path
+sys.path[:0] = json.loads(sys.argv[1])
+import ios_bridge
+files = Path(sys.argv[2]); files.mkdir()
+db = files / "history.db"
+before = b""
+if sys.argv[3] == "damaged":
+    db.write_bytes(b"not a database" * 100)
+elif sys.argv[3] == "damaged-later":  # found only after the upgrade of an old web key has taken the lock
+    from app.history import History
+    with contextlib.closing(History(str(db)).conn) as conn, conn:
+        conn.execute("INSERT INTO downloads (vkey, url, title) VALUES ('Generic:1', 'https://a.example/1', 'T')")
+        size = conn.execute("PRAGMA page_size").fetchone()[0]
+        page = conn.execute("SELECT rootpage FROM sqlite_master WHERE name='idx_parse_key'").fetchone()[0]
+    with db.open("r+b") as fh:
+        fh.seek((page - 1) * size)
+        fh.write(b"\\xff" * size)
+else:
+    db.mkdir()
+if db.is_file():
+    before = db.read_bytes()
+ios_bridge._set_host_call_for_test(lambda *_: "{}")
+try:
+    ios_bridge._fn_init({"files_dir": str(files), "cache_dir": str(files) + "-cache"})
+except sqlite3.OperationalError as exc:
+    print(exc, file=sys.stderr)
+    print("raised", db.is_dir(), len(list(files.glob("history.db.*"))))
+else:
+    kept = [p.read_bytes() == before for p in files.glob("history.db.broken-*") if p.name[-4:] not in ("-wal", "-shm")]
+    print(json.loads(ios_bridge.dispatch("parse_counts", "{}"))["ok"], kept)
+"""
+        for state, expected in (("damaged", "True [True]"), ("damaged-later", "True [True]"), ("unusable", "raised True 0")):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
+                out = subprocess.run([sys.executable, "-X", "utf8", "-c", code, json.dumps(sys.path), tmp + "/files", state],
+                                     capture_output=True, text=True, timeout=60)
+                self.assertEqual(out.stdout.strip().splitlines()[-1:], [expected], out.stderr)
 
     def test_init_replaces_android_only_parts(self):
         self._init_bridge()

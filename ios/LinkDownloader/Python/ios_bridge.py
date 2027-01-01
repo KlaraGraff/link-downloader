@@ -13,9 +13,11 @@ Bridge responsibilities:
 from __future__ import annotations
 
 import base64
+import gc
 import json
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -1193,7 +1195,20 @@ def _fn_init(args: dict[str, Any]) -> Any:
         except Exception:  # noqa: BLE001
             pass
 
-    ab.init(files_dir, cache_dir, _Crypto())
+    failed = False
+    try:
+        ab.init(files_dir, cache_dir, _Crypto())
+    except (sqlite3.DatabaseError, UnicodeDecodeError):
+        failed = True
+    if failed:
+        # The failed connection may still lock the file. The exception kept it alive, and it is part of a reference cycle.
+        gc.collect()
+        # A damaged history would stop every later launch too. Move it aside and start a new one, as the Mac does.
+        # Anything else, such as a locked file, is raised again and changes nothing.
+        from app.history import History  # type: ignore[import-not-found]
+
+        History.open(os.path.join(files_dir, "history.db"))[0].conn.close()
+        ab.init(files_dir, cache_dir, _Crypto())
     _install_motion_patch()
     _install_proxy_settings_patch()
     _install_rank_urls_patch()
