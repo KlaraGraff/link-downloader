@@ -791,18 +791,15 @@ def _read_vdstate_remaining(state_path: str, stream_index: int) -> tuple[int, li
     return total, ranges, str(st.get('etag') or st.get('handoff_etag') or '')
 
 
-def _cookie_header_for_url(ydl: Any, url: str) -> str:
-    try:
-        import urllib.request
+def _takes_login(ydl: Any, url: str) -> bool:
+    import urllib.request
 
-        jar = getattr(ydl, "cookiejar", None)
-        if jar is None:
-            return ""
-        req = urllib.request.Request(url)
-        jar.add_cookie_header(req)
-        return req.get_header("Cookie") or ""
-    except Exception:  # noqa: BLE001
-        return ""
+    jar = getattr(ydl, "cookiejar", None)
+    if jar is None:
+        return False
+    req = urllib.request.Request(url)
+    jar.add_cookie_header(req)
+    return req.has_header("Cookie")
 
 
 def _ensure_vdstate_for_exact_stream(part_path: str, state_path: str, exact_size: int, part_size: int) -> None:
@@ -952,15 +949,17 @@ def handoff_export(
                 if not urls:
                     return {"taskID": task_id, "supportsBackgroundHandoff": False,
                             "reason": "没有可交接的剩余直链区间", "streams": []}
+                # Saved logins stay here. iOS sends one fixed set of headers to every backup address, and a background
+                # session follows redirects without asking, so a cookie could reach a host it doesn't belong to.
+                # Without the login such a host may refuse, or send another file: leave it to Python in the app.
+                urls = [u for u in urls if not _takes_login(ydl_ctx, u)]
+                if not urls:
+                    return {"taskID": task_id, "supportsBackgroundHandoff": False,
+                            "reason": "需要登录的地址不支持后台 URLSession 交接", "streams": []}
                 headers = dict(_bridge._headers(info, f))
                 headers.setdefault("Accept-Encoding", "identity")
                 if len(etag) >= 2 and etag.startswith('"') and etag.endswith('"'):
                     headers["If-Match"] = etag
-                if ydl_ctx is not None:
-                    cookie_val = _cookie_header_for_url(ydl_ctx, urls[0])
-                    if cookie_val:
-                        headers["Cookie"] = cookie_val
-
                 http_chunk = int((f.get("downloader_options") or {}).get("http_chunk_size") or 0)
                 max_chunk = http_chunk if http_chunk > 0 else DEFAULT_MAX_CHUNK_BYTES
 

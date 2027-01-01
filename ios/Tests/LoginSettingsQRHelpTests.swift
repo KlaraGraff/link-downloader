@@ -3,6 +3,7 @@ import CoreKit
 import PanKit
 import SwiftUI
 import UIKit
+import WebKit
 import XCTest
 @testable import LinkDownloader
 
@@ -324,6 +325,54 @@ final class LoginSettingsQRHelpTests: XCTestCase {
         XCTAssertTrue(vm.loginCheckResults.isEmpty)
     }
 
+    /// The browser inside the app has its own cookies. Left there, the next web login saves the old account again.
+    func testClearingALoginAlsoSignsOutInTheAppBrowser() async throws {
+        var cleared: [BrowserLoginScope] = []
+        let vm = LoginViewModel(authService: MockAuthService(), clearBrowserLogins: { cleared.append($0) })
+        try await vm.clearCookies(site: "x.com")
+        try await vm.clearCookies(site: "weibo.com")
+        try await vm.clearCookies(site: nil)
+        await vm.logoutBili()
+        XCTAssertEqual(cleared, [
+            .only(["x.com", "twitter.com"]), .only(["weibo.com", "weibo.cn", "sina.com.cn"]),
+            .allExcept(["bilibili.com"]), .only(["bilibili.com"])
+        ])
+    }
+
+    func testBrowserLoginScopeLeavesOtherSitesAlone() async throws {
+        let store = WKWebsiteDataStore.nonPersistent()
+        func domains() async -> Set<String> {
+            Set(await store.httpCookieStore.allCookies().map(\.domain))
+        }
+        for domain in [".x.com", "m.x.com", "fox.com", ".weibo.cn", ".bilibili.com"] {
+            let cookie = try XCTUnwrap(HTTPCookie(properties: [.domain: domain, .path: "/", .name: "a", .value: "fake"]))
+            await store.httpCookieStore.setCookie(cookie)
+        }
+        await BrowserLoginScope.only(["x.com", "twitter.com"]).clear(in: store)
+        var left = await domains()
+        XCTAssertEqual(left, ["fox.com", ".weibo.cn", ".bilibili.com"])
+        await BrowserLoginScope.allExcept(["bilibili.com"]).clear(in: store)
+        left = await domains()
+        XCTAssertEqual(left, [".bilibili.com"])
+    }
+
+    func testALoginIsNotSavedForASharedEndingOnlyWebKitKnows() async throws {
+        let store = WKWebsiteDataStore.nonPersistent()
+        for (domain, name) in [(".example.me.uk", "a"), (".other.me.uk", "b"), (".example.de", "c")] {
+            let cookie = try XCTUnwrap(HTTPCookie(properties: [.domain: domain, .path: "/", .name: name, .value: "fake"]))
+            await store.httpCookieStore.setCookie(cookie)
+        }
+        let names = await store.siteNames()
+        let sites: [(String, String?)] = [("www.example.me.uk", "example.me.uk"), ("example.me.uk", "example.me.uk"), ("www.example.de", "example.de"),
+                     ("www.no-login.me.uk", nil), ("weibo.com", "weibo.com")]
+        for (address, site) in sites {
+            let preset = try XCTUnwrap(LoginViewModel.customWebLoginPreset(from: address))
+            XCTAssertEqual(LoginViewModel.browserSite(for: preset, in: names), site)
+        }
+        let cookies = await store.httpCookieStore.allCookies()
+        XCTAssertTrue(LoginViewModel.filterAndGroupCookies(cookies, forDomains: [""]).isEmpty)
+    }
+
     func testCustomWebLoginPresetParsing() {
         let presetX = LoginViewModel.customWebLoginPreset(from: "mobile.twitter.com")
         XCTAssertEqual(presetX?.site, "x.com")
@@ -335,6 +384,12 @@ final class LoginSettingsQRHelpTests: XCTestCase {
         let presetJP = LoginViewModel.customWebLoginPreset(from: "https://video.nicovideo.co.jp/watch")
         XCTAssertEqual(presetJP?.site, "nicovideo.co.jp")
 
+        for (address, site) in [("www.nhk.or.jp", "nhk.or.jp"), ("a.uol.com.br", "uol.com.br"), ("www.tvnz.co.nz", "tvnz.co.nz"),
+                                ("www.t.co", "t.co"), ("a.example.com", "example.com")] {
+            XCTAssertEqual(LoginViewModel.customWebLoginPreset(from: address)?.site, site)
+        }
+
+        XCTAssertNil(LoginViewModel.customWebLoginPreset(from: "com.br"))
         XCTAssertNil(LoginViewModel.customWebLoginPreset(from: "not a url"))
         XCTAssertNil(LoginViewModel.customWebLoginPreset(from: "localhost"))
     }
