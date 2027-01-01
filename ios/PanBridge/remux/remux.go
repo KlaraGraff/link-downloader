@@ -349,14 +349,14 @@ func remuxTSWithLimit(inputPath, outputPath string, pmp4LimitBytes int64) (bool,
 			return false, watch.err
 		}
 	}
-	if watch.err != nil {
-		return false, watch.err
+	if err := watch.check(); err != nil {
+		return false, err
 	}
 	// The reader skips packets it cannot parse. A few damaged ones are normal in a recording; more than
 	// that means that a part of the sound or picture is missing.
 	for _, tb := range builders {
-		total := watch.pesCount[tb.pid]
-		if lost := total - tb.pes; lost > 2+total/100 {
+		total := watch.starts[tb.pid]
+		if lost := total - tb.pes; lost > 2+min(total/100, 8) {
 			return false, fmt.Errorf("remux: %d of %d packets on PID %d could not be read", lost, total, tb.pid)
 		}
 	}

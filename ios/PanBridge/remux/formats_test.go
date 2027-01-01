@@ -203,14 +203,41 @@ func TestRemuxTS_DataStreams(t *testing.T) {
 
 func TestRemuxTS_LostPackets(t *testing.T) {
 	needFFmpeg(t)
-	part := encodeTS(t, sample{size: "192x128", video: "libx264", audio: "aac", args: []string{"-pes_payload_size", "0"}})
-	damaged := append([]byte(nil), part...)
-	for i := 0; i < len(damaged); i += tsPacketSize {
-		if p := damaged[i : i+tsPacketSize]; i > len(damaged)/2 && p[1] == 0x41 && p[2] == 0x01 {
-			pes := bytes.Index(p, []byte{0, 0, 1})
-			p[pes+9+int(p[pes+8])] = 0 // no AAC frame starts here any more
+	goOn := []string{"-output_ts_offset", "3.08", "-pes_payload_size", "0"}
+	part := encodeTS(t, sample{size: "192x128", video: "libx264", audio: "aac"})
+	later := encodeTS(t, sample{size: "192x128", video: "libx264", audio: "aac", args: goOn})
+	moved := encodeTS(t, sample{size: "192x128", video: "libx264", audio: "aac", args: append(goOn, "-mpegts_start_pid", "0x200")})
+	// change edits every packet of one PID.
+	change := func(ts []byte, pid uint16, edit func(p []byte)) []byte {
+		ts = append([]byte(nil), ts...)
+		for i := 0; i < len(ts); i += tsPacketSize {
+			if p := ts[i : i+tsPacketSize]; uint16(p[1]&0x1f)<<8|uint16(p[2]) == pid {
+				edit(p)
+			}
+		}
+		return ts
+	}
+	onPES := func(offset func(p []byte, pes int) int) func(p []byte) {
+		return func(p []byte) {
+			if pes := bytes.Index(p, []byte{0, 0, 1}); p[1]&0x40 != 0 && pes > 0 {
+				p[offset(p, pes)] = 0xaa
+			}
 		}
 	}
-	checkRemux(t, true, 0, damaged)
-	checkRemux(t, false, 2, part)
+	noAAC := change(later, 0x101, onPES(func(p []byte, pes int) int { return pes + 9 + int(p[pes+8]) }))
+	checkRemux(t, true, 0, part, noAAC)
+	checkRemux(t, true, 0, part, change(later, 0x101, onPES(func(_ []byte, pes int) int { return pes + 2 })))
+	checkRemux(t, true, 0, part, change(moved, 0x1000, func(p []byte) { p[20] ^= 1 })) // damaged program map
+	checkRemux(t, true, 0, part, bytes.Repeat([]byte("<p>Forbidden, please go away</p>"), 60))
+	checkRemux(t, false, 2, append(part[:len(part):len(part)], "cut off"...), later)
+
+	// A short unreadable part must not hide behind a long good one.
+	long := encodeTS(t, sample{size: "192x128", video: "libx264", audio: "aac", args: []string{
+		"-filter_complex", "testsrc=s=192x128:r=25:d=400[v];sine=440:r=48000:d=400[a]", "-map", "[v]", "-map", "[a]", "-pes_payload_size", "0"}})
+	lost := bytes.Count(noAAC, []byte{0x47, 0x41, 0x01})
+	total := bytes.Count(long, []byte{0x47, 0x41, 0x01})
+	if lost <= 10 || lost > 2+total/100 {
+		t.Fatalf("bad test data: %d of %d", lost, total)
+	}
+	checkRemux(t, true, 0, long, noAAC)
 }

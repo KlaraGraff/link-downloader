@@ -9,7 +9,10 @@ import (
 
 const tsPacketSize = 188
 
-var errStreamsChange = errors.New("remux: the audio or video streams change in the middle of the file")
+var (
+	errStreamsChange = errors.New("remux: the audio or video streams change in the middle of the file")
+	errNotTS         = errors.New("remux: a part of the file is not MPEG-TS")
+)
 
 type tsStream struct {
 	kind        byte
@@ -34,7 +37,10 @@ type tsWatch struct {
 	sections map[uint16][]byte // unfinished program map per PID
 	lastPMT  []byte
 	streams  map[uint16]tsStream // from the first program map
-	pesCount map[uint16]int
+	starts   map[uint16]int      // payloads that started, per PID
+	pes      map[uint16]int      // those that are PES packets
+	skipped  int                 // bytes that belong to no packet
+	skipRun  int
 	err      error
 }
 
@@ -45,7 +51,7 @@ type tsCounter struct {
 }
 
 func newTSWatch(r io.Reader) *tsWatch {
-	return &tsWatch{r: r, counters: map[uint16]*tsCounter{}, sections: map[uint16][]byte{}, pesCount: map[uint16]int{}}
+	return &tsWatch{r: r, counters: map[uint16]*tsCounter{}, sections: map[uint16][]byte{}, starts: map[uint16]int{}, pes: map[uint16]int{}}
 }
 
 func (w *tsWatch) Read(p []byte) (int, error) {
@@ -59,8 +65,13 @@ func (w *tsWatch) Read(p []byte) (int, error) {
 		for len(data) >= tsPacketSize {
 			if data[0] != 0x47 {
 				data = data[1:]
+				w.skipRun++
 				continue
 			}
+			if w.skipRun != 4 { // Blu-ray puts 4 bytes before each packet
+				w.skipped += w.skipRun
+			}
+			w.skipRun = 0
 			w.packet(data[:tsPacketSize])
 			w.ready = append(w.ready, data[:tsPacketSize]...)
 			data = data[tsPacketSize:]
@@ -77,8 +88,8 @@ func (w *tsWatch) Read(p []byte) (int, error) {
 
 // count closes the jump of the continuity counter where a new payload starts. Each part of a joined
 // stream counts from its own start, and the reader would throw away the picture before the jump.
-// A jump inside a payload is a real loss and stays.
-func (w *tsWatch) count(pid uint16, p []byte, start bool) {
+// A jump inside a payload is a real loss and stays. It reports whether p repeats the packet before it.
+func (w *tsWatch) count(pid uint16, p []byte, start bool) (repeated bool) {
 	in := p[3] & 0x0f
 	c := w.counters[pid]
 	if c == nil {
@@ -86,7 +97,9 @@ func (w *tsWatch) count(pid uint16, p []byte, start bool) {
 		w.counters[pid] = c
 	} else if !start {
 		c.out += in - c.in
-	} else if in != c.in || !bytes.Equal(p, c.start[:]) { // not a repeated packet
+	} else if in == c.in && bytes.Equal(p, c.start[:]) {
+		repeated = true
+	} else {
 		c.out++
 	}
 	c.in = in
@@ -94,6 +107,24 @@ func (w *tsWatch) count(pid uint16, p []byte, start bool) {
 		copy(c.start[:], p)
 	}
 	p[3] = p[3]&0xf0 | c.out&0x0f
+	return repeated
+}
+
+// check says, at the end of the file, whether the reader could miss a part of it. A cut-off packet at a
+// joint or a stray packet is not a part.
+func (w *tsWatch) check() error {
+	if w.err != nil {
+		return w.err
+	}
+	if w.skipped+w.skipRun > 5*tsPacketSize {
+		return errNotTS
+	}
+	for pid, n := range w.pes {
+		if _, known := w.streams[pid]; !known && n > 2 {
+			return errStreamsChange
+		}
+	}
+	return nil
 }
 
 func (w *tsWatch) packet(p []byte) {
@@ -102,15 +133,19 @@ func (w *tsWatch) packet(p []byte) {
 	if p[3]&0x20 != 0 {
 		pos += 1 + int(p[4])
 	}
-	if p[3]&0x10 == 0 || pos >= len(p) {
+	if p[3]&0x10 == 0 {
 		return
 	}
-	w.count(pid, p, start)
+	repeated := w.count(pid, p, start)
+	if repeated || pos >= len(p) {
+		return
+	}
 	payload := p[pos:]
 	if start {
 		delete(w.sections, pid)
+		w.starts[pid]++
 		if bytes.HasPrefix(payload, []byte{0, 0, 1}) {
-			w.pesCount[pid]++
+			w.pes[pid]++
 			return
 		}
 		pointer := 1 + int(payload[0])
@@ -160,6 +195,7 @@ func (w *tsWatch) programMap(s []byte) {
 	for pid, s := range streams {
 		first, known := w.streams[pid]
 		if s.isData() && (!known || first.isData()) {
+			w.streams[pid] = s
 			continue
 		}
 		// Type 6 is "private data": only its descriptors say what it is.
