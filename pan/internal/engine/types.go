@@ -169,4 +169,5 @@ type State struct {
 	Size     int64     `json:"size"`               // 小于 0 表示未知
 	Started  bool      `json:"started"`            // 是否已经开始过（已创建临时文件）
 	Segments []Segment `json:"segments,omitempty"` // 尚未完成的分段
+	Ranged   bool      `json:"ranged,omitempty"`   // 服务器用正常的 206 回答过，见 Download.partialOK
 }

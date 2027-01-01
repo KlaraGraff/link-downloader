@@ -162,6 +162,12 @@ struct CommentsExportSheet: View {
                             .font(.caption)
                             .foregroundStyle(palette.textSecondary)
 
+                        if result.stoppedEarly, let reason = result.notes.first {
+                            Text(reason)
+                                .font(.caption)
+                                .foregroundStyle(palette.textSecondary)
+                        }
+
                         Text("保存位置：「文件」App / 链接解析下载器 / 评论 / \(result.folderName)")
                             .font(.caption)
                             .foregroundStyle(palette.textTertiary)
