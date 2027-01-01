@@ -121,6 +121,7 @@ func TestExpiredLinkPageEnds(t *testing.T) {
 	head := make([]byte, 21)
 	f, _ := os.Open(p)
 	f.Read(head)
+	f.Close() // 不关的话 Windows 删不掉临时目录
 	if ctx.Err() != nil || d.Downloaded() < 11<<20 {
 		t.Fatalf("err=%v requests=%d downloaded=%d segs=%v head=%q", err, n.Load(), d.Downloaded(), st.Segments, head)
 	}
