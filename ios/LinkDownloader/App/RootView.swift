@@ -170,7 +170,6 @@ struct RootView: View {
     @State private var homeViewModel = HomeViewModel()
     @State private var panViewModel: PanViewModel?
     @State private var telegramViewModel: TelegramViewModel?
-    @State private var isOnboardingPresented = false
     @State private var mediaPresenter = RootMediaPresenter()
 
     private static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "Startup")
@@ -182,6 +181,7 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var bindableRouter = router
+        @Bindable var bindableEnv = env
 
         Group {
             if horizontalSizeClass == .regular {
@@ -274,12 +274,12 @@ struct RootView: View {
                 }
             }
         )
-        .sheet(isPresented: $isOnboardingPresented, onDismiss: {
-            env.markOnboardingShown()
+        .sheet(isPresented: $bindableEnv.isOnboardingPresented, onDismiss: {
+            env.onboardingDidClose()
         }) {
             OnboardingView {
                 env.markOnboardingShown()
-                isOnboardingPresented = false
+                env.isOnboardingPresented = false
             }
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
@@ -301,7 +301,7 @@ struct RootView: View {
                 let appInitMs = max(0, Int((CFAbsoluteTimeGetCurrent() - AppDelegate.didFinishLaunchingTime) * 1000))
                 Self.logger.notice("Cold start to first frame: process=\(processMs, privacy: .public) ms, postDidFinishLaunching=\(appInitMs, privacy: .public) ms")
                 if env.checkShouldPresentOnboarding() {
-                    isOnboardingPresented = true
+                    env.presentOnboarding()
                 }
             }
             ensureRouteViewModelsIfNeeded(for: router.path)

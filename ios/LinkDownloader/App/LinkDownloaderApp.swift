@@ -111,12 +111,12 @@ struct LinkDownloaderApp: App {
                 .alert(
                     environment.launchProblem?.title ?? "",
                     isPresented: Binding(
-                        get: { environment.isLaunchProblemShown },
-                        set: { if !$0 { environment.dismissLaunchProblem() } }
+                        get: { environment.isLaunchProblemAlertPresented },
+                        set: { if !$0 { environment.hideLaunchProblem() } }
                     ),
                     presenting: environment.launchProblem
                 ) { _ in
-                    Button("好", role: .cancel) {}
+                    Button("好", role: .cancel) { environment.confirmLaunchProblem() }
                 } message: { problem in
                     Text(problem.message)
                 }
