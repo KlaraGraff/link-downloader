@@ -440,8 +440,12 @@ class HistoryListView(QListView):
 
     def _centre_column(self):
         """The old list's column (24 px lane each side, then ui_kit.centered), scroll bar at the window edge."""
-        width = min(COLUMN, max(1, round((self.width() - 48) * 100 / 102)))    # ui_kit.centered's 1:100:1
-        left = max(0, (self.width() - width) // 2)
+        lane = max(0, self.width() - 48)
+        left = (lane + 51) // 102               # the edges as QHBoxLayout rounds centered's 1:100:1
+        width = max(1, (lane * 101 + 51) // 102 - left)
+        left += 24
+        if width > COLUMN:
+            width, left = COLUMN, (self.width() - COLUMN + 1) // 2
         bar = self.verticalScrollBar()
         right = max(0, self.width() - width - left - (bar.sizeHint().width() if bar.isVisible() else 0))
         margins = QMargins(left, 0, right, 0)
