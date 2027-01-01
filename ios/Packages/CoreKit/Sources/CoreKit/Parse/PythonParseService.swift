@@ -221,7 +221,9 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
 
         let files = (dict["files"] as? [String: String]) ?? [:]
         let pics = (dict["pics"] as? [String]) ?? []
-        let notes = (dict["notes"] as? [String]) ?? []
+        // `stopped` is the reason in words ("" = nothing is missing), not a Bool. It comes first in the notes.
+        let stopped = (dict["stopped"] as? String) ?? ""
+        let notes = (stopped.isEmpty ? [] : ["没有抓完：\(stopped)"]) + ((dict["notes"] as? [String]) ?? [])
 
         return CommentFetchResult(
             key: (dict["key"] as? String) ?? "",
@@ -233,7 +235,7 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
             mainCount: PythonBridgeJSON.intValue(dict["n_main"]) ?? 0,
             subCount: PythonBridgeJSON.intValue(dict["n_sub"]) ?? 0,
             pictureCount: PythonBridgeJSON.intValue(dict["n_pics"]) ?? 0,
-            stoppedEarly: PythonBridgeJSON.boolValue(dict["stopped"]) ?? false,
+            stoppedEarly: !stopped.isEmpty,
             notes: notes
         )
     }

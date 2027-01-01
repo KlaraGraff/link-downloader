@@ -356,6 +356,23 @@ final class PythonServicesTests: XCTestCase {
         ])
     }
 
+    func testPartialCommentExportIsNotReportedAsComplete() async throws {
+        func export(_ stopped: String) async throws -> CommentFetchResult {
+            let runtime = StubPythonRuntime(responses: [
+                PythonBridgeFunction.commentsFetch: #"{"ok":true,"data":{"ok":true,"n_main":60,"stopped":"\#(stopped)","notes":["有 3 张图片没有下到"]}}"#
+            ], onCall: { _, _ in })
+            return try await PythonParseService(runtime: runtime).fetchComments(
+                url: "https://www.bilibili.com/video/BV1", options: CommentFetchOptions(),
+                outputRoot: FileManager.default.temporaryDirectory, jobID: "j", onProgress: { _ in }
+            )
+        }
+        let partial = try await export("B站暂时限制了访问")
+        XCTAssertTrue(partial.stoppedEarly)
+        XCTAssertEqual(partial.notes, ["没有抓完：B站暂时限制了访问", "有 3 张图片没有下到"])
+        let complete = try await export("")
+        XCTAssertFalse(complete.stoppedEarly)
+    }
+
     func testHostServicesThrottlesCoreUpdateAndCommentProgressAt4HzWhilePassingStageChangesImmediately() async throws {
         let host = HostServicesImpl(
             keychainStore: KeychainStore.inMemory(),
