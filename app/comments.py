@@ -702,8 +702,26 @@ class Fetcher:
             'comment_sort': ['top' if o.sort == 'hot' else 'new']}}
         self._report(stage='start')
 
+        broken = []
+
         def fetch():
+            broken.clear()
             with core.new_ydl(dict(opts)) as ydl:
+                ie = ydl.get_info_extractor('Youtube')
+                read = ie._get_comments
+
+                def keep(*args, **kw):
+                    """翻到一半断网、网站出错：yt-dlp 会把已经抓到的全丢掉。这里当成翻完了，原因记下来"""
+                    got = False
+                    try:
+                        for c in read(*args, **kw):
+                            got = True
+                            yield c
+                    except Exception as e:
+                        if not got:
+                            raise
+                        broken.append(core.friendly_error(e)[0])
+                ie._get_comments = keep
                 return ydl.extract_info(f'https://www.youtube.com/watch?v={vid}', download=False)
         try:
             info = core.past_bot_check(fetch, lambda _text: not self.cancel.is_set())
@@ -725,8 +743,8 @@ class Fetcher:
         if not mains:
             raise CommentError('这个视频还没有评论', fatal=True)
         result = Result(meta=meta, comments=mains, options=o, fetched_at=time.time())
-        if stopped:
-            result.stopped = '已停止'
+        if stopped or broken:
+            result.stopped = '已停止' if stopped else broken[0]
         result.notes.append('YouTube 内置方式：时间是按「几天前」估算的，点赞数是约数；'
                             '想要准确数字，可以填 YouTube Data API v3 密钥改用官方接口')
         return result
@@ -907,6 +925,7 @@ class Fetcher:
     def _finish(self, result):
         """下载图片、头像（停止了就不下），导出文件"""
         import requests
+        result.meta, result.comments = fsutil.clean_text(result.meta), fsutil.clean_text(result.comments)   # 半个表情写不进文件
         was_canceled = self.cancel.is_set()
         if was_canceled:                   # 停止后也要导出：图片就不下了
             self.cancel = threading.Event()

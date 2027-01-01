@@ -496,6 +496,7 @@ class BotCheckTest(unittest.TestCase):
         class Ydl:
             __enter__, __exit__ = lambda me: me, lambda me, *_a: False
             extract_info = staticmethod(lambda *_a, **_k: run())
+            get_info_extractor = staticmethod(lambda _key: mock.Mock())
         with mock.patch.object(core, 'new_ydl', lambda opts: got.append(opts.pop('logger')) or Ydl()), mock.patch.object(core, 'ensure_js_runtime'):
             r = comments.Fetcher(comments.Options(), settings=core_settings())._yt_dlp(self.URL, 'x')
         self.assertEqual((r.comments[0]['text'], left, len(got)), ('好', [], 2))
