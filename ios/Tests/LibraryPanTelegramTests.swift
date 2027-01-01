@@ -17,6 +17,8 @@ private actor MockPanEngine: PanEngine {
     var refreshedCaptchaIDs: [String] = []
     var cancelledCaptchaIDs: [String] = []
     var qrPollResult = PanQRPollResult(status: .confirmed, message: "登录成功")
+    var qrPollFailures = 0
+    var qrPolls = 0
     var loggedOutProviders: [PanProvider] = []
     var tgLoginStageAfterPoll = "done"
     var tgRequires2FA = false
@@ -126,6 +128,11 @@ private actor MockPanEngine: PanEngine {
     }
 
     func pollQRLogin(provider: PanProvider, qrID: String) async throws -> PanQRPollResult {
+        qrPolls += 1
+        if qrPollFailures > 0 {
+            qrPollFailures -= 1
+            throw PanEngineError.timeout
+        }
         if qrPollResult.status == .confirmed {
             accountMap[provider] = PanAccount(provider: provider, loggedIn: true, checked: true, nickname: "扫码用户")
         }
@@ -278,6 +285,9 @@ private actor MockPanEngine: PanEngine {
     // Test configuration helpers
     func setNeedPassword(_ code: String?) { needPasswordUntilCode = code }
     func setPendingCaptchas(_ list: [PanCaptchaChallenge]) { pendingCaptchaList = list }
+    func setQRPoll(failures: Int, result: PanQRPollStatus = .confirmed) {
+        (qrPolls, qrPollFailures, qrPollResult) = (0, failures, PanQRPollResult(status: result, message: ""))
+    }
     func setTgRequires2FA(_ value: Bool) { tgRequires2FA = value }
     func setTgOpenPostItems(_ items: [TelegramMediaItem]) { tgOpenPostItems = items }
 }
@@ -522,6 +532,43 @@ final class LibraryPanTelegramTests: XCTestCase {
         await vm.searchInShare(shareID: share.id, query: "")
         let dirNode = try XCTUnwrap(share.rootNodes.first(where: { $0.id == "dir-videos" }))
         XCTAssertFalse(dirNode.isExpanded)
+    }
+
+    /// The app sleeps while the user scans the saved code in the drive's own app, so a request can time out.
+    func testPanQRLoginGoesOnAfterLostRequestsAndStops() async throws {
+        let engine = MockPanEngine()
+        let vm = PanViewModel(panEngine: engine, library: FakeLibrary())
+        let cases: [(failures: Int, answer: PanQRPollStatus, succeeds: Bool, polls: Int)] = [
+            (2, .confirmed, true, 3), (1, .expired, false, 2), (1, .error, false, 2), (1000, .confirmed, false, maxFailedLoginChecks)
+        ]
+        for (failures, answer, succeeds, polls) in cases {
+            await engine.setQRPoll(failures: failures, result: answer)
+            try await vm.startQRLogin(provider: .baidu)
+            let confirmed = await vm.waitForQRLogin(interval: .milliseconds(1))
+            let asked = await engine.qrPolls
+            XCTAssertEqual(confirmed, succeeds)
+            XCTAssertEqual(asked, polls)
+        }
+
+        // Cancelling the login, or the task when the sheet closes, ends it during the errors.
+        for closesSheet in [true, false] {
+            await engine.setQRPoll(failures: 1000)
+            try await vm.startQRLogin(provider: .baidu)
+            let wait = Task { await vm.waitForQRLogin(interval: .milliseconds(20)) }
+            try await Task.sleep(for: .milliseconds(100))
+            if closesSheet { wait.cancel() } else { vm.cancelQRLogin() }
+            let confirmed = await wait.value
+            let asked = await engine.qrPolls
+            XCTAssertFalse(confirmed)
+            XCTAssertLessThan(asked, 10)
+        }
+
+        // The sheet was closed before the code arrived.
+        vm.cancelQRLogin()
+        let start = Task { try await vm.startQRLogin(provider: .baidu) }
+        start.cancel()
+        _ = await start.result
+        XCTAssertNil(vm.activeQRLogin)
     }
 
     func testPanAccountsQRPikPakAndCaptchaLifecycle() async throws {

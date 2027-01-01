@@ -3,6 +3,10 @@ import Foundation
 import Observation
 import Photos
 
+/// How often in a row a login check may fail before it gives up. One lost request says nothing about the login: the user is
+/// usually in the other app at that moment. The wait between checks makes this several minutes; sleep doesn't count.
+let maxFailedLoginChecks = 100
+
 /// ViewModel contract for `LoginView` (owned and completed by WO-07).
 @Observable
 @MainActor
@@ -85,6 +89,8 @@ final class LoginViewModel {
 
     func pollBiliQR() async -> QRLoginPollStatus {
         let status = await authService.pollBiliQR()
+        // Python can't be interrupted: an answer after the stop belongs to an old code. A login it brought is real, though.
+        if Task.isCancelled, status.state != .success { return status }
         biliQRPollStatus = status
         if status.state == .success {
             if let acc = status.account {
@@ -99,7 +105,7 @@ final class LoginViewModel {
         return status
     }
 
-    /// Starts periodic polling for Bilibili TV QR login until success, expiry, error, or cancellation.
+    /// Starts periodic polling for Bilibili TV QR login until success, expiry, lasting errors, or cancellation.
     func startBiliQRPolling(intervalNanoseconds: UInt64 = 1_500_000_000) {
         stopBiliQRPolling()
         isBiliQRPolling = true
@@ -109,15 +115,18 @@ final class LoginViewModel {
                     self?.isBiliQRPolling = false
                 }
             }
-            while !Task.isCancelled {
+            var failures = 0
+            while !Task.isCancelled, failures < maxFailedLoginChecks {
                 try? await Task.sleep(nanoseconds: intervalNanoseconds)
                 guard !Task.isCancelled, let self else { break }
                 let status = await self.pollBiliQR()
                 switch status.state {
-                case .success, .expired, .error:
+                case .success, .expired:
                     return
                 case .waiting, .scanned:
-                    continue
+                    failures = 0
+                case .error:
+                    failures += 1
                 }
             }
         }

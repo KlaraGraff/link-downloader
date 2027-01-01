@@ -408,7 +408,7 @@ public actor LivePanEngine: PanEngine {
         let data = try await callRPC(
             method: "pollQR",
             params: Params(provider: provider.rawValue, qrId: qrID),
-            timeout: config.defaultRequestTimeout
+            timeout: config.defaultRequestTimeout * 2 // Baidu may take 30 s to answer; 60 s as on the Mac and Android
         )
         let wire = try PanWireParser.decodeResult(WireQRPollResult.self, from: data, method: "pollQR")
         return wire.toDomain()
