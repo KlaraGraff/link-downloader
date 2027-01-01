@@ -126,7 +126,7 @@ func (t *Task) unclearFiles() bool {
 		}
 		// 种子下载中途拔掉硬盘：编号没变，登记的却还是开始时的大小和时间。异常退出另有分块重验。
 		if t.Provider == share.Torrent && now.ID == f.ID {
-			return t.Crashes == 0
+			return t.Crashes == 0 && !t.Recheck
 		}
 		return remounted(filepath.Join(path, f.Relative), f.ID, now.ID)
 	})
@@ -137,7 +137,7 @@ func (m *Manager) startOver(t *Task) {
 	m.mu.Lock()
 	t.FilePath = ""
 	t.Parents, t.Outputs = nil, nil
-	t.BTPart, t.LegacyBT = false, false
+	t.BTPart, t.LegacyBT, t.Recheck = false, false, false
 	t.State = engine.State{Size: -1}
 	t.Downloaded = 0
 	t.Notice = "无法核实原来的下载进度，已保留旧临时文件，改用新文件重新下载。"

@@ -943,7 +943,7 @@ func (m *Manager) download(ctx context.Context, t *Task, j *job) error {
 		}
 		guard := &engine.OutputGuard{Written: func(rel string, h *os.File) { m.followFile(t, rel, h) }}
 		for _, f := range t.Outputs {
-			if t.Crashes == 0 {
+			if t.Crashes == 0 && !t.Recheck {
 				guard.Reserve(f.Relative, f.Size, f.Modified)
 			}
 		}
@@ -1340,7 +1340,7 @@ func (m *Manager) preparePath(t *Task, src *engine.Source) error {
 	for _, before := range t.Outputs {
 		now, ok := identify(partial, before.Relative, false)
 		// BT 异常退出时，任务记录仍是启动时的大小。仅同一个文件允许重新核对分块。
-		recheck := t.Provider == share.Torrent && t.Crashes > 0 && now.ID == before.ID
+		recheck := t.Provider == share.Torrent && (t.Crashes > 0 || t.Recheck) && now.ID == before.ID
 		if !ok || now != before && !recheck {
 			return engine.Permanent(errors.New("下载临时文件已变动，已停止下载，请检查保存目录"))
 		}
@@ -1765,7 +1765,7 @@ func (m *Manager) marshalLocked() []byte {
 		if j := m.jobs[id]; j != nil && j.pausing && !j.resumeOnPause {
 			snapshot := *t
 			snapshot.Status = StatusPaused
-			snapshot.Recheck = t.FilePath != "" && t.Provider != share.Torrent
+			snapshot.Recheck = t.FilePath != ""
 			t = &snapshot
 		}
 		list = append(list, t)
