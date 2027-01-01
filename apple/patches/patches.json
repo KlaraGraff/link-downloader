@@ -215,8 +215,8 @@
         "app/settings_dialog.py",
         "app/ai_assistant.py"
       ],
-      "max_changed_lines": 45,
-      "reason": "Fork notice in About page, DISPLAY_VERSION formatting, and default CJK font filter. The AI assistant helper exists for Windows only: a stand-in keeps the callers unchanged and its settings page is hidden elsewhere.",
+      "max_changed_lines": 50,
+      "reason": "Fork notice in About page, DISPLAY_VERSION formatting, and default CJK font filter. The AI assistant helper exists for Windows only: a stand-in keeps the callers unchanged and its settings page is hidden elsewhere. A note beside the automatic kernel download says that a restored built-in kernel is kept (P40).",
       "upstream_pr": {
         "status": "none",
         "pitch": "Fork copy and PySide6 macOS UI only."
@@ -343,8 +343,8 @@
         "app/config.py",
         "tools/test_gui_smoke.py"
       ],
-      "max_changed_lines": 260,
-      "reason": "A failed copy left a partial import that startup silently applied. Stage in a sibling directory, verify a ready manifest and quarantine unmarked or incomplete generations. Includes the P01 executable suffix in config.py and P30 cold-start isolation in the GUI smoke tests, which also pin LD_BOUNDED_HISTORY=0 because their History cases drive the old list widgets (P28), and the P36 widget ownership test, plus the check that reading signal wiring survives a garbage collection. An import also prepares a marked copy of the history and swaps it in with one rename, so a failed import changes nothing and the imported history gets new numbers (P28); 35 lines. Cases that click task cards open the task page first, because P24 builds cards only when shown; the magnet and notice cases accept the Mac application chooser and wider fonts. Another 21 lines test that the results, downloads, history and log pages share one column (24 px side margin; layout in P07 and P28).",
+      "max_changed_lines": 280,
+      "reason": "A failed copy left a partial import that startup silently applied. Stage in a sibling directory, verify a ready manifest and quarantine unmarked or incomplete generations. Includes the P01 executable suffix in config.py and P30 cold-start isolation in the GUI smoke tests, which also pin LD_BOUNDED_HISTORY=0 because their History cases drive the old list widgets (P28), and the P36 widget ownership test, plus the check that reading signal wiring survives a garbage collection. An import also prepares a marked copy of the history and swaps it in with one rename, so a failed import changes nothing and the imported history gets new numbers (P28); 35 lines. Cases that click task cards open the task page first, because P24 builds cards only when shown; the magnet and notice cases accept the Mac application chooser and wider fonts. Another 21 lines test that the results, downloads, history and log pages share one column (24 px side margin; layout in P07 and P28). The settings case also covers the note for a restored kernel (P09).",
       "upstream_pr": {
         "status": "none",
         "pitch": "Upstream PR candidate: a failed desktop import must never replace live data on restart."
@@ -440,8 +440,8 @@
         "app/task_store.py",
         "tools/offline/boundaries.py"
       ],
-      "max_changed_lines": 121,
-      "reason": "Streaming every JSON token through a wrapped temporary file costs millions of writes for large queues. Encode 128 rows per chunk inside the same atomic replacement. Estimated sizes are saved as whole numbers, and older lists that hold them with decimals are not reported as damaged.",
+      "max_changed_lines": 150,
+      "reason": "Streaming every JSON token through a wrapped temporary file costs millions of writes for large queues. Encode 128 rows per chunk inside the same atomic replacement. Estimated sizes are saved as whole numbers, and older lists that hold them with decimals are not reported as damaged. tools/offline/boundaries.py also holds the test for the Bilibili profile pages (P38).",
       "upstream_pr": {
         "status": "none",
         "pitch": "Reduce desktop task save time while preserving the exact recovery file format."
@@ -892,8 +892,8 @@
         "app/core/parser.py",
         "app/fsutil.py"
       ],
-      "max_changed_lines": 60,
-      "reason": "Some sites cut titles in the middle of an emoji. The half character can't be written to files or the database, so the whole task list stopped being saved. The call in manager.py is counted under P01, the fallback in history.py under P28. app/fsutil.py also holds the file name comparison for volumes that list names in another Unicode form (used by P01 and P26).",
+      "max_changed_lines": 80,
+      "reason": "Some sites cut titles in the middle of an emoji. The half character can't be written to files or the database, so the whole task list stopped being saved. The call in manager.py is counted under P01, the fallback in history.py under P28. app/fsutil.py also holds the file name comparison for volumes that list names in another Unicode form (used by P01 and P26). app/bili_lists.py also reads every page of the collections and series on a profile page.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Keep saving tasks and history when a title holds a broken character."

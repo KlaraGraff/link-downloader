@@ -395,7 +395,8 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                     primaryURI: savedURL.absoluteString,
                     secondaryFileURL: nil,
                     locationDescription: desc,
-                    fileSizeBytes: fileSize
+                    fileSizeBytes: fileSize,
+                    outputs: [SavedOutput(uri: savedURL.absoluteString, role: .main, format: ext)]
                 )
 
             case .photos, .both:
@@ -412,11 +413,16 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                 }
                 let secondaryURL = try staged.map { try Self.publish($0, directory: directory, filename: safeFile) }
                 receipts.finish()
+                var outputs = [SavedOutput(uri: "photos://\(localID)", role: .main, format: ext)]
+                if let secondaryURL {
+                    outputs.append(SavedOutput(uri: secondaryURL.absoluteString, role: .copy, format: ext))
+                }
                 return SavedMediaResult(
                     primaryURI: "photos://\(localID)",
                     secondaryFileURL: secondaryURL,
                     locationDescription: secondaryURL == nil ? "系统相册" : "系统相册 与 「文件」App",
-                    fileSizeBytes: fileSize
+                    fileSizeBytes: fileSize,
+                    outputs: outputs
                 )
             }
         }.value
@@ -434,7 +440,7 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
 
             let sources = ["gallery"] + files.map(\.path) + livePhotoPairs.flatMap { [$0.photoURL.path, $0.videoURL.path] }
             let receipts = try Receipts(paths: paths, taskID: taskID, approved: approved, sources: sources)
-            var firstURI: String?
+            var outputs: [SavedOutput] = []
             var totalBytes: Int64 = 0
 
             for (index, fileURL) in files.enumerated() {
@@ -448,9 +454,7 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                     }
                     return try await photoLibrary.saveVideo(at: fileURL, originalFilename: nil)
                 }
-                if firstURI == nil {
-                    firstURI = "photos://\(localID)"
-                }
+                outputs.append(SavedOutput(uri: "photos://\(localID)", role: .image, format: ext, number: outputs.count + 1))
                 totalBytes += Self.fileSize(at: fileURL)
             }
 
@@ -465,9 +469,8 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                     }
                     return try await photoLibrary.saveImage(at: pair.photoURL, originalFilename: nil)
                 }
-                if firstURI == nil {
-                    firstURI = "photos://\(localID)"
-                }
+                outputs.append(SavedOutput(uri: "photos://\(localID)", role: .image,
+                                           format: pair.photoURL.pathExtension.lowercased(), number: outputs.count + 1))
                 totalBytes += Self.fileSize(at: pair.photoURL)
                 if FileManager.default.fileExists(atPath: pair.videoURL.path) {
                     totalBytes += Self.fileSize(at: pair.videoURL)
@@ -482,10 +485,11 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
                 location = "系统相册"
             }
             return SavedMediaResult(
-                primaryURI: firstURI ?? "photos://unknown",
+                primaryURI: outputs.first?.uri ?? "photos://unknown",
                 secondaryFileURL: nil,
                 locationDescription: location,
-                fileSizeBytes: totalBytes
+                fileSizeBytes: totalBytes,
+                outputs: outputs
             )
         }.value
     }

@@ -1464,18 +1464,57 @@ public struct HistoryDetailRow: Identifiable, Sendable, Equatable, Codable {
     }
 }
 
+/// One saved file or Photos item, kept with its history record. The names match the Android app's
+/// `SavedOutput`: both write to the same history code.
+public struct SavedOutput: Sendable, Equatable, Codable {
+    public enum Role: String, Sendable, Codable {
+        case main
+        /// The second copy in Files when a video goes to both places.
+        case copy
+        case image
+    }
+
+    public let uri: String
+    public let role: Role
+    public let format: String
+    /// Position in a post with several pictures, from 1; 0 for a video.
+    public let number: Int
+    /// Tells a file apart from a later one with the same name. Empty for Photos items, whose URI is unique.
+    public let identity: String
+
+    public init(uri: String, role: Role, format: String, number: Int = 0) {
+        self.uri = uri
+        self.role = role
+        self.format = format
+        self.number = number
+        identity = uri.hasPrefix("photos://") ? "" : Self.fileIdentity(uri) ?? ""
+    }
+
+    /// Name, inode and creation time: independent of the app's container, which iOS can move.
+    static func fileIdentity(_ uri: String) -> String? {
+        guard let url = URL(string: uri), url.isFileURL,
+              let info = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let inode = info[.systemFileNumber] as? NSNumber, let created = info[.creationDate] as? Date else { return nil }
+        return "\(url.lastPathComponent):\(inode):\(created.timeIntervalSince1970)"
+    }
+}
+
 public struct SavedMediaResult: Sendable, Equatable, Codable {
     public let primaryURI: String
     public let secondaryFileURL: URL?
     public let locationDescription: String
     public let fileSizeBytes: Int64
+    /// Everything this save wrote, in order. Nil when the saver does not say.
+    public let outputs: [SavedOutput]?
 
     public init(
         primaryURI: String,
         secondaryFileURL: URL? = nil,
         locationDescription: String,
-        fileSizeBytes: Int64
+        fileSizeBytes: Int64,
+        outputs: [SavedOutput]? = nil
     ) {
+        self.outputs = outputs
         self.primaryURI = primaryURI
         self.secondaryFileURL = secondaryFileURL
         self.locationDescription = locationDescription

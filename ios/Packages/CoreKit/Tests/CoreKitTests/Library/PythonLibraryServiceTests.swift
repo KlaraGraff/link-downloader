@@ -12,8 +12,13 @@ final class PythonLibraryServiceTests: XCTestCase {
             optionIndex: 0,
             savedURI: "photos://local-1",
             sizeBytes: 12_345,
-            qualitySuffix: ""
+            qualitySuffix: "",
+            outputs: [SavedOutput(uri: "photos://local-1", role: .image, format: "jpg", number: 1),
+                      SavedOutput(uri: "photos://local-2", role: .image, format: "jpg", number: 2)]
         )
+        let sent = await mockRuntime.historyAddOutputs
+        let rows = try JSONDecoder().decode([SavedOutput].self, from: Data(try XCTUnwrap(sent).utf8))
+        XCTAssertEqual(rows.map(\.uri), ["photos://local-1", "photos://local-2"])
         let history = await service.searchHistory(query: "测试", sectionID: nil)
         XCTAssertEqual(history.count, 1)
         XCTAssertEqual(history[0].id, 101)
@@ -122,6 +127,7 @@ final class PythonLibraryServiceTests: XCTestCase {
 
 private actor LibraryMockPythonRuntime: PythonRuntime {
     private(set) var calledFunctions: [String] = []
+    private(set) var historyAddOutputs: String?
     private let filepath: String
 
     init(filepath: String = "photos://local-1") { self.filepath = filepath }
@@ -137,6 +143,10 @@ private actor LibraryMockPythonRuntime: PythonRuntime {
         let args = (try? JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any]) ?? [:]
 
         switch function {
+        case PythonBridgeFunction.historyAdd:
+            historyAddOutputs = args["outputs"] as? String
+            return "{\"ok\":true,\"data\":null}"
+
         case PythonBridgeFunction.historyList:
             // Simulate double-encoded JSON string inside envelope (like `android_bridge.py`'s `json.dumps`).
             let inner = """

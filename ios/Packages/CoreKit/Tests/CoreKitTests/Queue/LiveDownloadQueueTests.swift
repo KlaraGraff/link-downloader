@@ -2258,9 +2258,9 @@ private actor SlowHistoryLibrary: Library {
 
     func recentDownloads(limit: Int) async -> [HistoryItem] { await inner.recentDownloads(limit: limit) }
     func searchHistory(query: String, sectionID: Int64?) async -> [HistoryItem] { await inner.searchHistory(query: query, sectionID: sectionID) }
-    func recordDownload(mediaKey: String, optionIndex: Int, savedURI: String, sizeBytes: Int64, qualitySuffix: String) async throws {
+    func recordDownload(mediaKey: String, optionIndex: Int, savedURI: String, sizeBytes: Int64, qualitySuffix: String, outputs: [SavedOutput]?) async throws {
         try? await Task.sleep(nanoseconds: delayNanoseconds)
-        try await inner.recordDownload(mediaKey: mediaKey, optionIndex: optionIndex, savedURI: savedURI, sizeBytes: sizeBytes, qualitySuffix: qualitySuffix)
+        try await inner.recordDownload(mediaKey: mediaKey, optionIndex: optionIndex, savedURI: savedURI, sizeBytes: sizeBytes, qualitySuffix: qualitySuffix, outputs: outputs)
     }
     func historyDetails(id: Int64, mediaInfoJSON: String, locationLabel: String) async throws -> [HistoryDetailRow] {
         try await inner.historyDetails(id: id, mediaInfoJSON: mediaInfoJSON, locationLabel: locationLabel)

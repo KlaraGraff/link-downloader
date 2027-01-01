@@ -215,6 +215,16 @@ else:
             lambda kind, _payload: '{"title": "T", "hits": []}' if kind == "page.watch" else "{}")
         self.assertEqual(ios_bridge._ensure_bridge()._page_watch("https://example.com/", None)["title"], "T")
 
+    def test_history_add_passes_every_saved_output(self):
+        from unittest.mock import patch
+        ab = ios_bridge._ensure_bridge()
+        outputs = '[{"uri": "photos://1", "role": "image", "number": 1}]'
+        with patch.object(ab, "history_add") as add:
+            ios_bridge._fn_history_add({"key": "k", "index": 2, "uri": "photos://1", "size": 3, "outputs": outputs})
+            ios_bridge._fn_history_add({"key": "k", "uri": "photos://1"})
+        self.assertEqual([c.args for c in add.call_args_list],
+                         [("k", 2, "photos://1", 3, "", outputs), ("k", 0, "photos://1", 0, "", "")])
+
     def test_history_details_returns_rows(self):
         from unittest.mock import patch
         ab = ios_bridge._ensure_bridge()

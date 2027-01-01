@@ -331,7 +331,7 @@ public protocol MediaSaver: Sendable {
 public protocol Library: Sendable {
     func recentDownloads(limit: Int) async -> [HistoryItem]
     func searchHistory(query: String, sectionID: Int64?) async -> [HistoryItem]
-    func recordDownload(mediaKey: String, optionIndex: Int, savedURI: String, sizeBytes: Int64, qualitySuffix: String) async throws
+    func recordDownload(mediaKey: String, optionIndex: Int, savedURI: String, sizeBytes: Int64, qualitySuffix: String, outputs: [SavedOutput]?) async throws
     func historyDetails(id: Int64, mediaInfoJSON: String, locationLabel: String) async throws -> [HistoryDetailRow]
     func renameHistory(id: Int64, title: String) async throws
     func moveHistory(id: Int64, sectionID: Int64?) async throws

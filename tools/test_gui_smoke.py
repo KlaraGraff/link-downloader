@@ -1185,6 +1185,18 @@ class PageTest(kit.Smoke):
         WIN.update_hint.hide()
         with mock.patch('app.core_update.reset_frozen', lambda: None):
             panel._reset_core()
+        # 打包版：恢复内置版本后，「自动下载新内核」旁边要说明暂时只提示
+        held = [False]
+        with (mock.patch.object(sys, 'frozen', True, create=True), mock.patch('app.core_update.auto_held', lambda: held[0]),
+              mock.patch('app.core_update.reset_frozen', lambda: held.__setitem__(0, True))):
+            packed = type(panel)(WIN.central, WIN)
+            self.addCleanup(packed.deleteLater)
+            self.assertNotIn('恢复内置版本后', packed.core_auto_desc.text())
+            packed._reset_core()
+            self.assertIn('恢复内置版本后，只提示', packed.core_auto_desc.text())
+            held[0] = False
+            packed.core_downloaded('2')
+            self.assertNotIn('恢复内置版本后', packed.core_auto_desc.text())
         WIN._core_new, WIN._core_pending, WIN._core_latest = '', False, False
 
     def test_import_legacy(self):
