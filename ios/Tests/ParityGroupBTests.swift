@@ -58,7 +58,7 @@ private actor GroupBTestPanEngine: PanEngine {
     }
     func listShare(url: String, code: String?) async throws -> [PanShareEntry] { [] }
     func listDir(sessionID: String, dirID: String) async throws -> [PanShareEntry] { [] }
-    func listTree(sessionID: String, ids: [String]) async throws -> [PanShareEntry] { [] }
+    func listTree(sessionID: String, ids: [String]) async throws -> PanShareTree { PanShareTree() }
     func addShareTasks(sessionID: String, entries: [PanShareEntry], saveDir: String) async throws -> PanAddTasksResult {
         PanAddTasksResult()
     }

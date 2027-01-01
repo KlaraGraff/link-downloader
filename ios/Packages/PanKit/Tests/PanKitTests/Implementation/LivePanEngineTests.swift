@@ -279,7 +279,7 @@ final class LivePanEngineTests: XCTestCase {
         XCTAssertEqual(dirEntries.first?.id, "e2")
 
         let treeEntries = try await engine.listTree(sessionID: "sess-1", ids: ["d1"])
-        XCTAssertEqual(treeEntries.first?.id, "e3")
+        XCTAssertEqual(treeEntries.folders["d1"]?.map(\.id), ["e3"])
 
         let added = try await engine.addShareTasks(sessionID: "sess-1", entries: opened.entries, saveDir: "/dl")
         XCTAssertEqual(added.added.first?.id, "task-1")

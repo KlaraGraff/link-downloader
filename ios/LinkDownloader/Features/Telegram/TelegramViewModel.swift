@@ -36,6 +36,7 @@ final class TelegramViewModel {
 
     private var eventTask: Task<Void, Never>?
     private var activeScanTask: Task<Void, Never>?
+    private var scanSequence = 0
 
     init(panEngine: any PanEngine = FakePanEngine()) {
         self.panEngine = panEngine
@@ -321,9 +322,8 @@ final class TelegramViewModel {
             guard let self else { return }
             do {
                 try await self.scan(kind: kind, limit: limit)
-            } catch is CancellationError {
-                // Stopped by user
             } catch {
+                guard !Task.isCancelled else { return } // stopped by the user
                 self.errorMessage = "扫描失败：\(error.localizedDescription)"
             }
         }
@@ -331,14 +331,19 @@ final class TelegramViewModel {
 
     func scan(kind: TelegramMediaKind, limit: Int = 100) async throws {
         guard let sessionID = activeChannel?.sessionID, kind != .post else { return }
+        scanSequence += 1
+        let sequence = scanSequence
         isScanning = true
         scanProgressNote = "正在扫描\(kind.displayName)…"
         defer {
-            isScanning = false
-            scanProgressNote = ""
+            if sequence == scanSequence { // a stopped scan can end after the next one has started
+                isScanning = false
+                scanProgressNote = ""
+            }
         }
+        // A stopped scan still returns what it has read. Keep it: the next scan goes on behind it.
         let result = try await panEngine.tgScan(sessionID: sessionID, kind: kind, limit: limit)
-        try Task.checkCancellation()
+        guard activeChannel?.sessionID == sessionID else { return }
 
         var merged = itemsByKind[kind] ?? []
         var existingIDs = Set(merged.map(\.id))
