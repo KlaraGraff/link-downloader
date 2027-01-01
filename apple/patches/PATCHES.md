@@ -77,7 +77,7 @@ The desktop manager reserves a name before starting gallery workers, checks post
 
 - Upstream split `app/core.py` into `app/core/`: P04 `DESKTOP` in `core/errors.py`.
 - P07 and P28 expose Play first on eligible task and download menus only on macOS with `LD_MAC_PLAYER=1`. Verify both menus and shutdown with `python -B -m unittest apple.macos.tests.test_player_actions`.
-- The downloads (P07) and history (P28) pages use the 24 px side margin of the results page, so content stays in place when switching pages in a narrow window. `PageTest.test_pages_share_one_column` in `tools/test_gui_smoke.py` (counted in P15) checks it.
+- The downloads, log (P07) and history (P28) pages use the 24 px side margin of the results page, so content stays in place when switching pages in a narrow window. `PageTest.test_pages_share_one_column` in `tools/test_gui_smoke.py` (counted in P15) checks it.
 - Upstream split `app/gui.py`: the sidebar margins and collapsed width (P07) are in `app/sidebar.py`, the `.app` relaunch in `app/update_mixin.py`. The macOS quit handling (`_QuitFilter`, `os._exit(0)` after `_shutdown()` for a system quit) stays in `app/gui.py`.
 - `apple/macos/bootstrap.py` patches `APP_VERSION` in `app/update_mixin.py` and `reveal_in_explorer` in every module listed in `REVEAL_MODULES`; `apple/macos/tests/test_mac_port_contracts.py` fails if upstream binds either name somewhere new.
 - v2.9.8 took over the executable names outside the task manager (P01), the iOS device label (P02), the R2 workflow guard (P03) and the transfer lifecycle test (P21). P29 is gone because the base version now matches.

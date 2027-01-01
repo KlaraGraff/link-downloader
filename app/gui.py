@@ -598,9 +598,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             button('复制全部', lambda: (QGuiApplication.clipboard().setText(logsafe.redact(self.log_view.toPlainText())),
                                         self.notify('日志已复制', 'ok')), icon='copy'),
             button('清空', self.log_view.clear, icon='trash')],
-            ui.mark_tip(label('解析、下载的详细过程和报错。反馈问题时可以把这里的内容发过去'
-                              f'（QQ 交流群 {help_guide.QQ_GROUP}，或 GitHub）。登录信息已经打码。', 'meta')))
-        v.addWidget(centered(head, COLUMN, (32, 0, 32, 0)))
+            ui.mark_tip(ElidedLabel('解析、下载的详细过程和报错。反馈问题时可以把这里的内容发过去'
+                                    f'（QQ 交流群 {help_guide.QQ_GROUP}，或 GitHub）。登录信息已经打码。', 'meta')))
+        v.addWidget(centered(head, COLUMN, (24, 0, 24, 0)))
         card = Card(radius=14)
         cl = QVBoxLayout(card)
         cl.setContentsMargins(10, 8, 6, 8)
@@ -609,7 +609,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         hl = QVBoxLayout(holder)
         hl.setContentsMargins(0, 0, 0, 24)
         hl.addWidget(card)
-        v.addWidget(centered(holder, COLUMN, (32, 0, 32, 0)), 1)
+        v.addWidget(centered(holder, COLUMN, (24, 0, 24, 0)), 1)
         return page
 
     # ------------------------------------------------------------ 外观

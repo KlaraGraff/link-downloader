@@ -675,18 +675,20 @@ class PageTest(kit.Smoke):
             self.assertEqual(WIN.page, page)
 
     def test_pages_share_one_column(self):
-        """窄窗口里换页，解析结果、下载、历史记录的标题和列表左右对齐，不会跳一下"""
+        """窄窗口里换页，解析结果、下载、历史记录、日志的标题和列表左右对齐，不会跳一下"""
         size = WIN.size()
         self.addCleanup(WIN.resize, size)
         kit.seed()
         kit.parse('video')
+        log_hint = next(iter(WIN.pages['log'].findChildren(widgets.ElidedLabel)))
         for width in (980, 1060, 1280):
             WIN.resize(width, 760)
             kit.spin(least=6)
             places = {}
             for page, parts in (('parse', {'卡片': WIN.res_list.parentWidget()}),
                                 ('tasks', {'标题': WIN.tasks_status, '列表': WIN.task_list.parentWidget()}),
-                                ('history', {'搜索框': WIN.hist_search, '列表': WIN.hist_list.parentWidget()})):
+                                ('history', {'搜索框': WIN.hist_search, '列表': WIN.hist_list.parentWidget()}),
+                                ('log', {'标题': log_hint, '卡片': WIN.log_view.parentWidget()})):
                 WIN._go(page)
                 kit.settle()
                 places.update({f'{page} {name}': (w.mapTo(WIN, QPoint()).x(), w.width()) for name, w in parts.items()})
