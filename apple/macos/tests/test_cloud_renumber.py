@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation
 
 install_test_isolation()
-from app import gdrive
+from app import gdrive, secure_store
 
 assert_runtime_isolated()
 
@@ -22,6 +22,8 @@ class CloudRenumberTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         for name in ('QUEUE_PATH', 'UPLOADED_PATH'):
             self.enterContext(patch.object(gdrive, name, os.path.join(temp.name, name + '.json')))
+        # Other modules install the Mac adapters for good, and the isolated keychain has no key for the saved queue.
+        self.enterContext(patch.object(secure_store, '_backend', (lambda data: data[::-1],) * 2))
         self.trashed = []
         self.enterContext(patch.object(gdrive, 'to_recycle_bin', self.trashed.append))
         self.path = os.path.join(temp.name, 'a.mp4')
@@ -29,6 +31,7 @@ class CloudRenumberTest(unittest.TestCase):
             f.write(os.urandom(100_000))
         self.drive = Mock(auth=SimpleNamespace(logged_in=True, email='a@example.invalid'))
         self.drive.find_same.return_value = None
+        self.drive.start_upload.return_value = 'session'
         self.drive.upload.return_value = 'uploaded'
         self.uploader().add(self.path, ['x'], group='task:1', keep_local=False)
 
