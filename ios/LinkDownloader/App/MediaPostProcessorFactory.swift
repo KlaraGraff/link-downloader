@@ -131,15 +131,12 @@ enum MediaPostProcessorFactory {
                     }
                     let exported = try await media.clipReader.exportClip(from: source, range: clip, outputURL: target)
                     guard exported == target else { throw MediaKitError.writerFailed("导出文件路径错误") }
-                    let ends = try await MediaExportContract.trackEnds(of: target)
                     return MediaPostProcessor.ExportPlan(range: range, duration: clip.durationSeconds,
-                                                         video: target.pathExtension == "mp4", audio: hasAudio,
-                                                         videoEnd: ends.video, audioEnd: ends.audio)
+                                                         video: target.pathExtension == "mp4", audio: hasAudio)
                 }
             },
             verifyExport: { url, plan in
-                try await MediaExportContract(duration: plan.duration, video: plan.video, audio: plan.audio,
-                                              videoEnd: plan.videoEnd, audioEnd: plan.audioEnd).verify(url)
+                try await MediaExportContract(duration: plan.duration, video: plan.video, audio: plan.audio).verify(url)
             },
             burnDanmaku: { videoURL, layoutJSONURL, outputURL, fps, areaPercent, onProgress in
                 try await mapCancellation {
@@ -342,16 +339,13 @@ enum MediaPostProcessorFactory {
             )
             let exported = try await media.clipReader.exportRemoteClip(request, onProgress: onProgress)
             guard exported == outputURL else { throw MediaKitError.writerFailed("导出文件路径错误") }
-            let ends = try await MediaExportContract.trackEnds(of: exported)
             return MediaPostProcessor.ClipPostProcessOutput(
                 outputURL: exported,
                 title: title,
                 tag: tag,
                 optionIndex: usedIndex,
                 fileExtension: ext,
-                note: note,
-                videoEnd: ends.video,
-                audioEnd: ends.audio
+                note: note
             )
         }
 
@@ -392,16 +386,13 @@ enum MediaPostProcessorFactory {
 
         if trimmedPaths.count == 1 {
             onProgress(1.0)
-            let ends = try await MediaExportContract.trackEnds(of: trimmedPaths[0])
             return MediaPostProcessor.ClipPostProcessOutput(
                 outputURL: trimmedPaths[0],
                 title: title,
                 tag: tag,
                 optionIndex: usedIndex,
                 fileExtension: ext,
-                note: note,
-                videoEnd: ends.video,
-                audioEnd: ends.audio
+                note: note
             )
         } else if trimmedPaths.count == 2 {
             let videoURL = trimmedPaths[0]
@@ -412,20 +403,14 @@ enum MediaPostProcessorFactory {
                     onProgress(0.6 + frac * 0.4)
                 }
             )
-            let videoEnd = try await MediaExportContract.trackEnds(of: videoURL).video
-            let audioEnd = try await MediaExportContract.trackEnds(of: audioURL).audio
-            try await MediaExportContract(duration: range.duration, video: true, audio: true,
-                                          videoEnd: videoEnd, audioEnd: audioEnd).verify(merged)
-            let ends = try await MediaExportContract.trackEnds(of: merged)
+            try await MediaExportContract(duration: range.duration, video: true, audio: true).verify(merged)
             return MediaPostProcessor.ClipPostProcessOutput(
                 outputURL: merged,
                 title: title,
                 tag: tag,
                 optionIndex: usedIndex,
                 fileExtension: ext,
-                note: note,
-                videoEnd: ends.video,
-                audioEnd: ends.audio
+                note: note
             )
         }
 

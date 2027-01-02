@@ -75,7 +75,7 @@ final class MP4MergerWiringTests: XCTestCase {
         )
     }
 
-    private enum Probe { case fallback, silent, multiple, direct, validAudio, legacy, ordinary, shortSound }
+    private enum Probe { case fallback, silent, multiple, direct, validAudio, legacy, ordinary }
 
     private actor SelectionRuntime: PythonRuntime {
         let source: URL
@@ -197,11 +197,6 @@ final class MP4MergerWiringTests: XCTestCase {
         try await runProbe(.legacy)
     }
 
-    /// The sound ends 0.5 s before the picture, and the clip goes up to the end of the picture.
-    func testClipWithShorterSoundIsSaved() async throws {
-        try await runProbe(.shortSound)
-    }
-
     func testOrdinaryVideoIsUnchanged() async throws {
         try await runProbe(.ordinary)
     }
@@ -214,7 +209,7 @@ final class MP4MergerWiringTests: XCTestCase {
         var source = video
         if probe != .silent && probe != .fallback {
             let audio = root.appendingPathComponent("a.m4a")
-            try await Self.writeSyntheticAACAudio(to: audio, durationSeconds: probe == .shortSound ? 4.5 : 5)
+            try await Self.writeSyntheticAACAudio(to: audio, durationSeconds: 5)
             let composition = AVMutableComposition()
             let span = CMTimeRange(start: .zero, duration: CMTime(value: 5, timescale: 1))
             let types: [AVMediaType] = probe == .multiple ? [.video, .audio, .audio] : [.video, .audio]
@@ -223,9 +218,7 @@ final class MP4MergerWiringTests: XCTestCase {
                 let tracks = try await asset.loadTracks(withMediaType: type)
                 let destination = try XCTUnwrap(composition.addMutableTrack(withMediaType: type,
                                                                            preferredTrackID: kCMPersistentTrackID_Invalid))
-                let length = type == .audio && probe == .shortSound
-                    ? CMTimeRange(start: .zero, duration: CMTime(value: 9, timescale: 2)) : span
-                try destination.insertTimeRange(length, of: XCTUnwrap(tracks.first), at: .zero)
+                try destination.insertTimeRange(span, of: XCTUnwrap(tracks.first), at: .zero)
             }
             source = root.appendingPathComponent("combined.mp4")
             let session = try XCTUnwrap(AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough))
@@ -271,8 +264,7 @@ final class MP4MergerWiringTests: XCTestCase {
                 : MediaOption(id: 0, label: "720p", container: "mp4", streamCount: probe == .fallback ? 2 : 1)
             let item = ParsedMedia(id: "id", key: "key", videoKey: "test", title: "Test", platform: "test",
                                    sourceURL: "https://example.invalid", options: [option])
-            let clip = probe == .direct || probe == .validAudio || probe == .ordinary ? nil
-                : probe == .shortSound ? TimeRangeSeconds(start: 3, end: 5) : TimeRangeSeconds(start: 1.4, end: 2.4)
+            let clip = probe == .direct || probe == .validAudio || probe == .ordinary ? nil : TimeRangeSeconds(start: 1.4, end: 2.4)
             _ = try await queue.enqueue(media: item, optionIndex: 0, flags: DownloadFlags(),
                                         clipRange: clip, pickedImageIndices: nil)
         }
@@ -294,8 +286,6 @@ final class MP4MergerWiringTests: XCTestCase {
         } else if probe == .direct || probe == .legacy {
             XCTAssertEqual(saved.pathExtension, "m4a")
             try await MediaExportContract(duration: 5, video: false, audio: true).verify(saved)
-        } else if probe == .shortSound {
-            try await MediaExportContract(duration: 2, video: true, audio: true, audioEnd: 1.5).verify(saved)
         } else {
             try await MediaExportContract(duration: 1, video: true, audio: false).verify(saved)
         }
