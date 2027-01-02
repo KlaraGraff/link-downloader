@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 
@@ -29,12 +30,163 @@ func PublishNew(src, dst string) (map[string]os.FileInfo, error) {
 func PublishChecked(src, dst string, accept func(string, *os.File) bool) (map[string]os.FileInfo, error) {
 	err := renameNoReplace(src, dst)
 	if errors.Is(err, unix.EINVAL) || errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) {
+		if moved, done, err := moveNew(src, dst, accept); done || err != nil {
+			return moved, err
+		}
 		return copyNew(src, dst, accept)
 	}
 	if err != nil {
 		return nil, &os.LinkError{Op: "rename", Old: src, New: dst, Err: err}
 	}
 	return nil, nil
+}
+
+// renameOver 会替换目标，只用来换掉自己刚建的空文件或空文件夹。os.Rename 不肯换文件夹。
+var renameOver = unix.Rename
+
+var moveNew = moveReserved
+
+// moveReserved 不复制内容：先独占建一个空的占住名字，再把 src 改名过去。已有的文件、文件夹不会被覆盖：
+// 占名字时就会报 ErrExist，空文件夹里后来放进了东西时改名也会失败。
+// done 为 false 且没有错误时什么都没动，由 copyNew 复制。
+func moveReserved(src, dst string, accept func(string, *os.File) bool) (moved map[string]os.FileInfo, done bool, err error) {
+	// 系统改名时会带上“._文件名”，那个名字已经有文件的话会被盖掉。
+	if _, err := os.Lstat(filepath.Join(filepath.Dir(dst), "._"+filepath.Base(dst))); !os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	files := make(map[string]os.FileInfo)
+	err = filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		before, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil || !before.Mode().IsRegular() {
+			return os.ErrInvalid
+		}
+		if rel == "." {
+			rel = ""
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		if opened, err := f.Stat(); err != nil || !os.SameFile(opened, before) {
+			return os.ErrInvalid
+		}
+		if accept != nil && !accept(rel, f) {
+			if _, ok := AppleDouble(path); ok {
+				return nil // 随它说明的文件一起移动，不算成品
+			}
+			return os.ErrInvalid
+		}
+		files[rel] = before
+		return syncCopy(f)
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	for rel, before := range files {
+		if !unchanged(filepath.Join(src, rel), before) {
+			return nil, false, os.ErrInvalid
+		}
+	}
+	root, err := os.Open(src)
+	if err != nil {
+		return nil, false, err
+	}
+	defer root.Close()
+	before, err := root.Stat()
+	if err != nil || !unchanged(src, before) {
+		return nil, false, os.ErrInvalid
+	}
+	if single := files[""]; single != nil && !os.SameFile(before, single) {
+		return nil, false, os.ErrInvalid
+	}
+	linked := false
+	if before.IsDir() {
+		err = replaceReservedDir(src, dst, before.Mode().Perm())
+	} else if before.Size() == 0 {
+		return nil, false, nil // ExFAT、FAT 的空文件没有固定编号，认不出来
+	} else if err = linkNew(src, dst); err == nil {
+		linked = true
+	} else if noLink(err) {
+		err = replaceReserved(src, dst)
+	}
+	if errors.Is(err, os.ErrExist) {
+		return nil, false, err
+	}
+	if err != nil {
+		return nil, false, nil
+	}
+	// 按打开着的句柄核对：改名后编号即使变了，也认得出是不是同一个。
+	now, err := root.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if placed, err := os.Lstat(dst); err != nil || !os.SameFile(placed, now) {
+		return nil, false, os.ErrInvalid
+	}
+	for rel, before := range files {
+		info, err := os.Lstat(filepath.Join(dst, rel))
+		if err != nil || !info.Mode().IsRegular() || info.Size() != before.Size() {
+			return nil, false, os.ErrInvalid
+		}
+		files[rel] = info
+	}
+	if linked && unchanged(src, before) {
+		_ = os.Remove(src)
+	}
+	return files, true, nil
+}
+
+// replaceReserved 独占建一个空文件占住 dst，再用 src 换掉它。没换成就收回空文件。
+func replaceReserved(src, dst string) error {
+	placeholder, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	reserved, statErr := placeholder.Stat()
+	closeErr := placeholder.Close()
+	if statErr != nil {
+		return statErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if !unchanged(dst, reserved) || reserved.Size() != 0 {
+		return os.ErrExist
+	}
+	if err = renameOver(src, dst); err != nil {
+		if now, statErr := os.Lstat(dst); statErr == nil && os.SameFile(now, reserved) && now.Size() == 0 {
+			_ = os.Remove(dst)
+		}
+	}
+	return err
+}
+
+func replaceReservedDir(src, dst string, perm fs.FileMode) error {
+	if err := os.Mkdir(dst, perm); err != nil {
+		return err
+	}
+	err := renameOver(src, dst)
+	if err == nil {
+		return nil
+	}
+	// 先看是不是空的：macOS 的 rmdir 会把“._”文件一起删掉。
+	if left, readErr := os.ReadDir(dst); readErr != nil || len(left) > 0 {
+		return os.ErrExist
+	}
+	_ = os.Remove(dst)
+	return err
+}
+
+func noLink(err error) bool {
+	return errors.Is(err, unix.EXDEV) || errors.Is(err, unix.ENOTSUP) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.ENOSYS)
 }
 
 func unchanged(path string, original os.FileInfo) bool {
@@ -255,28 +407,10 @@ func copyFileNew(src, dst, rel string, before os.FileInfo, accept func(string, *
 			return nil, err
 		}
 		if err = linkNew(hiddenPath, dst); err != nil {
-			if !errors.Is(err, unix.EXDEV) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.ENOSYS) {
+			if !noLink(err) {
 				return nil, err
 			}
-			placeholder, openErr := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-			if openErr != nil {
-				return nil, openErr
-			}
-			reserved, statErr := placeholder.Stat()
-			closeErr := placeholder.Close()
-			if statErr != nil {
-				return nil, statErr
-			}
-			if closeErr != nil {
-				return nil, closeErr
-			}
-			if !unchanged(dst, reserved) || reserved.Size() != 0 {
-				return nil, os.ErrExist
-			}
-			if err = os.Rename(hiddenPath, dst); err != nil {
-				if now, statErr := os.Lstat(dst); statErr == nil && os.SameFile(now, reserved) && now.Size() == 0 {
-					_ = os.Remove(dst)
-				}
+			if err = replaceReserved(hiddenPath, dst); err != nil {
 				return nil, err
 			}
 			info, err = os.Lstat(dst)

@@ -11,6 +11,11 @@ import (
 )
 
 func TestFinalizeReplacement(t *testing.T) {
+	t.Run("move", finalizeReplacement)
+	t.Run("copy", func(t *testing.T) { defer fsutil.CopyOnlyForTest()(); finalizeReplacement(t) })
+}
+
+func finalizeReplacement(t *testing.T) {
 	defer fsutil.SetSyncForTest((*os.File).Sync)
 	dir := t.TempDir()
 	task := &Task{FilePath: filepath.Join(dir, "pack"), Provider: share.Torrent, Tracking: true}
@@ -41,6 +46,7 @@ func TestFinalizeReplacement(t *testing.T) {
 }
 
 func TestFinalizeShortCopy(t *testing.T) {
+	defer fsutil.CopyOnlyForTest()()
 	defer fsutil.SetSyncForTest((*os.File).Sync)
 	final := filepath.Join(t.TempDir(), "film.mkv")
 	task := &Task{FilePath: final, Tracking: true}
@@ -77,6 +83,11 @@ func TestFinalizeShortCopy(t *testing.T) {
 }
 
 func TestFinalizeLateCollision(t *testing.T) {
+	t.Run("move", finalizeLateCollision)
+	t.Run("copy", func(t *testing.T) { defer fsutil.CopyOnlyForTest()(); finalizeLateCollision(t) })
+}
+
+func finalizeLateCollision(t *testing.T) {
 	defer fsutil.SetSyncForTest((*os.File).Sync)
 	final := filepath.Join(t.TempDir(), "movie.mp4")
 	task := &Task{FilePath: final, Tracking: true}

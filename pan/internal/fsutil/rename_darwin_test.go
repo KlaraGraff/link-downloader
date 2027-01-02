@@ -11,6 +11,20 @@ import (
 
 // exFAT、FAT 等文件系统不认 RENAME_EXCL。收尾改名要退回独占复制，已有文件仍不能被覆盖。
 func TestRenameNewWithoutNoReplaceSupport(t *testing.T) {
+	t.Run("move", func(t *testing.T) { renameWithoutNoReplace(t, 3) })
+	t.Run("copy", func(t *testing.T) { copyOnly(t); renameWithoutNoReplace(t, 5) })
+}
+
+// copyOnly 让改名走不通，只测复制。
+func copyOnly(t *testing.T) {
+	old := moveNew
+	moveNew = func(_, _ string, _ func(string, *os.File) bool) (map[string]os.FileInfo, bool, error) {
+		return nil, false, nil
+	}
+	t.Cleanup(func() { moveNew = old })
+}
+
+func renameWithoutNoReplace(t *testing.T, want int) {
 	for _, code := range []error{unix.EINVAL, unix.ENOSYS, unix.ENOTSUP} {
 		calls := 0
 		old := renameNoReplace
@@ -48,7 +62,7 @@ func TestRenameNewWithoutNoReplaceSupport(t *testing.T) {
 			t.Fatalf("%v 文件夹改名失败 %v", code, err)
 		}
 		renameNoReplace = old
-		if calls != 5 {
+		if calls != want {
 			t.Fatalf("%v 应先试原子改名，实际调用 %d 次", code, calls)
 		}
 	}
@@ -70,6 +84,11 @@ func TestRenameNewWithoutNoReplaceSupport(t *testing.T) {
 }
 
 func TestRenameNewFallbackDoesNotMoveSymlink(t *testing.T) {
+	t.Run("move", doesNotMoveSymlink)
+	t.Run("copy", func(t *testing.T) { copyOnly(t); doesNotMoveSymlink(t) })
+}
+
+func doesNotMoveSymlink(t *testing.T) {
 	old := renameNoReplace
 	defer func() { renameNoReplace = old }()
 	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
@@ -87,6 +106,7 @@ func TestRenameNewFallbackDoesNotMoveSymlink(t *testing.T) {
 }
 
 func TestRenameNewFallbackRaceAndInterruptedCopy(t *testing.T) {
+	copyOnly(t)
 	old, sync := renameNoReplace, syncCopy
 	defer func() { renameNoReplace, syncCopy = old, sync }()
 	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
@@ -135,6 +155,7 @@ func TestRenameNewFallbackRaceAndInterruptedCopy(t *testing.T) {
 }
 
 func TestCopyTreePreservesSourcesOnChange(t *testing.T) {
+	copyOnly(t)
 	for _, replacement := range []bool{true, false} {
 		dir := t.TempDir()
 		src, dst := filepath.Join(dir, "pack.pandl"), filepath.Join(dir, "pack")
@@ -180,6 +201,7 @@ func TestCopyTreePreservesSourcesOnChange(t *testing.T) {
 }
 
 func TestCopyRetryUsesOriginalName(t *testing.T) {
+	copyOnly(t)
 	old, sync := renameNoReplace, syncCopy
 	defer func() { renameNoReplace, syncCopy = old, sync }()
 	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
@@ -212,6 +234,7 @@ func TestCopyRetryUsesOriginalName(t *testing.T) {
 }
 
 func TestKilledWriterLeavesNoFinalBytes(t *testing.T) {
+	copyOnly(t)
 	old, syncFn := renameNoReplace, syncCopy
 	defer func() { renameNoReplace, syncCopy = old, syncFn }()
 	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
@@ -233,6 +256,11 @@ func TestKilledWriterLeavesNoFinalBytes(t *testing.T) {
 }
 
 func TestLateDestinationWinsWithoutExclusiveRename(t *testing.T) {
+	t.Run("move", lateDestinationWins)
+	t.Run("copy", func(t *testing.T) { copyOnly(t); lateDestinationWins(t) })
+}
+
+func lateDestinationWins(t *testing.T) {
 	oldRename, oldLink := renameNoReplace, linkNew
 	defer func() { renameNoReplace, linkNew = oldRename, oldLink }()
 	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
@@ -273,6 +301,7 @@ func TestLateDestinationWinsWithoutExclusiveRename(t *testing.T) {
 
 // ExFAT 的 “._文件名” 不是成品，也不能让整个文件夹交付不了。登记过的同名成品照常复制。
 func TestCopyTreeSkipsAppleDouble(t *testing.T) {
+	copyOnly(t)
 	old := renameNoReplace
 	defer func() { renameNoReplace = old }()
 	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
@@ -294,5 +323,152 @@ func TestCopyTreeSkipsAppleDouble(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(dst, "._a")); !os.IsNotExist(err) {
 		t.Fatal("系统配的文件不该当成品复制")
+	}
+}
+
+// 像 ExFAT、FAT32 那样既没有独占改名，也没有硬链接。返回 src（文件或有两个文件的文件夹）和 dst。
+func plainDisk(t *testing.T, folder bool) (src, dst string) {
+	oldRename, oldLink, oldOver := renameNoReplace, linkNew, renameOver
+	t.Cleanup(func() { renameNoReplace, linkNew, renameOver = oldRename, oldLink, oldOver })
+	renameNoReplace = func(_, _ string) error { return unix.ENOTSUP }
+	linkNew = func(_, _ string) error { return unix.ENOTSUP }
+	dir := t.TempDir()
+	src, dst = filepath.Join(dir, "film.pandl"), filepath.Join(dir, "film")
+	if !folder {
+		write(t, src, "owned")
+		return
+	}
+	write(t, filepath.Join(src, "a"), "owned")
+	write(t, filepath.Join(src, "sub", "b"), "owned")
+	write(t, filepath.Join(src, "sub", "empty"), "")
+	return
+}
+
+func write(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func holds(t *testing.T, path, body string) {
+	t.Helper()
+	if got, err := os.ReadFile(path); err != nil || string(got) != body {
+		t.Fatalf("%s: %q %v", filepath.Base(path), got, err)
+	}
+}
+
+// 不再读写整个文件：放好以后还是原来那个文件。
+func TestMoveWithoutCopy(t *testing.T) {
+	for _, folder := range []bool{false, true} {
+		src, dst := plainDisk(t, folder)
+		names := []string{""}
+		if folder {
+			names = []string{"a", filepath.Join("sub", "b"), filepath.Join("sub", "empty")}
+		}
+		before := map[string]os.FileInfo{}
+		for _, name := range names {
+			before[name], _ = os.Lstat(filepath.Join(src, name))
+		}
+		moved, err := PublishNew(src, dst)
+		if err != nil || len(moved) != len(names) {
+			t.Fatal(moved, err)
+		}
+		for _, name := range names {
+			now, err := os.Lstat(filepath.Join(dst, name))
+			if err != nil || !os.SameFile(now, before[name]) || !os.SameFile(now, moved[name]) {
+				t.Fatalf("%q was copied: %v", name, err)
+			}
+		}
+		if left, err := os.ReadDir(filepath.Dir(dst)); err != nil || len(left) != 1 {
+			t.Fatal(left, err)
+		}
+	}
+}
+
+func TestMoveNeverReplacesLateFiles(t *testing.T) {
+	for _, folder := range []bool{false, true} {
+		src, dst := plainDisk(t, folder)
+		personal, own := dst, src
+		if folder {
+			personal, own = filepath.Join(dst, "mine"), filepath.Join(src, "a")
+		}
+		put := func() { write(t, personal, "personal") }
+		if folder { // 占好名字以后、改名以前放进去
+			real := renameOver
+			renameOver = func(a, b string) error { put(); return real(a, b) }
+		} else {
+			linkNew = func(_, _ string) error { put(); return unix.ENOTSUP }
+		}
+		if _, err := PublishNew(src, dst); !errors.Is(err, os.ErrExist) {
+			t.Fatal(err)
+		}
+		holds(t, personal, "personal")
+		holds(t, own, "owned")
+	}
+}
+
+// 改名会带上“._文件名”。那个名字有别人的文件时改为复制，不盖掉它。
+func TestMoveKeepsForeignAppleDouble(t *testing.T) {
+	src, dst := plainDisk(t, false)
+	other := filepath.Join(filepath.Dir(dst), "._film")
+	write(t, other, "personal")
+	before, _ := os.Lstat(src)
+	moved, err := PublishNew(src, dst)
+	if err != nil || os.SameFile(before, moved[""]) {
+		t.Fatal("should have been copied", err)
+	}
+	holds(t, other, "personal")
+	holds(t, dst, "owned")
+}
+
+func TestMoveFallsBackToCopy(t *testing.T) {
+	for _, folder := range []bool{false, true} {
+		src, dst := plainDisk(t, folder)
+		real, first := renameOver, true
+		renameOver = func(a, b string) error {
+			if first {
+				first = false
+				return unix.EINVAL
+			}
+			return real(a, b)
+		}
+		if _, err := PublishNew(src, dst); err != nil || first {
+			t.Fatal(err)
+		}
+		if folder {
+			dst = filepath.Join(dst, "a")
+		}
+		holds(t, dst, "owned")
+		if _, err := os.Lstat(src); !os.IsNotExist(err) {
+			t.Fatal("source left")
+		}
+	}
+}
+
+func TestMoveRefusesChangedSource(t *testing.T) {
+	for _, folder := range []bool{false, true} {
+		src, dst := plainDisk(t, folder)
+		own := src
+		if folder {
+			own = filepath.Join(src, "sub", "b")
+		}
+		if _, err := PublishChecked(src, dst, func(rel string, _ *os.File) bool { return rel == "a" }); err == nil {
+			t.Fatal("moved a file that is not ours")
+		}
+		old := syncCopy
+		syncCopy = func(*os.File) error { write(t, own, "someone else"); return nil }
+		_, err := PublishNew(src, dst)
+		syncCopy = old
+		if err == nil {
+			t.Fatal("moved a changed file")
+		}
+		holds(t, own, "someone else")
+		if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+			t.Fatal("published")
+		}
 	}
 }
