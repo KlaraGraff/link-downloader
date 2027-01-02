@@ -489,6 +489,7 @@ public enum ParseErrorAction: String, Sendable, Equatable, Codable {
     case maybeLogin = "maybe"
     case importCookies = "import"
     case sniff
+    case verify
 }
 
 public struct ParseErrorInfo: Error, Sendable, Equatable, Codable, LocalizedError {
@@ -502,6 +503,10 @@ public struct ParseErrorInfo: Error, Sendable, Equatable, Codable, LocalizedErro
     public let isOutdated: Bool
     public let latestError: String
     public let rawLog: String
+    /// 2 = the site asks for a human check, 1 = it says too many requests, 0 = only this link.
+    public var stop = 0
+    /// The page that asks for the human check.
+    public var page = ""
 
     public init(
         title: String,
