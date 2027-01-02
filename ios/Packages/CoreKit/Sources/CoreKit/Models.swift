@@ -188,6 +188,15 @@ public struct MediaOption: Identifiable, Sendable, Equatable, Codable {
     public let resolution: Int
     public let streamCount: Int
     public let gallerySaveLabel: String
+    /// Optional, so that options stored before these existed still decode.
+    public var original: Bool?
+    public var premium: Bool?
+    public var preview: Bool?
+    /// Python calls it neither video, audio nor gallery: a GIF, a picture or a novel. `kind` then says video.
+    public var isOtherKind: Bool?
+
+    /// A real video, so that its resolution can be chosen.
+    public var isVideo: Bool { kind == .video && isOtherKind != true }
 
     public init(
         id: Int,
