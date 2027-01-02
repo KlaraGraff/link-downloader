@@ -3,6 +3,7 @@ import asyncio
 import os
 import sqlite3
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -81,12 +82,20 @@ class Harness(unittest.IsolatedAsyncioTestCase):
         return self.root / 'db' / 'agent.db'
 
     def execute(self, sql, parameters=()):
-        db = sqlite3.connect(self.database, timeout=4)
-        try:
-            with db:
-                return db.execute(sql, parameters).fetchall()
-        finally:
-            db.close()
+        # Windows 上进程刚被结束时，文件锁先放开，-shm 的内存映射晚一点才撤掉。正好这时打开，SQLite 截不短那个文件，
+        # 报 SQLITE_IOERR_TRUNCATE，语句没有执行。只有这一种错等一下再来
+        deadline = time.monotonic() + 5
+        while True:
+            db = sqlite3.connect(self.database, timeout=4)
+            try:
+                with db:
+                    return db.execute(sql, parameters).fetchall()
+            except sqlite3.OperationalError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_IOERR_TRUNCATE or time.monotonic() > deadline:
+                    raise
+            finally:
+                db.close()
+            time.sleep(.05)
 
     def desktop(self, **kwargs):
         return open_app(self.runtime, **kwargs)

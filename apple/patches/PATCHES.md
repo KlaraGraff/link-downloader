@@ -51,6 +51,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P45** | `b_upstream_pr` | `app/comments.py` | 34 | low | not prepared yet (comments read before an error are kept, half emoji dropped, expired Bilibili login reported) | Merged upstream |
 | **P46** | `b_upstream_pr` | `app/gdrive.py` | 15 | low | not prepared yet (queued Drive uploads and uploaded marks follow a renumbered volume) | Merged upstream |
 | **P47** | `b_upstream_pr` | new `pan/internal/queue/journal.go`, new `pan/internal/queue/journal_test.go` | 570 | low | not prepared yet (changed Pan tasks are appended to a journal instead of rewriting a long list; calls in P23 and P44) | Merged upstream |
+| **P48** | `b_upstream_pr` | `tools/agent_tests/test_mcp.py` | 25 | low | not prepared yet (AI assistant tests wait for Windows to let go of a stopped process's database) | Merged upstream |
 
 ### P30 notes
 
