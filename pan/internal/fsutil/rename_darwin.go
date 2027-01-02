@@ -138,10 +138,30 @@ func moveReserved(src, dst string, accept func(string, *os.File) bool) (moved ma
 		}
 		files[rel] = info
 	}
+	if err := syncFolder(filepath.Dir(dst)); err != nil {
+		return nil, false, err
+	}
 	if linked && unchanged(src, before) {
 		_ = os.Remove(src)
 	}
 	return files, true, nil
+}
+
+// syncFolder 把改好的名字写到盘上：ExFAT、FAT 没有日志，显示完成后马上拔掉也不能只剩空的占位文件。
+// 有的网络盘不支持，那就和以前一样；真的写不进去要报错。
+var syncFolder = func(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	err = f.Sync()
+	for _, code := range []error{unix.EINVAL, unix.ENOTSUP, unix.EOPNOTSUPP, unix.ENOTTY, unix.ENOSYS, unix.EPERM, unix.EACCES, unix.EBADF} {
+		if errors.Is(err, code) {
+			return nil
+		}
+	}
+	return err
 }
 
 // replaceReserved 独占建一个空文件占住 dst，再用 src 换掉它。没换成就收回空文件。
@@ -273,6 +293,16 @@ func copyNew(src, dst string, accept func(string, *os.File) bool) (map[string]os
 		if !unchanged(e.from, e.before) || !sameDigest(e.from, e.digest) || !unchanged(e.to, e.after) || !sameDigest(e.to, e.digest) {
 			return nil, os.ErrInvalid
 		}
+	}
+	for _, e := range entries {
+		if e.before.IsDir() {
+			if err := syncFolder(e.to); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := syncFolder(filepath.Dir(dst)); err != nil {
+		return nil, err
 	}
 	// From here the verified destination is authoritative. An interrupted
 	// cleanup may leave staging files, but must never restart publication.

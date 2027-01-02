@@ -472,3 +472,39 @@ func TestMoveRefusesChangedSource(t *testing.T) {
 		}
 	}
 }
+
+// 名字也写到盘上才算完成；写不进去时，内容不能丢。
+func TestFinishedNameIsFlushed(t *testing.T) {
+	old := syncFolder
+	defer func() { syncFolder = old }()
+	check := func(t *testing.T) {
+		for _, folder := range []bool{false, true} {
+			for _, fail := range []error{nil, unix.EIO} {
+				src, dst := plainDisk(t, folder)
+				flushed := false
+				syncFolder = func(path string) error {
+					if path == filepath.Dir(dst) {
+						_, err := os.Lstat(dst)
+						flushed = err == nil
+						return fail
+					}
+					return nil
+				}
+				_, err := PublishNew(src, dst)
+				if !flushed || !errors.Is(err, fail) {
+					t.Fatal(flushed, err)
+				}
+				name := dst
+				if _, err := os.Lstat(dst); err != nil {
+					name = src
+				}
+				if folder {
+					name = filepath.Join(name, "a")
+				}
+				holds(t, name, "owned")
+			}
+		}
+	}
+	t.Run("move", check)
+	t.Run("copy", func(t *testing.T) { copyOnly(t); check(t) })
+}
