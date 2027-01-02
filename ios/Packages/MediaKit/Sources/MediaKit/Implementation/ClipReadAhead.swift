@@ -12,6 +12,7 @@ actor ClipReadAhead {
     private static let keptPlaces = 8
 
     private struct Piece {
+        let id: Int
         let start: Int64
         let end: Int64
         let task: Task<Data, Error>
@@ -26,6 +27,7 @@ actor ClipReadAhead {
     private let source: any ClipByteSource
     private var pieces: [Piece] = []    // most recently used last
     private var places: [Place] = []    // most recently used last
+    private var lastID = 0
     private var closed = false
 
     init(source: any ClipByteSource) {
@@ -45,16 +47,10 @@ actor ClipReadAhead {
             touch(piece)
         }
 
-        let data: Data
-        do {
-            data = try await piece.task.value
-        } catch {
-            forget(piece)       // the next read asks again
-            throw error
-        }
+        let data = try await piece.task.value
         let from = Int(start - piece.start)
         guard from < data.count else {
-            forget(piece)
+            forget(piece.id)
             return Data()
         }
         let to = min(data.count, Int(end - piece.start))
@@ -77,8 +73,15 @@ actor ClipReadAhead {
         // Stop where a piece that is already here begins.
         let next = pieces.map(\.start).filter { $0 > start }.min() ?? .max
         let end = min(start + size, source.totalBytes, next)
-        let piece = Piece(start: start, end: end, task: Task.detached(priority: .utility) { [source] in
-            try await source.readRange(start: start, end: end)
+        lastID += 1
+        let id = lastID
+        let piece = Piece(id: id, start: start, end: end, task: Task.detached(priority: .utility) { [source] in
+            do {
+                return try await source.readRange(start: start, end: end)
+            } catch {
+                await self.forget(id)       // also when nobody waits for it: the next read asks again
+                throw error
+            }
         })
         pieces.append(piece)
         if pieces.count > Self.keptPieces { pieces.removeFirst() }
@@ -86,12 +89,12 @@ actor ClipReadAhead {
     }
 
     private func touch(_ piece: Piece) {
-        guard let index = pieces.firstIndex(where: { $0.task == piece.task }) else { return }
+        guard let index = pieces.firstIndex(where: { $0.id == piece.id }) else { return }
         pieces.append(pieces.remove(at: index))
     }
 
-    private func forget(_ piece: Piece) {
-        pieces.removeAll { $0.task == piece.task }
+    private func forget(_ id: Int) {
+        pieces.removeAll { $0.id == id }
     }
 
     private func placeIndex(at start: Int64) -> Int? {
