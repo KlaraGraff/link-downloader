@@ -44,7 +44,30 @@ def _fn_fanqie_shelf_current(args: dict[str, Any]) -> Any:
     return {"current": bool(_bridge().fanqie_shelf_current(str(args.get("account") or "")))}
 
 
+def _fn_collection_more(args: dict[str, Any]) -> Any:
+    """One more page: {entries, posts}. Nothing is kept until the app says that it still wants the page."""
+    return json.loads(_bridge().collection_more(
+        str(args.get("key") or ""), str(args.get("source") or ""), json.dumps(args.get("cursor") or {}),
+        "\n".join(str(row) for row in args.get("seen") or ())))
+
+
+def _fn_accept_sources(args: dict[str, Any]) -> Any:
+    return {"sources": json.loads(_bridge().accept_sources(
+        str(args.get("key") or ""), str(args.get("source") or ""), json.dumps(args.get("items") or [])))}
+
+
+def _fn_accept_series_page(args: dict[str, Any]) -> Any:
+    return {"accepted": bool(_bridge().accept_series_page(
+        str(args.get("key") or ""), str(args.get("source") or ""), args.get("previous"), json.dumps(args.get("page") or {})))}
+
+
 DISPATCH = {
     "fanqie_shelf": _fn_fanqie_shelf,
     "fanqie_shelf_current": _fn_fanqie_shelf_current,
+    "collection_more": _fn_collection_more,
+    "accept_sources": _fn_accept_sources,
+    "accept_series_page": _fn_accept_series_page,
+    "douyin_favorites": lambda _args: json.loads(_bridge().douyin_favorites()),
+    "verify_douyin_favorites": lambda args: json.loads(_bridge().verify_douyin_favorites(str(args.get("key") or ""))),
+    "import_ks_catalog": lambda args: json.loads(_bridge().import_ks_catalog(str(args.get("text") or ""))),
 }

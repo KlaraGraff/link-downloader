@@ -18,7 +18,7 @@ from apple.shared.test_isolation import assert_runtime_isolated, install_test_is
 install_test_isolation(prefix="ld-ios-lists-test-")
 
 import ios_bridge  # noqa: E402
-from app import douyin_posts, fanqie  # noqa: E402
+from app import collection, douyin_lists, douyin_posts, fanqie  # noqa: E402
 
 
 class FanqieShelfTests(unittest.TestCase):
@@ -59,6 +59,40 @@ class FanqieShelfTests(unittest.TestCase):
             self.assertEqual(self.call("fanqie_shelf_current", account="a1"), {"current": True})
             self.assertEqual(self.call("fanqie_shelf_current", account="b2"), {"current": False})
             self.assertEqual(self.call("fanqie_shelf_current"), {"current": False})
+
+
+class EpisodeListTests(unittest.TestCase):
+    def setUp(self) -> None:
+        assert_runtime_isolated()
+        import parse_results
+
+        source = {"key": "ksseries:1", "kind": "短剧", "title": "剧", "label": "短剧 · 剧", "count": 3}
+        self.col = {"kind": "短剧", "title": "剧", "platform": "快手", "ks_series": {"id": "1"}, "source": source["key"],
+                    "sources": [source], "entries": [{"url": "u1", "title": "1"}], "posts": {"next": 2, "session": "s"}}
+        self.key = parse_results.remember(col=self.col)
+        self.addCleanup(parse_results.release_result, self.key)
+
+    def call(self, name: str, **args):
+        reply = json.loads(ios_bridge.dispatch(name, json.dumps(args)))
+        self.assertTrue(reply["ok"], reply)
+        return reply["data"]
+
+    def test_a_page_is_read_with_python_s_own_cursor_and_kept_only_once(self):
+        page = {"entries": [{"url": "u2", "title": "2"}], "posts": {"next": 3, "session": "s", "total": 3}}
+        with mock.patch.object(collection, "post_page", return_value=(page["entries"], page["posts"])) as read:
+            got = self.call("collection_more", key=self.key, source="ksseries:1", cursor=self.col["posts"], seen=["u1"])
+        self.assertEqual(got, page)
+        self.assertEqual(read.call_args.args[1:], ({"next": 2, "session": "s"}, {"u1"}))
+        args = dict(key=self.key, source="ksseries:1", previous=2, page=page)
+        self.assertEqual(self.call("accept_series_page", **args), {"accepted": True})
+        self.assertEqual(self.call("accept_series_page", **args), {"accepted": False})
+        self.assertEqual(self.call("accept_sources", key=self.key, source="ksseries:1", items=[]), {"sources": []})
+
+    def test_favourites_and_the_catalog_file_answer_with_a_message(self):
+        with mock.patch.object(douyin_lists, "mine", side_effect=douyin_lists.LoginRequired("要登录")):
+            self.assertEqual(self.call("douyin_favorites"), {"error": "要登录", "login_changed": True})
+        self.assertTrue(self.call("verify_douyin_favorites", key=self.key)["login_changed"])
+        self.assertIn("error", self.call("import_ks_catalog", text="not a list"))
 
 
 class PostsPagesTests(unittest.TestCase):

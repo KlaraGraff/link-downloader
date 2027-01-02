@@ -3,7 +3,7 @@ import Foundation
 /// Concrete `ParseService` delegating link extraction, parsing, collections, covers, and comments
 /// to embedded Python (`ios_bridge.py` → `android_bridge.py`). All JSON decoding runs off the main thread.
 public final class PythonParseService: ParseService, @unchecked Sendable {
-    private let runtime: any PythonRuntime
+    let runtime: any PythonRuntime
     private let hostServices: HostServicesImpl?
 
     public init(runtime: any PythonRuntime, hostServices: HostServicesImpl? = nil) {
@@ -123,7 +123,7 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
         return .video(media(dict))
     }
 
-    private func ownedPlaylist(_ raw: [String: Any], fallbackKey: String) -> PlaylistSheet {
+    func ownedPlaylist(_ raw: [String: Any], fallbackKey: String) -> PlaylistSheet {
         var sheet = Self.decodePlaylist(raw, fallbackKey: fallbackKey)
         if let key = raw["key"] as? String, !key.isEmpty {
             sheet.parseOwner = ParseResultOwner(runtime: runtime, key: key)
@@ -359,11 +359,12 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
             EpisodeSource(
                 key: (s["key"] as? String) ?? "",
                 label: (s["label"] as? String) ?? "",
-                count: PythonBridgeJSON.intValue(s["count"]) ?? 0
+                count: PythonBridgeJSON.intValue(s["count"]) ?? 0,
+                kind: (s["kind"] as? String) ?? ""
             )
         }
 
-        return PlaylistSheet(
+        var sheet = PlaylistSheet(
             key: key,
             kind: (dict["kind"] as? String) ?? "playlist",
             title: (dict["title"] as? String) ?? "",
@@ -377,12 +378,14 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
             activeSource: (dict["source"] as? String) ?? "",
             sources: sources
         )
+        sheet.extra = PlaylistExtra(dict)
+        return sheet
     }
 
-    static func decodeEpisodes(_ rawEntries: [[String: Any]]) -> [EpisodeEntry] {
+    static func decodeEpisodes(_ rawEntries: [[String: Any]], offset: Int = 0) -> [EpisodeEntry] {
         rawEntries.enumerated().map { idx, item in
-            EpisodeEntry(
-                index: idx,
+            var entry = EpisodeEntry(
+                index: idx + offset,
                 url: (item["url"] as? String) ?? "",
                 title: (item["title"] as? String) ?? "",
                 durationSeconds: PythonBridgeJSON.doubleValue(item["duration"]) ?? 0,
@@ -391,6 +394,8 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
                 episodeNumber: PythonBridgeJSON.intValue(item["no"] ?? item["ep"]) ?? 0,
                 partNumber: PythonBridgeJSON.intValue(item["p"] ?? item["part"]) ?? 0
             )
+            entry.extra = EpisodeExtra(item)
+            return entry
         }
     }
 

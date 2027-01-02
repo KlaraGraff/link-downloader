@@ -92,6 +92,12 @@ public enum PythonBridgeFunction {
     public static let collectionEntries = "collection_entries"
     public static let collectionSwitch = "collection_switch"
     public static let biliFavorites = "bili_favorites"
+    public static let collectionMore = "collection_more"
+    public static let acceptSources = "accept_sources"
+    public static let acceptSeriesPage = "accept_series_page"
+    public static let douyinFavorites = "douyin_favorites"
+    public static let verifyDouyinFavorites = "verify_douyin_favorites"
+    public static let importKuaishouCatalog = "import_ks_catalog"
 
     // Download, cancellation & background handoff
     public static let download = "download"
@@ -271,6 +277,20 @@ public struct CollectionSummary: Sendable, Equatable, Codable {
     }
 }
 
+public struct EpisodeExtra: Sendable, Equatable {
+    public var workID = ""
+    public var subtitle = ""
+    public var thumbnail = ""
+    public var date = ""
+    /// As the site numbers it, for example 第02集.
+    public var episode = ""
+    public var isImage = false
+    public var isPaid = false
+    public var isMetadataOnly = false
+
+    public init() {}
+}
+
 public struct EpisodeEntry: Identifiable, Sendable, Equatable, Codable {
     public let index: Int
     public let url: String
@@ -280,8 +300,18 @@ public struct EpisodeEntry: Identifiable, Sendable, Equatable, Codable {
     public let groupTitle: String
     public let episodeNumber: Int
     public let partNumber: Int
+    /// What sites with longer lists add to a row.
+    public var extra = EpisodeExtra()
+
+    private enum CodingKeys: String, CodingKey {
+        case index, url, title, durationSeconds, isInvalid, groupTitle, episodeNumber, partNumber
+    }
 
     public var id: String { "\(index)-\(url)" }
+    /// Names the work when the next page is read. Songs have no link.
+    public var seenKey: String { url.isEmpty ? extra.workID : url }
+    /// Cannot be added.
+    public var isOff: Bool { isInvalid || extra.isPaid || extra.isMetadataOnly || url.isEmpty }
 
     public init(
         index: Int,
@@ -308,13 +338,17 @@ public struct EpisodeSource: Identifiable, Sendable, Equatable, Codable {
     public let key: String
     public let label: String
     public let count: Int
+    public var kind = ""
+
+    private enum CodingKeys: String, CodingKey { case key, label, count }
 
     public var id: String { key }
 
-    public init(key: String, label: String, count: Int) {
+    public init(key: String, label: String, count: Int, kind: String = "") {
         self.key = key
         self.label = label
         self.count = count
+        self.kind = kind
     }
 }
 
@@ -352,7 +386,8 @@ public struct PlaylistSheet: Sendable, Equatable, Codable {
     public private(set) var entries: [EpisodeEntry]
     public let episodeCount: Int
     public private(set) var activeSource: String
-    public let sources: [EpisodeSource]
+    public var sources: [EpisodeSource]
+    public var extra = PlaylistExtra()
 
     var parseOwner = ParseResultOwner.empty
 
@@ -367,6 +402,8 @@ public struct PlaylistSheet: Sendable, Equatable, Codable {
         copy.entries = entries
         return copy
     }
+
+    public mutating func append(_ more: [EpisodeEntry]) { entries += more }
 
     public init(
         key: String,

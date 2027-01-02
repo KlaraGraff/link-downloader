@@ -62,7 +62,7 @@ public extension HostServices {
 // MARK: - Link Intake & Parse Service (PLAN.md §4 / §7 / §15.1)
 
 /// URL extraction, unwrapping, metadata parsing, collections, covers, and comments.
-public protocol ParseService: Sendable {
+public protocol ParseService: EpisodeListReading {
     func unwrapLinks(in text: String) async -> String
     func extractURLs(from text: String) async -> [String]
     func noLinkReason(for text: String) async -> String?
