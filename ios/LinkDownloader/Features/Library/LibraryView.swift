@@ -186,7 +186,7 @@ struct LibraryView: View {
             HistoryDeleteSheet(plan: plan) { confirmedRemoval = (plan, $0) }
         }
         .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
-        .task {
+        .task(id: env.isEngineReady) {
             if viewModel == nil {
                 let vm = LibraryViewModel(
                     library: env.core.library,
@@ -202,9 +202,10 @@ struct LibraryView: View {
                     lastConsumedSearchNonce = router.searchFocusNonce
                     isSearchPresented = true
                 }
-                await vm.reload()
-                syncEnvironment(from: vm)
             }
+            guard let vm = viewModel, !vm.hasLoaded else { return }
+            await vm.loadIfNeeded(engineReady: env.isEngineReady)
+            syncEnvironment(from: vm)
         }
         .onChange(of: initialSectionID) { _, newValue in
             guard let vm = viewModel else { return }
@@ -316,8 +317,8 @@ struct LibraryView: View {
             Section {
                 if !vm.isPanSectionActive {
                     Picker("记录类型", selection: $bindableVM.mode) {
-                        Text("下载记录 (\(vm.counts.downloads))").tag(LibraryDisplayMode.downloads)
-                        Text("解析记录 (\(vm.counts.all))").tag(LibraryDisplayMode.parses)
+                        Text(vm.hasLoaded ? "下载记录 (\(vm.counts.downloads))" : "下载记录").tag(LibraryDisplayMode.downloads)
+                        Text(vm.hasLoaded ? "解析记录 (\(vm.counts.all))" : "解析记录").tag(LibraryDisplayMode.parses)
                     }
                     .pickerStyle(.segmented)
                     .disabled(vm.isSelecting)
@@ -360,9 +361,17 @@ struct LibraryView: View {
             }
         }
         .overlay {
-            if isCurrentModeEmpty(vm) && !vm.isLoading {
+            switch vm.emptyPage(engineReady: env.isEngineReady) {
+            case .loading:
+                ProgressView()
+            case .failed(let message):
+                loadFailedView(message)
+                    .transition(.opacity)
+            case .noRecords:
                 emptyStateView(vm)
                     .transition(.opacity)
+            case nil:
+                EmptyView()
             }
         }
         .animation(Motion.resolve(Motion.cardAppear, reduceMotion: reduceMotion), value: isCurrentModeEmpty(vm))
@@ -807,6 +816,19 @@ struct LibraryView: View {
         }
     }
 
+    private func loadFailedView(_ message: String) -> some View {
+        ContentUnavailableView {
+            Label("读取历史记录失败", systemImage: "exclamationmark.triangle")
+        } description: {
+            Text(message)
+        } actions: {
+            Button("重试") {
+                Task { await reloadAndSync() }
+            }
+            .buttonStyle(.bordered)
+        }
+    }
+
     @ViewBuilder
     private func emptyStateView(_ vm: LibraryViewModel) -> some View {
         if !vm.searchQuery.isEmpty {
@@ -1067,6 +1089,7 @@ struct LibraryView: View {
     }
 
     private func syncEnvironment(from vm: LibraryViewModel) {
+        guard vm.hasLoaded, vm.errorMessage == nil else { return }
         env.sections = vm.sections.filter { !$0.isHidden }
         if vm.selectedSectionID == nil && vm.searchQuery.isEmpty {
             env.recentDownloads = Array(vm.historyItems.prefix(12))

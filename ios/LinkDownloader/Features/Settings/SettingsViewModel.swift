@@ -63,9 +63,13 @@ final class SettingsViewModel {
         if let store = preferencesStore as? UserDefaultsPreferencesStore, store.consumeProxyResetNotice() {
             proxyErrorMessage = String(localized: "Proxy cleared. Enter an address without credentials.", table: "Proxy")
         }
+        await loadEngineInfo()
+        await loadAvatarIfPresent()
+    }
+
+    func loadEngineInfo() async {
         diagnostics = await pythonRuntime.diagnostics()
         coreInfo = await coreUpdateService.info()
-        await loadAvatarIfPresent()
     }
 
     func savePreferences() async {

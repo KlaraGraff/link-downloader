@@ -402,10 +402,17 @@ final class TasksViewModel {
 
     // MARK: - Loading & Incremental Row Merging (Zero Redraw of Unchanged Rows)
 
-    func reload() async {
+    /// False until both lists were read once after launch; until then an empty page means nothing.
+    private(set) var hasLoaded = false
+    /// Why the cloud drive tasks could not be listed. Their rows keep the last known state.
+    private(set) var panListError: String?
+
+    /// Before the engine is ready, saved tasks are not back yet and cloud drive tasks can't be listed.
+    func reload(engineReady: Bool = true) async {
         let videoTasks = await downloadQueue.tasks()
-        let panTasks = (try? await panEngine.listTasks()) ?? []
+        let panTasks = await readPanTasks(engineReady: engineReady)
         mergeRows(videoTasks: videoTasks, panTasks: panTasks)
+        if engineReady { hasLoaded = true }
         networkState = await netGuard.currentState()
     }
 
@@ -754,8 +761,18 @@ final class TasksViewModel {
     }
 
     private func reloadPanOnly() async {
-        let panTasks = (try? await panEngine.listTasks()) ?? []
-        mergeRows(panTasks: panTasks)
+        mergeRows(panTasks: await readPanTasks())
+    }
+
+    private func readPanTasks(engineReady: Bool = true) async -> [PanTask]? {
+        do {
+            let tasks = try await panEngine.listTasks()
+            panListError = nil
+            return tasks
+        } catch {
+            if engineReady, !Task.isCancelled { panListError = error.localizedDescription }
+            return nil
+        }
     }
 
     // A nil source keeps its current rows. Match repeated IDs by occurrence

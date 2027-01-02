@@ -2,6 +2,28 @@ import XCTest
 @testable import CoreKit
 
 final class PythonLibraryServiceTests: XCTestCase {
+    /// An empty answer here made a full history look lost after a relaunch.
+    func testReadsThrowWhenTheHistoryCanNotBeRead() async throws {
+        func assertEveryReadThrows(_ service: PythonLibraryService, line: UInt = #line) async {
+            let reads: [(String, () async throws -> Void)] = [
+                ("recent", { _ = try await service.recentDownloads(limit: 12) }),
+                ("history", { _ = try await service.searchHistory(query: "", sectionID: nil) }),
+                ("parses", { _ = try await service.listParseRecords(query: "", kind: nil, sectionID: nil, limit: 10) }),
+                ("counts", { _ = try await service.parseCounts() }),
+                ("sections", { _ = try await service.sections() })
+            ]
+            for (name, read) in reads {
+                do {
+                    try await read()
+                    XCTFail("\(name) did not throw", line: line)
+                } catch {}
+            }
+        }
+
+        await assertEveryReadThrows(PythonLibraryService(runtime: FailingLibraryRuntime(isStarted: false)))
+        await assertEveryReadThrows(PythonLibraryService(runtime: FailingLibraryRuntime()))
+    }
+
     func testHistoryParseAndSectionBridging() async throws {
         let mockRuntime = LibraryMockPythonRuntime()
         let service = PythonLibraryService(runtime: mockRuntime)
@@ -19,7 +41,7 @@ final class PythonLibraryServiceTests: XCTestCase {
         let sent = await mockRuntime.historyAddOutputs
         let rows = try JSONDecoder().decode([SavedOutput].self, from: Data(try XCTUnwrap(sent).utf8))
         XCTAssertEqual(rows.map(\.uri), ["photos://local-1", "photos://local-2"])
-        let history = await service.searchHistory(query: "测试", sectionID: nil)
+        let history = try await service.searchHistory(query: "测试", sectionID: nil)
         XCTAssertEqual(history.count, 1)
         XCTAssertEqual(history[0].id, 101)
         XCTAssertEqual(history[0].title, "自定义标题")
@@ -29,7 +51,7 @@ final class PythonLibraryServiceTests: XCTestCase {
         // Python writes seconds since 1970, so no time zone is involved.
         XCTAssertEqual(history[0].createdAt, Date(timeIntervalSince1970: 1_700_000_000))
 
-        let recent = await service.recentDownloads(limit: 1)
+        let recent = try await service.recentDownloads(limit: 1)
         XCTAssertEqual(recent.count, 1)
 
         let details = try await service.historyDetails(id: 101, mediaInfoJSON: "{\"width\":1920}", locationLabel: "系统相册")
@@ -57,12 +79,12 @@ final class PythonLibraryServiceTests: XCTestCase {
         )
         XCTAssertEqual(parseID, 77)
 
-        let parses = await service.listParseRecords(query: "", kind: .pan, sectionID: nil, limit: 50)
+        let parses = try await service.listParseRecords(query: "", kind: .pan, sectionID: nil, limit: 50)
         XCTAssertEqual(parses.count, 1)
         XCTAssertEqual(parses[0].kind, .pan)
         XCTAssertEqual(parses[0].parseKey, "pan:baidu:abc")
 
-        let counts = await service.parseCounts()
+        let counts = try await service.parseCounts()
         XCTAssertEqual(counts, ParseRecordCounts(all: 5, video: 3, pan: 2, downloads: 10))
 
         try await service.renameParseRecord(id: 77, title: "重命名")
@@ -71,7 +93,7 @@ final class PythonLibraryServiceTests: XCTestCase {
         try await service.clearParseRecords(kind: .pan)
 
         // 3. Sections (verifies SQLite 0/1 ints AND booleans decode cleanly).
-        let sections = await service.sections()
+        let sections = try await service.sections()
         XCTAssertEqual(sections.count, 2)
         XCTAssertTrue(sections[0].isBuiltin)
         XCTAssertFalse(sections[0].isHidden)
@@ -107,7 +129,7 @@ final class PythonLibraryServiceTests: XCTestCase {
 
         let saved = old.documentsCategoryDir(.video).appendingPathComponent("歌曲 #1.m4a").absoluteString
         let service = PythonLibraryService(runtime: LibraryMockPythonRuntime(filepath: saved), paths: paths)
-        let items = await service.searchHistory(query: "", sectionID: nil)
+        let items = try await service.searchHistory(query: "", sectionID: nil)
         XCTAssertEqual(items.first?.exists, true)
         XCTAssertEqual(items.first.flatMap { URL(string: $0.savedURI) }?.path, file.path)
     }
@@ -190,6 +212,10 @@ private actor LibraryMockPythonRuntime: PythonRuntime {
 }
 
 private actor FailingLibraryRuntime: PythonRuntime {
+    private let isStarted: Bool
+
+    init(isStarted: Bool = true) { self.isStarted = isStarted }
+
     func start() async throws {}
     func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
     func diagnostics() async -> RuntimeDiagnostics {
@@ -197,6 +223,7 @@ private actor FailingLibraryRuntime: PythonRuntime {
     }
 
     func call(function: String, argsJSON: String) async throws -> String {
-        "{\"ok\":false,\"code\":\"db_locked\",\"error\":\"数据库正忙\"}"
+        guard isStarted else { throw PythonBridgeError.notStarted }
+        return "{\"ok\":false,\"code\":\"db_locked\",\"error\":\"数据库正忙\"}"
     }
 }

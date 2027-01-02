@@ -46,12 +46,11 @@ struct HelpView: View {
             }
         }
         .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
-        .task {
-            if activeViewModel == nil {
-                let vm = HelpViewModel(helpService: env.core.helpService)
-                localViewModel = vm
-                await vm.load()
-            }
+        .task(id: env.isEngineReady) {
+            guard activeViewModel == nil, env.isEngineReady else { return }
+            let vm = HelpViewModel(helpService: env.core.helpService)
+            localViewModel = vm
+            await vm.load()
         }
     }
 

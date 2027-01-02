@@ -328,9 +328,10 @@ public protocol MediaSaver: Sendable {
 }
 
 /// Download history, parse records, sections, and media library storage (PLAN.md §4 / §7 / §9 / §15.4).
+/// Reads throw when the history can't be read, so a failure is never taken for an empty history.
 public protocol Library: Sendable {
-    func recentDownloads(limit: Int) async -> [HistoryItem]
-    func searchHistory(query: String, sectionID: Int64?) async -> [HistoryItem]
+    func recentDownloads(limit: Int) async throws -> [HistoryItem]
+    func searchHistory(query: String, sectionID: Int64?) async throws -> [HistoryItem]
     func recordDownload(mediaKey: String, optionIndex: Int, savedURI: String, sizeBytes: Int64, qualitySuffix: String, outputs: [SavedOutput]?) async throws
     func historyDetails(id: Int64, mediaInfoJSON: String, locationLabel: String) async throws -> [HistoryDetailRow]
     /// Everything each download saved. Records from older versions are left out.
@@ -351,14 +352,14 @@ public protocol Library: Sendable {
         count: Int,
         sizeBytes: Int64
     ) async throws -> Int64
-    func listParseRecords(query: String, kind: SectionKind?, sectionID: Int64?, limit: Int) async -> [ParseRecord]
-    func parseCounts() async -> ParseRecordCounts
+    func listParseRecords(query: String, kind: SectionKind?, sectionID: Int64?, limit: Int) async throws -> [ParseRecord]
+    func parseCounts() async throws -> ParseRecordCounts
     func renameParseRecord(id: Int64, title: String) async throws
     func moveParseRecord(id: Int64, sectionID: Int64?) async throws
     func deleteParseRecord(id: Int64) async throws
     func clearParseRecords(kind: SectionKind?) async throws
 
-    func sections() async -> [LibrarySection]
+    func sections() async throws -> [LibrarySection]
     func createSection(name: String, iconName: String, kind: SectionKind) async throws -> Int64
     func updateSection(id: Int64, name: String, iconName: String) async throws
     func setSectionHidden(id: Int64, hidden: Bool) async throws

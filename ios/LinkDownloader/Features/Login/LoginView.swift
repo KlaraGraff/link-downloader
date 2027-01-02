@@ -54,12 +54,12 @@ struct LoginView: View {
             }
             .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
             .sensoryFeedback(Motion.Feedback.warning, trigger: warningFeedbackTrigger)
-            .task {
-                if activeViewModel == nil {
-                    let vm = LoginViewModel(authService: env.core.authService)
-                    localViewModel = vm
-                    await vm.reload()
-                }
+            .task(id: env.isEngineReady) {
+                // Before the engine runs, every site would look signed out.
+                guard activeViewModel == nil, env.isEngineReady else { return }
+                let vm = LoginViewModel(authService: env.core.authService)
+                localViewModel = vm
+                await vm.reload()
             }
         }
     }

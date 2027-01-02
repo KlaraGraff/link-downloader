@@ -95,8 +95,23 @@ struct TasksView: View {
             )
             .overlay {
                 if viewModel.filteredRows.isEmpty {
-                    emptyStateView
-                        .transition(.opacity)
+                    if !env.isEngineReady || !viewModel.hasLoaded {
+                        ProgressView()
+                    } else if let message = viewModel.panListError {
+                        ContentUnavailableView {
+                            Label("读取网盘任务失败", systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text(message)
+                        } actions: {
+                            Button("重试") {
+                                Task { await viewModel.reload() }
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    } else {
+                        emptyStateView
+                            .transition(.opacity)
+                    }
                 }
             }
             .animation(
@@ -172,9 +187,10 @@ struct TasksView: View {
             } message: { row in
                 Text("Check Photos for “\(row.title)” before saving again to avoid duplicates.")
             }
-            .task {
+            // Again when the cloud drive engine runs: its tasks can't be listed before.
+            .task(id: env.isEngineReady) {
                 viewModel.bindIfNeeded(core: env.core, panEngine: env.panEngine)
-                await viewModel.reload()
+                await viewModel.reload(engineReady: env.isEngineReady)
                 uncertainPhotoCommitRow = viewModel.uncertainPhotoCommitRow
                 env.activeTaskCount = viewModel.activeCount
                 viewModel.startObserving()
