@@ -6,10 +6,15 @@ import Foundation
 /// Stateless byte-range slicer for Tier 2 background `URLSession` transfers.
 ///
 /// - Preserves whole-file sentinel ranges (`endOffset < 0`, used by PR 4 for unprobed streams) verbatim.
-/// - Uses 64 MB macro-chunks when `maxChunkBytes <= 0` (e.g. direct streams without per-request caps).
+/// - Uses 64 MB macro-chunks when `maxChunkBytes <= 0`; the handoff passes `partBytes` for streams without a cap.
 /// - Honors positive `maxChunkBytes` directly (e.g. YouTube 10 MB) without clamping down to 8 MB.
 public enum BackgroundChunkSlicer {
     public static let defaultMacroChunkBytes: Int64 = 64 * 1024 * 1024
+
+    /// Small, because a stopped part is lost, but few enough that the system can get all of them at once.
+    static func partBytes(forRemaining bytes: Int64) -> Int64 {
+        min(max(bytes / 80 + 1, 16 * 1024 * 1024), defaultMacroChunkBytes)
+    }
 
     public static func sliceRanges(
         _ ranges: [BackgroundChunkRange],

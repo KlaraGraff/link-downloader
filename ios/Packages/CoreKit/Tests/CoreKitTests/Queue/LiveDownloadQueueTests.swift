@@ -1617,6 +1617,7 @@ final class LiveDownloadQueueTests: XCTestCase {
             paths: paths,
             sessionConfiguration: sessionConfig
         )
+        transfer.partTiming.settle = .milliseconds(100)
         let queue = LiveDownloadQueue(
             store: store,
             progressStore: progressStore,
@@ -1666,8 +1667,10 @@ final class LiveDownloadQueueTests: XCTestCase {
 
         // Return to foreground mid-transfer: reclaim cancels held slices, flushes completed chunk, clears bg_chunks.
         let reclaimedIDs = await transfer.reclaimAllToForeground()
-        XCTAssertEqual(reclaimedIDs, [task.id])
+        XCTAssertEqual(reclaimedIDs, [], "The transfer first looks for parts that have begun")
         await queue.reclaimFromBackground(taskIDs: reclaimedIDs)
+        // None has received anything, so the queue gets the task back at once.
+        try await waitUntil(timeout: 5.0) { await runtime.downloadStartCount >= 2 }
 
         let chunksAfterReclaim = try await store.fetchChunks(taskID: task.id, states: nil)
         XCTAssertTrue(chunksAfterReclaim.isEmpty, "Reclaiming to foreground must leave zero orphan bg_chunks")

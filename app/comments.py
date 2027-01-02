@@ -187,6 +187,7 @@ class Result:
 class Fetcher:
     """fetch(url) → Result。progress(dict) 在工作线程里调用；cancel 是 threading.Event（停止后返回已抓到的）。"""
     to_jpg = None           # 图片怎么转成 JPG、缩小（抓抖音评论时才有）
+    _expired = False        # 存着 B站登录，B站却说没登录
 
     def __init__(self, opts, proxy='', progress=None, cancel=None, settings=None, yt_key='', spare=''):
         """settings：软件设置（YouTube 用 yt-dlp 抓时要用同一套网络、Cookie 设置）；yt_key：YouTube Data API v3 密钥（可选）；
@@ -228,6 +229,7 @@ class Fetcher:
     def _wbi(self, params):
         if self._mixin is None:
             nav = self._ask(self.s.get, API + '/x/web-interface/nav', timeout=12).json().get('data') or {}
+            self._expired = self.logged_in and nav.get('isLogin') is False
             img = nav.get('wbi_img') or {}
             lookup = ''.join(u.rpartition('/')[2].partition('.')[0] for u in (img.get('img_url', ''), img.get('sub_url', '')))
             if len(lookup) < 64:
@@ -924,6 +926,9 @@ class Fetcher:
         try:
             self._main(meta, result.comments)
             self._subs(meta, result.comments, result)
+            n = len(result.comments)
+            if self._expired and n and n != self.opts.max_main and n + sum(c['rcount'] for c in result.comments) < meta['reply_total']:
+                result.stopped, result.need_login = 'B站登录已过期，只给看前几页评论，请重新扫码登录', True
         except Canceled:
             result.stopped = '已停止'
         except CommentError as e:
