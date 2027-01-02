@@ -66,6 +66,12 @@ final class PostsPagesTests: XCTestCase {
     }
 
     #if canImport(WebKit)
+    @MainActor
+    func testWebKitAcceptsTheRulesThatBlockVideos() async throws {
+        let rules = try await PostsPages.mediaRules()
+        XCTAssertNotNil(rules)
+    }
+
     /// The page is a made-up one: nothing is asked of the real site.
     @MainActor
     private func openOwn(_ store: WKWebsiteDataStore) async -> PostsPages? {

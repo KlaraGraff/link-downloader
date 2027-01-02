@@ -123,11 +123,19 @@ final class PostsPages {
     }
 
     /// Posts are listed from the page's own data. Their videos are not downloaded.
+    /// One rule for each pattern: WebKit refuses a whole list when a pattern in it contains `|`.
     private static let blockedMedia = """
     [{"trigger": {"url-filter": ".*", "resource-type": ["media"]}, "action": {"type": "block"}},
-     {"trigger": {"url-filter": "\\\\.(mp4|m4s|flv)"}, "action": {"type": "block"}},
-     {"trigger": {"url-filter": "^https?://[^/]*douyinvod\\\\.com"}, "action": {"type": "block"}}]
+     {"trigger": {"url-filter": "\\\\.mp4"}, "action": {"type": "block"}},
+     {"trigger": {"url-filter": "\\\\.m4s"}, "action": {"type": "block"}},
+     {"trigger": {"url-filter": "\\\\.flv"}, "action": {"type": "block"}},
+     {"trigger": {"url-filter": "douyinvod\\\\.com"}, "action": {"type": "block"}}]
     """
+
+    static func mediaRules() async throws -> WKContentRuleList? {
+        try await WKContentRuleListStore.default()?.compileContentRuleList(
+            forIdentifier: "posts-no-media", encodedContentRuleList: blockedMedia)
+    }
 
     private let makeDataStore: @MainActor @Sendable () -> WKWebsiteDataStore
     private let load: @MainActor @Sendable (WKWebView, URL) -> Void
@@ -149,8 +157,7 @@ final class PostsPages {
         opening.insert(key)
         defer { opening.remove(key) }
 
-        let rules = try? await WKContentRuleListStore.default()?.compileContentRuleList(
-            forIdentifier: "posts-no-media", encodedContentRuleList: Self.blockedMedia)
+        let rules = try? await Self.mediaRules()
         guard opening.contains(key) else { return false }
 
         let config = WKWebViewConfiguration()
@@ -190,6 +197,7 @@ final class PostsPages {
         guard let page = pages[key] else { return "" }
         if let account = page.account, await currentAccount(page) != account { return #"{"block":"login"}"# }
         guard pages[key] === page else { return "" }
+        Self.attach(page.view)
         return (try? await page.view.evaluateJavaScript(script)) as? String ?? ""
     }
 
@@ -217,6 +225,7 @@ final class PostsPages {
     /// WebKit slows down pages that are in no window, and their lists stop loading. So the page sits behind the app.
     private static func attach(_ view: WKWebView) {
         #if os(iOS)
+        guard view.window == nil else { return }
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow) else { return }
         view.alpha = 0.01
