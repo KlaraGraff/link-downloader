@@ -365,6 +365,9 @@ class _Note:
         self._card_id = card_id
         self._cancel = cancel_event
 
+    def stopped(self) -> bool:
+        return self._cancel.is_set()
+
     def show(self, text: str) -> bool:
         if self._cancel.is_set():
             return False
@@ -1363,7 +1366,7 @@ def _fn_parse(args: dict[str, Any]) -> Any:
         # A pause while this call waited for its turn came before `cancel_parse` could find it: ask the card itself.
         if note is not None and not note.show(""):
             return {"error": "已停止"}
-        raw = ab.parse(url, probe, note)
+        raw = ab.parse(url, probe, note, "", "", bool(args.get("more")))
         result = _parse_json_str(raw)
         for video in result.get("videos", [result]):
             if video.get("video_key") and video.get("key"):
@@ -1374,6 +1377,12 @@ def _fn_parse(args: dict[str, Any]) -> Any:
             with _state_lock:
                 if _parse_cancels.get(card_id) is cancel_ev:
                     _parse_cancels.pop(card_id, None)
+
+
+def _fn_results(args: dict[str, Any]) -> Any:
+    import ios_results  # type: ignore[import-not-found]
+
+    return ios_results.run(_ensure_bridge(), args)
 
 
 def _fn_dispose_task(args: dict[str, Any]) -> None:
@@ -1951,6 +1960,7 @@ DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
     "no_link_reason": _fn_no_link_reason,
     "needs_queue": _fn_needs_queue,
     "parse": _fn_parse,
+    "results": _fn_results,
     "cancel_parse": _fn_cancel_parse,
     "release_result": _fn_release_result,
     "dispose_task": _fn_dispose_task,

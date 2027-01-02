@@ -168,6 +168,7 @@ with guarded_children() as child:
     subprocess.run([sys.executable, sys.argv[1]], env=child, check=True)
 """
     suite("ios_bridge", py, "-c", guarded, "ios/LinkDownloader/Python/test_ios_bridge.py")
+    suite("ios_results", py, "-c", guarded, "ios/LinkDownloader/Python/test_ios_results.py")
     if args.dry_run:
         return
     suite("python_offline", py, "-c", guarded, "tools/test_core_offline.py")

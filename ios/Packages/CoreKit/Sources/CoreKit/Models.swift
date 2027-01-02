@@ -86,6 +86,7 @@ public enum PythonBridgeFunction {
     public static let noLinkReason = "no_link_reason"
     public static let needsQueue = "needs_queue"
     public static let parse = "parse"
+    public static let results = "results"
     public static let disposeTask = "dispose_task"
     public static let releaseResult = "release_result"
     public static let cancelParse = "cancel_parse"

@@ -311,6 +311,7 @@ for src_file in "$BRIDGE_DIR"/*.py; do
 done
 rsync -rtu "$IOS_BRIDGE" "$SRC_DIR/ios_bridge.py"
 rsync -rtu "$IOS_HELP" "$SRC_DIR/ios_help.py"
+rsync -rtu "$IOS_DIR/LinkDownloader/Python/ios_results.py" "$SRC_DIR/ios_results.py"
 
 if [[ "$SOURCES_ONLY" -eq 1 ]]; then
   echo "sync_python.sh: staged sources only -> $SRC_DIR"
