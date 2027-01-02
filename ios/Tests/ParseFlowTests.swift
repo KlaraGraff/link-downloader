@@ -11,9 +11,11 @@ private actor FlowParseService: ParseService, ParseFlowService {
     private var errors: [String: ParseErrorInfo] = [:]
     private var held: [String: CheckedContinuation<Void, Never>] = [:]
     private var holds: Set<String> = []
+    private var atHand: Set<String> = []
 
     func setError(_ error: ParseErrorInfo?, for url: String) { errors[url] = error }
     func hold(_ url: String) { holds.insert(url) }
+    func setAtHand(_ urls: Set<String>) { atHand = urls }
     func release(_ url: String) {
         holds.remove(url)
         held.removeValue(forKey: url)?.resume()
@@ -24,6 +26,8 @@ private actor FlowParseService: ParseService, ParseFlowService {
     }
     func parseTurn(url: String, place: ParsePlace, busy: Int) async -> Double { busy > 0 ? 1 : 0 }
     func tryParsingNow(urls: [String], resuming: [String]) async { tried.append(resuming) }
+    func networkMoved() async {}
+    func urlsAtHand(_ urls: [String]) async -> Set<String> { atHand.intersection(urls) }
     func parseOutcome(
         url: String, probeCollection: Bool, cardID: String, more: Bool, onNote: @escaping @Sendable (String) -> Bool
     ) async throws -> ParseOutcome {
@@ -61,6 +65,13 @@ private actor FlowParseService: ParseService, ParseFlowService {
 @MainActor
 final class ParseFlowTests: XCTestCase {
     private let urls = (1...4).map { "https://v.douyin.com/\($0)/" }
+    private let gate: ParseErrorInfo = {
+        var info = ParseErrorInfo(title: "抖音要求人机验证", body: "", action: .verify, site: "douyin.com")
+        info.stop = 2
+        info.page = "https://www.douyin.com/check"
+        return info
+    }()
+
     private func names(_ cards: [HomeResultCard]) -> [String] {
         cards.map { card in
             switch card.state {
@@ -79,6 +90,36 @@ final class ParseFlowTests: XCTestCase {
             try? await Task.sleep(for: .milliseconds(5))
         }
         XCTFail("Timed out: \(what)")
+    }
+
+    func testOneHumanCheckStopsTheLineAndPassingItContinuesAll() async {
+        let service = FlowParseService()
+        let viewModel = HomeViewModel(parseService: service)
+        await service.setError(gate, for: urls[0])
+        await viewModel.submitVideoURLs(urls)
+
+        XCTAssertEqual(names(viewModel.cards), ["error", "paused", "paused", "paused"])
+        var parsed = await service.parsed
+        XCTAssertEqual(parsed, [urls[0]], "the others were not sent")
+        XCTAssertEqual(viewModel.parseNotice, "抖音要求人机验证，剩下的 3 个先停着")
+        XCTAssertEqual(viewModel.cards.stopped?.page, gate.page)
+        XCTAssertFalse(viewModel.isProcessingInput)
+
+        await service.setError(nil, for: urls[0])
+        await viewModel.humanCheckPassed(site: "douyin.com")
+        XCTAssertEqual(names(viewModel.cards), ["video", "video", "video", "video"])
+        XCTAssertNil(viewModel.cards.stopped)
+        parsed = await service.parsed
+        XCTAssertEqual(parsed, [urls[0]] + urls)
+    }
+
+    func testLinksAtHandAreNotStopped() async {
+        let service = FlowParseService()
+        let viewModel = HomeViewModel(parseService: service)
+        await service.setError(gate, for: urls[0])
+        await service.setAtHand([urls[2]])
+        await viewModel.submitVideoURLs(urls)
+        XCTAssertEqual(names(viewModel.cards), ["error", "paused", "video", "paused"])
     }
 
     func testAPausedRunIgnoresItsLateAnswerAndCanGoOn() async {
@@ -102,19 +143,30 @@ final class ParseFlowTests: XCTestCase {
         XCTAssertEqual(tried, [urls])
     }
 
+    func testAnAnswerFromBeforeTheCheckWasPassedIsAskedAgain() async {
+        let service = FlowParseService()
+        let viewModel = HomeViewModel(parseService: service)
+        await service.setError(gate, for: urls[0])
+        await service.hold(urls[0])
+        let batch = Task { await viewModel.submitVideoURLs(urls) }
+        await wait(for: "the first request") { await service.parsed.count == 1 }
+        await viewModel.humanCheckPassed(site: "douyin.com")
+        await service.setError(nil, for: urls[0])
+        await service.release(urls[0])
+        await batch.value
+        await wait(for: "the second request") { names(viewModel.cards) == ["video", "video", "video", "video"] }
+    }
+
     func testChosenEpisodesDownloadOnceTheyGoOn() async {
         let service = FlowParseService()
         let queue = FakeDownloadQueue()
         let viewModel = HomeViewModel(parseService: service, downloadQueue: queue)
-        await service.hold(urls[1])
+        await service.setError(gate, for: urls[1])
         let episodes = urls.enumerated().map { EpisodeEntry(index: $0, url: $1, title: "t", durationSeconds: 1) }
-        let batch = Task { await viewModel.submitEpisodes(episodes, autoDownload: true, targetMaxResolution: 720) }
-        await wait(for: "the second request") { await service.parsed.count == 2 }
-        viewModel.pauseParsing()
-        await service.release(urls[1])
-        let first = await batch.value
+        let first = await viewModel.submitEpisodes(episodes, autoDownload: true, targetMaxResolution: 720)
         XCTAssertEqual(first, 1)
-        await viewModel.resumeParsing()
+        await service.setError(nil, for: urls[1])
+        await viewModel.humanCheckPassed(site: "douyin.com")
         XCTAssertEqual(viewModel.cards.map(\.enqueuedCount), [1, 1, 1, 1])
         XCTAssertEqual(Set(viewModel.cards.map(\.selectedOptionIndex)), [1])
     }
@@ -146,5 +198,29 @@ final class ParseFlowTests: XCTestCase {
         let parsed = await service.parsed
         XCTAssertEqual(parsed, [urls[0]])
         XCTAssertTrue(viewModel.cards.isEmpty)
+    }
+
+    func testComingBackToTheSameNetworkCountsAsAChange() {
+        var route = NetworkRoute()
+        XCTAssertEqual([nil, "wifi", "wifi", nil, "wifi", "cell"].map { route.moved(to: $0) }, [false, false, false, false, true, true])
+    }
+
+    func testTooManyRequestsStopsAfterTwoInARow() async {
+        let service = FlowParseService()
+        let viewModel = HomeViewModel(parseService: service)
+        var busy = ParseErrorInfo(title: "解析得太频繁，过一会儿再试", body: "")
+        busy.stop = 1
+        await service.setError(busy, for: urls[0])
+        await service.setError(busy, for: urls[2])
+        await viewModel.submitVideoURLs(urls)
+        XCTAssertEqual(names(viewModel.cards), ["error", "video", "error", "video"], "one success in between starts over")
+
+        await viewModel.clearAllCards()
+        await service.setError(busy, for: urls[1])
+        await viewModel.submitVideoURLs(urls)
+        XCTAssertEqual(names(viewModel.cards), ["error", "error", "paused", "paused"])
+        XCTAssertEqual(viewModel.parseNotice, "解析得太频繁：剩下的 2 个先停着，过几分钟再点「继续解析」")
+        viewModel.pauseParsing()
+        XCTAssertEqual(viewModel.cards.toContinue(busy: "douyin.com").count, 2)
     }
 }

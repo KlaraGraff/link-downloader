@@ -265,7 +265,7 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
         let log = (dict["log"] as? String) ?? ""
         let combinedLog = [raw, log].filter { !$0.isEmpty }.joined(separator: "\n")
 
-        return ParseErrorInfo(
+        var info = ParseErrorInfo(
             title: title,
             body: (dict["body"] as? String) ?? "",
             actionHint: actRaw.isEmpty ? nil : actRaw,
@@ -277,6 +277,9 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
             latestError: (dict["latest_error"] as? String) ?? "",
             rawLog: combinedLog
         )
+        info.stop = PythonBridgeJSON.intValue(dict["stop"]) ?? 0
+        info.page = (dict["page"] as? String) ?? ""
+        return info
     }
 
     static func decodeMedia(_ dict: [String: Any], fallbackURL: String) -> ParsedMedia {

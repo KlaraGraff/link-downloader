@@ -46,6 +46,8 @@ class ParseFlowTests(unittest.TestCase):
         self.assertEqual(call("turn", url=DOUYIN[0], site="douyin.com", many=8, busy=0)["wait"], 0)
         self.assertGreater(call("turn", url=DOUYIN[1], site="douyin.com", many=8, busy=0)["wait"], 0)
         self.assertEqual(call("turn", url=DOUYIN[1], site="douyin.com", many=8, busy=1)["wait"], 1)
+        call("moved")
+        self.assertEqual(call("at_hand", urls=DOUYIN)["urls"], [])
 
     def test_a_cancelled_parse_ends_while_the_site_is_still_silent(self):
         ab = ios_bridge._ensure_bridge()

@@ -37,9 +37,13 @@ final class HomeResultCard: Identifiable {
     var probesCollection = true
     /// Download by this resolution as soon as it is parsed (0 = highest).
     var autoResolution: Int?
+    /// Why it waits; nil when the user paused it.
+    var stop: ParseStop?
     /// Set once its request is sent.
     var hasBegun = false
     @ObservationIgnored var site = ""
+    @ObservationIgnored var asked = 0
+    @ObservationIgnored var sent = 0
     /// Ends the current run: its late answer no longer counts.
     @ObservationIgnored var endRun: (() -> Void)?
 
@@ -143,7 +147,7 @@ struct ErrorCardActionPlan: Equatable, Sendable {
         case .maybeLogin:
             let label = error.site == "bilibili.com" ? "登录 B站" : "登录这个网站"
             self.primaryAction = .openLogin(label: label, isProminent: false)
-        case .sniff, .none:
+        case .sniff, .verify, .none:
             self.primaryAction = .none
         }
     }
@@ -349,10 +353,13 @@ final class HomeViewModel {
     private var runCounter = 0
     private let parseSlots = AsyncSemaphore(limit: HomeViewModel.maxConcurrentVideoParses)
     private let slowParseSlots = AsyncSemaphore(limit: 1)
+    @ObservationIgnored private lazy var stops = ParseStops { [weak self] in self?.cards ?? [] }
     @ObservationIgnored private lazy var lines = ParseLines { [weak self] url, place, busy in
         await self?.flow?.parseTurn(url: url, place: place, busy: busy) ?? 0
     }
     private var flow: (any ParseFlowService)? { parseService as? any ParseFlowService }
+    /// A message to show once.
+    var parseNotice: String?
     var isBatchQualityPresented = false
     private(set) var savedNotice: SavedNotice?
 
@@ -388,6 +395,9 @@ final class HomeViewModel {
         self.preferencesStore = core.preferencesStore
         self.mediaSaver = core.mediaSaver
         self.storagePaths = core.paths
+        Task { [weak self] in
+            for await _ in NetworkMoves.stream() { await self?.networkMoved() }
+        }
         Task { [weak self, queue = core.downloadQueue] in
             for await event in await queue.events() {
                 self?.rememberSavedFile(event)
@@ -606,30 +616,43 @@ final class HomeViewModel {
     }
 
     func retryAllFailed() async {
-        await lookAgain(cards.filter { card in
-            if case .error(let info) = card.state { return !info.isDead }
-            return false
-        })
+        await lookAgain(cards.filter { $0.errorInfo?.isDead == false })
     }
 
-    // MARK: - Pausing
+    // MARK: - Pausing and human checks
 
     var pausableCount: Int { cards.filter(\.isParsing).count }
     var queuedCount: Int { cards.filter { $0.isParsing && !$0.hasBegun }.count }
     var pausedCount: Int { cards.filter { $0.state == .paused }.count }
 
     func pauseParsing(cardID: String? = nil) {
-        for card in cards where cardID == nil || card.id == cardID { card.pause() }
+        for card in cards where cardID == nil || card.id == cardID { _ = card.pause(nil) }
         lines.wake()
     }
 
-    func resumeParsing() async {
-        await lookAgain(cards.filter { $0.state == .paused })
+    /// `busy`: only what this site stopped for too many requests.
+    func resumeParsing(busy: String? = nil) async {
+        await lookAgain(cards.toContinue(busy: busy))
+    }
+
+    /// The user passed the check of `site`: cards that waited for it go on.
+    func humanCheckPassed(site: String) async {
+        stops.verified(site)
+        let waiting = cards.filter { $0.waits(for: site) || $0.asksForCheck(of: site) }
+        parseNotice = waiting.isEmpty ? "验证做好了" : "验证做好了，正在接着来"
+        await lookAgain(waiting)
+    }
+
+    func networkMoved() async {
+        stops.moved()
+        await flow?.networkMoved()
+        lines.wake()
+        if pausedCount > 0 { parseNotice = "网络已切换，可以点「继续解析」了" }
     }
 
     /// The user wants another try, without the wait after an earlier check.
     private func lookAgain(_ list: [HomeResultCard]) async {
-        let all = list.filter { !$0.isParsing }
+        let all = list.withStopped(from: cards).filter { !$0.isParsing }
         guard !all.isEmpty else { return }
         activeParseBatches += 1
         isProcessingInput = true
@@ -651,13 +674,15 @@ final class HomeViewModel {
         }
         card.hasBegun = false
         card.state = .parsing(waitingInQueue: false, note: "")
+        stops.start(card)
         return run
     }
 
     /// Parses these cards together. Many links of one site wait in a line, see `ParseLines`.
     private func parseAll(_ list: [HomeResultCard], again: Bool = false) async {
-        let ids = Set(list.map(\.id))
-        let going = Set(cards.filter { $0.isParsing && !ids.contains($0.id) }.map(\.site))
+        let returning = again ? list : []
+        let at = stops.again(returning)
+        let going = stops.going(except: list)
         let resuming = list.filter { $0.state == .paused && !going.contains($0.site) }.map(\.sourceURL)
         let runs = list.map { startRun($0) }
         var places = [ParsePlace](repeating: ParsePlace(), count: list.count)
@@ -669,6 +694,8 @@ final class HomeViewModel {
                 card.site = places[index].site
                 places[index] = lines.rejoin(places[index], again: again && going.contains(card.site))
             }
+            stops.again(returning, at: at)
+            stops.begin(list, going: going, at: at)
         }
         await withTaskGroup(of: Void.self) { group in
             for (index, card) in list.enumerated() {
@@ -1009,7 +1036,7 @@ final class HomeViewModel {
     private func parseCard(_ card: HomeResultCard, run: String, more: Bool) async {
         let registry = activeCardRegistry
         guard registry.contains(run) else { return }
-        card.hasBegun = true
+        stops.sent(card)
         card.state = .parsing(waitingInQueue: false, note: "")
         let onNote: @Sendable (String) -> Bool = { text in
             let alive = registry.contains(run)
@@ -1030,19 +1057,45 @@ final class HomeViewModel {
             }
             guard registry.contains(run) else { return }
             finishRun(card, run)
+            stops.ok(card)
             await show(outcome, in: card)
         } catch {
             guard registry.contains(run) else { return }
             if case PythonBridgeError.cancelled = error { return } // removed or paused
             let info = error as? ParseErrorInfo ?? ParseErrorInfo(title: "解析失败", body: error.localizedDescription)
-            finishRun(card, run)
-            card.state = .error(info)
+            await fail(card, run: run, with: info)
         }
     }
 
     private func finishRun(_ card: HomeResultCard, _ run: String) {
         activeCardRegistry.remove(run)
         card.endRun = nil
+    }
+
+    private func fail(_ card: HomeResultCard, run: String, with info: ParseErrorInfo) async {
+        let atHand = info.stop == 0 ? [] : await flow?.urlsAtHand(cards.filter(\.isParsing).map(\.sourceURL)) ?? []
+        guard activeCardRegistry.contains(run) else { return }
+        finishRun(card, run)
+        if stops.isEarly(card, level: info.stop) {
+            if stops.join(card) {
+                tellStopped(card.site)
+            } else {
+                Task { await parseAll([card]) } // not awaited: the line this runs in would wait for itself
+            }
+            return
+        }
+        let isGate = info.stop == 2
+        let why = ParseStop(
+            why: info.title, site: card.site, isGate: isGate, url: isGate ? card.sourceURL : "", page: isGate ? info.page : "")
+        if stops.failed(card, level: info.stop, why: why, atHand: atHand) != nil { card.state = .error(info) }
+        if info.stop > 0 {
+            lines.wake()
+            tellStopped(card.site)
+        }
+    }
+
+    private func tellStopped(_ site: String) {
+        if let news = stops.news(site) { parseNotice = news }
     }
 
     private func show(_ outcome: ParseOutcome, in card: HomeResultCard) async {

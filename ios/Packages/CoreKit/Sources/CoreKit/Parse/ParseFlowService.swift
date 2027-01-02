@@ -21,6 +21,9 @@ public protocol ParseFlowService: Sendable {
     func parseTurn(url: String, place: ParsePlace, busy: Int) async -> Double
     /// The user asked for another try: no more waiting after an earlier check.
     func tryParsingNow(urls: [String], resuming: [String]) async
+    func networkMoved() async
+    /// Links that can be parsed even while their site asks for a check.
+    func urlsAtHand(_ urls: [String]) async -> Set<String>
     /// `more`: other links of the same batch follow.
     func parseOutcome(
         url: String, probeCollection: Bool, cardID: String, more: Bool, onNote: @escaping @Sendable (String) -> Bool
@@ -51,5 +54,13 @@ extension PythonParseService: ParseFlowService {
 
     public func tryParsingNow(urls: [String], resuming: [String]) async {
         _ = try? await results("try_now", ["urls": urls, "resuming": resuming])
+    }
+
+    public func networkMoved() async {
+        _ = try? await results("moved")
+    }
+
+    public func urlsAtHand(_ urls: [String]) async -> Set<String> {
+        Set((try? await results("at_hand", ["urls": urls]))?["urls"] as? [String] ?? [])
     }
 }

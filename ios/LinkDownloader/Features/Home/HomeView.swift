@@ -167,6 +167,11 @@ struct HomeView: View {
                     .presentationCornerRadius(24)
                 }
             }
+            .onChange(of: viewModel.parseNotice) { _, notice in
+                guard let notice else { return }
+                viewModel.parseNotice = nil
+                router.showToast(notice)
+            }
             .sheet(isPresented: $viewModel.isBatchQualityPresented) {
                 BatchQualitySheet(viewModel: viewModel) { router.showToast($0) }
                     .presentationDetents([.medium, .large])
@@ -336,7 +341,7 @@ struct HomeView: View {
 
                     if viewModel.canSetBatchQuality { batchActionRow }
 
-                    if viewModel.cards.contains(where: { $0.isParsing || $0.state == .paused }) {
+                    if viewModel.cards.contains(where: { $0.isParsing || $0.state == .paused || $0.stop != nil }) {
                         ParsePauseBar(viewModel: viewModel)
                     }
 

@@ -137,8 +137,8 @@ struct ResultCardView: View {
                         .foregroundStyle(palette.textSecondary)
                         .lineLimit(2)
 
-                    if card.autoResolution != nil {
-                        Text("继续解析后会自动下载")
+                    if !pausedNote.isEmpty {
+                        Text(pausedNote)
                             .font(.caption)
                             .foregroundStyle(palette.textTertiary)
                     }
@@ -157,6 +157,11 @@ struct ResultCardView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
         }
+    }
+
+    private var pausedNote: String {
+        if let stop = card.stop { return stop.isGate ? "先停着，等做完人机验证" : "网站提示解析太频繁，请稍后再继续" }
+        return card.autoResolution == nil ? "" : "继续解析后会自动下载"
     }
 
     private func parsingStatusText(waitingInQueue: Bool, note: String) -> String {

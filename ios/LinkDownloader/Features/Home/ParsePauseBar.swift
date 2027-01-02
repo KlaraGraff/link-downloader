@@ -1,7 +1,7 @@
 import CoreKit
 import SwiftUI
 
-/// Under the results title: the switch to pause or continue all.
+/// Under the results title: why a site's links wait, and the switch to pause or continue all.
 struct ParsePauseBar: View {
     let viewModel: HomeViewModel
 
@@ -13,7 +13,9 @@ struct ParsePauseBar: View {
         let queued = viewModel.queuedCount
         let active = viewModel.pausableCount
         let paused = viewModel.pausedCount
+        let stop = viewModel.cards.stopped
         VStack(spacing: 8) {
+            if let stop { stopRow(stop, queued: queued, paused: paused) }
             if showsSwitch, active > 1 || paused > 0 {
                 let pauses = queued > 0 || paused == 0
                 row(pauses
@@ -32,6 +34,24 @@ struct ParsePauseBar: View {
         .task(id: "\(active > 1) \(paused > 0)") {
             if active > 1, paused == 0, !showsSwitch { try? await Task.sleep(for: .milliseconds(500)) }
             if !Task.isCancelled { showsSwitch = active > 1 || paused > 0 }
+        }
+    }
+
+    @ViewBuilder
+    private func stopRow(_ stop: ParseStop, queued: Int, paused: Int) -> some View {
+        if stop.isGate {
+            let held = viewModel.cards.filter { $0.waits(for: stop.site) }.count
+            row("\(stop.head)，\(held) 个先停着") {}
+        } else {
+            row("\(stop.head)，过几分钟再继续") {
+                // The other switch would pause, or continue what the user paused too.
+                if queued > 0 || viewModel.cards.toContinue(busy: stop.site).count < paused {
+                    Button { Task { await viewModel.resumeParsing(busy: stop.site) } } label: {
+                        Label("继续解析", systemImage: "play")
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
         }
     }
 
