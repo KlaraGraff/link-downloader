@@ -265,7 +265,9 @@ public struct AVAssetClipReader: ClipReader, Sendable {
             if maxDuration > 0, range.endSeconds - maxDuration < 1 {
                 for item in selected {
                     let end = try await item.track.load(.timeRange).end.seconds
-                    if end.isFinite { ends[item.mediaType] = min(range.endSeconds, end) - effectiveStart }
+                    // Sound can end long before the picture; a picture that ends this early is incomplete.
+                    guard end.isFinite, item.mediaType == .audio || range.endSeconds - end < 1 else { continue }
+                    ends[item.mediaType] = min(range.endSeconds, end) - effectiveStart
                 }
             }
             try await MediaExportContract(duration: range.durationSeconds, video: hasVideo,
