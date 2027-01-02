@@ -75,9 +75,9 @@ struct FavoritesView: View {
         .toolbar {
             if isSelecting { selectionToolbar } else { browsingToolbar }
         }
-        .refreshable { await store.refresh() }
+        .refreshable { await refresh() }
         .task(id: env.isEngineReady) {
-            if env.isEngineReady { await store.refresh() }
+            if env.isEngineReady { await refresh() }
         }
         .task(id: Filter(book: store.book, folder: folder, search: search, order: order)) { await applyFilter() }
         .sheet(item: $folderSheet) { target in
@@ -309,10 +309,15 @@ struct FavoritesView: View {
         if selection?.remove(item.url) == nil { selection?.insert(item.url) }
     }
 
+    /// Without a list, the page itself shows the error.
+    private func refresh() async {
+        if let error = await store.refresh(), store.book != nil { router.showToast(error) }
+    }
+
     private func applyFilter() async {
         guard let book = store.book else { return }
         if let folder, !book.folders.contains(where: { $0.id == folder }) {
-            self.folder = nil
+            self.folder = FavoriteFolder.none.id  // where its links went
             return
         }
         let (folder, search, order) = (folder, search, order)

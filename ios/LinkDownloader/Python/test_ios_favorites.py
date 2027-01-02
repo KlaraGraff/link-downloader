@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -40,6 +42,8 @@ class FavoritesTests(unittest.TestCase):
 
         android_bridge._parsed = ParseCache(os.path.join(self.folder, "parsed.db"), lambda: 0)
         Favorites(os.path.join(self.folder, "favorites.db"), android_bridge._parsed)
+        android_bridge._keep_parsed = None
+        android_bridge.set_keep_parsed(0)
 
     def checked(self, url, sheet="", source=""):
         [pair] = favorites({"op": "check", "check": [{"url": url, "sheet": sheet, "source": source}]})["checked"]
@@ -100,6 +104,23 @@ class FavoritesTests(unittest.TestCase):
         self.assertEqual({(x["url"], x["folder"]) for x in reply["items"]}, {(URL, 0), (OTHER, 0)})
         reply = favorites({"op": "remove", "urls": [OTHER]})
         self.assertEqual([x["url"] for x in reply["items"]], [URL])
+
+    def test_kept_results_can_be_deleted_after_a_restart(self):
+        """Needs the index read at start: `init` in ios_bridge calls set_keep_parsed."""
+        info = {"id": "1", "title": "x", "webpage_url": URL, "formats": [{"url": "https://cdn.example.org/1"}]}
+
+        def rows():
+            with contextlib.closing(sqlite3.connect(os.path.join(self.folder, "parsed.db"))) as db:
+                return db.execute("SELECT count(*) FROM works").fetchone()[0]
+
+        for op in ("remove", "clear"):
+            self.add()
+            self.assertTrue(android_bridge._parsed.put(URL, [(info, [])]))
+            self.open()
+            self.assertEqual(rows(), 1)
+            self.assertGreater(favorites({"op": "list"})["bytes"], 0)
+            favorites({"op": op, "url": URL})
+            self.assertEqual(rows(), 0, op)
 
     def test_a_damaged_file_gives_an_error_and_is_kept(self):
         path = os.path.join(self.folder, "favorites.db")

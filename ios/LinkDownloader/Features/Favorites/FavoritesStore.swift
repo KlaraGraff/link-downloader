@@ -86,9 +86,13 @@ final class FavoritesStore {
 
     // MARK: - Favourites page
 
-    func refresh() async {
+    /// Returns the error, or nil after success. The old list stays after an error.
+    @discardableResult
+    func refresh() async -> String? {
         await inOrder {
-            self.loadFailed = await self.send(FavoriteRequest(op: "list")) != nil
+            let error = await self.send(FavoriteRequest(op: "list"))
+            self.loadFailed = error != nil
+            return error
         }
     }
 

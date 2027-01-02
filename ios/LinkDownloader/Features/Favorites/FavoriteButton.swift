@@ -23,7 +23,8 @@ private struct FavoriteStar: View {
     var body: some View {
         let mark = store.mark(for: candidate)
         let isOn = mark?.saved.isEmpty == false
-        Group {
+        // Not a Group: that would watch the card again each time the branch changes.
+        ZStack {
             if mark?.link.isEmpty != true {
                 Button {
                     tapCount += 1
