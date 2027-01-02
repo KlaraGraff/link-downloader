@@ -75,6 +75,15 @@ final class ClipTimeTests: XCTestCase {
         }
     }
 
+    /// Sound that was lost in the export, not in the source, is still refused.
+    func testContractRefusesSoundShorterThanInTheSource() async throws {
+        let source = try write(Self.movie, "movie.mp4")
+        try await MediaExportContract(duration: 5, video: true, audio: true, audioEnd: 4.5).verify(source)
+        do {
+            try await MediaExportContract(duration: 5, video: true, audio: true).verify(source)
+            XCTFail("Lost sound was accepted")
+        } catch MediaKitError.writerFailed {}
+    }
     /// A fragmented file with the "dash" brand, as video sites serve it.
     func testFragmentedSoundIsExtracted() async throws {
         let source = workDir.appendingPathComponent("dash.m4a")
