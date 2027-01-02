@@ -12,8 +12,13 @@ public enum PictureCompactor {
     private static let maxPixels = 64_000_000
     private static let maxBytes = 64 << 20
 
+    private static let oneAtATime = NSLock()
+
+    /// One picture at a time: a large one can need 256 MB of memory.
     public static func encode(_ source: URL, to target: URL) -> Bool {
-        autoreleasepool {
+        oneAtATime.lock()
+        defer { oneAtATime.unlock() }
+        return autoreleasepool {
             guard isPlainFile(source),
                   let input = CGImageSourceCreateWithURL(source as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
                   CGImageSourceGetType(input) as String? != UTType.gif.identifier,
