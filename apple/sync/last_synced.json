@@ -1,7 +1,7 @@
 {
   "upstream_remote": "upstream",
   "upstream_ref": "upstream/main",
-  "upstream_commit": "a5bdd54ce74774f7bcad5afd86db3117f0cf4d49",
-  "upstream_tag": "v2.9.8",
-  "synced_at": "2026-12-26T16:00:00Z"
+  "upstream_commit": "5e2d86da2190d3202998ce661e8f9e9f579dde52",
+  "upstream_tag": "v2.9.9.3",
+  "synced_at": "2027-01-02T10:30:00Z"
 }

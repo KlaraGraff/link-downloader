@@ -1,5 +1,5 @@
 {
-  "base_ref": "v2.9.8",
+  "base_ref": "v2.9.9.3",
   "enforce_budgets": true,
   "apple_owned_prefixes": [
     "apple/",
@@ -51,8 +51,8 @@
         "tools/testkit.py",
         "tools/offline/media.py"
       ],
-      "max_changed_lines": 275,
-      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks. Shared isolation replaces the standalone testkit APPDATA setup. Each download start refreshes saved file identities, and each stop flushes the partial files (P26) before the task is shown as paused or failed, so cancel, retry and quit never see a stopped task whose worker still holds a slot. Extracted audio leaves the hidden folder through the same last step as a video (P26), so a retry only repeats that step.",
+      "max_changed_lines": 285,
+      "reason": "Upstream hardcodes ffmpeg.exe/ffprobe.exe and inline default font string; cannot be cleanly intercepted without touching these call sites. Budget 60 since v2.9.2: upstream added a fourth ffmpeg call site (core/manager.py) and split the test helpers (testkit.py, offline/media.py). Budget 75 since the danmaku segment PR (#36, incl. review fixes): app/core/manager.py also carries the ~12-line danmaku_seg call of P14 (the checker maps each file to one patch). Budget 95 includes the P16 gallery reservation and publication call sites in core/manager.py. Budget 115 includes the P18 membership index and registration before UI callbacks. Shared isolation replaces the standalone testkit APPDATA setup. Each download start refreshes saved file identities, and each stop flushes the partial files (P26) before the task is shown as paused or failed, so cancel, retry and quit never see a stopped task whose worker still holds a slot. Extracted audio leaves the hidden folder through the same last step as a video (P26), so a retry only repeats that step. v2.9.9.3: a motion photo is joined in the temporary folder and published like any other picture, so it never replaces a file that appeared or changed meanwhile.",
       "upstream_pr": {
         "status": "prepared_local",
         "pitch": "Pure stdlib '.exe' if os.name == 'nt' else '' and module-level DANMAKU_FONT constant; also fixes upstream ubuntu-latest CI skipping ffmpeg tests."
@@ -334,24 +334,26 @@
     },
     {
       "id": "P15",
-      "title": "Publish only complete legacy imports (A03)",
+      "title": "Renumber an imported history",
       "category": "b_upstream_pr",
       "platforms": [
         "macos"
       ],
       "files": [
         "app/config.py",
+        "app/legacy_data.py",
         "tools/test_gui_smoke.py"
       ],
-      "max_changed_lines": 280,
-      "reason": "A failed copy left a partial import that startup silently applied. Stage in a sibling directory, verify a ready manifest and quarantine unmarked or incomplete generations. Includes the P01 executable suffix in config.py and P30 cold-start isolation in the GUI smoke tests, which also pin LD_BOUNDED_HISTORY=0 because their History cases drive the old list widgets (P28), and the P36 widget ownership test, plus the check that reading signal wiring survives a garbage collection. An import also prepares a marked copy of the history and swaps it in with one rename, so a failed import changes nothing and the imported history gets new numbers (P28); 35 lines. Cases that click task cards open the task page first, because P24 builds cards only when shown; the magnet and notice cases accept the Mac application chooser and wider fonts. Another 21 lines test that the results, downloads, history and log pages share one column (24 px side margin; layout in P07 and P28). The settings case also covers the note for a restored kernel (P09).",
+      "max_changed_lines": 150,
+      "reason": "Upstream 2.9.9 stages and applies imports itself (app/legacy_data.py), so this fork's own version is gone. What is left: the staged history is marked, so it gets new numbers when it is opened (P28), and a history whose table list is unreadable text is refused like other damage. The GUI smoke tests start in isolation (P30), pin LD_BOUNDED_HISTORY=0 because their History cases drive the old list widgets (P28), and hold the P36 widget ownership test. Cases that click task cards open the task page first, because P24 builds cards only when shown; the magnet and notice cases accept the Mac application chooser and wider fonts. Another 21 lines test that the results, downloads, history and log pages share one column (24 px side margin; layout in P07 and P28). The settings case also covers the note for a restored kernel (P09).",
       "upstream_pr": {
         "status": "none",
-        "pitch": "Upstream PR candidate: a failed desktop import must never replace live data on restart."
+        "pitch": "Upstream PR candidate: refuse a history whose table list cannot be decoded."
       },
       "conflict_risk": "low",
       "verified_by": [
-        "python -m unittest apple.macos.tests.test_legacy_import"
+        "python -m unittest apple.macos.tests.test_legacy_import",
+        "python apple/macos/tests/test_import_numbers.py"
       ],
       "removal_condition": "Merged upstream, retaining P01 until its executable suffix change also lands"
     },
@@ -391,7 +393,7 @@
       "files": [
         "android/app/src/main/python/bridge_download.py"
       ],
-      "max_changed_lines": 12,
+      "max_changed_lines": 16,
       "reason": "A refreshed stream can belong to another video with the same format ID. The iOS adapter cannot check the fresh ID once the shared bridge has replaced it with the old one.",
       "upstream_pr": {
         "status": "none",
@@ -417,8 +419,8 @@
         "tools/guikit.py",
         "tools/offline/tasks.py"
       ],
-      "max_changed_lines": 315,
-      "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors. GUI smoke also verifies offscreen mode, stubs native effects and runs on macOS and Linux: paths without a drive letter, no drawn caption buttons, the Mac settings text and a stand-in for the Keychain. Reading signal wiring holds automatic garbage collection, so a shared QMetaObject cannot turn stale mid-read. v2.9.8: the settings smoke test expects no AI assistant page where the helper is unavailable. The visible text list accepts a detail title that wider fonts cut earlier.",
+      "max_changed_lines": 330,
+      "reason": "Restoring paused tasks repeatedly scans the growing queue. Register the entire queue before fallible UI callbacks or reentrant saves and suppress stale restore warnings after live transitions. Seed initial statuses and save and check completion once. The manager index counts under P01 and GUI wiring under P07. Includes P24 task event dispatch and status processing on view errors. GUI smoke also verifies offscreen mode, stubs native effects and runs on macOS and Linux: paths without a drive letter, no drawn caption buttons, the Mac settings text and a stand-in for the Keychain. Reading signal wiring holds automatic garbage collection, so a shared QMetaObject cannot turn stale mid-read. v2.9.8: the settings smoke test expects no AI assistant page where the helper is unavailable. The visible text list accepts a detail title that wider fonts cut earlier. v2.9.9.3: between tests the smoke kit leaves the open result databases alone, as Windows does.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Avoid quadratic startup work in both desktop clients while preserving live events and failure alerts."
@@ -440,8 +442,8 @@
         "app/task_store.py",
         "tools/offline/boundaries.py"
       ],
-      "max_changed_lines": 150,
-      "reason": "Streaming every JSON token through a wrapped temporary file costs millions of writes for large queues. Encode 128 rows per chunk inside the same atomic replacement. Estimated sizes are saved as whole numbers, and older lists that hold them with decimals are not reported as damaged. tools/offline/boundaries.py also holds the test for the Bilibili profile pages (P38).",
+      "max_changed_lines": 180,
+      "reason": "Streaming every JSON token through a wrapped temporary file costs millions of writes for large queues. Encode 128 rows per chunk inside the same atomic replacement. Estimated sizes are saved as whole numbers, and older lists that hold them with decimals are not reported as damaged. tools/offline/boundaries.py also holds the test for the Bilibili profile pages (P38). v2.9.9.3: two upstream self-test cases run this fork's offline self-test instead.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Reduce desktop task save time while preserving the exact recovery file format."
@@ -538,8 +540,8 @@
         "app/widgets.py",
         "app/results_page.py"
       ],
-      "max_changed_lines": 245,
-      "reason": "Keep manager notifications independent of mounted cards. Preserve ordering with netdisk batches and tag settings across deferred mounts. Ignore malformed cover data in saved tasks. Clearing parse results keeps the covers of tasks without a mounted card, and a card title returns to the video title when a retry clears its file. Includes P25 viewport registration. GUI delegation counts under P07 and event dispatch under P18. Tells P35 when a card is added or removed. Also gives pan batches made without a history database random negative numbers, for the same reason as in P28 (three lines in app/pan_ui.py). v2.9.8: pan_ui.py lets a Mac pick the app for magnet links.",
+      "max_changed_lines": 260,
+      "reason": "Keep manager notifications independent of mounted cards. Preserve ordering with netdisk batches and tag settings across deferred mounts. Ignore malformed cover data in saved tasks. Clearing parse results keeps the covers of tasks without a mounted card, and a card title returns to the video title when a retry clears its file. Includes P25 viewport registration. GUI delegation counts under P07 and event dispatch under P18. Tells P35 when a card is added or removed. Also gives pan batches made without a history database random negative numbers, for the same reason as in P28 (three lines in app/pan_ui.py). v2.9.8: pan_ui.py lets a Mac pick the app for magnet links. v2.9.9.3: covers saved on ExFAT take the file number after the first write (see P48).",
       "upstream_pr": {
         "status": "none",
         "pitch": "On by default on macOS only; LD_DEFER_TASK_CARDS=0 restores the old list."
@@ -985,10 +987,12 @@
       ],
       "files": [
         "app/core/session.py",
-        "app/core/redaction.py"
+        "app/core/redaction.py",
+        "app/kept_results.py",
+        "tools/offline/verify.py"
       ],
-      "max_changed_lines": 20,
-      "reason": "yt-dlp wrote every cookie of a session, including logins saved in the app, back to the cookies.txt chosen in Settings; the file is now only read. Logs mask /Users/name like C:\\Users\\name.",
+      "max_changed_lines": 30,
+      "reason": "yt-dlp wrote every cookie of a session, including logins saved in the app, back to the cookies.txt chosen in Settings; the file is now only read. Logs mask /Users/name like C:\\Users\\name. v2.9.9.3: upstream now writes only the file's own cookies back; that stays on Windows, other systems keep the file read-only. Error details stored with kept results are masked like those of saved tasks.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Only read the user's cookies.txt, and mask the account name in macOS paths."
@@ -1120,6 +1124,30 @@
       "conflict_risk": "low",
       "verified_by": [
         "python tools/release_check.py go"
+      ],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P48",
+      "title": "New picture outputs on ExFAT and beside other files",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "macos"
+      ],
+      "files": [
+        "app/gallery_compress.py",
+        "app/motion_export.py"
+      ],
+      "max_changed_lines": 16,
+      "reason": "On macOS an empty file on ExFAT has a temporary number that changes with the first write, so extracted clips were refused and left behind. A compressed picture is published like the others: it replaces only the copy that a new download may replace.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Read the file number after writing, and publish compressed pictures without overwriting."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python apple/macos/tests/test_exfat_numbers.py",
+        "python -m unittest apple.macos.tests.test_gallery_collision"
       ],
       "removal_condition": "Merged upstream"
     }
