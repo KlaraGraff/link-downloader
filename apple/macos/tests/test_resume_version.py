@@ -131,6 +131,17 @@ class ResumeVersionTest(unittest.TestCase):
             dl, again, have = self.resume({'Last-Modified': OLD}, {'Last-Modified': OLD})
         self.assertGreaterEqual(again, have)
 
+    def test_phones_and_installers_never_use_the_mark(self):
+        for kw in ({'bind_part': True}, {'restored': True}, {'expected_digest': 'x'}, {'resource': None}):
+            with self.subTest(kw):
+                dl = fastdl.FastDownloader(['https://a.invalid/v'], {}, str(self.part), None, **{'resource': ('site', '1', '2'), **kw})
+                dl.version = [OLD, '']
+                self.assertFalse(dl._marks_version())
+
+    def test_strong_tag_works_as_before(self):
+        dl, again, _ = self.resume({'Last-Modified': OLD, 'ETag': '"1"'}, {'Last-Modified': OLD, 'ETag': '"1"'})
+        self.assertLess(again, 10)
+
     def test_other_video(self):
         self.run_once(self.data, {'Last-Modified': OLD}, stop_at=HAVE)
         dl = self.run_once(self.data, {'Last-Modified': OLD}, resource=('site', '1', '3'))

@@ -480,22 +480,24 @@
       "title": "Opt in to strict byte range checks before accepting media",
       "category": "b_upstream_pr",
       "platforms": [
-        "ios"
+        "ios",
+        "macos"
       ],
       "files": [
         "app/fastdl.py",
         "app/clip.py",
         "android/app/src/main/python/bridge_clip.py"
       ],
-      "max_changed_lines": 80,
-      "reason": "The shared downloader and clip reader know the requested end offset. The iOS adapter cannot check it after bytes have been written. Budget 65 covers bounded staging until EOF, exact-size checks and clip reads. The yt-dlp fallback hook and exact-size argument count under P17. One line outside strict mode: connections renewed within two check periods before the periodic renewal round starts count as already renewed (one period was slightly too short), otherwise they were renewed a third time (offline.stall test_whole_network_becomes_slow failed 20 of 80 runs on unchanged v2.9.8). Remove that line when upstream fixes it.",
+      "max_changed_lines": 135,
+      "reason": "The shared downloader and clip reader know the requested end offset. The iOS adapter cannot check it after bytes have been written. Budget 65 covers bounded staging until EOF, exact-size checks and clip reads. The yt-dlp fallback hook and exact-size argument count under P17. One line outside strict mode: connections renewed within two check periods before the periodic renewal round starts count as already renewed (one period was slightly too short), otherwise they were renewed a third time (offline.stall test_whole_network_becomes_slow failed 20 of 80 runs on unchanged v2.9.8). Remove that line when upstream fixes it. Resuming on the Mac without a strong ETag (55 lines): a clean stop saves Last-Modified and any weak ETag after the data was flushed, if every piece named that version and it is at least a minute older than the server's Date (RFC 9110 8.8.2.2). If the server still names it, three 64 KB samples per finished range are compared; every other case, and the phones, compare as before.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Support strict Content-Range checks on clients that require exact chunks."
       },
       "conflict_risk": "low",
       "verified_by": [
-        "python ios/LinkDownloader/Python/test_ios_bridge.py"
+        "python ios/LinkDownloader/Python/test_ios_bridge.py",
+        "python -B -m unittest apple.macos.tests.test_resume_version"
       ],
       "removal_condition": "Merged upstream"
     },

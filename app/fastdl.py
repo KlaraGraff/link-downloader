@@ -759,7 +759,7 @@ def _sure_version(resp):
     2001 年以前的是服务器随便填的固定日期，也不算。不能当真就返回 None"""
     try:
         changed, now = (parsedate_to_datetime(_header(resp, k)).timestamp() for k in ('Last-Modified', 'Date'))
-    except (TypeError, ValueError, IndexError, OverflowError):
+    except (TypeError, ValueError, IndexError, OverflowError, OSError):
         return None
     return _version(resp) if 10 ** 9 < changed <= now - 60 else None
 
@@ -956,7 +956,7 @@ class FastDownloader:
             self.version = None
 
     def _marks_version(self):
-        return bool(self.version and self.resource) and not (self.bind_part or self.restored or self.expected_digest)
+        return bool(self.version and self.resource) and not (self.etag or self.bind_part or self.restored or self.expected_digest)
 
     def _matches(self, segs, sample=0):
         """进度记的是还没下的洞。只核对洞之间真正写过的区间，不能拿稀疏文件的零来比。
