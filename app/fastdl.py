@@ -23,14 +23,17 @@ import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import suppress
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 from . import fsutil
+from .task_files import flush
 
 KB = 1024
 MB = 1024 * KB
 RETRY_STEP = 0.5            # 一条连接断了：第几次连着断，就隔几个这么多秒再连（最多 6 个）
 GOT_SOME = 16 * KB          # 一条连接断之前至少收到这么多，才算有进展（每次只给几个字节就断的，不能一直试下去）
+SAMPLE = 64 * KB            # 版本没变时，每个下好的区间抽查三处，每处这么多
 
 
 class Cancelled(Exception):
@@ -744,6 +747,21 @@ def _same_tag(a, b):
     return a == b or bool(_MD5_TAG.fullmatch(a or '') and _MD5_TAG.fullmatch(b or '') and a.lower() == b.lower())
 
 
+def _version(resp):
+    """没有强 ETag 时用来认版本：修改时间，加上弱 ETag（没有就是空的）"""
+    return [_header(resp, 'Last-Modified').strip(), _header(resp, 'ETag').strip()]
+
+
+def _sure_version(resp):
+    """修改时间能不能当真（RFC 9110 8.8.2.2）：要比服务器现在的时间早一分钟以上，不然同一秒里可能又改过。
+    2001 年以前的是服务器随便填的固定日期，也不算。不能当真就返回 None"""
+    try:
+        changed, now = (parsedate_to_datetime(_header(resp, k)).timestamp() for k in ('Last-Modified', 'Date'))
+    except (TypeError, ValueError, IndexError, OverflowError, OSError):
+        return None
+    return _version(resp) if 10 ** 9 < changed <= now - 60 else None
+
+
 def park_partial(path, state):
     """不确定是否同一份资源，保留旧文件和它的进度，不覆盖已有备份。"""
     suffix = '.old-' + uuid.uuid4().hex
@@ -790,6 +808,7 @@ class FastDownloader:
         self.media = media              # 下的是画面、声音：给一句出错的话也不收
         self.expected_size = expected_size  # 只传已由同档实际响应核实的精确大小
         self.etag = ''
+        self.version = None             # 已经下好的每个字节都来自这个版本（见 _sure_version）；说不准就是 None
         self.adopt_partial = adopt_partial
         # 各连接从前几个候选地址轮流开始（0 = 全部候选地址轮流；1 = 都从第一个开始，适合已经测速排好序的地址）
         self.spread = int(spread or 0)
@@ -882,7 +901,7 @@ class FastDownloader:
                     # 能用的地址放最前面；有跳转（如抖音播放接口 → CDN）时直接用跳转后的地址，省掉每块一次跳转
                     self.urls.pop(i)
                     self.urls[:0] = [final] if final == url else [final, url]
-                    self.etag = _strong_tag(resp)
+                    self.etag, self.version = _strong_tag(resp), _sure_version(resp)
                     return {'ranges': True, 'total': int(m.group(1)), 'url': final}
                 # 收到响应头后，识别登录网页用的开头几个字节也可能一直不来。
                 resp = InterruptibleResponse(resp, self.is_cancelled)
@@ -929,8 +948,17 @@ class FastDownloader:
             raise Cancelled()
 
     # ---------------------------------------------------------- 续传进度文件
-    def _matches(self, segs):
-        """进度记的是还没下的洞。只核对洞之间真正写过的区间，不能拿稀疏文件的零来比。"""
+    def _same_version(self, resp):
+        """有一段来自别的版本（或者没说是哪个版本）：以后接着下要全部核对"""
+        if self.version and _version(resp) != self.version:
+            self.version = None
+
+    def _marks_version(self):
+        return bool(self.version and self.resource) and not (self.etag or self.bind_part or self.restored or self.expected_digest)
+
+    def _matches(self, segs, sample=0):
+        """进度记的是还没下的洞。只核对洞之间真正写过的区间，不能拿稀疏文件的零来比。
+        sample：每个区间只核对开头、中间、结尾各这么多字节"""
         cursor = 0
         with open(self.path, 'rb') as f:
             for start, end in sorted((s.pos(), s.end) for s in segs) + [(self.total, self.total)]:
@@ -939,11 +967,12 @@ class FastDownloader:
                 if start > cursor:
                     length = start - cursor
                     # 电脑端传了资源标识或安装包摘要。没有可靠的共同校验标记时，已写过的全部重读。
-                    if self.expected_digest or (self.resource and (not self.bind_part or self.restored)):
+                    if not sample and (self.expected_digest or self.resource and (not self.bind_part or self.restored)):
                         window = min(self.max_request or 4 * MB, 4 * MB)
                         ranges = ((p, min(window, start - p)) for p in range(cursor, start, window))
                     else:  # 手机同一次运行期间的普通重连仍然只抽样
-                        size = length if length <= 384 else 128
+                        size = sample or 128
+                        size = length if length <= 3 * size else size
                         ranges = [(p, size) for p in sorted({cursor, (cursor + start - size) // 2, start - size})]
                     for offset, size in ranges:
                         if not self._compare(f, offset, size):
@@ -964,6 +993,7 @@ class FastDownloader:
                         raise DownloadFailed(PAGE_TEXT)
                     return False
                 _check_range(resp, offset, self.total, end)
+                self._same_version(resp)
                 match = _CONTENT_RANGE.search(_header(resp, 'Content-Range'))
                 if not match or not offset <= int(match.group(2)) < end:
                     return False
@@ -1024,6 +1054,12 @@ class FastDownloader:
             return None
         if unchanged and self.resource and self.resource == st.get('resource') and self.etag and _same_tag(self.etag, st.get('etag')):
             return segs
+        # 没有 ETag，但是修改时间说明还是同一个版本：抽查就够了，不用把下好的全部再下一遍。抽查时版本变了，还是全部核对
+        if self._marks_version() and self.version == st.get('version_mark') and self.resource == st.get('resource'):
+            if not self._matches(segs, SAMPLE):
+                return None
+            if self.version:
+                return segs
         if self.restored and self.on_verify:
             self.on_verify()
         return segs if self._matches(segs) else None
@@ -1047,7 +1083,11 @@ class FastDownloader:
             total = self.total
         try:
             self.check_part()
-            fsutil.write_json(self.state_path, self.progress_data(total, segs))
+            data = self.progress_data(total, segs)
+            if force and segs and self._marks_version() and flush(self.path):
+                # 只在停下来、内容真正写到盘上以后才记：突然断电、被强行结束的没有这一项，接着下时照旧全部核对
+                data['version_mark'] = self.version
+            fsutil.write_json(self.state_path, data)
         except OSError:
             pass
 
@@ -1572,6 +1612,7 @@ class FastDownloader:
                 if not span or int(span[1]) != start or span[3] == '*' or int(span[3]) != self.expected_size:
                     raise ChangedStream('分段与所选画质不符')
             _check_range(resp, start, self.total, end)
+            self._same_version(resp)
             self._answered = time.monotonic()
             if self.etag and _strong_tag(resp) and not _same_tag(_strong_tag(resp), self.etag):
                 raise DownloadFailed('服务器上的文件和刚才的不一样')
