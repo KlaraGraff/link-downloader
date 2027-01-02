@@ -80,7 +80,7 @@ enum PhotoExport {
         }
     }
 
-    private static func copy(
+    static func copy(
         _ resource: PHAssetResource,
         to file: URL,
         onProgress: @escaping @Sendable (Double) -> Void

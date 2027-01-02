@@ -23,6 +23,7 @@ struct HomeView: View {
     @State private var isDownloadOptionsPresented: Bool = false
     @State private var pendingPostOptionsAction: (() -> Void)?
     @State private var isTorrentImporterPresented: Bool = false
+    @State private var isMotionVideoPresented: Bool = false
     @State private var deferredAutoSubmitText: String?
     @State private var playerTarget: MediaPlayerTarget?
     @State private var quickLookURL: URL?
@@ -278,6 +279,12 @@ struct HomeView: View {
                 allowsMultipleSelection: false
             ) { result in
                 handleTorrentImportResult(result)
+            }
+            .sheet(isPresented: $isMotionVideoPresented) {
+                MotionVideoSheet()
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(24)
             }
             .quickLookPreview($quickLookURL)
             .fullScreenCover(item: $playerTarget) { target in
@@ -543,6 +550,12 @@ struct HomeView: View {
                         router.activeSheet = .qrScanner
                     } label: {
                         Label("扫二维码 / 识别图片", systemImage: "qrcode.viewfinder")
+                    }
+
+                    Button {
+                        isMotionVideoPresented = true
+                    } label: {
+                        Label("提取实况视频", systemImage: "livephoto")
                     }
 
                     Button {

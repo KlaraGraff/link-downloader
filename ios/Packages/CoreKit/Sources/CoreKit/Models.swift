@@ -105,6 +105,7 @@ public enum PythonBridgeFunction {
     public static let clipError = "clip_error"
     public static let clipClose = "clip_close"
     public static let cover = "cover"
+    public static let extractMotionVideo = "extract_motion_video"
     public static let description = "description"
     public static let commentsFetch = "comments_fetch"
     public static let cancelComments = "cancel_comments"

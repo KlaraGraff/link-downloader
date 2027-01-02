@@ -1472,6 +1472,10 @@ def _fn_download(args: dict[str, Any]) -> Any:
                     _active_downloads.pop(task_id, None)
 
 
+def _fn_extract_motion_video(args: dict[str, Any]) -> Any:
+    return _parse_json_str(_ensure_bridge().extract_motion_video(str(args.get("source") or ""), str(args.get("destination") or "")))
+
+
 def _fn_cancel_task(args: dict[str, Any]) -> Any:
     task_id = str(args.get("task_id") or "")
     with _state_lock:
@@ -1970,6 +1974,7 @@ DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
     "bili_favorites": _fn_bili_favorites,
     # Download, cancel & background handoff
     "download": _fn_download,
+    "extract_motion_video": _fn_extract_motion_video,
     "cancel_task": _fn_cancel_task,
     "handoff_export": _fn_handoff_export,
     "handoff_import": _fn_handoff_import,

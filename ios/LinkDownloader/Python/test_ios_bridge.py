@@ -1811,5 +1811,33 @@ class DescriptionWriterTests(unittest.TestCase):
             with parse_results._lock:
                 parse_results._infos.pop(key, None)
 
+class MotionVideoTests(unittest.TestCase):
+    def test_clip_is_copied_out_and_the_photo_stays(self) -> None:
+        from app import motion_photo
+
+        def box(kind: bytes, data: bytes) -> bytes:
+            return (len(data) + 8).to_bytes(4, "big") + kind + data
+
+        track = box(b"trak", box(b"mdia", box(b"hdlr", bytes(8) + b"vide")))
+        clip = box(b"ftyp", b"mp42isom") + box(b"moov", track) + box(b"mdat", b"frames")
+        with tempfile.TemporaryDirectory() as tmp:
+            photo, video, picked, out = (Path(tmp) / name for name in ("a.jpg", "a.mp4", "photo", "clip"))
+            photo.write_bytes(b"\xff\xd8\xff\xdb\0\x02\xff\xd9")
+            video.write_bytes(clip)
+            motion_photo.join(str(photo), str(video), str(picked), style="xiaomi")
+            before = picked.read_bytes()
+
+            def run(source: Path) -> dict:
+                args = json.dumps({"source": str(source), "destination": str(out)})
+                return json.loads(ios_bridge.dispatch("extract_motion_video", args))
+
+            self.assertEqual(run(picked), {"ok": True, "data": {"ext": "mp4"}})
+            self.assertEqual(out.read_bytes(), clip)
+            self.assertEqual(picked.read_bytes(), before)
+            out.unlink()
+            self.assertIn("实况视频", run(photo)["data"]["error"])
+            self.assertFalse(out.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
