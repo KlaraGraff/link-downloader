@@ -259,8 +259,20 @@ public struct AVAssetClipReader: ClipReader, Sendable {
             }
         }
         do {
+            // A track can end before the others, and a site can round the length up to a whole second.
+            // A source that ends earlier than that is incomplete and must fail the check.
+            var ends: [AVMediaType: Double] = [:]
+            if maxDuration > 0, range.endSeconds - maxDuration < 1 {
+                for item in selected {
+                    let end = try await item.track.load(.timeRange).end.seconds
+                    // Sound can end long before the picture; a picture that ends this early is incomplete.
+                    guard end.isFinite, item.mediaType == .audio || range.endSeconds - end < 1 else { continue }
+                    ends[item.mediaType] = min(range.endSeconds, end) - effectiveStart
+                }
+            }
             try await MediaExportContract(duration: range.durationSeconds, video: hasVideo,
-                                          audio: selected.contains { $0.mediaType == .audio }).verify(outputURL)
+                                          audio: selected.contains { $0.mediaType == .audio },
+                                          videoEnd: ends[.video], audioEnd: ends[.audio]).verify(outputURL)
         } catch {
             try? FileManager.default.removeItem(at: outputURL)
             throw error
