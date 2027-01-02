@@ -36,7 +36,7 @@ def clip_prepare(key, index, start, end, out_dir, callback):
     for attempt in (0, 1):
         frag.next_round()
         fmts = {f.get('format_id'): f for f in info.get('formats') or []}
-        streams, ids = [], []
+        streams, ids, zero = [], [], []
         try:
             for (fid, _est), kind in zip(opt.streams, kinds):
                 f = fmts.get(fid) or {}
@@ -47,7 +47,7 @@ def clip_prepare(key, index, start, end, out_dir, callback):
                     ids.append(n)
                     streams.append({'kind': kind, 'id': n, 'size': r.total})
                 else:
-                    path, offset = _clip_fragments(info, f, fid, start, end, out_dir, callback, frag)
+                    path, offset = _clip_fragments(info, f, fid, start, end, out_dir, callback, frag, zero)
                     streams.append({'kind': kind, 'path': path, 'offset': offset})
         except Exception as e:  # noqa: BLE001
             for n in ids:
@@ -119,22 +119,27 @@ def _clip_reader(key, opt, info, f, callback):
     return r
 
 
-def _clip_fragments(info, f, fid, start, end, out_dir, callback, frag):
-    """HLS / DASH：只下载用得到的分片。返回 (文件, 文件开头是整个视频的第几秒)"""
+def _clip_fragments(info, f, fid, start, end, out_dir, callback, frag, zero):
+    """HLS / DASH：只下载用得到的分片。返回 (文件, 文件开头是整个视频的第几秒)
+    zero：整个视频开头时文件里的时钟是几秒（不一定是 0）。画面、声音共用前一路查到的，才不会错开"""
     from app import clip
     from yt_dlp.networking import Request
     core = bridge._core
     f = dict(f)
+    first = None            # 只有整个视频第一片的那一路
     if f.get('fragments'):
+        first = {**f, 'fragments': (clip.trim_fragments(f['fragments'], 0, 0.001) or [None])[0]}
         cut = clip.trim_fragments(f['fragments'], start, end)
         if cut:
             f['fragments'] = cut[0]
     elif (f.get('protocol') or '').startswith('m3u8'):
         with core.new_ydl(dict(core.base_options(bridge._settings(), core._Logger()), vd_cancel_http=callback.is_cancelled)) as ydl:
             resp = ydl.urlopen(Request(f['url'], headers=bridge._headers(info, f)))
-            cut = clip.trim_m3u8(resp.read().decode('utf-8', 'ignore'), start, end)
+            text = resp.read().decode('utf-8', 'ignore')
+            cut = clip.trim_m3u8(text, start, end)
             if cut:
                 f.update(url=resp.url, hls_media_playlist_data=cut[0], protocol='m3u8_native')
+                first = {**f, 'hls_media_playlist_data': (clip.trim_m3u8(text, 0, 0.001) or [None])[0]}
     else:
         cut = None
     if not cut:
@@ -142,7 +147,23 @@ def _clip_fragments(info, f, fid, start, end, out_dir, callback, frag):
     one = bridge._core.QualityOption('', '', fid, 'video', streams=[(fid, 0)])
     files, _ = bridge._download_option({**info, 'formats': [f]}, one, out_dir, callback, frag)
     exact = clip.mp4_start(files[0])         # 播放列表里的时长是约数：文件里写着准确时间时用准确的
-    return files[0], exact if exact is not None and abs(exact - cut[1]) < 3 else cut[1]
+    if exact is None or abs(exact - cut[1]) >= 3:
+        return files[0], cut[1]
+    if not zero and abs(exact - cut[1]) > 0.1:      # 差得多：是时长不准，还是时钟不从 0 开始？看整个视频的第一片
+        head = exact
+        if cut[1] > 0:
+            try:
+                files0, _ = bridge._download_option({**info, 'formats': [first]}, one, os.path.join(out_dir, 'first'), callback, core.fragfix.FragState())
+                head = clip.mp4_start(files0[0])
+            except Exception:  # noqa: BLE001 - 要的那一段已经下好了：第一片拿不到，就当时钟从 0 开始
+                if callback.is_cancelled():
+                    raise
+                head = None
+        zero.append(head or 0)
+    elif not zero:
+        zero.append(0)
+    exact -= zero[0]
+    return files[0], start if start < exact <= start + 0.1 else exact      # 从头剪：声音比画面晚几十毫秒，不算超出范围
 
 
 def clip_read(n, start, end):
