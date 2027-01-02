@@ -280,7 +280,6 @@ struct HomeView: View {
             ) { result in
                 handleTorrentImportResult(result)
             }
-            .task(priority: .background) { await MotionVideoFolder.removeLeftovers() }
             .sheet(isPresented: $isMotionVideoPresented) {
                 MotionVideoSheet()
                     .presentationDetents([.medium, .large])

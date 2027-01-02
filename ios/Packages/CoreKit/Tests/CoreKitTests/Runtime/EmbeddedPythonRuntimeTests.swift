@@ -140,6 +140,25 @@ final class EmbeddedPythonRuntimeTests: XCTestCase {
         XCTAssertEqual(diag.extractorCount, 1750)
     }
 
+    func testACallerThatJoinsAStartCanCallAtOnce() async throws {
+        for _ in 0..<200 {
+            let runtime = EmbeddedPythonRuntime(
+                transport: MockPyHostTransport { _, _ in usleep(500); return "{\"ok\":true,\"data\":{}}" },
+                paths: makeTempPaths(),
+                pythonHome: "/tmp/python"
+            )
+            let launch = Task.detached(priority: .background) { try await runtime.start() }
+            let joining = (0..<4).map { _ in
+                Task.detached(priority: .userInitiated) {
+                    try await runtime.start()
+                    _ = try await runtime.call(function: PythonBridgeFunction.extractMotionVideo, argsJSON: "{}")
+                }
+            }
+            for task in joining { try await task.value }
+            try await launch.value
+        }
+    }
+
     func testParseConcurrencyCapsGeneralAt3AndQueuedAt1() async throws {
         let transport = MockPyHostTransport { fn, _ in
             if fn == PythonBridgeFunction.parse {

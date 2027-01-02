@@ -141,11 +141,11 @@ public actor EmbeddedPythonRuntime: PythonRuntime {
 
         let task = Task<Void, Error> {
             try await performStartup()
+            isStarted = true  // before anyone who waits for this start goes on
         }
         startupTask = task
         do {
             try await task.value
-            isStarted = true
             startupTask = nil
         } catch {
             startupTask = nil

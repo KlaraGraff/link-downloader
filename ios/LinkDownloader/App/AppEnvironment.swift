@@ -470,6 +470,7 @@ final class AppEnvironment {
             // 2. Serial core startup off the main thread:
             //    pythonRuntime.start() -> downloadQueue.recoverAfterLaunch() -> panEngine.start()
             let startupOutcome = await Task.detached(priority: .utility) {
+                await MotionVideoFolder.removeLeftovers()
                 PanEngineSeam.ensureKeychainSecretProvisioned(keychainStore: keychain)
 
                 var startError: String?

@@ -80,9 +80,9 @@ struct MotionVideoExtractor: Sendable {
             let ext: String?
             let error: String?
         }
-        try Task.checkCancellation()
         // The app may have just been opened: joins a start in progress, returns at once afterwards.
         try await runtime.start()
+        try Task.checkCancellation()
         let raw = folder.appendingPathComponent("clip")
         let args = try JSONEncoder().encode(["source": photo.path, "destination": raw.path])
         let answer = try await runtime.call(function: PythonBridgeFunction.extractMotionVideo,
