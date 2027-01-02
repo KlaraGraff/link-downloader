@@ -23,13 +23,24 @@ struct TelegramView: View {
 
     var body: some View {
         Group {
-            // Before the engine runs, a signed-in account would look signed out.
-            if let vm = viewModel, env.isEngineReady {
+            if let vm = viewModel, vm.hasStatus {
                 if vm.status.loggedIn {
                     loggedInContent(vm)
                 } else {
                     loggedOutOnboarding(vm)
                 }
+            } else if let vm = viewModel, env.isEngineReady, let error = vm.errorMessage {
+                ContentUnavailableView {
+                    Label("读取 Telegram 登录状态失败", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(error)
+                } actions: {
+                    Button("重试") {
+                        Task { await load(vm) }
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .background(palette.background.ignoresSafeArea())
             } else {
                 ProgressView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -53,7 +64,7 @@ struct TelegramView: View {
                 }
             }
 
-            if let vm = viewModel, env.isEngineReady {
+            if let vm = viewModel, vm.hasStatus {
                 ToolbarItem(placement: .topBarTrailing) {
                     if vm.status.loggedIn {
                         Menu {
@@ -131,11 +142,7 @@ struct TelegramView: View {
             }
             vm.startEventListener()
             guard env.isEngineReady else { return }
-            await vm.refreshStatus()
-            if vm.status.loggedIn && vm.dialogs.isEmpty {
-                _ = try? await vm.loadDialogs()
-            }
-            await consumePendingLinkIfNeeded()
+            await load(vm)
         }
         .onDisappear {
             if case .telegramChannel = router.path.last {
@@ -433,8 +440,16 @@ struct TelegramView: View {
         }
     }
 
+    private func load(_ vm: TelegramViewModel) async {
+        await vm.refreshStatus()
+        if vm.status.loggedIn && vm.dialogs.isEmpty {
+            _ = try? await vm.loadDialogs()
+        }
+        await consumePendingLinkIfNeeded()
+    }
+
     private func consumePendingLinkIfNeeded() async {
-        guard let vm = viewModel, env.isEngineReady else { return }
+        guard let vm = viewModel, vm.hasStatus else { return }
         let pending = router.pendingInputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pending.isEmpty else { return }
         let isTG: Bool

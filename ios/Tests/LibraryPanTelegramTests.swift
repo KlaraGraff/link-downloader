@@ -10,6 +10,7 @@ import os
 /// Rich mock `PanEngine` for deterministic WO-06 unit testing (passwords, tree search, stage notes, captcha, Telegram 2FA).
 private actor MockPanEngine: PanEngine {
     var needPasswordUntilCode: String?
+    var isDown = false
     var stageNoteToReturn = PanStageNote(text: "将临时转存至你的网盘（剩余 40 GB）", warning: false, needsLogin: false)
     var listTreeCallCount = 0
     var listDirCallCount = 0
@@ -171,7 +172,10 @@ private actor MockPanEngine: PanEngine {
         refreshedCaptchaIDs.append(id)
     }
 
-    func listTasks() async throws -> [PanTask] { [] }
+    func listTasks() async throws -> [PanTask] {
+        if isDown { throw PanEngineError.notRunning }
+        return [PanTask(id: "p", provider: .quark, name: "p", status: .paused, downloadedBytes: 1, totalBytes: 10)]
+    }
     func pause(taskID: String) async throws {}
     func resume(taskID: String) async throws {}
     func pauseMany(taskIDs: [String]) async throws {}
@@ -187,7 +191,10 @@ private actor MockPanEngine: PanEngine {
     func saveSettings(_ settings: PanEngineSettings) async throws -> PanEngineSettings { settings }
 
     // Telegram
-    func tgStatus() async throws -> TelegramStatus { tgStatusValue }
+    func tgStatus() async throws -> TelegramStatus {
+        if isDown { throw PanEngineError.notRunning }
+        return tgStatusValue
+    }
     func tgConfig(proxy: String) async throws {}
 
     func tgSetAPI(apiID: Int, apiHash: String) async throws -> TelegramStatus {
@@ -289,6 +296,7 @@ private actor MockPanEngine: PanEngine {
     func setQRPoll(failures: Int, result: PanQRPollStatus = .confirmed) {
         (qrPolls, qrPollFailures, qrPollResult) = (0, failures, PanQRPollResult(status: result, message: ""))
     }
+    func setDown(_ value: Bool) { isDown = value }
     func setTgRequires2FA(_ value: Bool) { tgRequires2FA = value }
     func setTgOpenPostItems(_ items: [TelegramMediaItem]) { tgOpenPostItems = items }
 }
@@ -410,6 +418,37 @@ final class LibraryPanTelegramTests: XCTestCase {
         XCTAssertNil(vm.emptyPage(engineReady: true))
         vm.mode = .parses
         XCTAssertEqual(vm.emptyPage(engineReady: true), .noRecords)
+    }
+
+    /// What could not be read is neither "no tasks" nor "signed out".
+    func testUnreadTasksAndLoginAreNotShownAsEmpty() async throws {
+        let engine = MockPanEngine()
+        await engine.setDown(true)
+        let tasks = TasksViewModel(downloadQueue: FakeDownloadQueue(), panEngine: engine)
+        await tasks.reload(engineReady: false)
+        XCTAssertFalse(tasks.hasLoaded)
+        XCTAssertNil(tasks.panListError)
+        await tasks.reload()
+        XCTAssertTrue(tasks.hasLoaded)
+        XCTAssertEqual(tasks.panListError, PanEngineError.notRunning.localizedDescription)
+
+        let telegram = TelegramViewModel(panEngine: engine)
+        await telegram.refreshStatus()
+        XCTAssertFalse(telegram.hasStatus)
+        XCTAssertNotNil(telegram.errorMessage)
+
+        await engine.setDown(false)
+        await tasks.reload()
+        XCTAssertNil(tasks.panListError)
+        XCTAssertEqual(tasks.rows.map(\.id), ["pan:p"])
+        await telegram.refreshStatus()
+        XCTAssertTrue(telegram.hasStatus)
+        XCTAssertNil(telegram.errorMessage)
+
+        // A later failure keeps the rows on screen.
+        await engine.setDown(true)
+        await tasks.reload()
+        XCTAssertEqual(tasks.rows.map(\.id), ["pan:p"])
     }
 
     func testLibrarySectionEditorCreateUpdateHideAndDeleteRules() async throws {

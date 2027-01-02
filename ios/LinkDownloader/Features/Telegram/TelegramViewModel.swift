@@ -11,7 +11,11 @@ final class TelegramViewModel {
 
     private let panEngine: any PanEngine
 
-    var status: TelegramStatus = TelegramStatus()
+    var status: TelegramStatus = TelegramStatus() {
+        didSet { hasStatus = true }
+    }
+    /// False until the status was read; until then nobody knows whether the user is signed in.
+    private(set) var hasStatus = false
     var loginState: TelegramLoginState?
     var dialogs: [TelegramDialog] = []
     var dialogSearchQuery: String = ""
