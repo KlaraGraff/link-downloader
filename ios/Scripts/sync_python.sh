@@ -377,14 +377,27 @@ if [[ ! -f "$STAMP_FILE" ]] || [[ "$(cat "$STAMP_FILE")" != "$PACKAGES_STAMP" ]]
   printf '%s\n' "$PACKAGES_STAMP" > "$STAMP_FILE"
 fi
 
-# 5. Precompile bytecode (.pyc) when running with Python 3.13
+# 5. Precompile bytecode (.pyc) when running with Python 3.13.
+# The app never writes .pyc files, so whatever is missing or ignored here is compiled again at every launch.
+# "unchecked-hash" makes Python use the files whatever the file times are after packing and installing.
+# -s/-p keep this computer's folder names out of the shipped files.
 PY_MAJOR_MINOR="$("$PYTHON_BIN" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+CAN_PRECOMPILE=0
 if [[ "$PY_MAJOR_MINOR" == "3.13" ]]; then
-  echo "Precompiling Python 3.13 bytecode..."
-  "$PYTHON_BIN" -m compileall -q -f "$SRC_DIR"
-  "$PYTHON_BIN" -m compileall -q -f "$PACKAGES_DIR"
+  CAN_PRECOMPILE=1
 else
-  echo "Note: skipping .pyc precompile because $PYTHON_BIN is Python $PY_MAJOR_MINOR (target is 3.13)."
+  echo "warning: skipping .pyc precompile because $PYTHON_BIN is Python $PY_MAJOR_MINOR (target is 3.13); the app will start slowly."
+fi
+
+precompile() {
+  local root="$1"
+  shift
+  "$PYTHON_BIN" -I -m compileall -q -f -j 0 --invalidation-mode unchecked-hash -s "$root" -p python "$@"
+}
+
+if [[ "$CAN_PRECOMPILE" -eq 1 ]]; then
+  echo "Precompiling Python 3.13 bytecode..."
+  precompile "$STAGE_ROOT" "$SRC_DIR" "$PACKAGES_DIR"
 fi
 
 # 6. Copy staged src/ and app_packages/ into target bundle directory if requested
@@ -394,6 +407,25 @@ if [[ -n "$DEST_PYTHON_DIR" ]]; then
   mkdir -p "$DEST_PYTHON_DIR/src" "$DEST_PYTHON_DIR/app_packages"
   rsync -a --delete "$SRC_DIR/" "$DEST_PYTHON_DIR/src/"
   rsync -a --delete --exclude '.packages-stamp' "$PACKAGES_DIR/" "$DEST_PYTHON_DIR/app_packages/"
+
+  # 7. Precompile the standard library, which an earlier build phase has copied into the bundle without .pyc files
+  STDLIB_DIR="$DEST_PYTHON_DIR/lib/python3.13"
+  if [[ ! -d "$STDLIB_DIR" ]]; then
+    echo "Error: missing $STDLIB_DIR; the standard library must be installed before this script runs." >&2
+    exit 1
+  fi
+  if [[ "$CAN_PRECOMPILE" -eq 1 ]]; then
+    # Python ignores .pyc files with another magic number, so a mismatch must not go unnoticed.
+    "$PYTHON_BIN" -I -B - "$STDLIB_DIR/importlib/_bootstrap_external.py" <<'PY'
+import importlib.util, pathlib, re, sys
+found = re.search(r"^MAGIC_NUMBER = \((\d+)\)", pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"), re.M)
+host = int.from_bytes(importlib.util.MAGIC_NUMBER[:2], "little")
+if not found or int(found[1]) != host:
+    sys.exit(f"Error: {sys.executable} writes bytecode {host}, but the bundled Python needs {found and found[1]}")
+PY
+    echo "Precompiling the Python standard library..."
+    precompile "$DEST_PYTHON_DIR" "$STDLIB_DIR"
+  fi
 fi
 
 echo "sync_python.sh completed."

@@ -90,11 +90,6 @@ targets:
       - sdk: CoreFoundation.framework
       - sdk: MetricKit.framework
     postBuildScripts:
-      - name: "Sync Python Core & Pure-Python Packages"
-        basedOnDependencyAnalysis: false
-        script: |
-          set -euo pipefail
-          "$PROJECT_DIR/Scripts/sync_python.sh" --dest "$CODESIGNING_FOLDER_PATH/python"
       - name: "Install BeeWare Python Stdlib & Binary Extensions"
         basedOnDependencyAnalysis: false
         script: |
@@ -114,6 +109,12 @@ targets:
           for name in test idlelib tkinter turtledemo; do
             rm -rf "$CODESIGNING_FOLDER_PATH/python/lib/python3.13/$name"
           done
+      # After the standard library is in place: this phase also compiles it.
+      - name: "Sync Python Core & Pure-Python Packages"
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          "$PROJECT_DIR/Scripts/sync_python.sh" --dest "$CODESIGNING_FOLDER_PATH/python"
 
   ShareExtension:
     type: app-extension
