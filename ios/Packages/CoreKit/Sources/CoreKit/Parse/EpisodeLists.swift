@@ -119,6 +119,8 @@ public protocol EpisodeListReading: Sendable {
     func douyinFavorites() async throws -> PlaylistSheet
     func verifyDouyinFavorites(key: String) async throws
     func importKuaishouCatalog(text: String) async throws -> PlaylistSheet
+    /// The user passed the check on `page`. Only visitor cookies are used, only in memory.
+    func humanCheckDone(site: String, cookiesByDomain: [String: [String: String]], page: String) async throws
 }
 
 /// A service with plain lists only needs `collectionSwitch`.
@@ -136,6 +138,7 @@ public extension ParseService {
     func douyinFavorites() async throws -> PlaylistSheet { throw EpisodeListError(message: "读取抖音收藏夹失败，请重试") }
     func verifyDouyinFavorites(key: String) async throws {}
     func importKuaishouCatalog(text: String) async throws -> PlaylistSheet { throw EpisodeListError(message: "无法读取快手选集清单") }
+    func humanCheckDone(site: String, cookiesByDomain: [String: [String: String]], page: String) async throws {}
 }
 
 public extension PythonParseService {
@@ -175,6 +178,10 @@ public extension PythonParseService {
 
     func importKuaishouCatalog(text: String) async throws -> PlaylistSheet {
         try await playlist(PythonBridgeFunction.importKuaishouCatalog, ["text": text])
+    }
+
+    func humanCheckDone(site: String, cookiesByDomain: [String: [String: String]], page: String) async throws {
+        _ = try await list(PythonBridgeFunction.humanCheckDone, ["site": site, "cookies": cookiesByDomain, "page": page])
     }
 
     private func playlist(_ function: String, _ arguments: [String: Any]) async throws -> PlaylistSheet {

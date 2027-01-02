@@ -2,6 +2,7 @@ import CoreKit
 import PanKit
 import QuickLook
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Home screen: Claude-style greeting empty state + parsed result cards + bottom composer with smart link routing (WO-05).
 struct HomeView: View {
@@ -189,6 +190,7 @@ struct HomeView: View {
                             }
                         }
                     )
+                    .id(ObjectIdentifier(list)) // another list starts without the rows picked in this one
                     .presentationCornerRadius(24)
                 }
             }

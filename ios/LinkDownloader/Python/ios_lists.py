@@ -69,5 +69,7 @@ DISPATCH = {
     "accept_series_page": _fn_accept_series_page,
     "douyin_favorites": lambda _args: json.loads(_bridge().douyin_favorites()),
     "verify_douyin_favorites": lambda args: json.loads(_bridge().verify_douyin_favorites(str(args.get("key") or ""))),
+    "human_check_done": lambda args: json.loads(_bridge().verified(
+        str(args.get("site") or ""), json.dumps(args.get("cookies") or {}), str(args.get("page") or ""))),
     "import_ks_catalog": lambda args: json.loads(_bridge().import_ks_catalog(str(args.get("text") or ""))),
 }

@@ -151,6 +151,22 @@ final class EpisodeListTests: XCTestCase {
         XCTAssertTrue(service.accepted.isEmpty)
     }
 
+    func testAPassedHumanCheckIsTakenOverBeforeTheButtonGoes() async throws {
+        let service = ListStub(pages: [])
+        var sheet = sheet("快手主页", platform: "快手", source: "ks:1", isPrivate: false)
+        sheet.extra.cursor = cursor(0, #","verify":"https://www.kuaishou.com/profile/a""#)
+        let list = list(sheet, service)
+        service.failure = EpisodeListError(message: "没有读到验证的结果")
+        try? await list.humanCheckDone(site: "kuaishou.com", cookiesByDomain: [:])
+        XCTAssertEqual(list.cursor?.verifyURL, "https://www.kuaishou.com/profile/a")
+        service.failure = nil
+        try await list.humanCheckDone(site: "kuaishou.com", cookiesByDomain: ["kuaishou.com": ["did": "1"]])
+        XCTAssertEqual(service.checkedPage, "https://www.kuaishou.com/profile/a")
+        XCTAssertEqual(list.cursor?.verifyURL, "")
+        XCTAssertTrue(LoginViewModel.usesDesktopPage("douyin.com"))
+        XCTAssertFalse(LoginViewModel.usesDesktopPage("douyin.com", verifying: URL(string: "https://m.douyin.com/")))
+    }
+
     func testRowsAreNamedAsOnAndroid() {
         func row(_ title: String, no: Int = 0, episode: String = "", paid: Bool = false) -> EpisodeEntry {
             var entry = EpisodeEntry(index: 4, url: "u\(no)", title: title, episodeNumber: no)
@@ -191,6 +207,7 @@ private final class ListStub: EpisodeListReading {
     var failure: EpisodeListError?
     var accepts = true
     private(set) var verified = 0
+    private(set) var checkedPage = ""
     private(set) var accepted: [Int] = []
     var isWaiting: Bool { waiter != nil }
 
@@ -232,6 +249,11 @@ private final class ListStub: EpisodeListReading {
     func verifyDouyinFavorites(key: String) async throws {
         try check()
         verified += 1
+    }
+
+    func humanCheckDone(site: String, cookiesByDomain: [String: [String: String]], page: String) async throws {
+        try check()
+        checkedPage = page
     }
 
     func importKuaishouCatalog(text: String) async throws -> PlaylistSheet { PlaylistSheet(key: "", kind: "", title: "") }

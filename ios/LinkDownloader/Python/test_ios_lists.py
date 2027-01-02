@@ -92,6 +92,11 @@ class EpisodeListTests(unittest.TestCase):
         with mock.patch.object(douyin_lists, "mine", side_effect=douyin_lists.LoginRequired("要登录")):
             self.assertEqual(self.call("douyin_favorites"), {"error": "要登录", "login_changed": True})
         self.assertTrue(self.call("verify_douyin_favorites", key=self.key)["login_changed"])
+        with mock.patch.object(ios_bridge._ensure_bridge(), "_core") as core:
+            for taken, answer in ((0, {"error"}), (2, set())):
+                core.verified.return_value = taken
+                got = self.call("human_check_done", site="kuaishou.com", cookies={"kuaishou.com": {"did": "1"}}, page="p")
+                self.assertEqual(set(got), answer)
         self.assertIn("error", self.call("import_ks_catalog", text="not a list"))
 
 

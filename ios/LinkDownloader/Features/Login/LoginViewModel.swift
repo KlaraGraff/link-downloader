@@ -71,7 +71,21 @@ final class LoginViewModel {
 
     /// Sites whose login only works on their computer page.
     nonisolated static func usesDesktopPage(_ site: String) -> Bool {
-        site == fanqiePreset.site || site == kuaishouPreset.site
+        [fanqiePreset.site, kuaishouPreset.site, "douyin.com"].contains(site)
+    }
+
+    /// A human check opens the kind of page that asked for it: the share pages of Douyin and Kuaishou are mobile ones.
+    nonisolated static func usesDesktopPage(_ site: String, verifying page: URL?) -> Bool {
+        usesDesktopPage(site) && (page == nil || site == fanqiePreset.site || page?.host?.hasPrefix("www.") == true)
+    }
+
+    /// Where a site keeps the numbers that it gives to visitors, as in SITES in app/human_check.py.
+    nonisolated static func humanCheckDomains(for site: String) -> [String] {
+        switch site {
+        case "douyin.com": return ["douyin.com", "iesdouyin.com", "snssdk.com"]
+        case "kuaishou.com": return ["kuaishou.com", "gifshow.com", "chenzhongtech.com", "kuaishouapp.com"]
+        default: return [site]
+        }
     }
 
     /// Sites where the shared code asks the site about the login before it saves anything.

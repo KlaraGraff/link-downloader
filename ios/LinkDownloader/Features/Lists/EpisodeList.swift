@@ -196,8 +196,9 @@ final class EpisodeList {
         return accepted
     }
 
-    /// The human check is done. Its web page is gone, so reading starts again from the card.
-    func humanCheckDone() {
+    /// The human check is done. The list's web page is gone, so reading starts again from the card.
+    func humanCheckDone(site: String, cookiesByDomain: [String: [String: String]]) async throws {
+        try await service.humanCheckDone(site: site, cookiesByDomain: cookiesByDomain, page: cursor?.verifyURL ?? "")
         sheet.extra.cursor = cursor?.verified(note: "验证做好了。前面读到的可以先勾选下载；要接着往下读，请重新解析这个链接")
         message = ""
     }

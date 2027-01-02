@@ -74,7 +74,9 @@ struct EpisodePickerSheet: View {
                     clearExistingCookies: false,
                     viewModel: loginViewModel,
                     verificationURL: check.url,
-                    onFinish: { list.humanCheckDone() }
+                    onVerified: { cookies in
+                        try await list.humanCheckDone(site: check.preset.site, cookiesByDomain: cookies)
+                    }
                 )
                 .presentationDetents([.large])
             }
@@ -249,7 +251,8 @@ struct EpisodePickerSheet: View {
     }
 
     private var episodeList: some View {
-        List {
+        let rows = visibleEntries // once: a long list is slow to search
+        return List {
             if !list.isPrivate, !sheet.title.isEmpty || !sheet.summary.isEmpty || !sheet.extra.note.isEmpty {
                 Section {
                     HStack(spacing: 10) {
@@ -281,9 +284,11 @@ struct EpisodePickerSheet: View {
                 }
             }
 
-            if visibleEntries.isEmpty, list.isBusy {
+            if rows.isEmpty, list.isBusy {
                 ProgressView().frame(maxWidth: .infinity).listRowBackground(Color.clear)
-            } else if visibleEntries.isEmpty {
+            } else if rows.isEmpty, searchText.isEmpty, !list.message.isEmpty || list.cursor?.note.isEmpty == false {
+                EmptyView() // the reason is above the list
+            } else if rows.isEmpty {
                 ContentUnavailableView(
                     searchText.isEmpty ? "这个列表暂时没有可查看的作品" : "没有匹配的标题",
                     systemImage: searchText.isEmpty ? "list.bullet" : "magnifyingglass"
@@ -291,9 +296,9 @@ struct EpisodePickerSheet: View {
                 .listRowBackground(Color.clear)
             } else {
                 Section {
-                    ForEach(Array(visibleEntries.enumerated()), id: \.element.id) { idx, entry in
-                        if shouldShowGroupHeader(at: idx) {
-                            groupHeaderRow(for: entry)
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, entry in
+                        if shouldShowGroupHeader(at: idx, in: rows) {
+                            groupHeaderRow(for: entry, in: rows)
                         }
                         episodeRow(entry)
                     }
@@ -305,8 +310,8 @@ struct EpisodePickerSheet: View {
     }
 
     @ViewBuilder
-    private func groupHeaderRow(for entry: EpisodeEntry) -> some View {
-        let groupItems = visibleEntries.filter {
+    private func groupHeaderRow(for entry: EpisodeEntry, in rows: [EpisodeEntry]) -> some View {
+        let groupItems = rows.filter {
             $0.episodeNumber == entry.episodeNumber && !$0.groupTitle.isEmpty && isSelectable($0)
         }
         let allSelected = !groupItems.isEmpty && groupItems.allSatisfy { pickedByURL[$0.url] != nil }
@@ -487,11 +492,11 @@ struct EpisodePickerSheet: View {
         return parts.joined(separator: " · ")
     }
 
-    private func shouldShowGroupHeader(at idx: Int) -> Bool {
-        let entry = visibleEntries[idx]
+    private func shouldShowGroupHeader(at idx: Int, in rows: [EpisodeEntry]) -> Bool {
+        let entry = rows[idx]
         guard !entry.groupTitle.isEmpty else { return false }
         if idx == 0 { return true }
-        let prev = visibleEntries[idx - 1]
+        let prev = rows[idx - 1]
         return prev.episodeNumber != entry.episodeNumber || prev.groupTitle.isEmpty
     }
 

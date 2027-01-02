@@ -9,6 +9,8 @@ struct WebLoginSheet: View {
     let viewModel: LoginViewModel
     /// The page where the user proves to be human. Then a login is saved if there is one, and not asked for otherwise.
     var verificationURL: URL?
+    /// Takes the cookies of a passed human check. Then nothing is saved as a login.
+    var onVerified: (([String: [String: String]]) async throws -> Void)?
     /// Called after the page closed with a result, not when it was cancelled.
     var onFinish: (() -> Void)?
 
@@ -50,7 +52,7 @@ struct WebLoginSheet: View {
                 WebLoginWebView(
                     initialURL: startURL,
                     presetToClear: clearExistingCookies ? preset : nil,
-                    usesDesktopPage: LoginViewModel.usesDesktopPage(preset.site),
+                    usesDesktopPage: LoginViewModel.usesDesktopPage(preset.site, verifying: verificationURL),
                     controller: webController
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -160,6 +162,9 @@ struct WebLoginSheet: View {
         if preset.site == "tencent.com" {
             return "微信视频号需借腾讯元宝网页解析。用手机号或 QQ 登录一次，登录完成后会自动保存。"
         }
+        if verificationURL != nil {
+            return "请亲自完成安全验证，再点右上角的「完成」。"
+        }
         if keyCookieNames.isEmpty {
             return "在下方完成登录或网页验证后，点击右上角「完成」即可加密保存该站点的 Cookie。"
         }
@@ -235,6 +240,16 @@ struct WebLoginSheet: View {
         if verificationURL != nil {
             guard !webController.currentHost.isEmpty else {
                 bannerText = "网页还没有打开，请检查网络，刷新后再试"
+                return
+            }
+            if let onVerified {
+                do {
+                    try await onVerified(LoginViewModel.filterAndGroupCookies(
+                        cookies, forDomains: LoginViewModel.humanCheckDomains(for: preset.site)))
+                    finish()
+                } catch {
+                    bannerText = error.localizedDescription
+                }
                 return
             }
             guard hasRequired else { return finish() }

@@ -97,6 +97,7 @@ public enum PythonBridgeFunction {
     public static let acceptSeriesPage = "accept_series_page"
     public static let douyinFavorites = "douyin_favorites"
     public static let verifyDouyinFavorites = "verify_douyin_favorites"
+    public static let humanCheckDone = "human_check_done"
     public static let importKuaishouCatalog = "import_ks_catalog"
 
     // Download, cancellation & background handoff

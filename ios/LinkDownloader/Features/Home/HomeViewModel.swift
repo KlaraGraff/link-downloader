@@ -666,6 +666,7 @@ final class HomeViewModel {
         } else {
             applyRemoval()
         }
+        forgetListsWithoutCard()
         await parseService.cancel(cardID: id)
     }
 
@@ -673,6 +674,7 @@ final class HomeViewModel {
         let ids = cards.map(\.id)
         activeCardRegistry.removeAll()
         cards.removeAll()
+        keptLists = [:]
         activeQualityCardID = nil
         activeGalleryCardID = nil
         activeClipCardID = nil
@@ -777,15 +779,21 @@ final class HomeViewModel {
     // MARK: - Episodes / Collections / Bilibili Favorites
 
     func openEpisodeSheet(forKey key: String) async throws {
-        show(EpisodeList(sheet: try await parseService.collectionEntries(key: key), service: parseService))
+        func isShown() -> Bool { cards.contains { $0.parsedMedia?.key == key } }
+        let wasShown = isShown()
+        try await openList(unless: { wasShown && !isShown() }) { try await parseService.collectionEntries(key: key) }
     }
 
     func openPlaylistSheet(_ sheet: PlaylistSheet) {
+        let list = keptLists[sheet.key] ?? EpisodeList(sheet: sheet, service: parseService)
+        keptLists[sheet.key] = list
+        forgetListsWithoutCard()
+        show(list)
+    }
+
+    private func forgetListsWithoutCard() {
         let keys = Set(cards.compactMap { if case .playlist(let sheet) = $0.state { sheet.key } else { nil } })
         keptLists = keptLists.filter { keys.contains($0.key) }
-        let list = keptLists[sheet.key] ?? EpisodeList(sheet: sheet, service: parseService)
-        if keys.contains(sheet.key) { keptLists[sheet.key] = list }
-        show(list)
     }
 
     func openBiliFavorites() async throws {
@@ -806,12 +814,12 @@ final class HomeViewModel {
     }
 
     /// One at a time. A list that the user opened in the meantime stays.
-    private func openList(_ read: () async throws -> PlaylistSheet) async throws {
+    private func openList(unless isUnwanted: () -> Bool = { false }, _ read: () async throws -> PlaylistSheet) async throws {
         guard !isOpeningList, episodeList == nil else { return }
         isOpeningList = true
         defer { isOpeningList = false }
         let sheet = try await read()
-        if episodeList == nil { show(EpisodeList(sheet: sheet, service: parseService)) }
+        if episodeList == nil, !isUnwanted() { show(EpisodeList(sheet: sheet, service: parseService)) }
     }
 
     private func show(_ list: EpisodeList) {
