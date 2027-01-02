@@ -68,6 +68,12 @@ final class SettingsViewModel {
         await loadAvatarIfPresent()
     }
 
+    /// Saved as nil while the old names are used, so nothing changes for downloads.
+    var fileNaming: FileNaming {
+        get { FileNaming(encoded: preferences.fileNaming) }
+        set { preferences.fileNaming = newValue.isLegacy ? nil : newValue.encoded }
+    }
+
     func savePreferences() async {
         preferences.connectionsPerFile = min(max(preferences.connectionsPerFile, 1), 32)
         preferences.maxConcurrentDownloads = min(max(preferences.maxConcurrentDownloads, 1), 3)

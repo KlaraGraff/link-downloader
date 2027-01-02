@@ -20,6 +20,7 @@ struct SettingsView: View {
     @State private var nicknameSaveTask: Task<Void, Never>?
     @State private var proxyDraft: String = ""
     @State private var isLoginSheetPresented: Bool = false
+    @State private var isFileNamingPresented: Bool = false
     @State private var feedbackTrigger = 0
 
     private var viewModel: SettingsViewModel? {
@@ -237,6 +238,31 @@ struct SettingsView: View {
             }
             .onChange(of: vm.preferences.saveDestination) { _, _ in
                 persistPreferences(vm)
+            }
+
+            Button {
+                feedbackTrigger += 1
+                isFileNamingPresented = true
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("文件命名格式")
+                            .foregroundStyle(palette.text)
+                        Text(vm.fileNaming.sample)
+                            .font(.caption)
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.textQuaternary)
+                }
+            }
+            .sheet(isPresented: $isFileNamingPresented) {
+                FileNameBuilderSheet(rules: vm.fileNaming) { rules in
+                    vm.fileNaming = rules
+                    persistPreferences(vm)
+                }
             }
 
             Picker("编码偏好", selection: $bindableVM.preferences.codecPreference) {
