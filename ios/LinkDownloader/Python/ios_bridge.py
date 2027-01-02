@@ -1360,6 +1360,9 @@ def _fn_parse(args: dict[str, Any]) -> Any:
             _parse_cancels[card_id] = cancel_ev
     note = _Note(card_id, cancel_ev) if card_id else None
     try:
+        # A pause while this call waited for its turn came before `cancel_parse` could find it: ask the card itself.
+        if note is not None and not note.show(""):
+            return {"error": "已停止"}
         raw = ab.parse(url, probe, note)
         result = _parse_json_str(raw)
         for video in result.get("videos", [result]):

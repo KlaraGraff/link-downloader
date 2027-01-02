@@ -42,6 +42,16 @@ class IosBridgeUnitTests(unittest.TestCase):
         ios_bridge._set_host_call_for_test(None)
         assert_runtime_isolated()
 
+    def test_a_parse_stopped_before_it_began_asks_no_site(self) -> None:
+        from unittest.mock import patch
+        ab = ios_bridge._ensure_bridge()
+        for alive in (False, True):
+            with patch.object(ios_bridge, "_host_call", return_value={"alive": alive}), \
+                    patch.object(ab, "parse", return_value="{}") as parse:
+                result = ios_bridge._fn_parse({"url": "https://example.com/v", "card_id": "c#1"})
+            self.assertEqual(parse.called, alive)
+            self.assertEqual("error" in result, not alive)
+
     def test_ios_range_rejects_missing_or_mismatched_bounds_before_read(self):
         from app import fastdl
         ios_bridge._ensure_bridge()
