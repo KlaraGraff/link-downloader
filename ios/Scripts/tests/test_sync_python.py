@@ -31,7 +31,7 @@ class StagingTests(unittest.TestCase):
         (self.root / "apple/shared/python_core_manifest.json").write_text('{"app_files":["example.py"]}')
         (self.root / "requirements.txt").write_text("yt-dlp==1\nyt-dlp-ejs==1\n")
         (self.root / "android/app/src/main/python/android_bridge.py").touch()
-        for name in ("ios_bridge.py", "ios_help.py"):
+        for name in ("ios_bridge.py", "ios_help.py", "ios_lists.py"):
             (self.root / "ios/LinkDownloader/Python" / name).touch()
         cache = self.root / "cache"
         for mod in "yt_dlp yt_dlp_ejs requests urllib3 idna charset_normalizer certifi segno".split():

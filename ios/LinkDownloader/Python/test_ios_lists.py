@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -17,7 +18,6 @@ from apple.shared.test_isolation import assert_runtime_isolated, install_test_is
 install_test_isolation(prefix="ld-ios-lists-test-")
 
 import ios_bridge  # noqa: E402
-import ios_lists  # noqa: E402
 from app import fanqie  # noqa: E402
 
 
@@ -30,7 +30,9 @@ class FanqieShelfTests(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def call(self, name: str, **args):
-        return ios_lists.DISPATCH[name](args)
+        reply = json.loads(ios_bridge.dispatch(name, json.dumps(args)))
+        self.assertTrue(reply["ok"], reply)
+        return reply["data"]
 
     def test_shelf_passes_the_books_and_the_refresh_flag_on(self):
         shelf = {"account": "a1", "skipped": 2, "books": [

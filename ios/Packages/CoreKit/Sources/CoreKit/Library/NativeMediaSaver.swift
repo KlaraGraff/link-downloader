@@ -163,6 +163,7 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
 
     private static let imageExtensions: Set<String> = ["gif", "jpg", "jpeg", "png", "webp", "heic", "heif", "avif"]
     private static let audioOnlyExtensions: Set<String> = ["m4a", "mp3", "aac", "flac", "wav", "ogg", "opus"]
+    private static let bookExtensions: Set<String> = ["txt", "epub"]
 
     private let paths: StoragePaths
     private let photoLibrary: any PhotoLibraryBackend
@@ -358,10 +359,14 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
             let ext = Self.effectiveExtension(suggestedFilename: suggestedFilename, fallbackURL: fileURL)
             let isImage = Self.imageExtensions.contains(ext)
             let isAudioOnly = Self.audioOnlyExtensions.contains(ext)
+            let isBook = Self.bookExtensions.contains(ext)
 
             let effectiveDestination: SaveDestination
             let downgradedToFiles: Bool
-            if isAudioOnly {
+            if isBook {
+                effectiveDestination = .files // Photos takes no books, so this is not a change to report
+                downgradedToFiles = false
+            } else if isAudioOnly {
                 effectiveDestination = .files
                 downgradedToFiles = destination != .files
             } else if isImage {
@@ -383,14 +388,14 @@ public final class NativeMediaSaver: MediaSaver, @unchecked Sendable {
 
             switch effectiveDestination {
             case .files:
+                let category: ExtraFileCategory = isBook ? .novels : .video
                 let savedURL = try Self.copyToCategoryDir(
                     sourceURL: fileURL,
-                    directory: paths.documentsCategoryDir(.video),
+                    directory: paths.documentsCategoryDir(category),
                     filename: safeFile
                 )
-                let desc = downgradedToFiles
-                    ? "「文件」App / 链接解析下载器/视频（当前设备相册不支持此编码，已改存文件）"
-                    : "「文件」App / 链接解析下载器/视频"
+                let folder = "「文件」App / 链接解析下载器/\(category.rawValue)"
+                let desc = downgradedToFiles ? "\(folder)（当前设备相册不支持此编码，已改存文件）" : folder
                 return SavedMediaResult(
                     primaryURI: savedURL.absoluteString,
                     secondaryFileURL: nil,

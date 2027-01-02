@@ -6,7 +6,7 @@ import SwiftUI
 /// The reader's own bookshelf on fanqienovel.com: pick books, then add or download them.
 struct FanqieShelfSheet: View {
     @State var viewModel: FanqieShelfViewModel
-    let loginViewModel: LoginViewModel
+    @State var loginViewModel: LoginViewModel
     /// "TXT" or "EPUB", as chosen in the settings.
     let fileFormat: String
     /// Book addresses, and whether they also download at once.

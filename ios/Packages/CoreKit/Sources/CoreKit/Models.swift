@@ -176,6 +176,8 @@ public enum MediaOptionKind: String, Sendable, Equatable, Codable {
     case video
     case audio
     case gallery
+    /// A novel.
+    case text
 }
 
 public struct MediaOption: Identifiable, Sendable, Equatable, Codable {
@@ -1107,6 +1109,7 @@ public enum ExtraFileCategory: String, Sendable, Equatable, CaseIterable, Codabl
     case danmaku = "弹幕"
     case comments = "评论"
     case covers = "封面"
+    case novels = "小说"
 }
 
 public enum CodecPreference: String, Sendable, Equatable, CaseIterable, Codable {

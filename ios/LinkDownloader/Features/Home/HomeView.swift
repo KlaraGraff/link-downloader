@@ -23,6 +23,7 @@ struct HomeView: View {
     @State private var isDownloadOptionsPresented: Bool = false
     @State private var pendingPostOptionsAction: (() -> Void)?
     @State private var isTorrentImporterPresented: Bool = false
+    @State private var isFanqieShelfPresented: Bool = false
     @State private var deferredAutoSubmitText: String?
     @State private var playerTarget: MediaPlayerTarget?
     @State private var quickLookURL: URL?
@@ -198,6 +199,23 @@ struct HomeView: View {
                     )
                     .presentationCornerRadius(24)
                 }
+            }
+            .sheet(isPresented: $isFanqieShelfPresented) {
+                FanqieShelfSheet(
+                    viewModel: FanqieShelfViewModel(service: PythonFanqieShelfService(runtime: env.core.pythonRuntime)),
+                    loginViewModel: LoginViewModel(authService: env.core.authService),
+                    fileFormat: "TXT",
+                    onSubmit: { urls, download in
+                        Task {
+                            let enqueued = await viewModel.submitLinks(urls, autoDownload: download, targetMaxResolution: 0)
+                            if enqueued > 0 {
+                                await refreshActiveTaskBadge()
+                                router.showToast("已将 \(enqueued) 本小说加入下载队列")
+                            }
+                        }
+                    }
+                )
+                .presentationCornerRadius(24)
             }
             .sheet(isPresented: gallerySheetBinding) {
                 if let card = viewModel.activeGalleryCard, let media = card.parsedMedia {
@@ -585,6 +603,12 @@ struct HomeView: View {
                         }
                     } label: {
                         Label("我的 B站 收藏夹", systemImage: "star")
+                    }
+
+                    Button {
+                        isFanqieShelfPresented = true
+                    } label: {
+                        Label("我的番茄书架", systemImage: "books.vertical")
                     }
 
                     Divider()

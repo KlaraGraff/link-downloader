@@ -116,6 +116,7 @@ struct QualityPickerSheet: View {
         case .video: return "film"
         case .audio: return "waveform"
         case .gallery: return "photo.on.rectangle.angled"
+        case .text: return "book.closed"
         }
     }
 }

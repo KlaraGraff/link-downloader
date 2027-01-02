@@ -2011,6 +2011,10 @@ DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
     "help_json": _fn_help_json,
 }
 
+import ios_lists  # noqa: E402  # type: ignore[import-not-found]
+
+DISPATCH.update(ios_lists.DISPATCH)
+
 
 def _dispatch_transfer(handler: Callable, args: dict[str, Any]) -> str:
     """Check the selection before the shared bridge can write into an existing work directory."""

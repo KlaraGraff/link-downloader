@@ -320,6 +320,11 @@ public actor LiveDownloadQueue: DownloadQueue {
         let opt = media.options.indices.contains(optionIndex) ? media.options[optionIndex] : nil
         var flags = flags
         flags.hasDanmakuSource = media.hasDanmaku && opt?.kind == .video ? true : nil
+        if opt?.kind == .text {
+            flags.cover = false // a book has its cover and text inside
+            flags.subtitles = false
+            flags.danmaku = false
+        }
         let baseLabel = opt?.label ?? "默认清晰度"
         let id = UUID().uuidString
         let workDirURL = paths.workDirectory(forTaskID: id)

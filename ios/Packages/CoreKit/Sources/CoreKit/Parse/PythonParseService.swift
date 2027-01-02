@@ -426,6 +426,7 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
         switch kind {
         case .audio: return "m4a"
         case .gallery: return "jpg"
+        case .text: return lower.contains("epub") ? "epub" : "txt"
         case .video: return "mp4"
         }
     }

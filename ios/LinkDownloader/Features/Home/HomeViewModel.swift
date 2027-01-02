@@ -798,7 +798,12 @@ final class HomeViewModel {
         autoDownload: Bool,
         targetMaxResolution: Int
     ) async -> Int {
-        let urls = episodes.map(\.url).filter { !$0.isEmpty }
+        await submitLinks(episodes.map(\.url), autoDownload: autoDownload, targetMaxResolution: targetMaxResolution)
+    }
+
+    /// Adds cards for links picked from a list. Returns how many downloads started.
+    func submitLinks(_ links: [String], autoDownload: Bool, targetMaxResolution: Int) async -> Int {
+        let urls = links.filter { !$0.isEmpty }
         guard !urls.isEmpty else { return 0 }
 
         let beforeIDs = Set(cards.map(\.id))
