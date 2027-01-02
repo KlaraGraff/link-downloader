@@ -499,6 +499,38 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
                 return PageFetcher.emptyWatchJSON(url: url)
             }
 
+        case HostCallbackKind.postsOpen:
+            let key = (payload["key"] as? String) ?? ""
+            let url = (payload["url"] as? String) ?? ""
+            let observer = (payload["observer"] as? String) ?? ""
+            let login = (payload["login"] as? String) ?? ""
+            let posts = pageFetcher.posts
+            let opened = Self.awaitAsync(timeout: 5) {
+                await posts.open(key: key, url: url, observer: observer, login: login)
+            }
+            if case .success(true) = opened { return Self.encodeJSON(["ok": true]) }
+            Task { await posts.close(key: key) }
+            return Self.encodeJSON(["ok": false])
+
+        case HostCallbackKind.postsRead:
+            let key = (payload["key"] as? String) ?? ""
+            let script = (payload["script"] as? String) ?? ""
+            let posts = pageFetcher.posts
+            let read = Self.awaitAsync(timeout: 3) { await posts.read(key: key, script: script) }
+            return Self.encodeJSON(["ok": true, "text": (try? read.get()) ?? ""])
+
+        case HostCallbackKind.postsVerify:
+            let key = (payload["key"] as? String) ?? ""
+            let posts = pageFetcher.posts
+            let same = Self.awaitAsync(timeout: 3) { await posts.verifyLogin(key: key) }
+            return Self.encodeJSON(["ok": (try? same.get()) ?? false])
+
+        case HostCallbackKind.postsClose:
+            let key = (payload["key"] as? String) ?? ""
+            let posts = pageFetcher.posts
+            Task { await posts.close(key: key) }
+            return Self.encodeJSON(["ok": true])
+
         case HostCallbackKind.progressDownload:
             let taskID = (payload["task_id"] as? String) ?? ""
             let done = Self.int64Value(payload["done"]) ?? 0

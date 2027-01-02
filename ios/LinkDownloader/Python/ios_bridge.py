@@ -30,6 +30,8 @@ try:
 except ImportError:
     _ldhost = None
 
+import ios_lists  # type: ignore[import-not-found]
+
 # Upstream restarts its parse:N counter at 1. Expose only process-scoped
 # video handles to iOS and unwrap them before calling the shared bridge.
 _VIDEO_PREFIX = f"ios:{os.urandom(16).hex()}:"
@@ -300,7 +302,7 @@ class _Js:
         return str(res.get("output") or "")
 
 
-class _Pages:
+class _Pages(ios_lists.PostsPages):
     def fetch(self, url: str, marks: str = "") -> str:
         mark_list = [m for m in str(marks or "").split("\n") if m]
         res = _host_call("page.fetch", {"url": str(url or ""), "marks": mark_list})
@@ -2010,8 +2012,6 @@ DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
     "app_check": _fn_app_check,
     "help_json": _fn_help_json,
 }
-
-import ios_lists  # noqa: E402  # type: ignore[import-not-found]
 
 DISPATCH.update(ios_lists.DISPATCH)
 

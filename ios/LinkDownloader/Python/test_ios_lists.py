@@ -18,7 +18,7 @@ from apple.shared.test_isolation import assert_runtime_isolated, install_test_is
 install_test_isolation(prefix="ld-ios-lists-test-")
 
 import ios_bridge  # noqa: E402
-from app import fanqie  # noqa: E402
+from app import douyin_posts, fanqie  # noqa: E402
 
 
 class FanqieShelfTests(unittest.TestCase):
@@ -59,6 +59,32 @@ class FanqieShelfTests(unittest.TestCase):
             self.assertEqual(self.call("fanqie_shelf_current", account="a1"), {"current": True})
             self.assertEqual(self.call("fanqie_shelf_current", account="b2"), {"current": False})
             self.assertEqual(self.call("fanqie_shelf_current"), {"current": False})
+
+
+class PostsPagesTests(unittest.TestCase):
+    def test_the_bridge_can_open_read_check_and_close_a_page(self):
+        calls, replies = [], {"posts.open": {"ok": True}, "posts.read": {"text": '{"block":"login"}'}, "posts.verify": {"ok": True}}
+
+        def host(kind, payload):
+            calls.append((kind, json.loads(payload)))
+            return json.dumps(replies.get(kind, {}))
+
+        ios_bridge._set_host_call_for_test(host)
+        self.addCleanup(ios_bridge._set_host_call_for_test, None)
+        pages = douyin_posts.phone = ios_bridge._Pages()
+        self.addCleanup(setattr, douyin_posts, "phone", None)
+        page = douyin_posts._Page("k", "u1", (), url="https://www.douyin.com/user/u1", observer="watch()")
+        self.assertEqual(calls[0], ("posts.open", {
+            "key": "k", "url": "https://www.douyin.com/user/u1", "observer": "watch()", "login": ""}))
+        self.assertEqual(page.poll("take()"), {"block": "login"})
+        self.assertTrue(pages.verifyFavoriteLogin("k"))
+        page.close()
+        self.assertEqual(calls[-1], ("posts.close", {"key": "k"}))
+        replies.clear()  # the app has no page for this key
+        self.assertEqual(pages.readPosts("k", "take()"), "")
+        self.assertFalse(pages.verifyFavoriteLogin("k"))
+        with self.assertRaises(RuntimeError):
+            douyin_posts._Page("k", "u1", ())
 
 
 if __name__ == "__main__":

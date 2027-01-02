@@ -9,7 +9,7 @@ import WebKit
 public final class PageFetcher: @unchecked Sendable {
     private static let logger = Logger(subsystem: "io.github.klaragraff.linkdownloader", category: "PageFetcher")
 
-    fileprivate static let desktopUserAgent =
+    static let desktopUserAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
     /// Default watch budget matching desktop `page_sniff.sniff_dynamic(max_wait=40)`.
@@ -34,6 +34,8 @@ public final class PageFetcher: @unchecked Sendable {
     #if canImport(WebKit)
     private let makeDataStore: @MainActor @Sendable () -> WKWebsiteDataStore
     private let makeProbeConfiguration: @Sendable () -> URLSessionConfiguration
+    /// The pages that Douyin and Kuaishou lists are read from, in the same website data store.
+    let posts: PostsPages
 
     public init(
         makeDataStore: @escaping @MainActor @Sendable () -> WKWebsiteDataStore = { .default() },
@@ -41,8 +43,10 @@ public final class PageFetcher: @unchecked Sendable {
     ) {
         self.makeDataStore = makeDataStore
         self.makeProbeConfiguration = makeProbeConfiguration
+        self.posts = PostsPages(makeDataStore: makeDataStore)
     }
     #else
+    let posts = PostsPages()
     public init() {}
     #endif
 
