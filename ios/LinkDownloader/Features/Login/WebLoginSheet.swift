@@ -7,6 +7,10 @@ struct WebLoginSheet: View {
     let preset: WebLoginSitePreset
     let clearExistingCookies: Bool
     let viewModel: LoginViewModel
+    /// The page where the user proves to be human. Then a login is saved if there is one, and not asked for otherwise.
+    var verificationURL: URL?
+    /// Called after the page closed with a result, not when it was cancelled.
+    var onFinish: (() -> Void)?
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.palette) private var palette
@@ -16,9 +20,11 @@ struct WebLoginSheet: View {
     @State private var bannerText: String = ""
     @State private var isSaving: Bool = false
     @State private var didSaveSuccessfully: Bool = false
+    /// The login the site refused last: it is not sent again by itself, only with 「完成」.
+    @State private var refusedLogin: Set<String> = []
 
     private var startURL: URL {
-        guard AppLaunchMode.current == .uiTest else { return preset.loginURL }
+        guard AppLaunchMode.current == .uiTest else { return verificationURL ?? preset.loginURL }
         return URL(string: "data:text/html;charset=utf-8,%3Ch1%3EOffline%20login%20fixture%3C/h1%3E")!
     }
 
@@ -43,12 +49,13 @@ struct WebLoginSheet: View {
                 WebLoginWebView(
                     initialURL: startURL,
                     presetToClear: clearExistingCookies ? preset : nil,
+                    usesDesktopPage: LoginViewModel.usesDesktopPage(preset.site),
                     controller: webController
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .background(palette.background.ignoresSafeArea())
-            .navigationTitle("登录 \(preset.displayName)")
+            .navigationTitle(verificationURL == nil ? "登录 \(preset.displayName)" : "安全验证")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -140,6 +147,11 @@ struct WebLoginSheet: View {
         if isBilibili {
             return "在下方使用手机号验证码或密码登录 B站，检测到登录凭证（SESSDATA）后会自动加密保存。"
         }
+        if preset.site == LoginViewModel.fanqiePreset.site {
+            return verificationURL == nil
+                ? "双指放大网页，点右上角的「登录」。登录后会自动核对账号，也可以点「完成」。"
+                : "请亲自完成安全验证。看到书架后，点右上角的「完成」重新读取。"
+        }
         if preset.site == "tencent.com" {
             return "微信视频号需借腾讯元宝网页解析。用手机号或 QQ 登录一次，登录完成后会自动保存。"
         }
@@ -150,7 +162,7 @@ struct WebLoginSheet: View {
     }
 
     private func autoDetectCookieLoop() async {
-        guard !keyCookieNames.isEmpty else { return }
+        guard verificationURL == nil, !keyCookieNames.isEmpty else { return }
         while !Task.isCancelled && !didSaveSuccessfully {
             try? await Task.sleep(nanoseconds: 1_200_000_000)
             guard !Task.isCancelled, !isSaving, !didSaveSuccessfully else { continue }
@@ -166,13 +178,20 @@ struct WebLoginSheet: View {
                     cookies,
                     forDomains: LoginViewModel.domains(for: preset.site)
                 )
-                if LoginViewModel.hasKeyLoginCookie(in: grouped, site: preset.site) {
+                let login = LoginViewModel.keyLoginValues(in: grouped, site: preset.site)
+                if !login.isEmpty, login != refusedLogin {
                     bannerText = "已检测到 \(preset.displayName) 登录，正在加密保存…"
                     try? await Task.sleep(nanoseconds: 1_000_000_000)
                     await saveCookies(manual: false)
                 }
             }
         }
+    }
+
+    private func finish() {
+        didSaveSuccessfully = true
+        dismiss()
+        onFinish?()
     }
 
     private func saveCookies(manual: Bool) async {
@@ -192,8 +211,7 @@ struct WebLoginSheet: View {
             do {
                 try await viewModel.saveBiliWebCookies(header)
                 if viewModel.biliAccount.loggedIn {
-                    didSaveSuccessfully = true
-                    dismiss()
+                    finish()
                 } else {
                     bannerText = viewModel.biliAccount.errorMessage ?? "保存失败，请确认已完成登录"
                 }
@@ -206,10 +224,32 @@ struct WebLoginSheet: View {
         let site = await webController.browserSite(for: preset) ?? ""
         let domains = LoginViewModel.domains(for: site)
         let grouped = LoginViewModel.filterAndGroupCookies(cookies, forDomains: domains) // nothing for an empty site
-        let hasRequired = keyCookieNames.isEmpty || LoginViewModel.hasKeyLoginCookie(in: grouped, site: preset.site)
+        let login = LoginViewModel.keyLoginValues(in: grouped, site: preset.site)
+        let hasRequired = keyCookieNames.isEmpty || !login.isEmpty
+        if verificationURL != nil {
+            guard !webController.currentHost.isEmpty else {
+                bannerText = "网页还没有打开，请检查网络，刷新后再试"
+                return
+            }
+            guard hasRequired else { return finish() }
+        }
         guard !grouped.isEmpty && hasRequired else {
             if manual {
                 bannerText = "尚未检测到 \(preset.displayName) 的有效登录 Cookie，请先完成登录再点「完成」。"
+            }
+            return
+        }
+
+        if LoginViewModel.isVerifiedBeforeSaving(site) {
+            bannerText = "正在向 \(preset.displayName) 确认登录…"
+            do {
+                try await viewModel.saveSiteCookies(site: site, cookiesByDomain: grouped)
+                viewModel.statusMessage = "\(preset.displayName) 登录成功，登录信息已加密保存"
+                viewModel.errorMessage = nil
+                finish()
+            } catch {
+                refusedLogin = login
+                bannerText = error.localizedDescription
             }
             return
         }
@@ -231,8 +271,7 @@ struct WebLoginSheet: View {
                 break
             }
             viewModel.errorMessage = nil
-            didSaveSuccessfully = true
-            dismiss()
+            finish()
         } catch {
             bannerText = "保存失败：\(error.localizedDescription)"
         }
@@ -312,6 +351,7 @@ extension BrowserLoginScope {
 private struct WebLoginWebView: UIViewRepresentable {
     let initialURL: URL
     let presetToClear: WebLoginSitePreset?
+    let usesDesktopPage: Bool
     let controller: WebLoginController
 
     func makeCoordinator() -> Coordinator {
@@ -322,6 +362,7 @@ private struct WebLoginWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = AppLaunchMode.current == .live ? .default() : .nonPersistent()
         config.allowsInlineMediaPlayback = true
+        if usesDesktopPage { config.defaultWebpagePreferences.preferredContentMode = .desktop }
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
         let webView = WKWebView(frame: .zero, configuration: config)

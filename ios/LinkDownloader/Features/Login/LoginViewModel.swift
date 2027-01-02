@@ -51,7 +51,26 @@ final class LoginViewModel {
 
     /// Presets shown in the website login section (Bilibili has its own dedicated card).
     var websitePresets: [WebLoginSitePreset] {
-        WebLoginSitePreset.presets.filter { $0.site != "bilibili.com" }
+        Self.sitePresets.filter { $0.site != "bilibili.com" }
+    }
+
+    nonisolated static let fanqiePreset = WebLoginSitePreset(
+        site: "fanqienovel.com",
+        displayName: "番茄小说",
+        loginURL: URL(string: "https://fanqienovel.com/")!
+    )
+    nonisolated static let fanqieShelfURL = URL(string: "https://fanqienovel.com/bookshelf")!
+
+    nonisolated static let sitePresets = WebLoginSitePreset.presets + [fanqiePreset]
+
+    /// Sites whose login only works on their computer page.
+    nonisolated static func usesDesktopPage(_ site: String) -> Bool {
+        site == fanqiePreset.site
+    }
+
+    /// Sites where the shared code asks the site about the login before it saves anything.
+    nonisolated static func isVerifiedBeforeSaving(_ site: String) -> Bool {
+        site == fanqiePreset.site
     }
 
     /// Mobile H5 login preset for Bilibili SMS / password web login.
@@ -305,7 +324,7 @@ final class LoginViewModel {
     /// The site whose cookies a web login saves or clears. WebKit knows every shared ending and names its records by the
     /// real site ("example.me.uk", never "me.uk"). Nil when it has nothing for a typed address: better than guessing.
     nonisolated static func browserSite(for preset: WebLoginSitePreset, in browserSites: [String]) -> String? {
-        if WebLoginSitePreset.presets.contains(where: { $0.site == preset.site }) { return preset.site }
+        if sitePresets.contains(where: { $0.site == preset.site }) { return preset.site }
         guard let host = preset.loginURL.host?.lowercased() else { return nil }
         return browserSites.first { host == $0 || host.hasSuffix(".\($0)") }
     }
@@ -329,6 +348,8 @@ final class LoginViewModel {
             return ["web_session"]
         case "weibo.com":
             return ["SUB"]
+        case "fanqienovel.com":
+            return ["sessionid", "sessionid_ss"]
         default:
             return []
         }
@@ -364,16 +385,12 @@ final class LoginViewModel {
         in cookiesByDomain: [String: [String: String]],
         site: String
     ) -> Bool {
-        let required = keyCookieNames(for: site)
-        guard !required.isEmpty else { return false }
-        for pairs in cookiesByDomain.values {
-            for key in required {
-                if let value = pairs[key], !value.isEmpty {
-                    return true
-                }
-            }
-        }
-        return false
+        !keyLoginValues(in: cookiesByDomain, site: site).isEmpty
+    }
+
+    nonisolated static func keyLoginValues(in cookiesByDomain: [String: [String: String]], site: String) -> Set<String> {
+        let names = keyCookieNames(for: site)
+        return Set(cookiesByDomain.values.flatMap { pairs in names.compactMap { pairs[$0] } }.filter { !$0.isEmpty })
     }
 
     /// Extracts a `Cookie` HTTP header string for Bilibili if `SESSDATA` is present.
@@ -403,7 +420,7 @@ final class LoginViewModel {
             return nil
         }
 
-        if let existing = WebLoginSitePreset.presets.first(where: { preset in
+        if let existing = sitePresets.first(where: { preset in
             domains(for: preset.site).contains { host == $0 || host.hasSuffix(".\($0)") }
         }) {
             return existing

@@ -419,7 +419,7 @@ struct LoginView: View {
                     Label("测试有效性", systemImage: "checkmark.circle")
                 }
 
-                if let preset = WebLoginSitePreset.presets.first(where: { $0.site == site.site })
+                if let preset = LoginViewModel.sitePresets.first(where: { $0.site == site.site })
                     ?? LoginViewModel.customWebLoginPreset(from: site.site) {
                     Button {
                         vm.openWebLogin(for: preset, clearExistingCookies: true)

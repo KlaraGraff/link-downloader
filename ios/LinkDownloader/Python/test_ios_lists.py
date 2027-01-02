@@ -1,0 +1,63 @@
+"""Host tests for `ios_lists.py`, with made-up shelves and no network."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO_ROOT / "ios" / "LinkDownloader" / "Python"))
+sys.path.insert(0, str(REPO_ROOT / "android" / "app" / "src" / "main" / "python"))
+sys.path.insert(0, str(REPO_ROOT))
+
+from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation  # noqa: E402
+
+install_test_isolation(prefix="ld-ios-lists-test-")
+
+import ios_bridge  # noqa: E402
+import ios_lists  # noqa: E402
+from app import fanqie  # noqa: E402
+
+
+class FanqieShelfTests(unittest.TestCase):
+    def setUp(self) -> None:
+        assert_runtime_isolated()
+        for name in ("_settings", "_core"):  # the saved logins' folder is never read: fanqie itself is replaced
+            patch = mock.patch.object(ios_bridge._ensure_bridge(), name, mock.MagicMock(COOKIE_DIR="no-such-folder"))
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def call(self, name: str, **args):
+        return ios_lists.DISPATCH[name](args)
+
+    def test_shelf_passes_the_books_and_the_refresh_flag_on(self):
+        shelf = {"account": "a1", "skipped": 2, "books": [
+            {"title": "书", "url": "https://fanqienovel.com/page/1", "group": "", "cover": ""}]}
+        for refresh in (False, True):
+            with mock.patch.object(fanqie, "bookshelf", return_value=shelf) as read:
+                self.assertEqual(self.call("fanqie_shelf", refresh=refresh), shelf)
+            self.assertIs(read.call_args.kwargs["refresh"], refresh)
+
+    def test_a_missing_login_and_a_human_check_ask_for_different_things(self):
+        check = fanqie.FanqieError("要验证")
+        check.verify_page = "https://fanqienovel.com/bookshelf"
+        for error, login, verify in ((fanqie.LoginRequired("要登录"), True, False), (check, False, True)):
+            with mock.patch.object(fanqie, "bookshelf", side_effect=error):
+                got = self.call("fanqie_shelf")
+            self.assertEqual((got["error"], got["login"], got["verify"]), (str(error), login, verify))
+
+    def test_other_failures_do_not_show_internal_text(self):
+        with mock.patch.object(fanqie, "bookshelf", side_effect=OSError("secret path")):
+            self.assertEqual(self.call("fanqie_shelf"), {"error": "没有读到番茄书架，请检查网络后重试"})
+
+    def test_current_compares_the_account_with_the_saved_login(self):
+        with mock.patch.object(fanqie, "shelf_current", side_effect=lambda account, **_: account == "a1"):
+            self.assertEqual(self.call("fanqie_shelf_current", account="a1"), {"current": True})
+            self.assertEqual(self.call("fanqie_shelf_current", account="b2"), {"current": False})
+            self.assertEqual(self.call("fanqie_shelf_current"), {"current": False})
+
+
+if __name__ == "__main__":
+    unittest.main()
