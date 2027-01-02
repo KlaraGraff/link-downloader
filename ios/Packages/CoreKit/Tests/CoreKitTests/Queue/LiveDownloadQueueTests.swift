@@ -1219,6 +1219,7 @@ final class LiveDownloadQueueTests: XCTestCase {
         // Combined stream size = 1,500 B -> required = ceil(1500 * 1.15) = 1,725 B.
         XCTAssertEqual(LiveDownloadQueue.requiredMergeBytes(videoSize: 1_000, audioSize: 500), 1_725)
         let availableSpace = SpaceBox(1_700)
+        let leftovers = [".remux-payload-1.bin", ".remux-out-1.mp4", ".1-fmp4.mp4"]
 
         let postProcessor = MediaPostProcessor(
             merge: { _, _, outputURL, onProgress in
@@ -1241,7 +1242,10 @@ final class LiveDownloadQueueTests: XCTestCase {
             paths: paths,
             postProcessor: postProcessor,
             notifier: NoopNotifier(),
-            availableDiskSpace: { _ in availableSpace.get() }
+            availableDiskSpace: { directory in
+                let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+                return names.contains(where: leftovers.contains) ? 0 : availableSpace.get()
+            }
         )
 
         let media = ParsedMedia(
@@ -1265,6 +1269,9 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertEqual(callsBeforeRetry, 0, "Merge must not run when disk space preflight fails")
         XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("video.mp4").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: workDir.appendingPathComponent("audio.m4a").path))
+
+        // Temporary files of a conversion during which the app was ended must not use up the space again.
+        for name in leftovers { try Data(count: 10).write(to: workDir.appendingPathComponent(name)) }
 
         // After freeing space, retry skips re-downloading and completes merge.
         availableSpace.set(10_000)

@@ -2311,6 +2311,13 @@ public actor LiveDownloadQueue: DownloadQueue {
             var values = URLResourceValues()
             values.isExcludedFromBackup = true
             try? mutableURL.setResourceValues(values)
+            // When the app is ended during a conversion, the temporary files of GomobileTSRemuxer stay and
+            // take the space that the retry needs.
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []
+            where name.hasPrefix(".remux-payload-") || name.hasPrefix(".remux-out-")
+                || (name.hasPrefix(".") && name.hasSuffix("-fmp4.mp4")) {
+                try? FileManager.default.removeItem(at: url.appendingPathComponent(name))
+            }
         }.value
     }
 

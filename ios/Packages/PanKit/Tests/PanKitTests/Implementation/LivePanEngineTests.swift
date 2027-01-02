@@ -801,6 +801,7 @@ final class LivePanEngineTests: XCTestCase {
                 try Data("fmp4-bytes".utf8).write(to: URL(fileURLWithPath: outPath))
             },
             isFragmentedMP4: { _ in true },
+            freeSpace: { _ in nil },
             fmp4Finalizer: { fmp4URL, finalURL in
                 lock.lock(); finalizerCalled = true; lock.unlock()
                 let data = try Data(contentsOf: fmp4URL)
@@ -821,5 +822,51 @@ final class LivePanEngineTests: XCTestCase {
             videoURL: inputURL, audioURL: URL(fileURLWithPath: inputURL.path + ".audio"), outputURL: outputURL
         )
         XCTAssertEqual(try String(contentsOf: pairURL, encoding: .utf8), "standard-mp4-bytes")
+    }
+
+    func testTSRemuxNeedsSpaceForTheTemporaryFileAndTheMP4() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remux-space-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let video = tempDir.appendingPathComponent("video.ts")
+        let audio = tempDir.appendingPathComponent("audio.ts")
+        let output = tempDir.appendingPathComponent("out.mp4")
+        try Data(count: 1000).write(to: video)
+        try Data(count: 200).write(to: audio)
+
+        func remuxer(free: Int64?) -> GomobileTSRemuxer {
+            GomobileTSRemuxer(
+                remux: { _, path in try Data("one".utf8).write(to: URL(fileURLWithPath: path)) },
+                remuxPair: { _, _, path in try Data("two".utf8).write(to: URL(fileURLWithPath: path)) },
+                freeSpace: { directory in
+                    XCTAssertEqual(directory.path, tempDir.path)
+                    return free
+                }
+            )
+        }
+
+        do {
+            _ = try await remuxer(free: 2099).remuxTS(inputURL: video, outputURL: output)
+            XCTFail("Converted without enough space")
+        } catch let error as TSRemuxSpaceError {
+            XCTAssertEqual(error, TSRemuxSpaceError(requiredBytes: 2100, availableBytes: 2099))
+        }
+        do {
+            _ = try await remuxer(free: 2519).remuxTSPair(videoURL: video, audioURL: audio, outputURL: output)
+            XCTFail("Converted without enough space")
+        } catch let error as TSRemuxSpaceError {
+            XCTAssertEqual(error, TSRemuxSpaceError(requiredBytes: 2520, availableBytes: 2519))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+        XCTAssertEqual(try Data(contentsOf: video).count, 1000)
+        XCTAssertEqual(try Data(contentsOf: audio).count, 200)
+
+        _ = try await remuxer(free: 2100).remuxTS(inputURL: video, outputURL: output)
+        XCTAssertEqual(try String(contentsOf: output, encoding: .utf8), "one")
+        _ = try await remuxer(free: 2520).remuxTSPair(videoURL: video, audioURL: audio, outputURL: output)
+        XCTAssertEqual(try String(contentsOf: output, encoding: .utf8), "two")
+        _ = try await remuxer(free: nil).remuxTS(inputURL: video, outputURL: output)
+        XCTAssertEqual(try String(contentsOf: output, encoding: .utf8), "one")
     }
 }
