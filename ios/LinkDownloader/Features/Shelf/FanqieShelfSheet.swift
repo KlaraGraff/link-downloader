@@ -39,7 +39,10 @@ struct FanqieShelfSheet: View {
                 .sensoryFeedback(Motion.Feedback.buttonTap, trigger: tapFeedbackCount)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { dismiss() }
+                        Button("关闭") {
+                            viewModel.close() // before the closing animation: nothing may be added after this tap
+                            dismiss()
+                        }
                     }
                     ToolbarItem(placement: .primaryAction) {
                         Button("刷新书架", systemImage: "arrow.clockwise", action: reload)
@@ -51,6 +54,7 @@ struct FanqieShelfSheet: View {
             if viewModel.state == .loading { await viewModel.load() }
         }
         .onDisappear { viewModel.close() }
+        .interactiveDismissDisabled(viewModel.isSubmitting)
         .sheet(item: $webPage) { page in
             webSheet(page)
                 .presentationDetents([.large])

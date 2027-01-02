@@ -246,6 +246,7 @@ struct WebLoginSheet: View {
             return
         }
 
+        guard !isCancelled else { return }
         if LoginViewModel.isVerifiedBeforeSaving(site) {
             bannerText = "正在向 \(preset.displayName) 确认登录…"
             do {
