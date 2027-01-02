@@ -27,16 +27,18 @@ SITES = {
     'twitch.tv': ('Twitch', ('twitch.tv',), ('auth-token',)),
     'nicovideo.jp': ('niconico', ('nicovideo.jp',), ('user_session',)),
     'pixiv.net': ('Pixiv', ('pixiv.net',), ('PHPSESSID',)),
+    'fanqienovel.com': ('番茄小说', ('fanqienovel.com',), ('sessionid', 'sessionid_ss')),
     'weibo.com': ('微博', ('weibo.com', 'weibo.cn', 'sina.com.cn'), ('SUB',)),
     'xiaohongshu.com': ('小红书', ('xiaohongshu.com',), ('web_session',)),
     'douyin.com': ('抖音', ('douyin.com',), ('sessionid',)),
+    'kuaishou.com': ('快手', ('kuaishou.com',), ('kuaishou.server.webday7_st', 'kuaishou.server.web_st')),
     'reddit.com': ('Reddit', ('reddit.com',), ('reddit_session',)),
     # 微信视频号要借腾讯元宝的网页来解析（extractors.WeixinChannelsIE）
     'tencent.com': ('腾讯元宝', ('tencent.com',), ('hy_token',)),
     'bilibili.com': ('B站', ('bilibili.com',), ('SESSDATA',)),
 }
 # 不用登录、或者没有单独处理登录的网站：只是为了说话时用它的名字
-_NAMES = {'kuaishou.com': '快手', 'pinterest.com': 'Pinterest', 'threads.net': 'Threads', 'threads.com': 'Threads', 'zhihu.com': '知乎',
+_NAMES = {'pinterest.com': 'Pinterest', 'threads.net': 'Threads', 'threads.com': 'Threads', 'zhihu.com': '知乎',
           'baidu.com': '百度', 'ixigua.com': '西瓜视频', 'acfun.cn': 'AcFun', 'dailymotion.com': 'Dailymotion',
           'soundcloud.com': 'SoundCloud', 'google.com': '谷歌', 'bsky.app': 'Bluesky', 'tumblr.com': 'Tumblr', 'qq.com': 'QQ'}
 _SHORT = {'youtu.be': 'youtube.com', 'b23.tv': 'bilibili.com', 'bili2233.cn': 'bilibili.com', 'bilibili.tv': 'bilibili.com',
@@ -122,6 +124,17 @@ def login_cookies(key, cookies):
     """主域名上、没过期的「已登录」Cookie。认不出来的网站返回空的"""
     names = SITES[key][2] if key in SITES else ()
     return [c for c in cookies if c.name in names and c.value and match(c.domain, key) and not c.is_expired()]
+
+
+def _mark(cookies):
+    return zlib.crc32('\n'.join(sorted(f'{c.name}={c.value}' for c in cookies)).encode())
+
+
+def marks(cookies):
+    """这些 Cookie 里登录着哪些网站、各是哪一份：{主域名: 数字}，没登录的不写。登录、退出、换了账号，数字就变了。
+    认不出登录是哪一条的网站，只看有没有它的 Cookie"""
+    out = dict.fromkeys({host_key(c.domain.lstrip('.')) for c in cookies if c.value and not c.is_expired()} - set(SITES), 1)
+    return out | {key: _mark(have) for key in SITES if (have := login_cookies(key, cookies))}
 
 
 def sites_in(cookies):
@@ -251,6 +264,18 @@ def _pixiv(net):
     return OK
 
 
+def _fanqie(net):
+    url = 'https://fanqienovel.com/api/reader/user/info'
+    status, text, final = net.get(url, {'Referer': 'https://fanqienovel.com/'})
+    if status != 200 or final != url:
+        return SAVED
+    response = _json(text)
+    user = response.get('data')
+    if response.get('code') == 0 and isinstance(user, dict) and user.get('id'):
+        return OK, '会员' if user.get('isVip') is True else ''
+    return BAD if response.get('code') == -1 and user == {} else SAVED
+
+
 def _bilibili(_net):
     from . import bilibili
     info = bilibili.account_info(TIMEOUT)
@@ -259,7 +284,7 @@ def _bilibili(_net):
 
 _ASK = {'youtube.com': _youtube, 'x.com': _x, 'tiktok.com': _tiktok, 'instagram.com': _instagram, 'vimeo.com': _vimeo,
         'facebook.com': _facebook, 'twitch.tv': _twitch, 'weibo.com': _weibo, 'xiaohongshu.com': _xiaohongshu,
-        'tencent.com': _yuanbao, 'bilibili.com': _bilibili, 'pixiv.net': _pixiv}
+        'tencent.com': _yuanbao, 'bilibili.com': _bilibili, 'pixiv.net': _pixiv, 'fanqienovel.com': _fanqie}
 
 _cache = {}             # 主域名 -> (登录信息的指纹, Login)
 _locks = {}
@@ -283,7 +308,7 @@ def check(key, settings, saved=False, force=False, log=None, net=None):
         ask = _ASK.get(key)
         if ask is None:
             return Login(key, name, SAVED, when=time.time())
-        mark = zlib.crc32('\n'.join(sorted(f'{c.name}={c.value}' for c in have)).encode())
+        mark = _mark(have)
         old = _cache.get(key)
         if old and not force and old[0] == mark and time.time() - old[1].when < TTL:
             return old[1]

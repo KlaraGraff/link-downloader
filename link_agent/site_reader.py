@@ -8,7 +8,8 @@ from yt_dlp.networking import Request, Response
 from yt_dlp.networking.exceptions import HTTPError, TransportError
 from yt_dlp.utils import DownloadError, ExtractorError
 
-from app import bilibili
+from app import bilibili, douyin_source
+from app.explain import NO_FILE, PAID
 
 from .desktop import NO_DENO, js_runtimes
 from .network import ACCESS_DENIED, LOGIN
@@ -38,7 +39,8 @@ class Reader(YoutubeDL):
             inspector.warnings.append(NO_DENO)
         self.network = inspector.net
         self.last_issue = self.offline = None
-        self.rejected = set()
+        self.rejected = {}              # 抖音两种来源都不给的：{(地址, 带的来源): 转到了哪台服务器}
+        self.ask = douyin_source.wrap(self.fetch)
         super().__init__({
             'quiet': True, 'logger': Quiet(), 'no_warnings': True, 'noprogress': True,
             'simulate': True, 'skip_download': True, 'noplaylist': True, 'playlistend': 12,
@@ -53,8 +55,15 @@ class Reader(YoutubeDL):
             self.session.playback = PagePlayback(self.network, self.params['http_headers']['User-Agent'])
 
     def urlopen(self, req):
+        asked = getattr(req, 'url', req), getattr(req, 'headers', {}).get('Referer', '')
+        if asked in self.rejected:              # 逐档探测时跳过不给的，重复问的就地失败
+            raise HTTPError(Response(io.BytesIO(), self.rejected[asked], {}, 403, 'Forbidden'))
         try:
-            return self.fetch(req)
+            return self.ask(req)
+        except HTTPError as exc:
+            if exc.status == 403:
+                self.rejected[asked] = exc.response.url
+            raise
         except Problem as exc:
             if exc.code != 'network' or self.session.site != '快手':
                 raise
@@ -79,8 +88,6 @@ class Reader(YoutubeDL):
         elif req.data is not None:
             raise Problem('method', NO_INFO)
         span = req.headers.get('Range', '')
-        if req.url in self.rejected:
-            raise HTTPError(Response(io.BytesIO(), req.url, {}, 403, 'Forbidden'))
         # 合并内置默认头和提取器自己的请求头，网络层再逐跳按白名单选择。
         headers = self.params['http_headers'].copy()
         headers.update(req.headers)
@@ -93,12 +100,10 @@ class Reader(YoutubeDL):
                 return self.fetch(req)
             if r.status in ACCESS_DENIED:
                 self.last_issue = Problem('access', ACCESS_DENIED[r.status])
-                if (r.status == 403 and self.session.site == '抖音' and span and req.method == 'GET'
-                        and host == 'aweme.snssdk.com' and urlsplit(req.url).path == '/aweme/v1/play/'):
-                    # 原提取器用 fatal=False 逐档探测。跳过被拒的可选档，重复调用就地失败。
+                if r.status == 403 and self.session.site == '抖音' and span and req.method == 'GET':
+                    # 只要一段的是在逐档探测：跳过被拒的可选档（urlopen）。
                     # 作品页拒绝、登录、验证、限流等仍立即停止。
-                    self.rejected.add(req.url)
-                    raise HTTPError(Response(io.BytesIO(), req.url, {}, 403, 'Forbidden'))
+                    raise HTTPError(Response(io.BytesIO(), final, {}, 403, 'Forbidden'))
                 raise self.last_issue
             cap = 256 * 1024 if r.status >= 400 else MAX_PAGE
             data = b'' if req.method == 'HEAD' else self.network.read(r, cap, prefix=bool(span) or r.status >= 400)
@@ -166,6 +171,10 @@ class Reader(YoutubeDL):
                 raise Problem('mismatch', '网站返回的作品编号与链接不符，已停止。') from None
             if re.search(r'log.?in|sign.?in|cookies?|private|登录|验证|私密', str(exc), re.I):
                 raise Problem('access', LOGIN) from None
+            if PAID in str(exc):
+                raise Problem('access', PAID) from None
+            if NO_FILE in str(exc):
+                raise Problem('unavailable', '抖音没有给出这个视频的文件：多半是要付费、看广告解锁的内容，也可能刚下架。') from None
             if '抖音' in str(exc):
                 raise Problem('site', '抖音分享页没有返回对应作品。请核对作品能否打开，或重新复制分享链接。') from None
             if 'youtu' in (urlsplit(url).hostname or ''):

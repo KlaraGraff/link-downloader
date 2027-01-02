@@ -7,12 +7,15 @@ import inspect
 import itertools
 import logging
 import json
+import random
 import re
+import socket
 import struct
 import threading
 import time
 import urllib.parse
 import zlib
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 from yt_dlp.extractor.common import InfoExtractor
@@ -30,6 +33,8 @@ from yt_dlp.utils import (
     url_or_none,
 )
 
+from . import douyin_lists, douyin_source, human_check, ks_lists, ks_live, pacing
+from .core.quality import short_side
 from .song_tags import PREVIEW
 
 MOBILE_UA = ('Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 '
@@ -62,22 +67,32 @@ def image_ext(url, default='jpg'):
     return 'jpg' if ext == 'jpeg' else ext
 
 
+def _picture_urls(urls):
+    """同一清晰度有好几个地址时，优先直接提供的 JPEG，保留其它格式和备用节点。"""
+    return sorted(dict.fromkeys(u for u in urls if url_or_none(u)), key=lambda u: image_ext(u) != 'jpg')
+
+
 def gallery_info(info, images, music=None):
     """把图片列表做成「图文」结果。
     images：[{'url', 'ext', 'width', 'height', 'alt_urls'?: [备用地址], 'http_headers'?, 'live'?: {'url', 'ext'},
-              'thumb'?: 小图地址（选图片的网格里用；没有就用 webp 版本或原图）}]
+              'compressed'?: {url, ext, alt_urls}, 'thumb'?: 网格预览用的小图地址}]
     music：背景音乐（yt-dlp 格式 dict，可选）"""
     images = [dict(img) for img in images if img.get('url')]
     if not images:
         raise ExtractorError('图文作品中没有找到图片', expected=True)
     for img in images:
         img.setdefault('ext', image_ext(img['url']))
-        if not img.get('thumb'):        # 同一张图的 webp 版本一般小一半（抖音、TikTok）
-            img['thumb'] = next((u for u in [img['url'], *(img.get('alt_urls') or [])] if image_ext(u) == 'webp'),
-                                img['url'])
+        if not img.get('compressed') and img['ext'] in ('jpg', 'jpeg', 'png'):
+            webp = [u for u in img.get('alt_urls') or [] if image_ext(u) == 'webp' and u != img['url']]
+            if webp:
+                img['compressed'] = {'url': webp[0], 'alt_urls': webp[1:], 'ext': 'webp'}
+        if not img.get('thumb'):
+            img['thumb'] = (img.get('compressed') or {}).get('url') or img['url']
     first = images[0]
     placeholder = {'format_id': GALLERY_FORMAT, 'url': first['url'], 'ext': first['ext'], 'format_note': '图文',
                    'width': first.get('width'), 'height': first.get('height')}
+    if info.get('vd_photo_movie') and first.get('alt_urls'):
+        placeholder['url_candidates'] = [first['url'], *first['alt_urls']]
     if first.get('http_headers'):
         placeholder['http_headers'] = first['http_headers']
     out = dict(info)
@@ -121,9 +136,10 @@ def probe_mp4_header(data):
     return width, height, codec
 
 
-def mp4_info_range(head, size):
+def mp4_info_range(head, size, most=1 << 20):
     """MP4 开头这一段里没有画面信息时，还要取哪一段（起, 止）：moov 在开头但很长（声音的表放在前面），
-    或者 moov 在文件最后（作者直接上传的原文件）。不用再取、看不出来时返回 None。"""
+    或者 moov 在文件最后（作者直接上传的原文件）。不用再取、看不出来时返回 None。
+    most：最多再取多少。只看长宽、编码，1 MB 够了；AI 助手要整个 moov 才认得出，视频越长它越长"""
     pos = 0
     while pos + 16 <= len(head):
         n, kind = struct.unpack('>I4s', head[pos:pos + 8])
@@ -132,11 +148,11 @@ def mp4_info_range(head, size):
         if n < 8:
             return None
         if kind == b'moov':
-            end = min(pos + n, len(head) + (1 << 20))
+            end = min(pos + n, len(head) + most)
             return (len(head), end - 1) if end > len(head) else None
         pos += n
         if pos > len(head):         # 跳过了一大块画面数据：后面紧跟着的就是 moov
-            return (pos, min(pos + (1 << 20), size) - 1) if size and pos < size else None
+            return (pos, min(pos + most, size) - 1) if size and pos < size else None
     return None
 
 
@@ -198,6 +214,9 @@ _page_again = 0.0       # 连着两次没拿到：半小时里（到这个时刻
 # （勾上百集、每集请求两三次分享页的话，抖音会要求输验证码）。{作品编号: (记下的时间, 作品)}
 _douyin_items = {}
 _DOUYIN_ITEM_AGE = 6 * 3600     # 图片、封面的地址带有效期，放久了就重新去取
+# 抖音写明了是付费内容的作品（短剧里要买、要看广告解锁的那几集）：播放入口没有，网页上放的也加了密，不用再去问（X-201）。
+# {作品编号: 什么时候看到的}，给过能用的文件的是 0，不算
+_douyin_paid = {}
 # 分享页第一次只发一个访客编号（普通 Cookie），不给数据；带着它再去才给。每次解析用的是新的会话，像浏览器一样把它留着，
 # 以后每个作品只要请求一次（实测换了 4 个作品都是第一次就给）。只在内存里，软件关掉就没了
 _douyin_visitor = {}
@@ -208,19 +227,168 @@ def _known_douyin_item(aweme_id):
     return item if item and time.time() - at < _DOUYIN_ITEM_AGE else None
 
 
+def charged(a):
+    """抖音给的一个作品（短剧、合集、主页的列表，作品自己的网页）是不是付费内容。哪一处写着都算：同一集，短剧的列表写在前两样里，合集的列表里前两样全是 0；
+    作品的网页这次说要买，下次说看广告解锁，写的地方也不一样，只有 is_charge_video_origin 一直在。series_info、mix_info 说的是整部剧，免费的那几集也写着，不能算"""
+    price, fee, goods = (traverse_obj(a, (k, {dict})) or {} for k in ('series_paid_info', 'charge_info', 'entertainment_product_info'))
+    return bool(a.get('is_charge_series') or any(price.get(k) for k in ('item_price', 'series_paid_status', 'series_paid_tatus'))         # 短剧的列表真的写成 tatus
+                or fee.get('is_charge_content') or goods.get('is_charge_video_origin'))
+
+
+def _free_now(a):
+    """付费的内容，正在限时免费：合集、作品的网页直接写着，短剧的列表写的是哪几集免（没碰到过真的在免的，写法是照旁边那份 charge_episodes 想的）"""
+    play = traverse_obj(a, ('playlet_info', {dict})) or {}
+    return bool(traverse_obj(a, ('entertainment_product_info', 'market_info', 'limit_free', 'in_free'))
+                or traverse_obj(play, ('statis', 'current_episode')) in (traverse_obj(play, ('charge_info', 'limit_free_episode', {list})) or ()))
+
+
+def _note_paid(a):
+    """看一个作品是不是付费内容，是的就记下来。照最近一次写的算：不收费了、正在限时免费的，照常去问"""
+    aid, paid = str(a.get('aweme_id')), charged(a)
+    if not paid or _free_now(a):
+        _douyin_paid.pop(aid, None)
+    elif _douyin_paid.get(aid) != 0:
+        while len(_douyin_paid) >= 3000:
+            _douyin_paid.pop(next(iter(_douyin_paid)), None)
+        _douyin_paid[aid] = time.time()
+    return paid
+
+
+def _known_paid(aweme_id):
+    at = _douyin_paid.get(aweme_id)
+    return bool(at) and time.time() - at < _DOUYIN_ITEM_AGE
+
+
+def paid(url):
+    """这个链接已经知道是抖音的付费内容：什么也不用问，马上就能说下不了"""
+    return DouyinShareIE.suitable(url) and _known_paid(DouyinShareIE.work_id(url))
+
+
+def _paid_error():
+    from .explain import PAID
+    return ExtractorError(PAID, expected=True)
+
+
+def _source_side(video):
+    """作者传的短边是多少。编码要凑成 16 的倍数，写着 1088 的就是 1080。写着 1072 的原片真的就是 1072，不往上凑：不然原片在手里也当成没查全"""
+    w, h = (int_or_none(video.get(k)) for k in ('width', 'height'))
+    return min(w, h, short_side({'width': w, 'height': h})) if w and h else 0
+
+
 def needs_queue(url):
     """要去请求抖音分享页的链接：单独排队慢慢解析（见 _Pace），别的网站不用陪着等。
     合集里已经有数据的不用排，除非原片比分享页给的（最高 1080p）清楚：还要一个一个去看作品的网页（见 _page_formats）。"""
     if DouyinUserIE.suitable(url):
         return True
-    if not DouyinShareIE.suitable(url):
+    if not DouyinShareIE.suitable(url) or paid(url):
         return False
     aid = DouyinShareIE.work_id(url)
     item = aid and _known_douyin_item(aid)
     if not item:
         return True
-    video = item.get('video') or {}
-    return bool(page_fetch) and not item.get('images') and min(int_or_none(video.get(k)) or 0 for k in ('width', 'height')) > 1080
+    if not page_fetch:
+        return False
+    if item.get('images'):              # 图文每个都要打开网页看有没有实况图（见 _lives）
+        return time.monotonic() >= _page_again
+    if _source_side(item.get('video') or {}) <= 1080:
+        return False
+    from . import douyin_detail
+    return not (douyin_detail.known(aid) or douyin_detail.shut())
+
+
+def shut(url):
+    """抖音正要人机验证，这个链接又非去问它的分享页、播放入口不可：现在解析一定失败。用户自己在网页里验证过的，还有网页可以去看"""
+    now = time.monotonic()
+    if KuaishouShareIE.suitable(url):
+        return now < _kuaishou_pace.blocked
+    if DouyinUserIE.suitable(url):
+        return now < _douyin_pace.blocked and not human_check.verified(human_check.DOUYIN)
+    if not DouyinShareIE.suitable(url) or DouyinShareIE._page_open() or paid(url):
+        return False
+    item = _known_douyin_item(DouyinShareIE.work_id(url))
+    return now < _douyin_pace.entry and not (item or {}).get('images') or now < _douyin_pace.blocked and not item
+
+
+def at_hand(url):
+    """这个作品的信息手里有了（合集、主页的列表给的），播放入口也没拦：分享页要人机验证，它也照样解析得出来，不用跟着停。知道是付费内容的，也不用去问"""
+    item = DouyinShareIE.suitable(url) and _known_douyin_item(DouyinShareIE.work_id(url))
+    return paid(url) or bool(item and (item.get('images') or time.monotonic() >= _douyin_pace.entry))
+
+
+def resting(url):
+    """作品的网页刚才一时没给视频的各档，歇着：要打开它的，还要等几秒。要人机验证的不等，那要很久。图文看的是另一种网页（_lives），不陪着等"""
+    from . import douyin_detail
+    item = DouyinShareIE.suitable(url) and _known_douyin_item(DouyinShareIE.work_id(url)) or {}
+    return douyin_detail.resting() if needs_queue(url) and not item.get('images') else 0
+
+
+def try_now(key=human_check.DOUYIN):
+    """用户自己点了再试（换了网络、过了一阵子）：前面碰到人机验证、没拿到时歇着的，都不接着歇"""
+    global _page_fails, _page_again
+    if key == 'kuaishou.com':
+        _kuaishou_pace.blocked = 0.0
+    if key != human_check.DOUYIN:
+        return
+    _douyin_pace.blocked = _douyin_pace.entry = 0.0
+    _page_fails, _page_again = 0, 0.0
+    from . import douyin_detail
+    douyin_detail.wake()
+    for aid, at in [*_douyin_paid.items()]:
+        if at:                          # 也许刚改成免费的：真的再去问一次，网页也重新打开
+            _douyin_paid.pop(aid, None)
+            douyin_detail.drop(aid)
+
+
+def verified(key, cookies, logged=False, at=''):
+    """用户自己在网页（at）里做完了人机验证（human_check.py）：后面的请求带上网站发给访客的 Cookie，前面歇着的不接着歇。
+    返回接到了几条，0 = 网页没有打开，不算做过"""
+    if got := human_check.passed(key, cookies, logged, at):
+        if key == human_check.DOUYIN:
+            _douyin_visitor.clear()         # 被拦的那个访客编号不再用
+        try_now(key)
+    return got
+
+
+_was_at = ''
+
+
+def _outlet():
+    """这台机器现在用哪个地址上网。只问系统会走哪条路，不发东西出去。问不到是空的"""
+    for family, at in ((socket.AF_INET, '223.5.5.5'), (socket.AF_INET6, '2400:3200::1')):
+        try:
+            with socket.socket(family, socket.SOCK_DGRAM) as s:
+                s.connect((at, 53))
+                return s.getsockname()[0]
+        except OSError:
+            continue
+    return ''
+
+
+def moved():
+    """换了网络（切到流量、换了 Wi-Fi、开关了全局代理）：在原来那个网络上被拦的、歇着的都不算数了"""
+    global _was_at
+    _was_at = ''                  # 手机已经报过换网，下一次读取本机地址只记住，不再重置一次
+    human_check.moved()
+    pacing.restart()
+    for pace in (_douyin_pace, _entry_pace):
+        with pace.lock:
+            pace.next = 0.0
+    for key in human_check.SITES:
+        try_now(key)
+
+
+def _look_around():
+    """解析之前看一眼换了网络没有"""
+    global _was_at
+    at = _outlet()
+    if at and at != _was_at:
+        if _was_at:
+            moved()
+        _was_at = at
+
+
+class _Captcha(ExtractorError):
+    """抖音的分享页、播放入口，快手的分享页要人机验证"""
 
 
 class _Verify(Exception):
@@ -229,64 +397,79 @@ class _Verify(Exception):
 
 class _Pace:
     """抖音的分享页请求得太快会被要求人机验证（实测两三分钟里七十多次就会，要一个小时左右才解除）：
-    先放行 burst 次，之后每 every 秒放一次。碰到验证页以后 REST 秒里不再请求：再试也没用，后面排着的直接说原因。"""
+    先放行 burst 次，之后每 every 秒放一次。碰到验证页以后 REST 秒里不再请求：再试也没用，后面排着的直接说原因。
+    播放入口在另一个网站上，分享页拦着时它不一定也拦着：它自己拦了，才在 entry 之前不去问它"""
     REST = 90
 
-    def __init__(self, burst, every):
-        self.burst, self.every = burst, every
-        self.next = self.blocked = 0.0
+    def __init__(self, burst, every, name='抖音'):
+        self.burst, self.every, self.name = burst, every, name
+        self.next = self.blocked = self.entry = 0.0
         self.lock = threading.Lock()
 
-    def wait(self):
+    def wait(self, page=False):
+        """page：要打开的是抖音的网页，不是分享页。用户刚在网页里做过人机验证的，分享页还拦着也能开"""
+        pacing.check()
+
+        def shut():
+            return time.monotonic() < self.blocked and not (page and human_check.verified(human_check.DOUYIN))
         with self.lock:
             now = time.monotonic()
-            if now < self.blocked:
+            if shut():
                 self.captcha()
-            self.next = max(self.next, now - self.burst * self.every) + self.every
+            self.next = max(self.next, now - self.burst * self.every) + self.every * random.uniform(.8, 1.5)      # 不一样长：和人手点的差不多
             delay = self.next - now
         if delay > 0:
-            time.sleep(delay)
-        if time.monotonic() < self.blocked:
+            pacing.wait(delay, time.sleep)
+        if shut():
             self.captcha()
 
-    def captcha(self, found=False):
-        if found:
+    def captcha(self, url='', sent=None):
+        """url：刚刚是哪个网页要验证的，sent：什么时候问出去的。空的 = 前面碰到过，还在歇着，这次没有去问"""
+        if url and not human_check.before(url, sent):
+            human_check.met(url)
             self.blocked = time.monotonic() + self.REST
-        raise ExtractorError('抖音要求人机验证（这个网络解析得太频繁了）：过一个小时左右再试', expected=True)
+            if '/aweme/v1/play/' in url:
+                self.entry = self.blocked
+        raise _Captcha(f'{self.name}要求人机验证（这个网络解析得太频繁了）：过一个小时左右，或者换一个网络再试', expected=True)
 
 
 _douyin_pace = _Pace(6, 4)
+_entry_pace = _Pace(24, 3)                  # 二十几个以上一起来的，先放行的少一点，见 pacing.turn
+_kuaishou_pace = _Pace(1, 0, '快手')        # 不限快慢，只管碰到验证以后歇一会儿
 
 
 def _keep_douyin_item(a):
-    """只记免费、公开的：要付费的、作者设了权限的，照旧去问分享页。"""
-    paid, status = a.get('series_paid_info') or {}, a.get('status') or {}
-    if (a.get('is_charge_series') or a.get('is_preview') or any(paid.values())
-            or traverse_obj(a, ('entertainment_video_paid_way', 'paid_type'))
+    """只记免费、公开的：要付费的、作者设了权限的，照旧去问分享页。记下了返回 True。
+    标着「试看」（is_preview）的不一定要付费，合集里常常九成都是（X-200）：几处都写明了不收费的照样记，没写清楚的不猜"""
+    paid, status, way, series, mix = (traverse_obj(a, (k, {dict})) or {} for k in ('series_paid_info', 'status', 'entertainment_video_paid_way', 'series_info', 'mix_info'))
+    price = [paid.get('series_paid_status'), paid.get('item_price'), way.get('paid_type'), series.get('is_charge_series')]
+    some = [way.get('paid_ways'), *(d.get(k) for d in (series, mix) for k in ('is_iaa', 'paid_episodes', 'series_paid_type_list'))]         # 看广告解锁、只有几集收费
+    if (_note_paid(a) or any(paid.values()) or any(price) or a.get('is_preview') and (price != [0] * 4 or any(some))
             or any(status.get(k) for k in ('is_delete', 'is_prohibited', 'private_status', 'part_see'))
             or not (a.get('images') or traverse_obj(a, ('video', 'play_addr', 'uri')))):
-        return
+        return False
     def only(d, *keys):
         return {k: d[k] for k in keys if d.get(k) is not None} if isinstance(d, dict) else None
 
     # 一个作品原样是 20～50 KB：只留 DouyinShareIE 用得到的
-    video, mix = a.get('video') or {}, a.get('mix_info') or {}
-    drama = a.get('playlet_info') or {}
+    video, drama = a.get('video') or {}, a.get('playlet_info') or {}
     item = {**only(a, 'aweme_id', 'desc', 'create_time'),
             'author': only(a.get('author'), 'nickname', 'unique_id', 'short_id'),
             'statistics': only(a.get('statistics'), 'digg_count', 'comment_count'),
             'mix_info': {**only(mix, 'mix_id', 'mix_name'), 'statis': only(mix.get('statis'), 'current_episode', 'updated_to_episode')},
-            'playlet_info': {**only(drama, 'total_episode'), 'statis': only(drama.get('statis'), 'current_episode')},
+            'playlet_info': {**only(drama, 'playlet_id', 'playlet_name', 'type', 'total_episode'),
+                             'statis': only(drama.get('statis'), 'current_episode')},
             'music': only(a.get('music'), 'title', 'duration', 'play_url'),
-            'images': [{**only(i, 'uri', 'url_list', 'width', 'height'),
+            'images': [{**only(i, 'uri', 'url_list', 'download_url_list', 'origin_url_list', 'width', 'height'),
                         'video': {'play_addr': only((i.get('video') or {}).get('play_addr'), 'url_list')}}
                        for i in a.get('images') or [] if isinstance(i, dict)],
             'video': {**only(video, 'width', 'height', 'duration'),
                       **{k: only(video.get(k), 'uri', 'url_list') for k in ('cover', 'dynamic_cover', 'origin_cover')},
-                      'play_addr': only(video.get('play_addr'), 'uri', 'url_list')}}
+                      'play_addr': only(video.get('play_addr'), 'uri', 'url_list', 'width', 'height', 'data_size')}}
     while len(_douyin_items) >= 3000:
         _douyin_items.pop(next(iter(_douyin_items)), None)
     _douyin_items[str(a['aweme_id'])] = time.time(), item
+    return True
 
 
 def douyin_lives(html):
@@ -309,8 +492,9 @@ def douyin_lives(html):
             video = img.get('video') if isinstance(img, dict) else None
             if not isinstance(video, dict) or not img.get('uri') or not video.get('uri'):
                 continue
+            urls = douyin_source.unmarked(traverse_obj(video, ('playAddr', ..., 'src', {url_or_none})) or [])
             out[img['uri']] = {'video_id': video['uri'], 'duration': (int_or_none(video.get('duration')) or 0) / 1000,
-                               'url': traverse_obj(video, ('playAddr', ..., 'src', {url_or_none}), get_all=False)}
+                               'url': urls[0] if urls else None}
     return out
 
 
@@ -333,7 +517,7 @@ def _moved(url, to):
     return bool(to) and to.partition('://')[2].rstrip('/') != url.partition('://')[2].rstrip('/')
 
 
-def _open_share(ie, url, timeout=20, halfway=(), **kw):
+def _open_share(ie, url, timeout=20, halfway=(), on_landing=None, **kw):
     """打开分享短链 → (转到的网址, 那一页打开了没有)。落空的说打不开，转到个人主页的说复制错了：都不是「网站改版了」。
     halfway：转到的网址里认得出这几种编号的话，那一页打不开也不算错"""
     from .explain import DEAD_SHARE, dead_share, wrong_page
@@ -352,6 +536,8 @@ def _open_share(ie, url, timeout=20, halfway=(), **kw):
         raise ExtractorError(DEAD_SHARE if code in (200, 404, 410) else f'HTTP Error {code}', expected=True)
     if page := wrong_page(at):
         raise ExtractorError(f'{page.head}：{page.body}', expected=True)
+    if on_landing and reached and code == 200:
+        on_landing(to, urlh)
     return to, reached
 
 
@@ -381,31 +567,30 @@ class DouyinShareIE(InfoExtractor):
         if aweme_id:
             return aweme_id, None, url
         self._be_visitor()
-        _douyin_pace.wait()
+        _douyin_pace.wait(page=self._page_open())       # 分享页还拦着、作品的网页能看：是哪个作品，还是要问短链接
+        self._sent = human_check.sent(self.cookiejar)
         page, urlh = self._download_webpage_handle(url, None, '打开短链接', headers=self._HEADERS)
         return self.work_id(urlh.url), page, urlh.url
 
     def _real_extract(self, url):
+        _look_around()
         aweme_id, page, at = self._land(url)
         if not aweme_id:
             if DouyinUserIE.suitable(at):
-                if '验证码中间页' in page or '安全验证' in page[:2000]:
-                    _douyin_pace.captcha(found=True)
+                if ('验证码中间页' in page or '安全验证' in page[:2000]) and not human_check.verified(human_check.DOUYIN):
+                    _douyin_pace.captcha(at, self._sent)
                 return self.url_result(DouyinUserIE.canonical(at), DouyinUserIE)
             if DouyinMixIE.suitable(at):      # 分享的是合集 / 短剧：列出里面的视频
                 return self.url_result(at, DouyinMixIE)
             from .explain import DEAD_SHARE, dead_share
             raise ExtractorError(DEAD_SHARE if dead_share(url, at) else '这个抖音链接不是作品，请粘贴作品、合集或作者主页的链接', expected=True)
 
+        if _known_paid(aweme_id):
+            raise _paid_error()
         item = self._fetch_item(aweme_id, page)
-        title = self._title(item, aweme_id)
-        no = int_or_none(traverse_obj(item, ('playlet_info', 'statis', 'current_episode')))
-        if no and no > 0 and str(item.get('aweme_id')) == aweme_id:
-            from .collection import playlet_title
-            title = playlet_title(title, no, int_or_none(item['playlet_info'].get('total_episode')))
         info = {
             'id': aweme_id,
-            'title': title,
+            'title': self._title(item, aweme_id),
             'description': item.get('desc'),
             'uploader': traverse_obj(item, ('author', 'nickname')),
             'uploader_id': traverse_obj(item, ('author', ('unique_id', 'short_id')), get_all=False),
@@ -414,22 +599,40 @@ class DouyinShareIE(InfoExtractor):
             'comment_count': int_or_none(traverse_obj(item, ('statistics', 'comment_count'))),
             'webpage_url': f'https://www.douyin.com/video/{aweme_id}',
         }
-        mix = item.get('mix_info') or {}
-        if mix.get('mix_id'):
+        play = traverse_obj(item, ('playlet_info', {dict})) or {}
+        kind, title = douyin_lists.playlet_heading(play)
+        no = int_or_none(traverse_obj(play, ('statis', 'current_episode')))
+        total = int_or_none(play.get('total_episode'))
+        pid = str(play.get('playlet_id') or '')
+        belongs = str(item.get('aweme_id')) == aweme_id
+        if belongs and kind == '短剧' and no and no > 0:
+            from .collection import playlet_title
+            info.update(title=playlet_title(info['title'], no, total), episode_number=no, episode_count=total)
+        mix = traverse_obj(item, ('mix_info', {dict})) or {}
+        mid = str(mix.get('mix_id') or '')
+        if belongs and re.fullmatch('[1-9][0-9]{0,23}', pid) and total != 1:
+            info['douyin_mix'] = dict(route='playlet', kind=kind, title=title, id=pid, no=no, total=total)
+        elif belongs and re.fullmatch('[1-9][0-9]{0,23}', mid):
             # 这个视频属于某个合集：卡片上显示「合集 2/120 · 选集」，点开再去读整个合集（见 collection.py）
-            info['douyin_mix'] = {'id': str(mix['mix_id']), 'title': mix.get('mix_name') or '',
+            info['douyin_mix'] = {'route': 'mix', 'kind': '合集', 'id': mid, 'title': mix.get('mix_name') or '',
                                   'no': int_or_none(traverse_obj(mix, ('statis', 'current_episode'))),
                                   'total': int_or_none(traverse_obj(mix, ('statis', 'updated_to_episode')))}
 
         images = item.get('images')
         if images:
-            return gallery_info(info, self._images(aweme_id, images), self._music(item))
+            info = gallery_info(info, self._images(aweme_id, images), self._music(item))
+            return {**info, 'vd_partial': True} if self._unsure else info
 
         video = item.get('video') or {}
+        formats = self._extract_formats(aweme_id, video)
+        if aweme_id in _douyin_paid:
+            _douyin_paid[aweme_id] = 0          # 写着付费，可是给了能用的文件：以后照常解析，下载时重新要地址也不会被挡住
         info.update({
+            'vd_source_side': _source_side(video),
             'duration': (int_or_none(video.get('duration')) or 0) / 1000 or None,
             'thumbnail': self._cover(video),
-            'formats': self._extract_formats(aweme_id, video),
+            'formats': formats,
+            'vd_shut': self._shut,
         })
         return info
 
@@ -442,10 +645,13 @@ class DouyinShareIE(InfoExtractor):
         """封面：cover 常常是缩小、裁过的（300×400）。作者自己传了封面时 dynamic_cover 就是那张原图（编号一样）；
         没传的话它是一段会动的小图，用 origin_cover（视频里截的，没有裁）。"""
         cover, raw, origin = (video.get(k) or {} for k in ('cover', 'dynamic_cover', 'origin_cover'))
-        url = lambda c: traverse_obj(c, ('url_list', 0, {url_or_none}))        # noqa: E731
-        if raw.get('uri') and raw['uri'] == cover.get('uri'):
-            return url(raw) or url(cover)
-        return url(origin) if '300x400' in (url(cover) or '300x400') and url(origin) else url(cover)
+        uploaded = raw.get('uri') and raw['uri'] == cover.get('uri')
+        covers = (raw, cover, origin) if uploaded else (cover, origin)
+        urls = traverse_obj(covers, (..., 'url_list', ..., {url_or_none})) or []
+        urls = douyin_source.unmarked(urls) or urls
+        if not uploaded:
+            urls.sort(key=lambda u: '300x400' in u)
+        return urls[0] if urls else None
 
     def _images(self, aweme_id, images):
         """图文里的全部图片。分享接口不说哪些是实况图，只有网页版说：有浏览器能用时去看一眼，拿到动态部分的视频编号，
@@ -463,6 +669,7 @@ class DouyinShareIE(InfoExtractor):
 
     def _lives(self, aweme_id):
         global _page_fails, _page_again
+        self._unsure = bool(page_fetch)         # 这次没看成：也许有实况图，不留给下次（parse_cache）
         if not page_fetch or time.monotonic() < _page_again:
             return {}
         self.to_screen(f'{aweme_id}: 看看有没有实况图')
@@ -472,6 +679,7 @@ class DouyinShareIE(InfoExtractor):
         except Exception as e:  # noqa: BLE001 - 找不到实况不影响下图片
             self.report_warning(f'查实况图失败：{e}', aweme_id)
             html = None
+        self._unsure = not html
         _page_fails = 0 if html else _page_fails + 1
         if _page_fails >= 2:
             _page_fails, _page_again = 0, time.monotonic() + 1800
@@ -480,18 +688,30 @@ class DouyinShareIE(InfoExtractor):
     def _image(self, img):
         """图文里的一张图：url_list 里有 webp 和 jpeg 几个版本（同样的分辨率），用 jpeg（兼容性好），其余做备用。
         实况图（Live Photo）另外带一段短视频。"""
-        urls = [u for u in img.get('url_list') or [] if url_or_none(u)]
+        urls = []
+        for field in ('origin_url_list', 'download_url_list', 'url_list'):
+            group = _picture_urls(reversed(img.get(field) or []))
+            urls.extend(u for u in group if u not in urls)
         if not urls:
             return None
-        jpeg = [u for u in urls if image_ext(u) == 'jpg']
-        main = (jpeg or urls)[-1]
+        urls = douyin_source.unmarked(urls) or urls
+        main = urls[0]
         out = {'url': main, 'ext': image_ext(main), 'alt_urls': [u for u in urls if u != main],
                'width': int_or_none(img.get('width')), 'height': int_or_none(img.get('height')),
                'http_headers': self._HEADERS}
-        live = traverse_obj(img, ('video', 'play_addr', 'url_list', 0, {url_or_none}))
+        live = self._play_url(img.get('video'))
         if live:
-            out['live'] = {'url': live.replace('/playwm/', '/play/'), 'ext': 'mp4'}
+            out['live'] = {'url': live, 'ext': 'mp4'}
         return out
+
+    @staticmethod
+    def _play_url(video):
+        urls = traverse_obj(video, ('play_addr', 'url_list', ..., {url_or_none})) or []
+        clean = douyin_source.unmarked(urls)
+        if clean:
+            return clean[0]
+        if urls:
+            return urls[0].replace('/playwm/', '/play/', 1)
 
     @staticmethod
     def _music(item):
@@ -517,25 +737,46 @@ class DouyinShareIE(InfoExtractor):
         item = _known_douyin_item(aweme_id)
         if item:
             return item
+        try:
+            return self._share_item(aweme_id, webpage)
+        except _Captcha:
+            if self._page_open():           # 用户在抖音的网页里做过验证，分享页还拦着：用作品自己的网页给的
+                from . import douyin_detail
+                why = douyin_detail.visit(aweme_id)
+                if item := _known_douyin_item(aweme_id):
+                    return item
+                if not why:             # 网页打开了，说这个作品不给看；给了的，付费、设了权限的也不用
+                    raise _paid_error() if _known_paid(aweme_id) else ExtractorError('抖音未返回作品数据（可能已删除、设为私密，或者要付费）', expected=True) from None
+            raise
+
+    @staticmethod
+    def _page_open():
+        """分享页、播放入口拦着，能不能去看作品的网页：只有用户自己在网页里做过人机验证的才行，不然就停在这里"""
+        return bool(page_fetch) and human_check.verified(human_check.DOUYIN)
+
+    def _share_item(self, aweme_id, webpage):
         self._be_visitor()
+        share = f'{self._SHARE}share/video/{aweme_id}/'
         res = None
         for attempt in range(8):
             # 抖音常常先给一个没有数据的空页面（没有访客编号的第一次一定是），再要一次就有了：
             # 没留编号的时候实测多数第 2 次给，少数要第 4 次。以前只试 3 次，会误报「可能已删除」
             if not webpage:
-                if attempt == 4:            # 一直没有：留着的编号可能失效了，当成新来的访客重新领一个
+                # 一直没有：留着的编号可能失效了，当成新来的访客重新领一个。刚才问的时候用户正在做验证的，换上刚做好的就行（human_check.sent）
+                if attempt == 4 and not human_check.before(share, self._sent):
                     _douyin_visitor.clear()
+                    human_check.forget('iesdouyin.com', 'ttwid')
                     for c in [c for c in self.cookiejar if c.name == 'ttwid' and c.domain.endswith('iesdouyin.com')]:
                         self.cookiejar.clear(c.domain, c.path, c.name)
                 if attempt > 3:
-                    time.sleep(0.6)
+                    pacing.wait(0.6, time.sleep)
                 _douyin_pace.wait()
-                webpage = self._download_webpage(
-                    f'{self._SHARE}share/video/{aweme_id}/', aweme_id, f'下载分享页 ({attempt + 1})', headers=self._HEADERS)
+                self._sent = human_check.sent(self.cookiejar)
+                webpage = self._download_webpage(share, aweme_id, f'下载分享页 ({attempt + 1})', headers=self._HEADERS)
             if '验证码中间页' in webpage[:3000]:
-                _douyin_pace.captcha(found=True)
+                _douyin_pace.captcha(share, self._sent)
             visitor = self._get_cookies(self._SHARE).get('ttwid')
-            if visitor:
+            if visitor and visitor.value not in {c.value for c in human_check.cookies(human_check.DOUYIN)}:      # 验证来的不另外记，不算数了就不再带
                 _douyin_visitor['ttwid'] = visitor.value
             data = self._search_json(
                 r'window\._ROUTER_DATA\s*=', webpage, 'router data', aweme_id, default={})
@@ -555,14 +796,46 @@ class DouyinShareIE(InfoExtractor):
         raise ExtractorError(f'抖音未返回作品数据{"：" + reason if reason else "（可能已删除或设为私密）"}',
                              expected=True)
 
-    def _probe(self, aweme_id, play_url, ratio, source_side=0, page=False):
+    def _as(self, url):
+        """问 url、从 url 下载，带哪些请求头"""
+        return douyin_source.headers(url, self._HEADERS)
+
+    _sent = None            # 短链接、分享页是什么时候问出去的
+    _lost = None            # 播放入口没连上、说太频繁：一档都没有时照实说，断了网的才会自己再试
+    _silent = ()            # 播放入口最后也没有答上来的是哪几档
+    _shut = False           # 有没有哪里要人机验证。重新解析的，原来选的那一份没找到时要说得出原因（quality.need_verify）
+
+    def _cut(self, e, page):
+        """没连上，或者连上了读到一半断的（和没连上写成一样，才认得出是断网；照抄原话的话，会当成下载的文件不完整）。
+        作品网页给的地址不算。403 的提示教人去登录，抖音不是这么回事"""
+        e = e if isinstance(e, ExtractorError) else ExtractorError('Unable to download webpage: Connection broken', expected=True)
+        if not page and getattr(e.cause, 'status', 0) != 403:
+            self._lost = e
+
+    def _probe(self, aweme_id, play_url, ratio, source_side=0, page=False, lower=None):
         """只读有限的头尾数据。大文件的 moov 常在末尾，不能把验证页或空响应当作视频。
-        page：作品网页给的地址。它要人机验证时抛 _Verify，不影响分享页"""
-        lower = None
+        page：作品网页给的地址。它要人机验证时抛 _Verify，不影响分享页。播放入口正拦着的不去问，抛 _Captcha。
+        lower：原画头一次给的没有原片清楚，先放在这里，再问一次。再问的时候才要验证的，头一次给的还在"""
+        lower = [] if lower is None else lower
         for _ in range(3 if ratio == 'default' else 2):
-            h = self._request_webpage(
-                Request(play_url, headers={**self._HEADERS, 'Range': 'bytes=0-65535'}, extensions={'timeout': 8}),
-                aweme_id, f'探测清晰度 {ratio}', fatal=False)
+            if '/aweme/v1/play/' in play_url:
+                if self.get_param('vd_more'):       # 单独粘贴的、下载时重新解析的不陪着等，也不记：记了，后面整批要替它们等
+                    _entry_pace.wait()
+                if time.monotonic() < _douyin_pace.entry:       # 等的时候，一起问的别的被它拦了
+                    _douyin_pace.captcha()
+            sent = human_check.sent(self.cookiejar)
+            try:
+                h = self._request_webpage(
+                    Request(play_url, headers={**self._as(play_url), 'Range': 'bytes=0-65535'}, extensions={'timeout': 8}),
+                    aweme_id, f'探测清晰度 {ratio}')
+            except ExtractorError as e:
+                self._cut(e, page)
+                status, at = getattr(e.cause, 'status', 0), str(getattr(getattr(e.cause, 'response', None), 'url', ''))
+                if page and status == 403 and '/aweme/v1/play/' not in play_url:
+                    break                   # 直接的地址过期了（带不带来源都问过，见 douyin_source），再问也一样
+                if status == 404 and '/aweme/v1/play/' in at:
+                    break                   # 播放入口自己说没有这一档，再问也一样。它转去的服务器说没有的照旧再问：会换一台
+                continue
             if not h:
                 continue
             try:
@@ -574,19 +847,24 @@ class DouyinShareIE(InfoExtractor):
                 head = h.read(65536)
                 if '验证码中间页'.encode() in head[:3000]:
                     if page:
-                        raise _Verify
-                    _douyin_pace.captcha(found=True)
+                        raise _Verify(sent)
+                    _douyin_pace.captcha(play_url, sent)
                 if head[4:8] != b'ftyp' or (span and len(head) != min(65536, int(span[1]) + 1)):
                     continue
-            except TransportError:
+            except TransportError as e:
+                self._cut(e, page)
                 continue
             finally:
                 h.close()
             rest = mp4_info_range(head, size) if not all(probe_mp4_header(head)) else None
             if rest:
-                more = self._request_webpage(
-                    Request(final, headers={**self._HEADERS, 'Range': f'bytes={rest[0]}-{rest[1]}'},
-                            extensions={'timeout': 8}), aweme_id, f'读取 {ratio} 的画面信息', fatal=False)
+                try:
+                    more = self._request_webpage(
+                        Request(final, headers={**self._as(final), 'Range': f'bytes={rest[0]}-{rest[1]}'},
+                                extensions={'timeout': 8}), aweme_id, f'读取 {ratio} 的画面信息')
+                except ExtractorError as e:
+                    self._cut(e, page)
+                    continue
                 if more:
                     try:
                         span = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', more.headers.get('Content-Range') or '', re.I)
@@ -601,8 +879,8 @@ class DouyinShareIE(InfoExtractor):
                                 left -= len(part)
                                 if all(probe_mp4_header(head)):
                                     break
-                    except TransportError:
-                        pass
+                    except TransportError as e:
+                        self._cut(e, page)
                     finally:
                         more.close()
             dims = probe_mp4_header(head)[:2]
@@ -610,66 +888,153 @@ class DouyinShareIE(InfoExtractor):
                 continue
             result = size, head, final if final.startswith('https://') and final != play_url else None
             if ratio == 'default' and min(dims) < source_side:
-                if lower is None:
+                if not lower:
                     # 同一个入口有时先给较低档。至多补问一次，仍不可用就列出核实过的档位。
-                    lower = min(dims), result
+                    lower.append((min(dims), result))
                     continue
-                return lower[1] if lower[0] > min(dims) else result
+                return lower[0][1] if lower[0][0] > min(dims) else result
             return result
-        return lower[1] if lower else (None, b'', None)
+        if lower:
+            return lower[0][1]
+        if not page:
+            self._silent = *self._silent, ratio
+        return None, b'', None
 
-    def _page_formats(self, aweme_id, seconds, above, want):
-        """分享页给的没有原片清楚（above 是给到了多少）：看作品的网页给不给更高的，一档一档核实过才列。want：原来选的那几档，也要"""
+    def _page_formats(self, aweme_id, seconds, above, want, part, seen, fps):
+        """分享页给的没有原片清楚：看作品的网页给不给比 above 更高的，一档一档核实过才列。want：原来选的那几份（见 douyin_detail.higher），也要；above 是 None 的只差它们。
+        part：播放入口没有都答上来。seen：播放入口给了哪几份，同一份的不用再要。fps：看到网页写着哪一份是几帧的，记在这里。返回 (各档, 没查成的原因)：verify、timeout，查过了、没法查的是空的"""
         if not page_fetch:
-            return []
+            return [], ''
         from . import douyin_detail
         self.to_screen(f'{aweme_id}: 看看有没有更高的清晰度')
-        shut = []                               # 播放入口也要人机验证了：不再问它，用直接的地址
+        more = bool(self.get_param('vd_more'))
+        shut = ['刚才就拦着'] if time.monotonic() < _douyin_pace.entry else []           # 播放入口也要人机验证了：不再问它，用直接的地址
+        # 哪几档一个地址都没连上。连上了、内容和写的不一样的不算：再查也一样。入口要人机验证的还算：做完了，它给的也许就是对的
+        lost = []
+
+        def ask(g, url):
+            """问一个地址。问出去以后用户才做完人机验证的，回话说要验证不算，再问一次"""
+            try:
+                return self._probe(aweme_id, url, g['format_id'], page=True)
+            except _Verify as e:
+                if human_check.refused(url, *e.args):
+                    raise
+                return self._probe(aweme_id, url, g['format_id'], page=True)
+
+        stopped = pacing.stopping.get()
 
         def check(g):
-            for url in g['urls'][:2]:
-                if shut and '/aweme/v1/play/' in url:
-                    continue
+            with pacing.parsing(stopped):       # 单独的探测线程也要能停下
+                return probe(g)
+
+        def probe(g):
+            entry, reached, barred = next((u for u in g['urls'] if '/aweme/v1/play/' in u), ''), False, False
+            # 一口气解析很多个时先问直接的地址：播放入口在抖音官网上，问得多了会要人机验证。记下来的照样是入口，直接的地址过几个小时就失效
+            for url in sorted(g['urls'], key=lambda u: u == entry) if more else g['urls']:
                 try:
-                    size, head, verified = self._probe(aweme_id, url, g['format_id'], page=True)
-                except _Verify:
+                    if url == entry and shut:
+                        raise _Captcha('刚才就拦着', expected=True)
+                    size, head, verified = ask(g, url)
+                    pacing.check()
+                except (_Captcha, _Verify) as e:            # 拦在播放入口上、是别的作品碰到的：这个网页没有要验证，不跟着歇
+                    pacing.check()
+                    barred = True
                     shut.append(url)
-                    douyin_detail.rest()
+                    if isinstance(e, _Verify) and human_check.refused(url, *e.args):
+                        if url == entry:
+                            _douyin_pace.entry = time.monotonic() + _douyin_pace.REST
+                        douyin_detail.rest()
                     continue
-                if head and (size, *probe_mp4_header(head)) == tuple(g[k] for k in ('filesize', 'width', 'height', 'vcodec')):
-                    return {**{k: v for k, v in g.items() if k not in ('urls', 'rate')}, 'url': url, 'vd_verified_url': verified,
-                            'format_note': None, 'ext': 'mp4', 'acodec': 'aac', 'http_headers': self._HEADERS}
-        with ThreadPoolExecutor(3) as pool:
-            return [f for f in pool.map(check, douyin_detail.higher(aweme_id, seconds, above, want)) if f]
+                if head and (size, *probe_mp4_header(head)) == douyin_detail.which(g):
+                    if more and entry and not shut:
+                        url, verified = entry, verified or url
+                    return {**{k: v for k, v in g.items() if k not in ('urls', 'at')}, 'url': url, 'vd_verified_url': verified,
+                            'format_note': None, 'ext': 'mp4', 'acodec': 'aac', 'http_headers': self._as(verified or url)}
+                reached = reached or bool(head)
+            if barred or not reached:
+                lost.append(g)
+
+        def order(g):
+            return douyin_detail.which(g) in want, g['filesize']
+
+        def best():
+            """核实好的 {哪一档: 哪一份}。同一档先后核实过两份的，是原来选的那份、大的那份"""
+            return {f['format_id']: f for f in sorted(out.values(), key=order)}
+        out = {}            # {哪一份文件: 核实好的}。早先记着的打不开、换了新的再来一遍时也留着，不再问；换来的是更该列的一份，才再核实
+        while True:
+            pacing.check()
+            gears, why = douyin_detail.higher(aweme_id, seconds, above, want, more, part)
+            fps.update(douyin_detail.frames(aweme_id))
+            lost.clear()
+            out = {k: douyin_detail.named(aweme_id, f) for k, f in out.items()}         # 这次才写明是 60 帧、HDR 的，改叫现在的名字：还是那一份，不能列成两行
+            have = best()
+            gears = [g for g in gears if douyin_detail.which(g) not in seen and (g['format_id'] not in have or order(g) > order(have[g['format_id']]))]
+            with ThreadPoolExecutor(3) as pool:
+                out.update((douyin_detail.which(f), f) for f in pool.map(check, gears) if f)
+            got = [*out.values(), *({**f, 'fps': fps[k], 'dynamic_range': 'SDR'} for k, f in seen.items() if k in fps)]
+            miss = [g for g in lost if douyin_detail.chosen(g, want) or not douyin_detail.covered(g, got)]          # 最清楚的、原来选的没连上，也是没查到
+            if why or not douyin_detail.forget(aweme_id, miss):         # 入口说了要验证的先说这个：做完就拿得到，网页这次没有给也一样
+                return sorted(best().values(), key=douyin_detail.rank), 'verify' if miss and shut else why or ('timeout' if miss else '')
+
+    def _at_hand(self, aweme_id, video):
+        """一口气解析很多个时：合集、主页的列表里写着一个直接的地址（540p 或 720p），和播放入口给的是同一个文件（真的抖音上一个个对过大小）。
+        核实一下就行，这一档不用去问播放入口（问得多了要人机验证）。返回 {哪一档: _probe 会给的那些}；没有的、对不上的照旧去问。
+        作品网页给的那些不能这样用：播放入口不一定有，以后重新解析就接不上了"""
+        own = video.get('play_addr') or {}
+        w, h, size = (int_or_none(own.get(k)) or 0 for k in ('width', 'height', 'data_size'))
+        ratio = {540: '540p', 576: '540p', 720: '720p'}.get(min(w, h))
+        urls = douyin_source.unmarked(u for u in own.get('url_list') or () if url_or_none(u))
+        url = next((u for u in urls if '/aweme/v1/play/' not in u), '')
+        if not (ratio and url and size) or max(w, h) * 9 > min(w, h) * 16.1:         # 比 16:9 还扁的，各档不是照短边分的
+            return {}
+        try:
+            got, head, verified = self._probe(aweme_id, url, ratio, page=True)
+        except _Verify:
+            return {}
+        return {ratio: (got, head, verified or url)} if head and (got, *probe_mp4_header(head)) == (size, w, h, 'h264') else {}
 
     def _extract_formats(self, aweme_id, video):
+        from . import douyin_detail
+        self._silent, self._shut = (), False
         uri = traverse_obj(video, ('play_addr', 'uri'))
         src_w, src_h = int_or_none(video.get('width')), int_or_none(video.get('height'))
         if not uri:
-            play = traverse_obj(video, ('play_addr', 'url_list', 0, {url_or_none}))
+            play = self._play_url(video)
             if not play:
                 raise ExtractorError('没有找到视频地址', expected=True)
-            return [{'url': play.replace('/playwm/', '/play/'), 'format_id': 'default', 'ext': 'mp4',
-                     'width': src_w, 'height': src_h, 'http_headers': self._HEADERS}]
+            return [{'url': play, 'format_id': 'default', 'ext': 'mp4',
+                     'width': src_w, 'height': src_h, 'http_headers': self._as(play)}]
 
-        formats, seen_sizes = [], {}
-        source_side = min(src_w or 0, src_h or 0)
+        formats, seen_sizes, shut, told, picked = [], {}, None, False, self.get_param('vd_want') or {}          # picked：重新解析的，原来选的是哪几档（quality.wanted）
+        source_side, seconds = _source_side(video), (int_or_none(video.get('duration')) or 0) / 1000
+        given = self._at_hand(aweme_id, video) if self.get_param('vd_more') else {}
         for ratio in self._RATIOS:
-            play_url = f'https://aweme.snssdk.com/aweme/v1/play/?video_id={uri}&ratio={ratio}&line=0'
-            size, head, verified = self._probe(aweme_id, play_url, ratio, source_side)
+            play_url, lower, name = f'https://aweme.snssdk.com/aweme/v1/play/?video_id={uri}&ratio={ratio}&line=0', [], 'original' if ratio == 'default' else ratio
+            try:
+                if ratio not in given and time.monotonic() < _douyin_pace.entry:       # 解析前一个作品时刚被它拦过：不再去问
+                    _douyin_pace.captcha()
+                size, head, verified = given.get(ratio) or self._probe(aweme_id, play_url, ratio, source_side, lower=lower)
+            except _Captcha as e:
+                if not (self._page_open() or picked and (formats or lower)):
+                    raise
+                shut = shut or e                # 用作品网页给的。列表自带的那份已经核实过了，留着。重新解析的，原来选的那一份也许已经拿到了
+                if not lower:
+                    continue
+                size, head, verified = lower[0][1]
             if not head:
                 continue
+            told = told or ratio not in given
             width, height, vcodec = probe_mp4_header(head)
             identity = size, width, height, vcodec
             if size and identity in seen_sizes:
-                if ratio == 'default':
-                    # 同一份文件也必须换成原画入口，低档地址下次可能返回另一份。
-                    seen_sizes[identity].update(format_note='原画', format_id='original', url=play_url, vd_verified_url=verified)
+                if seen_sizes[identity]['format_id'] not in picked and (ratio == 'default' or name in picked):
+                    # 同一份文件也必须换成原画入口，低档地址下次可能返回另一份。正接着下的照原来的叫：2.9.0 留下的任务只记着叫什么
+                    seen_sizes[identity].update(format_note='原画' if ratio == 'default' else None, format_id=name, url=play_url, vd_verified_url=verified, http_headers=self._as(verified or play_url))
                 continue
             fmt = {
                 'url': play_url,
                 'vd_verified_url': verified,
-                'format_id': 'original' if ratio == 'default' else ratio,
+                'format_id': name,
                 'format_note': '原画' if ratio == 'default' else None,
                 'ext': 'mp4',
                 'width': width,
@@ -677,28 +1042,50 @@ class DouyinShareIE(InfoExtractor):
                 'vcodec': vcodec,
                 'acodec': 'aac',
                 'filesize': size,
-                'http_headers': self._HEADERS,
+                'http_headers': self._as(verified or play_url),
             }
             formats.append(fmt)
             if size:
                 seen_sizes[identity] = fmt
         have = max((min(f['width'] or 0, f['height'] or 0) for f in formats), default=0)
-        # 重新解析时原来选的是网页给的那种：分享页这次给得更清楚也照样去拿，不然接不上已经下了一半的
-        want = {i for i in self.get_param('vd_want') or () if re.search(r'-h26[45](-hdr)?$', i)}
-        if source_side > have or want:
-            formats += self._page_formats(aweme_id, (int_or_none(video.get('duration')) or 0) / 1000, have, want)
-        if not formats:
-            raise ExtractorError('无法获取视频地址', expected=True)
+        done = 0 < source_side <= have
+        # 重新解析时原来选的是网页给的那种：分享页这次给得更清楚也照样去拿，不然接不上已经下了一半的。那一份播放入口已经给了的，不用再去找
+        want = {file or i for i, file in picked.items() if file not in seen_sizes and re.search(r'-h26[45](-hdr)?$', i)}
+        why, part, new, fps = '', bool(shut or {'1080p', 'default'} & set(self._silent)), [], douyin_detail.frames(aweme_id)         # part：播放入口最清楚的是哪一份，这次没有都问到。new：网页另外给的
+        if (want or not done and (source_side or shut)) and (not shut or self._page_open()):
+            new, why = self._page_formats(aweme_id, seconds, None if done else have, want, part, seen_sizes, fps)
+            formats += new
+        self._shut = bool(shut) or why == 'verify'
+        # 手里只有列表自带的那份低清的，播放入口一次都没答，网页也没给出更好的：作者传的就这么大、网页列着没有更高的了，才算解析好，不然几十集悄悄都下成 576p，后面排着的也停不住
+        only = given and not told and not new
+        if not formats or only and not (done or not why and douyin_detail.listed(aweme_id, seconds, have, part)):
+            if not formats and _known_paid(aweme_id):           # 作品的网页刚写明的：做人机验证、换网络都没有用
+                raise _paid_error()
+            if why == 'verify' and not shut and (want or not self._lost or 0 < getattr(self._lost.cause, 'status', 0) < 500):     # 作品的网页在等验证，做完就有了：说这个，才有「去验证」。断了网、服务器出错的会自己再试，除非原来选的只有网页才给
+                _douyin_pace.captcha()
+            if not (formats or shut) and getattr(getattr(self._lost, 'cause', None), 'status', 0) == 404:         # 分享页好好的，不是链接不对
+                from .explain import NO_FILE
+                raise ExtractorError(NO_FILE, expected=True)
+            raise shut or self._lost or ExtractorError('无法获取视频地址', expected=True)
         for f in formats:
             f['quality'] = (min(f['width'], f['height']) if f.get('width') and f.get('height') else 0)
         # 有的视频 default 给的不是原文件，是省流量的小文件（比如别的档有 1080p，它是 720p 的 H.265）：不能叫「原画」
         rank = lambda f: (f['quality'], f.get('filesize') or 0)         # noqa: E731
         best = max(map(rank, formats))
+        if not why and (shut or 'default' in self._silent):         # default 多半就是作者传的原片：没问到，网页列得再全，也不能说没有更清楚的了
+            why = 'verify' if shut else 'timeout'
         for f in formats:
             if f['quality'] == best[0] and source_side > best[0]:
-                f['vd_unconfirmed'] = True
+                f['vd_unconfirmed'] = why or True       # 写着原因的，再查一次可能就有了（quality.unseen）
+                f['vd_all_there_is'] = not why and douyin_detail.listed(aweme_id, seconds, best[0], part)       # 作品的网页列着有哪几档：没有更高的了，不是没查成
+                if why == 'verify':                     # 拦人的是哪个网页，跟着这张卡片走
+                    f['vd_gate'] = human_check.page(human_check.DOUYIN, 'https://www.douyin.com/video/' + aweme_id)
             if f['format_note'] and (rank(f) < best or f['quality'] < source_side):
                 f.update(format_note=None, format_id='default')
+        # 播放入口没说是几帧。网页里写着的，同一份文件就补上：60 帧的在菜单里才单独一行
+        for f in formats:
+            if douyin_detail.which(f) in fps:
+                f['fps'] = fps[douyin_detail.which(f)]
         return formats
 
 
@@ -710,19 +1097,28 @@ class DouyinUserIE(InfoExtractor):
 
     @classmethod
     def canonical(cls, url):
-        return 'https://www.douyin.com/user/' + cls._match_id(url)
+        from . import douyin_posts
+        uid = cls._match_id(url)
+        if uid.lower() == 'self':
+            raise ExtractorError(douyin_posts.SELF_TIP, expected=True)
+        return douyin_posts.HOME + uid
 
     def _real_extract(self, url):
         from . import douyin_posts
+        target = self.canonical(url)
+        _look_around()
         uid = self._match_id(url)
+        _douyin_pace.wait(page=True)
+        human_check.sent(self.cookiejar)
         try:
-            rows, page = douyin_posts.first(uid, self.cookiejar.get_cookies_for_url(self.canonical(url)))
+            rows, page = douyin_posts.first(uid, self.cookiejar.get_cookies_for_url(target))
         except RuntimeError as e:
             raise ExtractorError(str(e), expected=True) from None
         title = page.get('name') or '抖音作者'
-        entries = [self.url_result(row['url'], DouyinShareIE, row['id'], row['title'], **{
+        entries = [self.url_result(row['url'], DouyinShareIE, row['id'], row['title'], vd_paid=row.get('paid'), **{
             k: row[k] for k in ('duration', 'thumbnail', 'date', 'image')}) for row in rows]
-        return self.playlist_result(entries, uid, title, uploader=title, vd_kind='抖音主页', vd_posts=page)
+        return self.playlist_result(entries, uid, title, uploader=title, vd_kind='抖音主页',
+                                    vd_avatar=page.pop('avatar', ''), vd_sources=page.pop('sources', []), vd_posts=page)
 
 
 class DouyinMixIE(InfoExtractor):
@@ -742,16 +1138,27 @@ class DouyinMixIE(InfoExtractor):
     def _real_extract(self, url):
         if self.get_param('playlistend') == 200:        # 解析时内核只留前 200 个，后面的会不声不响地少掉
             self._downloader.params['playlistend'] = self.MAX_ENTRIES
+        _look_around()
         m = self._match_valid_url(url)
         if m.group('kind') == 'playlet':
             return self._playlet(m.group('id'))
         return self._mix(m.group('id') or m.group('cid'))
 
+    def _ask(self, path, kind, list_id, note, query, **kw):
+        sent = human_check.sent(self.cookiejar)
+
+        def look(text):
+            if '验证码中间页' in text[:3000]:
+                _douyin_pace.captcha(f'{self._API}/share/{kind}/detail/{list_id}/', sent)       # 用户要去验证的是网页，不是接口
+            return text
+        if time.monotonic() < _douyin_pace.blocked:     # 刚被拦过：不再去问
+            _douyin_pace.captcha()
+        return self._download_json(self._API + path, list_id, note, headers=self._HEADERS, query=query, transform_source=look, **kw)
+
     def _mix(self, mix_id):
-        detail = self._download_json(f'{self._API}/aweme/v1/mix/detail/', mix_id, '读取合集信息', headers=self._HEADERS,
-                                     query={'mix_id': mix_id, 'aid': 1128, **self._WEB}, fatal=False) or {}
+        detail = self._ask('/aweme/v1/mix/detail/', 'mix', mix_id, '读取合集信息', {'mix_id': mix_id, 'aid': 1128, **self._WEB}, fatal=False) or {}
         mi = detail.get('mix_info') or {}
-        entries = self._pages(mix_id, '合集', f'{self._API}/aweme/v1/mix/aweme/',
+        entries = self._pages(mix_id, 'mix', '合集', '/aweme/v1/mix/aweme/',
                               {'mix_id': mix_id, 'device_type': '', **self._WEB},
                               lambda a, data: (json.loads(data.get('item_id_to_episode') or '{}').get(a['aweme_id'])
                                                or traverse_obj(a, ('mix_info', 'statis', 'current_episode'))))
@@ -760,31 +1167,51 @@ class DouyinMixIE(InfoExtractor):
                                     playlist_count=int_or_none(traverse_obj(mi, ('statis', 'updated_to_episode'))))
 
     def _playlet(self, pid):
-        detail = self._download_json(f'{self._API}/web/api/playlet/detail/', pid, '读取短剧信息', headers=self._HEADERS,
-                                     query={'playlet_id': pid, 'aid': 1128}, fatal=False) or {}
-        pi = detail.get('playlet_info') or {}
-        entries = self._pages(pid, '短剧', f'{self._API}/web/api/playlet/item/list/', {'playlet_id': pid, 'aid': 1128},
-                              lambda a, data: traverse_obj(a, ('playlet_info', 'statis', 'current_episode')))
-        # 名字是「合集 · 丝丝小课堂」这样的，类型卡片上已经写了
-        title = re.sub(r'^(?:合集|短剧)\s*·\s*', '', pi.get('playlet_name') or '') or f'抖音短剧_{pid}'
-        return self.playlist_result(entries, pid, title, pi.get('desc'), vd_kind='短剧',
+        detail = self._ask('/web/api/playlet/detail/', 'playlet', pid, '读取选集信息', {'playlet_id': pid, 'aid': 1128}, fatal=False) or {}
+        pi = dict(traverse_obj(detail, ('playlet_info', {dict})) or {})
+        if str(pi.get('playlet_id') or pid) != pid:
+            pi = {}
+
+        def episode(item, _data):
+            row = traverse_obj(item, ('playlet_info', {dict})) or {}
+            if str(row.get('playlet_id')) == pid:
+                for k in ('playlet_name', 'type', 'total_episode'):
+                    if not pi.get(k) and row.get(k):
+                        pi[k] = row[k]
+            return traverse_obj(row, ('statis', 'current_episode'))
+
+        entries = self._pages(pid, 'playlet', '选集', '/web/api/playlet/item/list/', {'playlet_id': pid, 'aid': 1128}, episode)
+        kind, title = douyin_lists.playlet_heading(pi)
+        return self.playlist_result(entries, pid, title or f'抖音{kind}_{pid}', pi.get('desc'), vd_kind=kind,
                                     uploader=traverse_obj(pi, ('author', 'nickname')),
                                     playlist_count=int_or_none(pi.get('total_episode')))
 
-    def _pages(self, list_id, what, api, query, episode_of):
+    def _pages(self, list_id, kind, what, path, query, episode_of):
         entries, seen, cursor = [], set(), 0
+        membership = ('playlet_info', 'playlet_id') if kind == 'playlet' else ('mix_info', 'mix_id')
         for page in itertools.count(1):
             if page > 20:           # 几百个视频的大合集：后面的慢一点读，免得被当成机器
-                time.sleep(1)
-            data = self._download_json(api, list_id, f'读取{what}第 {page} 页', headers=self._HEADERS,
-                                       query={**query, 'cursor': cursor, 'count': 20})
-            items = [a for a in data.get('aweme_list') or [] if a.get('aweme_id') and a['aweme_id'] not in seen]
-            for a in items:
-                seen.add(a['aweme_id'])
+                pacing.wait(1, time.sleep)
+            data = self._ask(path, kind, list_id, f'读取{what}第 {page} 页', {**query, 'cursor': cursor, 'count': 20})
+            before = len(entries)
+            for a in data.get('aweme_list') or []:
+                if not isinstance(a, dict):
+                    continue
+                aid = str(a.get('aweme_id') or '')
+                if aid in seen or not re.fullmatch(r'[1-9][0-9]{0,23}', aid):
+                    continue
+                status = traverse_obj(a, ('status', {dict})) or {}
+                if a.get('is_ads') or any(status.get(k) for k in ('is_delete', 'is_prohibited', 'private_status', 'part_see')):
+                    continue
+                if str(traverse_obj(a, membership) or list_id) != list_id:
+                    continue
+                seen.add(aid)
+                if aid != a['aweme_id']:
+                    a = {**a, 'aweme_id': aid}
                 _keep_douyin_item(a)
                 entries.append(self._entry(a, int_or_none(episode_of(a, data))))
             nxt = int_or_none(data.get('cursor'))
-            if not data.get('has_more') or not items or nxt is None or nxt <= cursor or len(entries) >= self.MAX_ENTRIES:
+            if not data.get('has_more') or len(entries) == before or nxt is None or nxt <= cursor or len(entries) >= self.MAX_ENTRIES:
                 break
             cursor = nxt
         if not entries:
@@ -794,9 +1221,10 @@ class DouyinMixIE(InfoExtractor):
     def _entry(self, a, no):
         aid = a['aweme_id']
         ms = int_or_none(a.get('duration')) or int_or_none(traverse_obj(a, ('video', 'duration'))) or 0
+        paid = _known_paid(aid)         # 付费的那几集，合集里写的不是它自己有多长，是一段 3 秒的「请前往抖音 App 观看」
         return self.url_result(f'https://www.douyin.com/video/{aid}', DouyinShareIE, aid,
                                ' '.join((a.get('desc') or '').split()) or f'抖音_{aid}',
-                               duration=ms / 1000 or None, episode_number=no)
+                               duration=not paid and ms / 1000 or None, episode_number=no, vd_paid=paid)
 
 
 class KuaishouShareIE(InfoExtractor):
@@ -804,40 +1232,132 @@ class KuaishouShareIE(InfoExtractor):
     IE_DESC = '快手'
     _VALID_URL = r'''(?x)https?://(?:
         (?:v\.kuaishou\.com|v\.kuaishouapp\.com)/[\w-]+|
-        (?:www\.)?kuaishou\.com/(?:f/[\w-]+|short-video/\w+)|
-        [\w.-]+\.(?:chenzhongtech|gifshow|kuaishou)\.com/fw/(?:photo|long-video)/\w+
-    )'''
+        (?:www\.)?kuaishou\.com/(?:f/[\w-]+|short-video/[A-Za-z0-9_-]{1,64}/?(?=[?#]|$))|
+        [\w.-]+\.(?:chenzhongtech|gifshow|kuaishou)\.com/fw/(?:photo|long-video)/[A-Za-z0-9_-]{1,64}/?(?=[?#]|$)|
+    ''' + ks_lists.PROFILE + ')'
     _HEADERS = {'User-Agent': DESKTOP_UA, 'Referer': 'https://www.kuaishou.com/'}
-    _ID_RE = (r'/short-video/(\w+)', r'/(?:photo|long-video)/(\w+)', r'[?&]photoId=(\w+)')
+    _SHARE_PAGE = re.compile(r'https://(?:v\.m\.chenzhongtech\.com|[mc]\.kuaishou\.com|m\.gifshow\.com)/fw/photo/[a-z0-9_-]{1,64}/?(?:[?#]|$)', re.I)
+    _DESKTOP_PAGE = re.compile(r'https://(?:www\.)?kuaishou\.com/short-video/[A-Za-z0-9_-]{1,64}/?(?:[?#]|$)')
+    _ID_RE = (r'/short-video/([A-Za-z0-9_-]{1,64})/?(?=[?#]|$)',
+              r'/(?:photo|long-video)/([A-Za-z0-9_-]{1,64})/?(?=[?#]|$)', r'[?&]photoId=([A-Za-z0-9_-]{1,64})(?=[&#]|$)')
+
+    def _desktop_photo(self, photo_id, body):
+        if not body:
+            return {}, {}
+        state = self._search_json(r'window\.__APOLLO_STATE__\s*=', body, 'apollo state', photo_id, default={})
+        client = self._object(self._object(state).get('defaultClient'))
+        # 页面还可能含有推荐内容。只信与当前作品编号完全相符的节点。
+        photo = self._object(client.get(f'VisionVideoDetailPhoto:{photo_id}'))
+        return client, photo
+
+    @staticmethod
+    def _desktop_author(client, photo_id):
+        authors = {k: v for k, v in client.items() if k.startswith('VisionVideoDetailAuthor:') and isinstance(v, dict)}
+        details = [v for k, v in client.items() if k.startswith('$ROOT_QUERY.visionVideoDetail(') and isinstance(v, dict)]
+        for detail in details:
+            photo, author = detail.get('photo'), detail.get('author')
+            if (isinstance(photo, dict) and photo.get('id') == f'VisionVideoDetailPhoto:{photo_id}'
+                    and isinstance(author, dict) and isinstance(author.get('id'), str)):
+                return authors.get(author['id'], {})
+        # 没有引用关系且仅一个作品、一个作者时，兼容旧页面。
+        if not details and len(authors) == 1 and sum(k.startswith('VisionVideoDetailPhoto:') for k in client) == 1:
+            return next(iter(authors.values()))
+        return {}
+
+    def _profile(self, uid, original, landing=''):
+        if self.get_param('simulate'):
+            raise ExtractorError('请使用单个快手作品链接', expected=True)
+        sent = human_check.sent(self.cookiejar)
+        if ks_lists.challenge(landing):
+            _kuaishou_pace.captcha(original, sent)
+        # 桌面短链一般转到直播站的空壳。保留原短链的上下文再读手机页，核对作者别名和公开权限。
+        if 'window.INIT_STATE' not in landing and ('/fw/user/' in original or not ks_lists.profile_id(original)):
+            landing = self._download_webpage(Request(original, extensions={'timeout': 8}), uid, '读取快手分享主页',
+                                             headers=self._MOBILE_HEADERS, fatal=False) or ''
+            if ks_lists.challenge(landing):
+                _kuaishou_pace.captcha(original, sent)
+        state = self._search_json(r'window\.INIT_STATE\s*=', landing, 'init state', uid, default={})
+        try:
+            author = ks_lists.profile(uid, state)
+            uid = author['uid']
+            cookies = self.cookiejar.get_cookies_for_url(ks_lists.HOME + uid)
+            rows, page, sources = ks_lists.first(author, cookies, self.get_param('proxy'))
+        except RuntimeError as e:
+            raise ExtractorError(str(e), expected=True) from None
+        entries = [self.url_result(row['url'], KuaishouShareIE, row['id'], row['title'], vd_paid=row.get('paid'),
+                                   **{k: row[k] for k in ('duration', 'thumbnail', 'date', 'image')}) for row in rows]
+        title = author.get('name') or '快手作者'
+        return self.playlist_result(entries, uid, title, uploader=title, vd_kind='快手主页', vd_posts=page,
+                                    vd_avatar=author.get('avatar', ''), vd_sources=sources)
 
     def _real_extract(self, url):
+        _look_around()
+        _kuaishou_pace.wait()
+        if uid := ks_lists.profile_id(url):
+            return self._profile(uid, url)
         page_url, reached = url, True
+        landing = ''
+        sent = human_check.sent(self.cookiejar)
+
+        def read_share(target, response):
+            nonlocal landing
+            # 只保留这一次可信分享页的正文，重定向地址中的分享参数不写入媒体地址或缓存。
+            if self._SHARE_PAGE.match(target) or self._DESKTOP_PAGE.match(target) or ks_lists.profile_id(target):
+                try:
+                    landing = response.read(4 << 20).decode('utf8', 'replace')
+                except (OSError, TransportError):
+                    pass  # 响应中断，仍可用作品编号查询
+
         if not (photo_id := self._search_regex(self._ID_RE, url, 'photo id', default=None)):
-            page_url, reached = self._patiently(lambda: _open_share(self, url, timeout=8, halfway=self._ID_RE, headers=self._HEADERS))
+            page_url, reached = self._patiently(lambda: _open_share(
+                self, url, timeout=8, halfway=(*self._ID_RE, ks_lists.PROFILE_URL), on_landing=read_share, headers=self._HEADERS))
+            if uid := ks_lists.profile_id(page_url):
+                return self._profile(uid, url, landing)
             photo_id = self._search_regex(self._ID_RE, page_url, 'photo id', default=None)
         if not photo_id:
             raise ExtractorError('这个快手链接不是作品，请粘贴视频或图集的链接', expected=True)
-        if '/short-video/' not in page_url:
-            page_url = f'https://www.kuaishou.com/short-video/{photo_id}'
+        elif self._SHARE_PAGE.match(url) and 'shareToken=' in url:
+            landing = self._download_webpage(Request(url, extensions={'timeout': 8}), photo_id, '下载原分享页',
+                                             headers=self._MOBILE_HEADERS, fatal=False) or ''
+        # 官方短链也会跳转到带分享上下文的电脑作品页。先读取已拿到的正文，
+        # 不能因随后访问不带分享参数的标准网址只拿到空数据而丢掉逐图片段。
+        landing_client, landing_photo = {}, {}
+        if self._DESKTOP_PAGE.match(page_url):
+            landing_client, landing_photo = self._desktop_photo(photo_id, landing)
+        shared = self._mobile_data(photo_id, landing) if landing else None
+        serial = (shared or {}).get('ks_series')
+        if not shared and ks_lists.challenge(landing):
+            _kuaishou_pace.captcha(f'https://m.gifshow.com/fw/photo/{photo_id}', sent)
+        if shared and not (self._atlas_data(shared) or shared.get('manifest') or shared.get('mainMvUrls')
+                           or (self._covers(shared) and (shared.get('photoType') == 'SINGLE_PICTURE'
+                                                         or self._single_data(shared)))):
+            shared = None  # 落地页只有标题等信息，仍需从作品页读取媒体
+        # 短链的落地页和标准页有时各缺一部分，补到的视频必须仍属于这位作者。
+        if (shared and not serial and page_url != f'https://m.gifshow.com/fw/photo/{photo_id}'
+                and (shared.get('manifest') or shared.get('mainMvUrls')) and not self._atlas_data(shared)):
+            serial = self._series_detail(photo_id, shared.get('userEid'))
+        page_url = f'https://www.kuaishou.com/short-video/{photo_id}'
 
         # 网络出口在国外时（开着代理），电脑网页多半不回话：别等太久，去手机分享页拿
         webpage = reached and self._download_webpage(Request(page_url, extensions={'timeout': 8}), photo_id, '下载视频页',
                                                      headers=self._HEADERS, fatal=False) or ''
-        state = self._search_json(
-            r'window\.__APOLLO_STATE__\s*=', webpage, 'apollo state', photo_id, default={})
-        client = state.get('defaultClient') or {}
-        photo = client.get(f'VisionVideoDetailPhoto:{photo_id}') or next(
-            (v for k, v in client.items() if k.startswith('VisionVideoDetailPhoto:')), None)
+        client, photo = self._desktop_photo(photo_id, webpage)
         if not photo:
-            # 电脑网页版经常拒绝访问（页面只返回 {"result":2}）：改用手机分享页，数据是完整的
-            return self._from_mobile(photo_id)
+            client, photo, landing_photo = landing_client, landing_photo, {}
+        if not photo:
+            return self._from_mobile(photo_id, shared, serial=serial)
+        if landing_photo:
+            # 不把没有列表的一页的实况数组套到另一页上。各自按原始下标配好再比图片路径。
+            for key in ('videoResource', 'photoUrl', 'photoH265Url'):
+                if not photo.get(key) and landing_photo.get(key):
+                    photo = dict(photo, **{key: landing_photo[key]})
 
         formats = []
         resources = traverse_obj(photo, ('videoResource', 'json', {dict})) or {}
         for codec_key, vcodec in (('h264', 'h264'), ('hevc', 'h265')):
-            for rep in traverse_obj(resources, (codec_key, 'adaptationSet', ..., 'representation', ...)):
-                rep_url = url_or_none(rep.get('url'))
-                if not rep_url:
+            for rep in traverse_obj(resources, (codec_key, 'adaptationSet', ..., 'representation', ..., {dict})):
+                rep_url = self._movie_url(rep.get('url'))
+                if not rep_url or ks_live.video_hint(rep) is None:
                     continue
                 formats.append({
                     'url': rep_url,
@@ -855,16 +1375,12 @@ class KuaishouShareIE(InfoExtractor):
                 })
         if not formats:
             for key, vcodec in (('photoUrl', 'h264'), ('photoH265Url', 'h265')):
-                if u := url_or_none(photo.get(key)):
+                if u := self._movie_url(photo.get(key)):
                     formats.append({'url': u, 'format_id': key, 'ext': 'mp4', 'vcodec': vcodec,
                                     'acodec': 'aac', 'http_headers': self._HEADERS})
-        if not formats:
-            # 没有视频地址：多半是图集作品（电脑网页版不给图片），手机分享页里有
-            return self._from_mobile(photo_id)
-
-        author = next((v for k, v in client.items() if k.startswith('VisionVideoDetailAuthor:')), {})
+        author = self._desktop_author(client, photo_id)
         text = (photo.get('caption') or '').strip()
-        return {
+        desktop = {
             'id': photo_id,
             'title': ' '.join(text.split()) or f'快手_{photo_id}',
             'description': text,
@@ -877,7 +1393,46 @@ class KuaishouShareIE(InfoExtractor):
             'webpage_url': f'https://www.kuaishou.com/short-video/{photo_id}',
             'formats': formats,
         }
+        # 桌面版有时只给整段作品，手机页才有每张照片。两者都保留，不能把整段作品误配给某一张图。
+        pc_layers = self._atlases(photo)
+        other_layers = self._atlases(landing_photo)
+        if pc_layers or other_layers:
+            if self._atlas_data(shared or {}):
+                shared = dict(shared, _pc_atlases=pc_layers + other_layers)
+            elif pc_layers:
+                shared = dict(photo, _pc_atlases=other_layers)
+            else:
+                shared = landing_photo
+        elif not self._atlas_data(shared or {}):
+            for single in (photo, landing_photo):
+                if (single.get('photoType') == 'SINGLE_PICTURE' and self._covers(single)
+                        and self._single_clip(single, self._single_data(single))):
+                    # 必须是单图自己的视频清单，不把桌面页面的动态封面或整段视频算作实况。
+                    if not shared or not self._single_clip(shared, self._single_data(shared)):
+                        shared = single
+                    break
+        if not formats or self._atlas_data(shared or {}) or 'ATLAS' in str(photo.get('photoType')) or (
+                shared and self._single_clip(shared, self._single_data(shared))):
+            return self._from_mobile(photo_id, shared, desktop if formats else None, serial)
+        # 电脑作品页可以播放，但短剧编号和总集数往往只出现在手机分享页。
+        if not shared and not serial:
+            serial = self._series_detail(photo_id, author.get('id'))
+        if serial and (not author.get('id') or serial['uid'] == author['id']):
+            desktop['ks_series'] = serial
+        return desktop
 
+    def _series_detail(self, photo_id, author):
+        if self.get_param('simulate') or self.get_param('vd_more'):
+            return None
+        url = f'https://m.gifshow.com/fw/photo/{photo_id}'
+        sent = human_check.sent(self.cookiejar)
+        page = self._download_webpage(Request(url, extensions={'timeout': 8}), photo_id, '核对快手短剧信息',
+                                      headers=self._MOBILE_HEADERS, fatal=False) or ''
+        if ks_lists.challenge(page):
+            _kuaishou_pace.captcha(url, sent)
+        serial = (self._mobile_data(photo_id, page) or {}).get('ks_series')
+        if serial and (not author or serial['uid'] == author):
+            return serial
 
     _MOBILE_HEADERS = {'User-Agent': ANDROID_UA, 'Referer': 'https://m.gifshow.com/'}
 
@@ -891,16 +1446,51 @@ class KuaishouShareIE(InfoExtractor):
                 if not left or not re.search(r'timed out|aborted|EOF', str(e)):        # 代理没开、网站明说不让看的，再问也一样
                     raise
 
-    def _from_mobile(self, photo_id):
-        page = Request(f'https://m.gifshow.com/fw/photo/{photo_id}', extensions={'timeout': 8})
-        webpage = self._patiently(lambda: self._download_webpage(page, photo_id, '下载手机分享页', headers=self._MOBILE_HEADERS))
+    def _mobile_data(self, photo_id, webpage):
         state = self._search_json(r'window\.INIT_STATE\s*=', webpage, 'init state', photo_id, default={})
-        photo = next((v['photo'] for v in state.values() if isinstance(v, dict)
-                      and isinstance(v.get('photo'), dict) and v['photo'].get('photoId')), None)
+        # 网页记录用数字 photoId，分享链接的短编号则在 share_info 的 photoId 中。
+        # 优先精确匹配，缺少分享信息时仅允许唯一的数字作品对应这一张短链接页。
+        rows = [v for v in state.values() if isinstance(v, dict) and isinstance(v.get('photo'), dict)]
+        detail = None
+        for row in rows:
+            entry = row['photo']
+            raw = str(entry.get('photoId') or '')
+            share = entry.get('share_info')
+            aliases = urllib.parse.parse_qs(share.lstrip('?'), keep_blank_values=True).get('photoId', []) if isinstance(share, str) else []
+            if raw == photo_id or photo_id in aliases or (
+                    not aliases and len(rows) == 1 and raw.isdecimal() and not photo_id.isdecimal()):
+                detail = row
+                break
+        if not detail:
+            return None
+        photo = detail['photo']
+        if 'ks_series' in photo:
+            photo = dict(photo)
+            del photo['ks_series']
+        if (aliases == [photo_id] or not aliases and raw == photo_id) and (serial := ks_lists.series_info(photo, detail.get('serialInfo'))):
+            photo = dict(photo, ks_series=serial)
+        outer = self._object(detail.get('atlas'))
+        if outer:
+            return dict(photo, _share_atlas=self._with_slots(outer, detail))
+        return self._with_slots(photo, detail)
+
+    def _from_mobile(self, photo_id, photo=None, desktop=None, serial=None):
         if not photo:
-            if 'captcha' in webpage.lower():
-                raise ExtractorError('快手要求人机验证，请稍后重试', expected=True)
-            raise ExtractorError('快手未返回视频数据（可能已删除或设为私密）', expected=True)
+            url = f'https://m.gifshow.com/fw/photo/{photo_id}'
+            page, sent = Request(url, extensions={'timeout': 8}), []
+
+            def ask():
+                sent[:] = [human_check.sent(self.cookiejar)]
+                return self._download_webpage(page, photo_id, '下载手机分享页', headers=self._MOBILE_HEADERS,
+                                              fatal=desktop is None)
+            webpage = self._patiently(ask) or ''
+            photo = self._mobile_data(photo_id, webpage)
+            if not photo:
+                if ks_lists.challenge(webpage):
+                    _kuaishou_pace.captcha(url, *sent)
+                if desktop:
+                    return desktop
+                raise ExtractorError('快手未返回视频数据（可能已删除或设为私密）', expected=True)
         text = (photo.get('caption') or '').strip()
         meta = {
             'id': photo_id,
@@ -913,12 +1503,15 @@ class KuaishouShareIE(InfoExtractor):
             'view_count': int_or_none(photo.get('viewCount')),
             'webpage_url': f'https://www.kuaishou.com/short-video/{photo_id}',
         }
-        if photo.get('photoType') not in (None, 'VIDEO'):
-            return self._atlas(photo, meta)
         formats = []
-        for rep in traverse_obj(photo, ('manifest', 'adaptationSet', ..., 'representation', ...)):
-            rep_url = url_or_none(rep.get('url'))
-            if not rep_url:
+        serial = photo.get('ks_series') or serial
+        if serial and (not photo.get('userEid') or photo['userEid'] == serial['uid']):
+            meta['ks_series'] = serial
+        if str(photo.get('photoId') or '').isdecimal():
+            meta['vd_ks_photo_id'] = str(photo['photoId'])  # 核对单图的实况清单。与短链接编号不同。
+        for group, rep in self._video_reps(photo):
+            rep_url = self._movie_url(rep.get('url'))
+            if not rep_url or ks_live.video_hint(group, rep) is None:
                 continue
             codec = {'avc': 'h264', 'hevc': 'h265'}.get(rep.get('videoCodec'), rep.get('videoCodec'))
             formats.append({
@@ -936,13 +1529,29 @@ class KuaishouShareIE(InfoExtractor):
                 'http_headers': self._MOBILE_HEADERS,
             })
         if not formats:
-            u = traverse_obj(photo, ('mainMvUrls', 0, 'url', {url_or_none}))
+            u = traverse_obj(photo, ('mainMvUrls', ..., 'url', {self._movie_url}), get_all=False)
             if u:
                 formats.append({'url': u, 'format_id': 'main', 'ext': 'mp4', 'width': int_or_none(photo.get('width')),
                                 'height': int_or_none(photo.get('height')), 'acodec': 'aac',
                                 'http_headers': self._MOBILE_HEADERS})
+        if desktop:
+            known = {f['url'] for f in desktop['formats']}
+            formats = desktop['formats'] + [f for f in formats if f['url'] not in known]
+            for key in ('uploader', 'uploader_id', 'timestamp', 'like_count'):
+                if meta[key] is None:
+                    meta[key] = desktop[key]
+            if not text:
+                meta.update(title=desktop['title'], description=desktop['description'])
+        if (self._atlas_data(photo) and photo.get('photoType') not in ('VIDEO', 'SINGLE_PICTURE')) or (
+                self._covers(photo) and (photo.get('photoType') == 'SINGLE_PICTURE' or self._single_data(photo))
+                and self._single_clip(photo, self._single_data(photo))):
+            album = self._atlas(photo, meta)
+            if formats:
+                album['formats'].extend(formats)
+                album['duration'] = (int_or_none(photo.get('duration')) or 0) / 1000 or (desktop or {}).get('duration')
+            return album
         if not formats:
-            if self._atlas_data(photo):
+            if self._atlas_data(photo) or photo.get('photoType') not in (None, 'VIDEO') or self._single_data(photo):
                 return self._atlas(photo, meta)
             raise ExtractorError('没有找到视频地址', expected=True)
         return {
@@ -952,38 +1561,237 @@ class KuaishouShareIE(InfoExtractor):
             'formats': formats,
         }
 
+    @classmethod
+    def _video_reps(cls, photo):
+        manifest = cls._object(photo.get('manifest'))
+        for group in traverse_obj(manifest, ('adaptationSet', ..., {dict})):
+            for rep in traverse_obj(group, ('representation', ..., {dict})):
+                yield group, rep
+
     @staticmethod
-    def _atlas_data(photo):
-        return traverse_obj(photo, (('ext_params', 'extParams', None), 'atlas', {dict}), get_all=False) or {}
+    def _movie_url(value):
+        if url_or_none(value) and value.startswith(('http://', 'https://')) and determine_ext(value, None) in (
+                None, 'mp4', 'mov', 'webm', 'm4v'):
+            return value
+
+    @staticmethod
+    def _covers(photo):
+        # 多个 cover_urls 是同一张图的不同节点。动态封面不参与逐图配对。
+        return _picture_urls(traverse_obj(photo, (('coverUrls', 'cover_urls'), ..., 'url', {url_or_none})) or [])
+
+    @staticmethod
+    def _with_slots(album, source):
+        if 'atlasLivePhotoInfos' not in album and isinstance(source.get('atlasLivePhotoInfos'), list):
+            return dict(album, atlasLivePhotoInfos=source['atlasLivePhotoInfos'])
+        return album
+
+    @staticmethod
+    def _object(value):
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (ValueError, RecursionError):
+                return {}
+        return value if isinstance(value, dict) else {}
+
+    @classmethod
+    def _atlases(cls, photo):
+        # 不同版本分别把图集放在 ext_params、作品本身或分享页外层。保留每一组供配对。
+        layers = [cls._object(photo.get(key)) for key in ('ext_params', 'extParams')]
+        sources = [cls._with_slots(cls._object(layer.get('atlas')), layer) for layer in (*layers, photo)]
+        sources.append(cls._object(photo.get('_share_atlas')))
+        albums = [a for a in sources if isinstance(a.get('list'), list) and a['list']]
+        if albums:
+            albums[0] = cls._with_slots(albums[0], photo)
+        extra = photo.get('_pc_atlases')
+        if isinstance(extra, list):
+            albums.extend(a for a in extra if isinstance(a, dict) and isinstance(a.get('list'), list) and a['list'])
+        return albums
+
+    @classmethod
+    def _atlas_data(cls, photo):
+        return next(iter(cls._atlases(photo)), {})
+
+    @classmethod
+    def _single_data(cls, photo):
+        for layer in (cls._object(photo.get('ext_params')), cls._object(photo.get('extParams')), photo):
+            if single := cls._object(layer.get('single')):
+                return single
+        return {}
+
+    @staticmethod
+    def _nodes(data, music=False):
+        nodes = data.get('musicCdnList' if music else 'cdnList') or []
+        raw = None if music else data.get('cdn')
+        hosts = list(raw) if isinstance(raw, list) else [raw]
+        hosts.extend(n.get('cdn') if isinstance(n, dict) else n for n in (nodes if isinstance(nodes, list) else [nodes]))
+        return list(dict.fromkeys(c.strip('/') for c in hosts if isinstance(c, str) and re.fullmatch(r'[\w.-]+', c.strip('/'))))
+
+    @staticmethod
+    def _urls(path, hosts):
+        if not isinstance(path, str) or not path:
+            return []
+        if path.startswith('//'):
+            path = 'https:' + path
+        if url_or_none(path):
+            return [path]
+        return [f'https://{c}/{path.lstrip("/")}' for c in hosts]
+
+    @staticmethod
+    def _picture_path(entry):
+        if isinstance(entry, dict):
+            return entry.get('static_url') or entry.get('imageUrl') or entry.get('url') or entry.get('path')
+        return entry if isinstance(entry, str) else None
+
+    @classmethod
+    def _image_key(cls, entry):
+        path = cls._picture_path(entry)
+        if isinstance(path, str):
+            path = re.split(r'[?#]', path, maxsplit=1)[0]
+            return re.sub(r'\.(?:jpe?g|webp|png)$', '', re.sub(r'^(?:https?:)?//[^/]+', '', path).lstrip('/'), flags=re.I)
+        return None
+
+    @staticmethod
+    def _clips(atlas, count):
+        """只按明确序号或等长的逐图列表配对。压掉空项后的短列表不能按顺序猜。"""
+        clips = {}
+        for key in ('livePhotos', 'livePhotoList', 'videoList'):
+            items = atlas.get(key)
+            if not isinstance(items, list):
+                continue
+            for pos, item in enumerate(items):
+                if not item:
+                    continue
+                idx = item.get('index') if isinstance(item, dict) else None
+                if idx is None and len(items) == count:
+                    idx = pos
+                if type(idx) is int and 0 <= idx < count:
+                    clips.setdefault(idx, []).append(item)
+        return clips
+
+    def _live_photo(self, atlas, sources):
+        """实况只认同一张图明确给出的视频资源。不能用图集配乐、封面或其他图片的片段。"""
+        hosts = self._nodes({'cdn': atlas.get('videoCdn'), 'cdnList': atlas.get('videoCdnList')}) or self._nodes(atlas)
+        urls = []
+
+        def add(value, depth=0):
+            if depth > 4:
+                return
+            if isinstance(value, dict):
+                for key in ('videoUrl', 'videoUrls', 'video', 'url', 'path', 'backupUrl', 'backupUrls'):
+                    add(value.get(key), depth + 1)
+            elif isinstance(value, list):
+                for part in value:
+                    add(part, depth + 1)
+            elif isinstance(value, str) and value:
+                if not value.startswith(('https://', 'http://', '/')) and not re.fullmatch(
+                        r'[\w.-]+(?:/[\w.-]+)*\.(?:mp4|mov|webm)(?:\?[^\s]*)?', value, re.I):
+                    return
+                if determine_ext(value, None) not in (None, 'mp4', 'mov', 'webm'):
+                    return
+                for url in self._urls(value, hosts):
+                    if url.startswith(('https://', 'http://')) and url not in urls:
+                        urls.append(url)
+
+        for source in sources:
+            add(source)
+        if urls:
+            return {'url': urls[0], 'alt_urls': urls[1:], 'ext': determine_ext(urls[0], 'mp4'),
+                    'http_headers': self._MOBILE_HEADERS}
+
+    def _single_clip(self, photo, single):
+        for source in (photo, single, self._object(photo.get('ext_params')), self._object(photo.get('extParams'))):
+            if clip := ks_live.clips(source, 1).get(0):
+                return dict(clip, http_headers=self._MOBILE_HEADERS)
+        return self._live_photo(single, [single.get('livePhoto'), single.get('videoUrl'), photo.get('livePhoto')])
+
+    def _atlas_rows(self, atlas):
+        if not isinstance(atlas, dict) or not isinstance(atlas.get('list'), list):
+            return
+        entries = atlas['list']
+        sizes = atlas['size'] if isinstance(atlas.get('size'), list) else []
+        clips = self._clips(atlas, len(entries))
+        native = ks_live.clips(atlas, len(entries))
+        hosts = self._nodes(atlas) or ['p2.a.yximgs.com']
+        for i, entry in enumerate(entries):
+            urls = self._urls(self._picture_path(entry), hosts)
+            if isinstance(entry, dict) and entry.get('static_url') and isinstance(entry.get('static_backups'), list):
+                urls.extend(url for url in entry['static_backups'] if url_or_none(url) and image_ext(url, '') in (
+                    'jpg', 'png', 'gif', 'webp', 'heic', 'avif'))
+            urls = _picture_urls(urls)
+            if not urls:
+                continue
+            size = sizes[i] if i < len(sizes) and isinstance(sizes[i], dict) else {}
+            candidates = [obj.get(k) for obj in (entry, size) if isinstance(obj, dict)
+                          for k in ('livePhoto', 'video', 'videoUrl', 'videoUrls')]
+            clip = native.get(i) or ks_live.paired(entry)
+            live = (dict(clip, http_headers=self._MOBILE_HEADERS) if clip
+                    else self._live_photo(atlas, candidates + clips.get(i, [])))
+            yield self._image_key(entry), urls, size, live
 
     def _atlas(self, photo, meta):
-        """快手图集：图片地址 = https://<CDN 域名><路径>（atlas.cdn / cdnList 给域名，atlas.list 给每张图的路径），
-        atlas.music 是背景音乐的路径。"""
-        atlas = self._atlas_data(photo)
-        cdns = [c for c in traverse_obj(atlas, (('cdn', ('cdnList', ..., 'cdn')), ...)) if isinstance(c, str)]
-        cdns = list(dict.fromkeys(c.strip('/') for c in cdns if c)) or ['p2.a.yximgs.com']
-        sizes = atlas.get('size') or []
+        """图集的每张图有独立的地址。单张配乐照片没有 atlas.list，照片在 coverUrls，作品实际配乐在 single.music。"""
+        layers = self._atlases(photo)
+        atlas, single = next(iter(layers), {}), self._single_data(photo)
+        alone = photo.get('photoType') == 'SINGLE_PICTURE' or (bool(single) and not atlas)
+        source = single if alone else atlas
+        cdns = self._nodes(source) or ['p2.a.yximgs.com']
+        covers = self._covers(photo)
         images = []
-        for i, path in enumerate(atlas.get('list') or []):
-            if not isinstance(path, str) or not path:
-                continue
-            urls = [path] if path.startswith('http') else [f'https://{c}/{path.lstrip("/")}' for c in cdns]
-            size = sizes[i] if i < len(sizes) and isinstance(sizes[i], dict) else {}
-            images.append({'url': urls[0], 'alt_urls': urls[1:], 'ext': image_ext(urls[0]),
-                           'width': int_or_none(size.get('w')), 'height': int_or_none(size.get('h')),
-                           'http_headers': self._MOBILE_HEADERS})
+        if alone and covers:
+            dims = self._object(photo.get('ext_params') or photo.get('extParams'))
+            image = {'url': covers[0], 'alt_urls': covers[1:], 'ext': image_ext(covers[0]),
+                     'width': int_or_none(photo.get('width') or dims.get('w')),
+                     'height': int_or_none(photo.get('height') or dims.get('h')),
+                     'http_headers': self._MOBILE_HEADERS}
+            live = self._single_clip(photo, single)
+            if live:
+                image['live'] = live
+            images.append(image)
+        else:
+            alternatives = []
+            for other in layers[1:]:
+                secondary = {}
+                for key, urls, _, clip in self._atlas_rows(other):
+                    if key:
+                        secondary[key] = (urls, clip) if key not in secondary else None
+                alternatives.append(secondary)
+            primary = list(self._atlas_rows(atlas))
+            counts = Counter(row[0] for row in primary)
+            for key, urls, size, live in primary:
+                for secondary in alternatives:
+                    if counts[key] == 1 and (paired := secondary.get(key)):
+                        extra, clip = paired
+                        live = live or clip
+                        urls = _picture_urls([*urls, *extra])
+                # 只在快手公开图集目录补同编号 JPEG；签名地址、封面和其它目录不改。
+                if re.fullmatch(r'https?://[\w.-]+\.(?:yximgs|kwimgs)\.com/ufile/atlas/[\w-]+_\d+\.webp', urls[0], re.I):
+                    urls = [u[:-5] + '.jpg' for u in urls if u.endswith('.webp')] + urls
+                image = {'url': urls[0], 'alt_urls': urls[1:], 'ext': image_ext(urls[0]),
+                         'width': int_or_none(size.get('w')), 'height': int_or_none(size.get('h')),
+                         'http_headers': self._MOBILE_HEADERS}
+                if live:
+                    image['live'] = live
+                images.append(image)
         if not images:
             raise ExtractorError('快手图集里没有找到图片', expected=True)
-        music = atlas.get('music')
+
+        # photo.music 是曲库信息，时长、起点都可能不同。只用帖子自己给出的声音。
+        track = next((a for a in layers if a.get('music')), source) if not alone else source
+        audio = self._urls(track.get('music'), self._nodes(track, music=True) or self._nodes(track) or cdns)
         music_fmt = None
-        if isinstance(music, str) and music:
-            murl = music if music.startswith('http') else f'https://{cdns[0]}/{music.lstrip("/")}'
-            ext = determine_ext(murl, 'm4a')
-            music_fmt = {'format_id': 'music', 'url': murl, 'ext': ext, 'vcodec': 'none',
+        if audio:
+            ext = determine_ext(audio[0], 'm4a')
+            music_fmt = {'format_id': 'music', 'url': audio[0], 'url_candidates': audio, 'ext': ext, 'vcodec': 'none',
                          'acodec': 'mp3' if ext == 'mp3' else 'aac', 'format_note': '背景音乐',
                          'http_headers': self._MOBILE_HEADERS}
-        return gallery_info({**meta, 'thumbnail': traverse_obj(photo, ('coverUrls', 0, 'url', {url_or_none}))},
-                            images, music_fmt)
+            if alone and len(images) == 1 and not images[0].get('live') and ext == 'm4a':
+                meta['vd_photo_movie'] = True
+                # mtype 和 single.type 对普通配乐照片及实况可能相同，均不能推断网页下发了视频。
+                if single.get('type') == 3:
+                    meta['vd_still_soundtrack'] = True
+                meta['duration'] = (int_or_none(photo.get('duration')) or 0) / 1000 or None
+        return gallery_info({**meta, 'thumbnail': next(iter(covers), None)}, images, music_fmt)
 
 
 def _tiktok_images(aweme):
@@ -993,10 +1801,14 @@ def _tiktok_images(aweme):
     for path, key in ((('imagePost', 'images'), ('imageURL', 'urlList')),
                       (('image_post_info', 'images'), ('display_image', 'url_list'))):
         for img in traverse_obj(aweme, (*path, ..., {dict})) or []:
-            urls = [u for u in traverse_obj(img, (*key, ...)) or [] if url_or_none(u)]
+            keys = ('originImage', 'downloadURL', 'imageURL') if key[0] == 'imageURL' else ('origin_image', 'download_image', 'display_image')
+            urls = []
+            for field in keys:
+                group = _picture_urls(traverse_obj(img, (field, key[1], ...)) or [])
+                urls.extend(u for u in group if u not in urls)
             if not urls:
                 continue
-            urls.sort(key=lambda u: image_ext(u) != 'jpg')
+            urls = douyin_source.unmarked(urls) or urls
             out.append({'url': urls[0], 'alt_urls': urls[1:], 'ext': image_ext(urls[0]),
                         'width': int_or_none(img.get('imageWidth') or traverse_obj(img, ('display_image', 'width'))),
                         'height': int_or_none(img.get('imageHeight') or traverse_obj(img, ('display_image', 'height')))})
@@ -1103,14 +1915,15 @@ class XiaoHongShuNoteIE(InfoExtractor):
             if not shown:
                 continue
             token = '/'.join(shown.split('?')[0].split('/')[5:]).split('!')[0]
-            # 原图常常是 HEIC / PNG：要服务器转成原分辨率的 JPEG（imageView2/format/jpg，实测 4936×6581 原样给），
-            # 哪儿都能打开；转不了再要原文件，最后才是网页上的压缩图
-            urls = ([f'https://sns-img-bd.xhscdn.com/{token}?imageView2/format/jpg',
-                     f'https://ci.xiaohongshu.com/{token}?imageView2/format/jpg',
-                     f'https://sns-img-bd.xhscdn.com/{token}'] if token else []) + [shown]
+            # 先取未转码的图片（可能是 HEIC、PNG），备用全分辨率 JPEG，最后用网页上的显示图。
+            urls = ([f'https://sns-img-bd.xhscdn.com/{token}',
+                     f'https://sns-img-bd.xhscdn.com/{token}?imageView2/format/jpg',
+                     f'https://ci.xiaohongshu.com/{token}?imageView2/format/jpg'] if token else []) + [shown]
             out = {'url': urls[0], 'alt_urls': urls[1:], 'ext': 'jpg' if token else image_ext(shown, 'webp'),
                    'width': int_or_none(img.get('width')), 'height': int_or_none(img.get('height')),
                    'http_headers': self._HEADERS, 'thumb': url_or_none(img.get('urlPre')) or shown}
+            if token:
+                out['compressed'] = {'url': shown, 'ext': image_ext(shown, 'webp')}
             live = traverse_obj(img, ('stream', ('h264', 'h265'), ..., ('masterUrl', ('backupUrls', ...)),
                                       {url_or_none}), get_all=False)
             if img.get('livePhoto') and live:

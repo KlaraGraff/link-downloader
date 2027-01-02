@@ -1,5 +1,7 @@
 """下载历史、解析记录与分区。"""
 import json
+import os
+import re
 import parse_results as results
 
 
@@ -8,7 +10,34 @@ import parse_results as results
 def pixiv_gallery_tag(tag, count, numbers):
     """只有每一页都交付了才记作整部。部分选页不参与后续整部的去重。"""
     pages = {n for n in numbers if isinstance(n, int) and 1 <= n <= count}
-    return tag if len(pages) == count else f'选页 · {len(pages)}/{count} 张'
+    if len(pages) == count:
+        return tag
+    label = '压缩图选页' if tag.startswith('压缩图') else '选页'
+    return f'{label} · {len(pages)}/{count} 张'
+
+
+def gallery_record_tag(info, option, numbers, motion_pages):
+    """按实际交付的页码和类型标记。同一页可以同时有原图、视频和动态照片。"""
+    from app.core.gallery import save_parts
+    images = info['vd_gallery']
+    pages = {i for i in numbers if isinstance(i, int) and 1 <= i <= len(images)}
+    photos, videos, motion = save_parts(option.format)
+    available = {i for i, img in enumerate(images, 1) if (img.get('live') or {}).get('url')}
+    total = len(available) if videos and not (photos or motion) else len(images)
+    tag = option.tag
+    # 快手补全后的标签按实际保存的段数重算，选图可能只包含静图。
+    counted = re.search(r'（\d+ 段）$', tag)
+    if counted:
+        tag = tag[:counted.start()]
+    lives = pages & available
+    base = '图文 · 压缩图' if option.format.endswith('+compressed') else '图文'
+    if (motion or videos) and not lives:
+        tag = base
+    elif motion and lives - motion_pages:
+        tag = tag + '（部分已分开保存）' if lives & motion_pages else base + ' · 实况视频'
+    if counted and lives:
+        tag += f'（{len(lives)} 段）'
+    return tag if len(pages) == total else f'{tag} · 选图 {len(pages)}/{total} 张'
 
 
 def history_add(key, index, uri, size, suffix='', outputs=''):
@@ -26,6 +55,9 @@ def history_add(key, index, uri, size, suffix='', outputs=''):
     if count and info.get('extractor_key') == 'Pixiv':
         pages = (row.get('number') for row in meta.get('outputs', []) if row.get('role') == 'image')
         tag = pixiv_gallery_tag(tag, count, pages)
+    elif count and outputs:
+        motion_pages = {row.get('number') for row in meta['outputs'] if row.get('format') == 'MP.jpg'}
+        tag = gallery_record_tag(info, options[index], (row.get('number') for row in meta['outputs']), motion_pages)
     return bridge._history.add_record(video_key(info), v_title, bridge._core.platform_name(info), info.get('uploader') or '',
                         info.get('webpage_url') or '', tag + suffix, uri, int(size or 0), count=count,
                         meta=meta)
@@ -56,7 +88,7 @@ def output_identity(path):
 
 
 def history_outputs(row_id):
-    """只在手动上传一条记录时读成品清单。旧版只认识主文件的 URI。"""
+    """手动上传或补齐漫画时取成品清单。旧版只认识主文件的 URI。"""
     meta = bridge._history.details([row_id]).get(int(row_id), {})
     return json.dumps(meta.get('outputs'), ensure_ascii=False)
 
@@ -96,12 +128,34 @@ def history_targets(mode, kind, section, search):
     return json.dumps(bridge._history.targets(mode, kind, sec, search), ensure_ascii=False)
 
 
-def history_delete_selected(mode, kind, section, search, ids_json):
-    sec = None if int(section) < 0 else int(section)
+def _selected(ids_json):
     ids = json.loads(ids_json)
     if not isinstance(ids, list) or any(type(i) is not int for i in ids):
         raise ValueError('记录编号无效')
-    return json.dumps(bridge._history.delete_selected(mode, kind, sec, search, ids))
+    return ids
+
+
+def history_delete_selected(mode, kind, section, search, ids_json):
+    sec = None if int(section) < 0 else int(section)
+    return json.dumps(bridge._history.delete_selected(mode, kind, sec, search, _selected(ids_json)))
+
+
+def history_file_plan(section, search, ids_json):
+    sec = None if int(section) < 0 else int(section)
+    return json.dumps(bridge._history.download_files(sec, search, _selected(ids_json)), ensure_ascii=False)
+
+
+def remove_empty_album(folder, work):
+    """只用 rmdir 删除已核对作品号的空文件夹。多出任何文件、文件夹换成同名文件均不会删除。"""
+    if not re.fullmatch(r'[1-9][0-9]{0,19}', work) or not os.path.basename(folder).endswith(f' [Pixiv {work}]'):
+        return False
+    try:
+        if not os.path.isabs(folder) or os.path.realpath(folder) != os.path.abspath(folder):
+            return False
+        os.rmdir(folder)
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def history_sections():

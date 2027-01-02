@@ -15,6 +15,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -52,6 +53,9 @@ _PARSE_COLS = ('id', 'kind', 'pkey', 'title', 'orig_title', 'platform', 'uploade
                'section_id')
 
 
+_FRAMES = re.compile(r'(?<=p)\d+')        # 「1080p60」里的几帧，30 以下的不写
+
+
 def like_arg(search):
     """搜索词 → LIKE 的参数：% 和 _ 是 LIKE 的通配符，按字面搜要转义（SQL 里配 ESCAPE '\\'）。"""
     return '%' + search.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
@@ -73,7 +77,9 @@ def video_key(info):
     return key
 
 
-def pixiv_gallery_tag(count, total):
+def pixiv_gallery_tag(count, total, compressed=False):
+    if compressed:
+        return f'压缩图 · {total} 张' if count == total else f'压缩图 · {count}/{total} 张'
     return f'原图 · {total} 张' if count == total else f'选页 · {count}/{total} 张'
 
 
@@ -240,8 +246,29 @@ class History:
         if count and v.info.get('extractor_key') == 'Pixiv':
             meta['pixiv_pages'] = list(task.pick or range(1, count + 1))
             meta['pixiv_total'] = count
+            if task.compressed_gallery:
+                meta['pixiv_compressed'] = True
+        elif count and task.filepath and 'outputs' in meta:
+            # 选一张时的 filepath 是图片，其余时候是目录。按作品实际占用的位置合并。
+            meta['gallery_location'] = getattr(task, '_expected_name', '') or task.filepath
         return self.add_record(video_key(v.info), v.title, v.platform, v.uploader, v.info.get('webpage_url') or v.url,
                                task.tag, task.filepath, size, count=count, meta=meta)
+
+    def _carry_gallery(self, key, quality, count, meta):
+        """电脑版同目录补下图片 / 实况，保留之前的签名供查缺。上传的 outputs 仍只含本次任务的文件。"""
+        prev = self.conn.execute('SELECT filepath, meta FROM downloads WHERE vkey=? AND quality=? AND count=?',
+                                 (key, quality, count)).fetchone()
+        if not prev:
+            return
+        path, data = prev
+        old = details.loads(data)
+        if count > 1 and any(f['path'] == path for f in old.get('outputs', ())):
+            path = os.path.dirname(path)     # 旧版只选了一张
+        if os.path.normcase(old.get('gallery_location') or path) != os.path.normcase(meta['gallery_location']):
+            return
+        new = {(f['kind'], f['index']) for f in meta['outputs']}
+        meta['gallery_previous'] = [f for k in ('gallery_previous', 'outputs') for f in old.get(k, ())
+                                    if (f['kind'], f['index']) not in new]
 
     def _merge_pixiv(self, key, folder, meta, pages):
         """同一作品同一目录多次选页，合成一条记录。页码用于查缺页，上传仍只认下载时登记的文件签名。"""
@@ -263,7 +290,7 @@ class History:
         meta['outputs'] = [outputs[i] for i in sorted(outputs)]
         meta['pixiv_pages'] = sorted(picked)
         size = sum(outputs[i]['stamp'][2] if i in outputs else pages.get(i, 0) for i in picked)
-        return pixiv_gallery_tag(len(picked), total), len(picked), size
+        return pixiv_gallery_tag(len(picked), total, meta.get('pixiv_compressed')), len(picked), size
 
     def add_record(self, vkey, title, platform, uploader, url, quality, filepath, size, kind=VIDEO, count=0, meta=None):
         """写一条下载记录，返回记录 ID（手机版的 filepath 是系统分配的 content:// 地址）。meta：详细信息（details.collect）。
@@ -282,6 +309,8 @@ class History:
             if pages is not None:
                 quality, count, size = self._merge_pixiv(vkey, filepath, meta, pages)
             else:
+                if count and meta and meta.get('gallery_location'):
+                    self._carry_gallery(vkey, quality, count, meta)
                 # 同一视频同一清晰度只留最新一条
                 self.conn.execute('DELETE FROM downloads WHERE vkey=? AND quality=?', (vkey, quality))
             cur = self.conn.execute(
@@ -383,8 +412,8 @@ class History:
         row = self.conn.execute('SELECT id FROM sections WHERE builtin=1 AND platform=?', (key,)).fetchone()
         return row[0] if row else None
 
-    def lookup(self, info):
-        """这个视频下载过的记录（最新在前）：[{id, quality, filepath, ts, exists}]"""
+    def lookup(self, info, options=()):
+        """这个视频下载过的记录（最新在前）：[{id, quality, filepath, ts, exists}]。options：这次列着哪几种"""
         key = video_key(info)
         with self._lock:
             rows = self.conn.execute(
@@ -409,14 +438,33 @@ class History:
                 meta = metas[r['id']]
                 wanted = meta.get('pixiv_pages') or range(1, total + 1)
                 present = set(wanted).intersection(_pixiv_pages(r['filepath'], total))
-                r['exists'] = bool(present) and r['quality'] == pixiv_gallery_tag(len(present), total)
+                tag = pixiv_gallery_tag(len(present), total, meta.get('pixiv_compressed'))
+                r['exists'] = bool(present) and r['quality'] == tag
                 if present and not r['exists'] and len(present) < total:
-                    r['partial'] = pixiv_gallery_tag(len(present), total)
-        elif info.get('extractor_key') == 'PixivNovel' and (info.get('vd_novel') or {}).get('kind') == 'series':
+                    r['partial'] = tag
+        elif info.get('extractor_key') in ('PixivNovel', 'FanqieNovel') and (info.get('vd_novel') or {}).get('kind') == 'series':
             # 连载增加章节后仍可在历史中打开旧版，不能据此跳过新版。
-            from .core import novel_tag
+            from .core import build_options
+            now = [o.tag for o in build_options(info)]
             for r in recs:
-                r['exists'] = r['exists'] and r['quality'] == novel_tag(info['vd_novel'])
+                r['exists'] = r['exists'] and r['quality'] in now
+        elif (info.get('extractor_key') or '').startswith('Douyin'):
+            # 抖音的 60 帧，有时候查不到是几帧，就没有写：这次列着的只有一种对得上，就是它。不换成这次的叫法，下过的会再下一遍。
+            # 记的、这次的都知道是几帧，又对不上的，是两份：叫法一样的，也把几帧写上分开
+            def frames(tag, meta):
+                said = _FRAMES.search(tag)
+                n = float(said[0]) if said else meta.get('fps')
+                return n and max(n, 30)
+            metas = self.details(r['id'] for r in recs)
+            now = [(o.tag, frames(o.tag, details.collect(info, o))) for o in options]
+            for r in recs:
+                tag = r['quality'] or ''
+                was = frames(tag, metas.get(r['id'], {}))
+                same = [t for t, n in now if _FRAMES.sub('', t) == _FRAMES.sub('', tag) and not (was and n and abs(was - n) > 1)]
+                if len(same) == 1:
+                    r['quality'] = same[0]
+                elif not same and any(t == tag for t, _n in now):
+                    r['quality'] = re.sub(r'(?<=p)(?!\d)', f'{was:.0f}', tag, count=1)
         return recs
 
     @staticmethod
@@ -456,6 +504,39 @@ class History:
         with self._lock:
             return self.conn.execute(f"SELECT id, COALESCE(url,'') FROM {mode}" + clause +
                                      ' ORDER BY ts DESC, id DESC', args).fetchall()
+
+    def download_files(self, section, search, row_ids):
+        """手机确认「连文件一起删」后才取清单。没选中的记录可能也用到了同一页。
+
+        不按标题、文件夹或搜索结果猜文件名。编号不会复用，确认后新增的记录只参与保护。
+        """
+        ids = dict.fromkeys(int(i) for i in row_ids)
+        clause, args = self._scope('downloads', VIDEO, section, search)
+        with self._lock:
+            selected = {i for i, in self.conn.execute('SELECT id FROM downloads' + clause, args) if i in ids}
+            if not selected:
+                return {'rows': [], 'shared': []}
+            copies = self.conn.execute("SELECT id, vkey, filepath, meta FROM downloads WHERE COALESCE(kind,'video')='video'").fetchall()
+        rows, other, stamps = {}, set(), set()
+        for rid, key, path, raw in copies:
+            outputs = details.loads(raw).get('outputs')
+            if not isinstance(outputs, list) or not all(isinstance(f, dict) and isinstance(f.get('uri'), str) for f in outputs):
+                outputs = []
+            if rid in selected:
+                album = re.fullmatch(r'Pixiv:([1-9][0-9]{0,19})', key)
+                files = outputs if outputs and outputs[0]['uri'] == path else []
+                rows[rid] = {'id': rid, 'album': album[1] if album else '', 'files': files}
+            else:
+                other.add(path)
+                for f in outputs:
+                    other.add(f['uri'])
+                    # 真实路径的身份含设备和文件编号。只有内容摘要时，两份相同的副本不能算同一个文件。
+                    stamp = f.get('identity')
+                    if isinstance(stamp, str) and stamp.startswith('['):
+                        stamps.add(stamp)
+        shared = {f['uri'] for row in rows.values() for f in row['files']
+                  if f['uri'] in other or str(f.get('identity')) in stamps}
+        return {'rows': [rows[i] for i in ids if i in rows], 'shared': sorted(shared)}
 
     def delete_selected(self, mode, kind, section, search, row_ids):
         """只删除确认时选中且仍在当前范围的记录，保留文件和其他清晰度的归属信息。"""
@@ -587,10 +668,10 @@ class History:
             return True
 
     # ------------------------------------------------------------ 解析记录
-    def add_parse(self, kind, pkey, title, platform, uploader, url, info='', count=0, size=0):
+    def add_parse(self, kind, pkey, title, platform, uploader, url, info='', count=0, size=0, soon=False):
         """记一条解析记录，返回 ID。同一个视频 / 分享只留一条：再解析时更新时间和信息，改过的名字和所在分区保留。
-        网盘分享第一次解析时按平台放进内置的网盘分区。"""
-        with self._lock, self.conn:
+        网盘分享第一次解析时按平台放进内置的网盘分区。soon：一下子来很多条，先不等磁盘，都记好了叫一次 commit。"""
+        with self._lock, contextlib.nullcontext() if soon else self.conn:
             row = self.conn.execute('SELECT id FROM parses WHERE pkey=?', (pkey,)).fetchone()
             if row:
                 self.conn.execute('UPDATE parses SET kind=?, title=?, platform=?, uploader=?, url=?, info=?, count=?, size=?, '
@@ -603,8 +684,13 @@ class History:
                     'INSERT INTO parses (kind, pkey, title, platform, uploader, url, info, count, size, ts, section_id) '
                     'VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                     (kind, pkey, title, platform, uploader, url, info, count, size, time.time(), section)).lastrowid
-            self.conn.commit()
+            if not soon:
+                self.conn.commit()
             return rid
+
+    def commit(self):
+        with self._lock:
+            self.conn.commit()
 
     def video_source(self, *, key=None, row_id=None):
         """任务恢复只引用已有的视频解析记录。记录被清掉时不再找回原链接。"""
@@ -649,18 +735,16 @@ class History:
                                   [section_id, *ids])
                 self.conn.commit()
 
+    def _drop_parses(self, where='', args=()):
+        """只删历史。有效的解析缓存保留到过期或用户在设置中主动清空。"""
+        with self._lock, self.conn:
+            self.conn.execute('DELETE FROM parses' + where, args)
+
     def delete_parse(self, row_id):
-        with self._lock:
-            self.conn.execute('DELETE FROM parses WHERE id=?', (int(row_id),))
-            self.conn.commit()
+        self._drop_parses(' WHERE id=?', (int(row_id),))
 
     def clear_parses(self, kind=None):
-        with self._lock:
-            if kind:
-                self.conn.execute('DELETE FROM parses WHERE kind=?', (kind,))
-            else:
-                self.conn.execute('DELETE FROM parses')
-            self.conn.commit()
+        self._drop_parses(*(' WHERE kind=?', (kind,)) if kind else ())
 
     # ------------------------------------------------------------ 网盘批次
     def add_batch(self, provider, share_id, title, url, save_dir, task_ids):

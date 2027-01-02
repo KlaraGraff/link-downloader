@@ -128,6 +128,7 @@ imported_plain = _cookies.imported_plain
 _not_cookies = _cookies._not_cookies
 _encrypt_plain_cookies = _cookies._encrypt_plain_cookies
 folder_cookies = _cookies.folder_cookies
+login_marks = _cookies.login_marks
 cookie_file_names = _cookies.cookie_file_names
 SITE_PREFIX = _cookies.SITE_PREFIX
 adopt_stray_cookie_files = _cookies.adopt_stray_cookie_files
@@ -150,6 +151,7 @@ secure_covers = _extractors_api.secure_covers
 name_hls_audio = _extractors_api.name_hls_audio
 _AUDIO_CODECS = _extractors_api._AUDIO_CODECS
 one_list = _extractors_api.one_list
+same_one = _extractors_api.same_one
 _BOT_RE = _extractors_api._BOT_RE
 _BOT_WAIT = _extractors_api._BOT_WAIT
 _BOT_HOPELESS = _extractors_api._BOT_HOPELESS
@@ -182,7 +184,10 @@ _proto_rank = _quality._proto_rank
 _fair_rate = _quality._fair_rate
 pick_format = _quality.pick_format
 HDR_ONLY_MSG = _quality.HDR_ONLY_MSG
+_listed = _quality._listed
 hdr_only = _quality.hdr_only
+needs_hdr = _quality.needs_hdr
+relist = _quality.relist
 _res_name = _quality._res_name
 GALLERY_TAG = _quality.GALLERY_TAG
 is_gallery = _quality.is_gallery
@@ -193,10 +198,22 @@ novel_tag = _quality.novel_tag
 gallery_summary = _quality.gallery_summary
 short_summary = _quality.short_summary
 preview_note = _quality.preview_note
+unseen = _quality.unseen
+gate = _quality.gate
+mark_unseen = _quality.mark_unseen
+need_verify = _quality.need_verify
+which_file = _quality.which_file
+called = _quality.called
+wanted = _quality.wanted
+renewed_formats = _quality.renewed_formats
+best_res = _quality.best_res
+got_less = _quality.got_less
+wants_more = _quality.wants_more
 gallery_options = _quality.gallery_options
 GIF_LIMIT = _quality.GIF_LIMIT
 gif_options = _quality.gif_options
 build_options = _quality.build_options
+pick_by_preference = _quality.pick_by_preference
 
 SUB_ZH = _subtitles.SUB_ZH
 SUB_NAMES = _subtitles.SUB_NAMES
@@ -216,6 +233,10 @@ has_danmaku = _subtitles.has_danmaku
 
 ParsedVideo = _parser.ParsedVideo
 needs_queue = _parser.needs_queue
+try_now = _parser.try_now
+moved = _parser.moved
+at_hand = _parser.at_hand
+verified = _parser.verified
 Parser = _parser.Parser
 
 QUEUED = _tasks.QUEUED
@@ -233,6 +254,8 @@ DownloadTask = _tasks.DownloadTask
 gallery_items = _gallery.gallery_items
 picked_label = _gallery.picked_label
 gallery_files = _gallery.gallery_files
+renewed_files = _gallery.renewed_files
+keep_lives = _gallery.keep_lives
 gallery_paths = _gallery.gallery_paths
 IMAGE_EXTS = _gallery.IMAGE_EXTS
 VIDEO_EXTS = _gallery.VIDEO_EXTS
@@ -262,14 +285,14 @@ __all__ = (
     'YUANBAO_PAGE', 'needs_login', 'site_cookies_fresh', 'site_logged_in', 'login_saved', 'friendly_error',
     'worth_retry', 'retry_reason', 'OUTDATED_TEXT', 'OUTDATED_LATEST_TEXT', 'parse_message', 'JS_RUNTIME_TEXT',
     'ensure_js_runtime', 'looks_outdated', 'base_options', 'BROWSER_COOKIE_TTL', 'browser_mode_cookies',
-    'COOKIE_DIR', 'imported_plain', 'folder_cookies', 'cookie_file_names', 'SITE_PREFIX',
+    'COOKIE_DIR', 'imported_plain', 'folder_cookies', 'login_marks', 'cookie_file_names', 'SITE_PREFIX',
     'adopt_stray_cookie_files', 'ydl_opener', 'pick_fast_urls', 'page_fetch', 'new_ydl', 'tidy_live', 'secure_covers',
-    'name_hls_audio', 'one_list', 'past_bot_check', 'extract', 'QualityOption', 'CODEC_PREFS', 'codec_family',
-    'short_side', 'fmt_size', 'fmt_rate', 'pick_format', 'HDR_ONLY_MSG', 'hdr_only', 'GALLERY_TAG', 'is_gallery',
+    'name_hls_audio', 'one_list', 'same_one', 'past_bot_check', 'extract', 'QualityOption', 'CODEC_PREFS', 'codec_family',
+    'short_side', 'fmt_size', 'fmt_rate', 'pick_format', 'pick_by_preference', 'HDR_ONLY_MSG', 'hdr_only', 'needs_hdr', 'relist', 'GALLERY_TAG', 'is_gallery',
     'is_novel', 'novel_saved', 'novel_summary', 'novel_tag',
-    'gallery_summary', 'short_summary', 'preview_note', 'gallery_options', 'GIF_LIMIT', 'gif_options', 'build_options', 'SUB_ZH',
+    'gallery_summary', 'short_summary', 'preview_note', 'unseen', 'gate', 'mark_unseen', 'need_verify', 'which_file', 'called', 'wanted', 'renewed_formats', 'best_res', 'got_less', 'wants_more', 'gallery_options', 'GIF_LIMIT', 'gif_options', 'build_options', 'SUB_ZH',
     'SUB_NAMES', 'LYRICS', 'sub_name', 'subs_label', 'pick_subtitles', 'fix_hls_subs', 'BURNED_MARK', 'has_danmaku', 'ParsedVideo',
-    'needs_queue', 'Parser', 'QUEUED', 'RUNNING', 'MERGING', 'PAUSED', 'DONE', 'EXISTS', 'FAILED', 'CANCELED',
-    'STATUS_TEXT', 'DownloadTask', 'gallery_items', 'picked_label', 'gallery_files', 'gallery_paths', 'IMAGE_EXTS',
+    'needs_queue', 'try_now', 'moved', 'at_hand', 'verified', 'Parser', 'QUEUED', 'RUNNING', 'MERGING', 'PAUSED', 'DONE', 'EXISTS', 'FAILED', 'CANCELED',
+    'STATUS_TEXT', 'DownloadTask', 'gallery_items', 'picked_label', 'gallery_files', 'renewed_files', 'keep_lives', 'gallery_paths', 'IMAGE_EXTS',
     'VIDEO_EXTS', 'sniff_ext', 'existing_variant', 'fetch_file', 'LIVE_CUT', 'LIVE_REFUSED', 'DownloadManager',
 )

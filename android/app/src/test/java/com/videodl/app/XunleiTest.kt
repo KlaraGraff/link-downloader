@@ -6,6 +6,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class XunleiTest {
+    @Test fun distinguishMissingProfilesFromOtherLoginErrors() {
+        val unsupported = xunleiLoginHint(IllegalStateException("MULTI_PROFILE"))
+        assertTrue(unsupported, "不支持" in unsupported && "电脑版" in unsupported)
+        val unknown = xunleiLoginHint(IllegalStateException("private detail"))
+        assertTrue(unknown, "重试" in unknown && "不支持" !in unknown && "private detail" !in unknown)
+    }
+
     private val profile = "0123456789abcdef0123456789abcdef"
     private val origin = "https://pan.xunlei.com"
     private fun request(op: String) = JSONObject().put("op", op).put("id", "reply1")
@@ -89,6 +96,42 @@ class XunleiTest {
             assertNull(exchange.receive(first, true, origin, req.url, """{"status":"OK"}""") { fail() })
             assertEquals(req.op, 1, sent)
             assertEquals(req.op, error, interrupted?.optString("error"))
+        }
+    }
+
+    /** 请求还没交给网页就出了错：云盘上什么都没动过，要照实说，引擎才敢重来。交出去以后跳到别的网页也不能这么说（X-192） */
+    @Test fun aRequestThatWasNeverSentSaysSo() {
+        for ((raw, error) in listOf(magnet("magnetSave") to "magnetPending", transfer("stage") to "restore")) {
+            val req = XunleiRequest.parse(raw)!!
+            val exchange = XunleiExchange(req)
+            fun told(code: String) = exchange.outcome(xunleiError(code)).getString("error")
+            for (code in listOf("timeout", "browser", "network", "origin")) assertEquals(code, "unsent", told(code))
+            for (code in listOf("login", "operation")) assertEquals(code, told(code))
+            assertNull(exchange.pageStarted(req.url))
+            exchange.receive(Any(), true, origin, req.url, "ready") {}
+            for (code in listOf("timeout", "browser", "network")) assertEquals(code, told(code))
+            assertEquals(error, exchange.pageStarted("https://i.xunlei.com/login")?.optString("error"))
+            assertEquals("timeout", told("timeout"))
+            assertEquals("unsent", req.result("""{"error":"unsent"}""").getString("error"))
+        }
+        val away = XunleiExchange(XunleiRequest.parse(transfer("stage"))!!)
+        assertEquals("origin", away.pageStarted("https://i.xunlei.com/login")?.optString("error"))
+    }
+
+    /** 暂停时引擎叫停：还没交给网页的马上回「没有发出去」；正在往云盘上写的先不关，等它回话，再叫停一次才关（X-192） */
+    @Test fun stoppingAWriteWaitsForItsAnswer() {
+        for (raw in listOf(magnet("magnetSave"), transfer("stage"), transfer("saved"), link())) {
+            val req = XunleiRequest.parse(raw)!!
+            val early = XunleiExchange(req)
+            assertEquals(req.op, "unsent", early.outcome(early.cancel()!!).getString("error"))
+            val exchange = XunleiExchange(req)
+            val page = Any()
+            exchange.receive(page, true, origin, req.url, "ready") {}
+            val writes = req.op == "stage" || req.op == "magnetSave"
+            assertEquals(req.op, writes, exchange.cancel() == null)
+            if (!writes) continue
+            assertEquals("space", exchange.receive(page, true, origin, req.url, """{"error":"space"}""") {}?.optString("error"))
+            assertEquals("timeout", exchange.outcome(exchange.cancel()!!).getString("error"))
         }
     }
 

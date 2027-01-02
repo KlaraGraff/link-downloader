@@ -2,13 +2,13 @@
 import os
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
-from . import core, ffprog, icons, theme, logsafe, ui
+from . import core, explain, ffprog, human_check, icons, theme, logsafe, ui
 from .cloud_ui import task_cloud_text
 from .theme import c
 from .ui import Card, HLine, IconButton, PlatformTag, ProgressLine
 from .widgets import CoverView, ElidedLabel, ShrinkLabel, cover_url
 from .fmt import fmt_duration, fmt_speed
-from .ui_kit import label, restyle
+from .ui_kit import button, label, restyle
 from .result_card import will_burn
 
 
@@ -37,6 +37,8 @@ class TaskView(Card):
         self.note = label('', 'st_warn', wrap=True)         # 下完以后的说明，单独一行、完整显示
         self.note.hide()
         self.hint = None                                    # 第一次下到弹幕版、字幕时的说明（见 TaskHint）
+        self.verify = button('去验证', self._verify, 'link', explain.VERIFY_TIP, 'user')     # 因为要人机验证才失败的
+        self.verify.hide()
         self.name = None
         self.cover = None
         btns = QHBoxLayout()
@@ -58,6 +60,7 @@ class TaskView(Card):
             top.addWidget(self.tag)
             top.addWidget(self.status)
             top.addWidget(self.detail, 1)
+            top.addWidget(self.verify)
             top.addLayout(btns)
             self._line = top
             v.addLayout(top)
@@ -92,6 +95,7 @@ class TaskView(Card):
             bottom.setSpacing(8)
             bottom.addWidget(self.status)
             bottom.addWidget(self.detail, 1)
+            bottom.addWidget(self.verify)
             self._line = bottom
             col.addLayout(bottom)
             col.addWidget(self.note)
@@ -101,6 +105,15 @@ class TaskView(Card):
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self.customContextMenuRequested.connect(lambda pos: win._task_menu(self.task, self.mapToGlobal(pos)))
         self.refresh()
+
+    def _verify(self):
+        task = self.task
+        if task.status != core.FAILED:
+            return
+        if page := task.fanqie_gate():
+            self.win.verify_for_url(task.video.url, page, task=task)
+        elif human_check.asked(task.error, task.video.url):
+            self.win.verify_for_url(task.video.url)
 
     def resizeEvent(self, e):
         super().resizeEvent(e)
@@ -206,6 +219,12 @@ class TaskView(Card):
             self.detail.set_full_text(detail, raw or None, more)
 
         status = core.STATUS_TEXT.get(s, s)
+        resume = ''
+        if task.novel_cache and s in (core.PAUSED, core.FAILED):
+            count = task.video.info['vd_novel']['count']
+            saved = round(task.progress * count)
+            if saved:
+                resume = f'从第 {saved + 1} 章继续' if saved < count else '章节已齐，继续生成文件'
         if clip_wait:
             status = '正在下载片段…'
         elif rec:
@@ -213,11 +232,18 @@ class TaskView(Card):
         elif s == core.RUNNING:
             stage = '正在停下来…' if task._stop else task.retry or task.stage
             status = f'{task.progress * 100:.0f}%' + (f' · {stage}' if stage else '')
+        elif s == core.PAUSED and task.option.kind == 'text':
+            if resume:
+                status = '已暂停，' + resume
+            elif not task.novel_cache:
+                status = '已暂停，继续时从头下'
         elif s == core.MERGING and task.stage:
             status = '正在停下来…' if task._stop else task.stage + (ffprog.post_text(post, task.post_eta) or '…')
         if s == core.FAILED and task.error:
-            status = f'失败：{logsafe.redact(task.error)}'
-            if task.recovery and task.filepath:
+            status = f'失败：{explain.offer(logsafe.redact(task.error))}'
+            if resume:
+                status += f'（重试时{resume}）'
+            elif task.recovery and task.filepath:
                 status += '（右键打开所在文件夹查看原文件，重试只继续处理）'
             elif task.downloaded and task.files.has_temp() and task.error != core.NO_PLACE:
                 # 有人点开里面的半成品，以为下到的视频没有声音
@@ -237,6 +263,8 @@ class TaskView(Card):
             self.status.setWordWrap(failed)
             self.detail.setVisible(not failed)
             self._line.setStretchFactor(self.status, 1 if failed else 0)
+        if changed('verify', failed and bool(task.fanqie_gate() or human_check.asked(task.error, task.video.url))):
+            self.verify.setVisible(seen['verify'])
 
         done = s in (core.DONE, core.EXISTS)
         b1 = {core.QUEUED: ('pause', '暂停'), core.RUNNING: ('pause', '暂停'), core.PAUSED: ('play', '继续'),
@@ -271,8 +299,7 @@ class TaskHint(QWidget):
              '以后下 B站 视频不带弹幕（输入框下面的「弹幕」关掉了）。刚才这个视频：再点一次「下载」，就是没有弹幕的'),
             ('以后两个都留', 'keep_original', True, '以后原视频和弹幕版都会留下（设置 → 字幕与弹幕 里可以改）'),
             ('就要弹幕版', '', None, '')]),
-        'subs': ('字幕存成了和视频同名的 .srt 文件，放在一起：用 PotPlayer、VLC、MPC-HC 打开视频会自动显示。'
-                 'Windows 自带的播放器要在字幕菜单里手动选这个文件。', [
+        'subs': ('字幕{formats}和视频保存在一起。播放器没自动显示时，在字幕菜单中选择对应文件。', [
                      ('以后把字幕放进视频文件里', 'embed_subs', True,
                       '以后下载的字幕会放进视频文件里，在播放器的字幕菜单里开关（设置 → 字幕与弹幕 里可以改）'),
                      ('知道了，不再提示', '', None, '')]),
@@ -282,12 +309,15 @@ class TaskHint(QWidget):
         super().__init__()
         self.win, self.task = win, task
         text, buttons = self.KINDS[task.hint]
+        if task.hint == 'subs':
+            formats = {os.path.splitext(path)[1].lower() for path, kind in task.attachments.items() if kind == 'subtitle'}
+            names = '、'.join(sorted(formats & {'.srt', '.vtt'}))
+            text = text.format(formats=f'（{names}）' if names else '')
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(4)
         v.addWidget(label(text, 'metaStrong', wrap=True))
-        row = QHBoxLayout()
-        row.setSpacing(14)
+        row = ui.TagFlow(spacing=14)
         self.buttons = []
         for text, key, value, said in buttons:
             b = QPushButton(text)
@@ -296,7 +326,6 @@ class TaskHint(QWidget):
             b.clicked.connect(lambda _=False, k=key, x=value, t=said: self._pick(k, x, t))
             self.buttons.append(b)
             row.addWidget(b)
-        row.addStretch(1)
         v.addLayout(row)
 
     def _pick(self, key, value, said):

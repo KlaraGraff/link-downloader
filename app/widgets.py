@@ -1,13 +1,16 @@
 """自定义控件：单行省略文本、封面缩略图（含后台加载）、封面预览窗口。"""
+import contextlib
 import logging
 import hashlib
 import os
 import re
+import tempfile
 import threading
+import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import QObject, QRectF, Qt, Signal
+from PySide6.QtCore import QBuffer, QEvent, QIODevice, QObject, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
 
@@ -69,6 +72,76 @@ class ShrinkLabel(ElidedLabel):
         self.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Preferred)
 
 
+class LinkPress(QObject):
+    """网址长按复制。详情保留鼠标选字和键盘打开，触屏短按只在详情里打开。"""
+
+    def __init__(self, label, copy, tap=None):
+        super().__init__(label)
+        self.copy, self.tap = copy, tap
+        self.start = None
+        self.touch = False
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.timeout.connect(self._held)
+        self.quiet_until = 0            # 系统可能在触屏松手时再补发一次右键
+        label.setAttribute(Qt.WA_AcceptTouchEvents)
+        label.installEventFilter(self)
+
+    def _held(self):
+        self.start = None
+        self.copy()
+
+    def _cancel(self):
+        self.timer.stop()
+        self.start = None
+
+    def eventFilter(self, label, event):
+        kind = event.type()
+        if kind in (QEvent.Hide, QEvent.TouchCancel, QEvent.WindowDeactivate, QEvent.UngrabMouse):
+            self._cancel()
+            self.touch = False
+        elif kind == QEvent.ContextMenu and (self.touch or time.monotonic() < self.quiet_until):
+            event.accept()
+            return True
+        elif kind in (QEvent.MouseButtonPress, QEvent.MouseMove, QEvent.MouseButtonRelease,
+                      QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd):
+            touch = kind in (QEvent.TouchBegin, QEvent.TouchUpdate, QEvent.TouchEnd)
+            if touch:
+                event.accept()
+                if event.pointCount() != 1:
+                    self._cancel()
+                    self.touch = kind != QEvent.TouchEnd
+                    return True
+                pos = event.point(0).position().toPoint()
+            else:
+                if self.touch:
+                    return True
+                if kind == QEvent.MouseButtonPress:
+                    self.quiet_until = 0    # 用户重新按下鼠标，保留右键菜单
+                if kind != QEvent.MouseMove and event.button() != Qt.LeftButton:
+                    return False
+                pos = event.position().toPoint()
+            if kind in (QEvent.MouseButtonPress, QEvent.TouchBegin):
+                self.start, self.touch = pos, touch
+                self.timer.start(QGuiApplication.styleHints().mousePressAndHoldInterval())
+            elif self.start is not None and (not label.rect().contains(pos) or
+                                             (pos - self.start).manhattanLength() >= QGuiApplication.styleHints().startDragDistance()):
+                self._cancel()
+            if kind in (QEvent.MouseButtonRelease, QEvent.TouchEnd):
+                tap = self.start is not None
+                self._cancel()
+                if touch:
+                    self.touch = False
+                    self.quiet_until = time.monotonic() + 0.45
+                    if tap and self.tap:
+                        self.tap()
+                elif not tap and not label.hasSelectedText():   # 长按、移出后松手都不能再打开
+                    return True
+            if touch or (not self.tap and kind != QEvent.MouseMove):
+                return True
+        return False
+
+
 class TitleLink(ShrinkLabel):
     """能点的标题：鼠标移上去出下划线，点一下发出 clicked。只有字的地方能点"""
     clicked = Signal()
@@ -116,6 +189,11 @@ class CoverView(QWidget):
         self._pm = pm
         self.setCursor(Qt.PointingHandCursor if pm else Qt.ArrowCursor)
         self.update()
+
+    def set_avatar(self, pm):
+        if pm and not pm.isNull():
+            side = min(pm.width(), pm.height())
+            self.set_pixmap(pm.copy((pm.width() - side) // 2, (pm.height() - side) // 2, side, side))
 
     def set_placeholder(self, text):
         self._text = text
@@ -339,35 +417,54 @@ def cover_url(info):
 
 
 def safe_filename(name, limit=80):
-    name = re.sub(r'[\\/:*?"<>|\r\n\t]+', ' ', name or '').strip().strip('.')
-    return (name[:limit].rstrip() or 'cover')
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', ' ', name or '').strip().strip('.')
+    return name.encode('utf-16-le', 'ignore')[:limit * 2].decode('utf-16-le', 'ignore').rstrip() or 'cover'
 
 
-def save_cover_bytes(data, out_dir, title):
+def save_cover_bytes(data, out_dir, title, groups=()):
     """把封面原图保存为 JPG（本来就是 JPG 时原样写入，不二次压缩），返回保存路径。"""
-    os.makedirs(out_dir, exist_ok=True)
-    base = os.path.join(out_dir, f'{safe_filename(title)} [封面]')
-    path, n = base + '.jpg', 1
-    while os.path.exists(path):
-        n += 1
-        path = f'{base} ({n}).jpg'
-    if data[:3] == b'\xff\xd8\xff':
-        with open(path, 'wb') as f:
-            f.write(data)
-    else:
+    from . import task_files
+    if data[:3] != b'\xff\xd8\xff':
         img = QImage.fromData(data)
-        if img.isNull() or not img.convertToFormat(QImage.Format_RGB32).save(path, 'JPG', 95):
+        buf = QBuffer()
+        if img.isNull() or not buf.open(QIODevice.WriteOnly) or not img.convertToFormat(QImage.Format_RGB32).save(buf, 'JPG', 95):
             raise OSError('封面图片转换失败')
-    return path
+        data = bytes(buf.data())
+    folder = os.path.join(out_dir, *groups)
+    task_files.TaskFiles(out_dir).makedirs(folder)
+    base = os.path.join(folder, f'{safe_filename(title, 170)} [封面]')
+    # 最近下载和解析卡片可以同时保存。写完再以不覆盖的方式改名，同名的各自编号。
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile('wb', dir=folder, prefix='.vd-cover-', suffix='.part', delete=False) as out:
+            stat = os.fstat(out.fileno())
+            tmp, identity = out.name, [stat.st_dev, stat.st_ino]
+            out.write(data)
+        stamp = task_files.signature(tmp)
+        if not stamp or stamp[:2] != identity or stamp[2] != len(data):
+            raise OSError('封面没有完整写入，请检查保存位置')
+        for n in range(1, 10001):
+            path = f'{base}.jpg' if n == 1 else f'{base} ({n}).jpg'
+            try:
+                task_files._move_new(tmp, path)
+                return path
+            except FileExistsError:
+                continue
+        raise OSError('同名文件过多，请更换保存目录')
+    finally:
+        if tmp and (task_files.signature(tmp) or [])[:2] == identity:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
 
 
 class CoverDialog(Modal):
     """封面大图预览，可保存或复制。"""
 
-    def __init__(self, data, title, out_dir, parent=None):
+    def __init__(self, data, title, out_dir, parent=None, groups=()):
         super().__init__(parent)
         self.setWindowTitle('封面预览')
         self.data, self.title, self.out_dir = data, title, out_dir
+        self.groups = groups
         self.saved_path = None
         img = QImage.fromData(data)
         self.img = img
@@ -386,7 +483,7 @@ class CoverDialog(Modal):
         v.addWidget(pic)
         fmt = 'JPG' if data[:3] == b'\xff\xd8\xff' else ('PNG' if data[:4] == b'\x89PNG' else
                                                           ('WEBP' if data[8:12] == b'WEBP' else '图片'))
-        info = QLabel(f'{img.width()} × {img.height()} · {fmt} · {len(data) / 1024:.0f} KB')
+        info = self.info = QLabel(f'{img.width()} × {img.height()} · {fmt} · {len(data) / 1024:.0f} KB')
         info.setObjectName('hint')
         h = QHBoxLayout()
         h.addWidget(info)
@@ -408,5 +505,9 @@ class CoverDialog(Modal):
         self.sender().setText('已复制')
 
     def _save(self):
-        self.saved_path = save_cover_bytes(self.data, self.out_dir, self.title)
+        try:
+            self.saved_path = save_cover_bytes(self.data, self.out_dir, self.title, self.groups)
+        except OSError:
+            self.info.setText('保存失败，请检查保存位置后重试')
+            return
         self.accept()

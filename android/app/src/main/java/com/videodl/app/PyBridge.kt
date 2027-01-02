@@ -4,10 +4,16 @@ import android.content.Context
 import com.chaquo.python.Python
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /** 解析要多等一会儿时（YouTube 拦了一下，自动再试），Python 叫一声：把这句话显示在卡片上。返回 false：卡片已经移除了，不用再试 */
-fun interface ParseNote {
+interface ParseNote {
+    fun stopped(): Boolean
     fun show(text: String): Boolean
+}
+
+fun interface KsStop {
+    fun stopped(): Boolean
 }
 
 /** 调用 Python 端（android_bridge.py → 复用电脑版的解析核心）。 */
@@ -37,12 +43,52 @@ object PyBridge {
     /** 后台预先加载 yt-dlp（第一次解析就不用等了），返回用了几秒 */
     fun preload(): Double = module.callAttr("preload").toDouble()
 
+    internal fun favorites(request: String): String = module.callAttr("favorites", request).toString()
+
     /** 要单独排队慢慢解析的链接（抖音：请求得太快会被要求人机验证） */
     fun needsQueue(url: String): Boolean = module.callAttr("needs_queue", url).toBoolean()
 
-    /** probe=false：从选集加入的视频，不用再查一遍所属合集。 */
-    fun parse(url: String, probe: Boolean, playlet: String, privatePick: String, note: ParseNote): JSONObject =
-        JSONObject(module.callAttr("parse", url, probe, note, playlet, privatePick).toString())
+    /** 一起加进来的这些链接，各自怎么解析（app/pacing.py）。[reuse]：哪几个可以用以前留着的结果：[[第几个, 要不要所属的合集, 是不是解析完就下载], …] */
+    internal fun planBatch(urls: List<String>, reuse: JSONArray): List<Place> {
+        val rows = JSONArray(module.callAttr("plan_batch", JSONArray(urls).toString(), reuse.toString()).toString())
+        return List(rows.length()) { i -> rows.getJSONArray(i).let { Place(it.getString(0), it.getInt(1), it.getString(2), it.getInt(3)) } }
+    }
+
+    /** 队里轮到这个链接了：还要等几秒，0 = 现在就开始。busy：这一队里正在解析的有几个 */
+    fun turn(url: String, site: String, many: Int, busy: Int): Double = module.callAttr("turn", url, site, many, busy).toDouble()
+
+    /** 用户自己点了再试这几个：里面有抖音的，前面碰到人机验证歇着的就不接着歇 */
+    fun tryNow(urls: List<String>, resuming: List<String>) {
+        module.callAttr("try_now", JSONArray(urls).toString(), JSONArray(resuming).toString())
+    }
+
+    /** 换了网络：在原来那个网络上要人机验证、歇着的都不算数了 */
+    fun moved() { module.callAttr("moved") }
+
+    /** 网站正要人机验证，这几个里哪些照样解析得出来：信息手里已经有了的 */
+    fun atHand(urls: List<String>): Set<String> =
+        JSONArray(module.callAttr("at_hand", JSONArray(urls).toString()).toString()).let { a -> List(a.length()) { a.getString(it) }.toSet() }
+
+    /** probe=false：从选集加入的视频，不用再查一遍所属合集。more：后面还有别的要解析 */
+    fun parse(url: String, probe: Boolean, playlet: String, privatePick: String, more: Boolean, note: ParseNote): JSONObject =
+        JSONObject(module.callAttr("parse", url, probe, note, playlet, privatePick, more).toString())
+
+    /** 以前解析过、结果还留着的，直接拿来用，不问网站（app/parse_cache.py，X-204）。和 [parse] 给的一样，用完要 [releaseParsed]。
+     *  [fresh]：视频地址也得没过期。返回 null：正好没有了、读不出来，要照常去解析 */
+    fun recall(url: String, probe: Boolean, fresh: Boolean, playlet: String): JSONObject? =
+        module.callAttr("recall", url, probe, fresh, playlet).toString().takeIf { it.isNotEmpty() }?.let(::JSONObject)
+    /** 留着的不要了：只要 [site] 这个网站的，空的是全部 */
+    fun forgetParsed(site: String) { module.callAttr("forget_parsed", site) }
+
+    // 解析结果留在手机上（KeptResults.kt）
+    fun keptIds() = JSONArray(module.callAttr("kept_ids", true).toString())
+    fun keepOrder(ids: String, rest: String): Boolean = module.callAttr("keep_order", ids, rest).toBoolean()
+    fun keepResult(sid: String, head: String, whole: Boolean, key: String, sheet: String): Boolean =
+        module.callAttr("keep_result", sid, head, whole, key, sheet).toBoolean()
+    /** {head, result?}。result 和 [parse] 给的一样，用完要 [releaseParsed] */
+    fun keptOpen(sid: String): JSONObject? = module.callAttr("kept_open", sid).toString().takeIf { it.isNotEmpty() }?.let(::JSONObject)
+    fun keptDropPixiv() = JSONArray(module.callAttr("kept_drop_pixiv").toString())
+    fun keptLeave() { module.callAttr("kept_leave") }
 
     fun directMedia(key: String, choice: String): String = module.callAttr("direct_media_url", key, choice).toString()
 
@@ -64,9 +110,24 @@ object PyBridge {
 
     fun collectionEntries(key: String): JSONObject = JSONObject(module.callAttr("collection_entries", key).toString())
 
+    fun completeKsLive(key: String, url: String, text: String, confirmed: Boolean): JSONObject =
+        JSONObject(module.callAttr("complete_ks_live", key, url, text, confirmed).toString())
+
+    fun ksSettings(): JSONObject = JSONObject(module.callAttr("ks_settings").toString())
+    fun saveKsSettings(endpoint: String, auto: Boolean): JSONObject =
+        JSONObject(module.callAttr("ks_settings", endpoint, auto).toString())
+    fun autoKsLive(key: String, url: String, endpoint: String, stop: KsStop): JSONObject =
+        JSONObject(module.callAttr("auto_ks_live", key, url, endpoint, stop).toString())
+
     /** B站 列表（UP 主主页 / 收藏夹…）的选集面板换来源：{entries, source} 或 {error} */
     fun collectionMore(key: String, source: String, cursor: String, urls: String): JSONObject =
         JSONObject(module.callAttr("collection_more", key, source, cursor, urls).toString())
+
+    fun acceptSources(key: String, source: String, items: JSONArray): List<EpisodeSource> =
+        episodeSources(JSONArray(module.callAttr("accept_sources", key, source, items.toString()).toString()))
+
+    fun acceptSeriesPage(key: String, source: String, previous: Int, result: JSONObject) =
+        module.callAttr("accept_series_page", key, source, previous, result.toString()).toBoolean()
 
     fun collectionSwitch(key: String, source: String): JSONObject =
         JSONObject(module.callAttr("collection_switch", key, source).toString())
@@ -76,6 +137,11 @@ object PyBridge {
 
     /** 我的 B站 收藏夹（要登录）：{playlist} 或 {error} */
     fun biliFavorites(): JSONObject = JSONObject(module.callAttr("bili_favorites").toString())
+    fun importKsCatalog(text: String): JSONObject = JSONObject(module.callAttr("import_ks_catalog", text).toString())
+    fun douyinFavorites(): JSONObject = JSONObject(module.callAttr("douyin_favorites").toString())
+    fun fanqieShelf(refresh: Boolean): JSONObject = JSONObject(module.callAttr("fanqie_shelf", refresh).toString())
+    fun fanqieShelfCurrent(account: String): Boolean = module.callAttr("fanqie_shelf_current", account).toBoolean()
+    fun verifyDouyinFavorites(key: String): JSONObject = JSONObject(module.callAttr("verify_douyin_favorites", key).toString())
 
     /** 新手帮助（app/help_guide.py，和电脑版共用）：{qq, qq_text, tour, usage, faq}，每条是 [标题, 正文] */
     fun helpJson(): JSONObject = JSONObject(module.callAttr("help_json").toString())
@@ -83,6 +149,11 @@ object PyBridge {
     /** pick：图文帖只下这几张（「1,3,7」）；空 = 全部 */
     fun download(key: String, choice: String, outDir: String, cb: DownloadCallback, wantSubs: Boolean, pick: String = ""): JSONObject =
         JSONObject(module.callAttr("download", key, choice, outDir, cb, wantSubs, pick).toString())
+
+    fun tagMp3(key: String, path: String): String = module.callAttr("tag_mp3", key, path).toString()
+
+    internal fun extractMotionVideo(source: String, destination: String): JSONObject =
+        JSONObject(module.callAttr("extract_motion_video", source, destination).toString())
 
     fun videoResumeToken(key: String, choice: String): String =
         module.callAttr("video_resume_token", key, choice).toString()
@@ -106,6 +177,14 @@ object PyBridge {
     /** 抓评论区并导出到 outRoot（见 android_bridge.comments_fetch） */
     fun commentsFetch(url: String, opts: String, outRoot: String, cb: CommentCallback, ytKey: String = ""): JSONObject =
         JSONObject(module.callAttr("comments_fetch", url, opts, outRoot, cb, ytKey).toString())
+
+    /** 「去验证」：拦人的是哪个网页（page），在网页里跑什么看得出还停在验证上（look）。见 [VERIFY_SITES] */
+    fun verifyStart(site: String, url: String, page: String): JSONObject = JSONObject(module.callAttr("verify_start", site, url, page).toString())
+
+    /** 用户自己在网页（page）里做完了人机验证。cookies：{域名: {名字: 值}}，只放在内存里。什么都没有接到（网页没打开）的，返回 {error} */
+    fun verified(site: String, cookies: String, page: String): JSONObject = JSONObject(module.callAttr("verified", site, cookies, page).toString())
+    /** 「再查一次」还是没查到，原来的结果留着：记下这一次说的是为什么（[page] 要人机验证的是哪个网页），返回卡片上换上的那句话 */
+    fun markUnseen(key: String, why: String, page: String): String = module.callAttr("mark_unseen", key, why, page).toString()
 
     /** 下载封面原图到 outDir：{path, ext} 或 {error} */
     fun cover(key: String, outDir: String, cb: DownloadCallback? = null): JSONObject =
@@ -148,9 +227,18 @@ object PyBridge {
     internal fun historyTargets(scope: HistoryScope): JSONArray =
         JSONArray(module.callAttr("history_targets", scope.mode, scope.kind, scope.section, scope.query).toString())
 
-    internal fun historyDeleteSelected(plan: HistoryDeletion): Set<Long> {
+    internal fun historyFilePlan(plan: HistoryDeletion): JSONObject {
+        require(plan.scope.downloads && plan.deleteFiles)
+        return JSONObject(module.callAttr("history_file_plan", plan.scope.section, plan.scope.query, JSONArray(plan.ids).toString()).toString())
+    }
+
+    fun removeEmptyAlbum(folder: String, work: String) = module.callAttr("remove_empty_album", folder, work).toBoolean()
+
+    internal fun historyDeleteSelected(plan: HistoryDeletion, selected: Set<Long> = plan.ids): Set<Long> {
         val scope = plan.scope
-        val ids = JSONArray(plan.ids).toString()
+        if (selected.isEmpty()) return emptySet()
+        require(plan.ids.containsAll(selected))
+        val ids = JSONArray(selected).toString()
         val result = module.callAttr("history_delete_selected", scope.mode, scope.kind, scope.section, scope.query, ids)
         return plan.removed(JSONArray(result.toString()))
     }
@@ -219,6 +307,8 @@ object PyBridge {
     fun setShowHdr(on: Boolean) { module.callAttr("set_show_hdr", on) }
     /** 直链多连接下载：每个文件同时用几条连接（1–32） */
     fun setConnections(n: Int) { module.callAttr("set_connections", n) }
+    fun setParseGap(seconds: Int) { module.callAttr("set_parse_gap", seconds) }
+    fun setKeepParsed(minutes: Int) { module.callAttr("set_keep_parsed", minutes) }
 
     /** 迅雷链接、只有特征码的磁力先还原成普通链接 */
     fun unwrapLinks(text: String): String = module.callAttr("unwrap_links", text).toString()
@@ -250,6 +340,9 @@ class DownloadCallback(private val onProgress: (Long, Long, Long, String) -> Uni
     /** 只下载一段时：连不上、正在重试（「连接断开，正在重试（2/10）」），显示在哪由 Clip 定 */
     @Volatile var onRetry: ((String) -> Unit)? = null
     fun on_retry(text: String) { onRetry?.invoke(text) }
+
+    fun remux_motion(src: String, dest: String): Boolean =
+        Ffmpeg.remux(File(src), File(dest), audioOnly = false, isCancelled = ::is_cancelled)
 
     fun is_cancelled(): Boolean = cancelled
 }

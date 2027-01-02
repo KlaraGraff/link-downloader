@@ -144,6 +144,7 @@ CALLBACKS = [
     ('android_bridge', '', '_js_engine', 'JsEngine', 'set_js_engine'),
     ('android_bridge', 'set_page_fetcher', 'f', 'PageFetcher', 'set_page_fetcher'),
     ('android_bridge', 'parse', 'note', 'ParseNote', 'parse'),
+    ('android_bridge', 'auto_ks_live', 'stop', 'KsStop', 'auto_ks_live'),
     ('android_bridge', '_SafeCallback', 'self._cb', 'DownloadCallback', 'download clip_prepare cover danmaku_prepare'),
     ('android_bridge', 'video_resume', 'callback', 'DownloadCallback', 'video_resume'),
     ('android_bridge', 'app_download', 'callback', 'DownloadCallback', 'app_download'),
@@ -269,7 +270,7 @@ class BridgeTest(unittest.TestCase):
                     n += 1
                     self.assertIn(x.func.attr, methods, file)
                     self.assertIn(len(x.args), methods[x.func.attr], f'{file} 里的 {ast.unparse(x)[:80]}')
-        self.assertEqual(n, 8, '叫它的写法变了，上面的查法要跟着改')
+        self.assertEqual(n, 9, '叫它的写法变了，上面的查法要跟着改')
 
     def test_catches_a_deleted_bridge_function(self):
         """真的查得出来：桥里少一个函数、多一个必填的参数、Kotlin 少给一个参数"""
@@ -486,7 +487,7 @@ class EngineTest(unittest.TestCase):
     def test_both_sides_know_every_event(self):
         self.assertIn('tasks', self.events)
         pan = read(APP, 'pan.py')
-        self.assertEqual(self.events, {x for x in re.findall(r"if ev == '(\w+)'", pan) if x[0] != '_'}, 'app/pan.py 的 _dispatch')
+        self.assertEqual(self.events, {x for x in re.findall(r"if (?:ev|msg\.get\('event'\)) == '(\w+)'", pan) if x[0] != '_'}, 'app/pan.py 的 _read_stdout、_dispatch')
         kt = Kt(read(KOTLIN, 'PanEngine.kt'))
         i = kt.code.index('{', kt.text.index('when (msg.optString("event"))'))
         self.assertEqual(self.events, set(re.findall(r'^\s*"(\w+)" ->', kt.text[i:kt.close(i)], re.M)), 'PanEngine.kt 的 dispatch')
@@ -497,6 +498,7 @@ class EngineTest(unittest.TestCase):
 # 没带上，但只在电脑上走得到的：哪个函数里 → 用到谁
 PC_ONLY = {
     ('douyin_posts._Page.__init__', 'webpage'),  # 手机上的同一页由 PageFetcher 管理
+    ('ks_lists._Session.__init__', 'webpage'),
     ('douyin_comments.fetch', 'webpage'),        # 作品网页也是
     ('douyin_comments.open_tab', 'webpage'),
     ('douyin_comments._ffmpeg_jpg', 'ffmpeg_runner'),    # 手机用系统自带的解码（PageFetcher.toJpeg）
@@ -507,10 +509,14 @@ PC_ONLY = {
     ('danmaku.burn', 'ffmpeg_runner'),
     ('core/errors.site_cookies_fresh', 'site_login'),                    # 前面先判断了是不是 Windows
     ('core/errors.site_logged_in', 'site_login'),
+    ('fanqie._cookies', 'site_login'),  # 安卓桥接层始终传入本站登录文件路径
     ('core/manager.DownloadManager._build_opts', 'ffdl'),                 # DownloadManager 是电脑版的下载队列，手机用 android_bridge.download
     ('core/manager._cover_optional', 'ffmpeg_runner'),                    # 只有上面这个队列会叫它
     ('core/manager.DownloadManager._embed_subs', 'proc_job'),
     ('core/manager.DownloadManager._make_gif', 'gif'),
+    ('core/manager.DownloadManager._download_gallery', 'gallery_compress'),  # Windows 动态照片，安卓由 bridge_download 单独处理
+    ('core/manager.DownloadManager._download_gallery.one', 'gallery_compress'),  # 电脑版用 Qt 压缩图片
+    ('core/manager.DownloadManager._download_photo_movie', 'ffmpeg_runner'),  # 手机用系统 H.264 编码器和 MediaMuxer
     ('core/manager.DownloadManager._extract_audio', 'ffmpeg_runner'),  # 手机由 Muxer 取音轨
     ('sniffer._browser_for', 'site_login'),                       # 手机用系统的网页组件，不开浏览器
 }
@@ -646,6 +652,44 @@ class AndroidSyncListTest(unittest.TestCase):
                                                        '手机走得到就加进名单，走不到就写进 PC_ONLY')
         self.assertEqual(set(), PC_ONLY - used, '这几个不用再写在 PC_ONLY 里了')
 
+    def test_kept_results(self):
+        """解析结果重开还在、暂停解析：两端存在同一种文件里，按钮和说法一样"""
+        desk = ''.join(read('app', n) for n in ('kept_results.py', 'results_page.py', 'result_card.py', 'gui.py'))
+        phone = ''.join(read(KOTLIN, n) for n in ('KeptResults.kt', 'HomeUi.kt', 'VideoCardUi.kt', 'TasksUi.kt'))
+        again = '验证做好了。前面读到的可以先勾选下载；要接着往下读，点卡片上的「重新解析」'
+        self.assertIn(again, read('app', 'episode_dialog.py'))
+        self.assertIn(again, read(KOTLIN, 'EpisodeUi.kt'))
+        phone = re.sub(r'\$(\w+)', r'{\1}', phone)
+        for text in ('暂停解析', '继续解析', '已暂停', '继续解析后会自动下载', '网站提示解析太频繁，请稍后再继续', '先停着，等做完人机验证',
+                     '个先停着', '回到刚才的 {n} 个解析结果', '上次的都已经在列表里了',
+                     '上次的解析结果读不出来了，要重新解析', '用原来的列表', '重新解析'):
+            with self.subTest(text):
+                self.assertIn(text, desk)
+                self.assertIn(text, phone)
+        for text in (r'回到上次的 \{\w+\} 个解析结果', r'还有上次的 \{\w+\} 个解析结果', r'还没解析完的 \{\w+\} 个，解析完不再自动下载。'):
+            with self.subTest(text):
+                self.assertRegex(desk, text)
+                self.assertRegex(phone, text)
+        self.assertIn("os.path.join(DATA, 'results.db')", desk)
+        self.assertIn("os.path.join(files_dir, 'results.db')", read(BRIDGE, 'android_bridge.py'))
+
+    def test_paid_episodes(self):
+        """短剧里付费的那几集：选集里、加入解析以后，两端说的一样。手机上的提示里有「没有」「不能」这些字会亮成出错的样子，这一句是加好了"""
+        desk = read('app', 'episode_dialog.py') + read('app', 'results_page.py')
+        phone = read(KOTLIN, 'EpisodeUi.kt') + read(KOTLIN, 'MainViewModel.kt')
+        for text in ('是付费内容，软件下不了，付费、看广告解锁以后也只能在抖音里看', skipped := '是付费内容，跳过了'):
+            with self.subTest(text):
+                self.assertIn(text, desk)
+                self.assertIn(text, phone)
+        bad = re.findall('"(.*?)"', re.search(r'val err = listOf\((.*?)\)', read(KOTLIN, 'Ui.kt'))[1])
+        self.assertGreater(len(bad), 3)
+        self.assertFalse([w for w in bad if w in '已加入 5 个作品，解析完自动下载。第 6～73 集' + skipped])
+        # 手机上：勾不上、那一行写着「付费」、加入以后的两句提示都带着这一句。电脑的在 DouyinMixTest 里真的点
+        ui, model = read(KOTLIN, 'EpisodeUi.kt'), read(KOTLIN, 'MainViewModel.kt')
+        self.assertRegex(ui, r'fun ok\(e: Episode\) = .*!e\.off\b')
+        self.assertIn('if (e.paid) "付费"', ui)
+        self.assertEqual(model.count('$note"'), 2)
+
     def test_bridges_use_listed_modules(self):
         for file, src in sources(BRIDGE, '.py').items():
             for mod, inside in app_imports(src):
@@ -764,6 +808,25 @@ class SharedRulesTest(unittest.TestCase):
         self.assertIn('val key = siteKey(host)', src)
         self.assertIn('return _sites.host_key(domain)', read(BRIDGE, 'bridge_login.py'))
 
+    def test_verify_sites(self):
+        """人机验证做完以后，结果只放在内存里的网站：两端是同样几个、同样的域名和名字（报错里认的是名字）"""
+        from app import human_check, login_check
+        code = read(KOTLIN, 'Verify.kt').split('val VERIFY_SITES = listOf(', 1)[1].split('\n)', 1)[0]
+        rows = [(re.findall(r'"([^"]+)"', head), re.findall(r'"([\w.]+)"', hosts)) for head, hosts in re.findall(r'^    (\S.*?)listOf\((.*)\)\),$', code, re.M)]
+        rows[0][0].extend(('douyin.com', '抖音'))           # 登录列表里现成的那一条，只换了域名
+        self.assertEqual({head[0]: tuple(hosts) for head, hosts in rows}, human_check.SITES)
+        self.assertEqual({head[0]: head[1] for head, _ in rows}, {k: login_check.name_of(k) for k in human_check.SITES})
+
+    def test_stopped_words(self):
+        """一次解析很多个，网站要人机验证、说太频繁，自己停住：说的话两端一样"""
+        phone, pc = read(KOTLIN, 'ParseStops.kt'), read(APP, 'kept_results.py')
+        ours = re.search(r'fun said\(n: Int\) = if \(gate\) "\$head(.+?)" else "\$head(.+?)"', phone).groups()
+        self.assertEqual([x.replace('$n', '{n}') for x in ours], [*re.search(r"\(f'(.+?)' if stop\.gate else f'(.+?)'\)", pc).groups()])
+        self.assertEqual(re.search(r'why\.replace\(Regex\("(.+?)"\), ""\)', phone)[1], re.search(r"re\.sub\('(.+?)', '', why\.head\)", pc)[1])
+        for text, kt, py in (('先停着，等做完人机验证', 'VideoCardUi.kt', 'results_page.py'), ('解析先停住了', 'DownloadService.kt', 'kept_results.py')):
+            self.assertIn(text, read(KOTLIN, kt))
+            self.assertIn(text, read(APP, py))
+
     def test_gif(self):
         from app import gif
         src = read(KOTLIN, 'GifMaker.kt')
@@ -784,11 +847,54 @@ class SharedRulesTest(unittest.TestCase):
         self.assertEqual([(int(a), int(b), k, strings(words)) for a, b, k, words in periods], g.PERIODS)
         fixed = re.findall(r'Triple\((\d+) to (\d+), (\d+), listOf\((.*?)\)\)', src)
         self.assertEqual([(int(a), int(b), int(n), strings(words)) for a, b, n, words in fixed], g.FIXED_HOLIDAYS)
-        for field, want in [('lunar', g.LUNAR_HOLIDAYS), ('lunarText', g.LUNAR_TEXT)]:
+        for field, want in [('lunar', g.LUNAR_HOLIDAYS), ('lunarText', g.LUNAR_TEXT), ('family', g.FAMILY_TEXT)]:
             part = src.split('val ' + field + ' = mapOf(', 1)[1].split('\n    )')[0]
             self.assertEqual({key: strings(words) for key, words in re.findall(r'"([^"]+)" to listOf\((.*?)\)', part)}, want)
         general = strings(src.split('val general = listOf(', 1)[1].split(')')[0])
-        self.assertEqual(general + ['网盘里有什么要搬下来的？'], g.GENERAL)
+        self.assertEqual(general + ['{n}，网盘里有什么要搬下来的？'], g.GENERAL)
+
+    def test_greeting_templates(self):
+        import datetime
+        from app import greetings as g
+        groups = [words for *_, words in g.FIXED_HOLIDAYS] + list(g.LUNAR_TEXT.values()) + list(g.FAMILY_TEXT.values())
+        for texts in groups:
+            self.assertGreaterEqual(len(set(texts)), 4)
+        groups += [words for *_, words in g.PERIODS] + [g.GENERAL]
+        groups += [g._weekday_templates(datetime.date(2026, 1, day)) for day in range(1, 8)]
+        for texts in groups:
+            for text in texts:
+                self.assertEqual(g._fill(text, '小禾').count('小禾'), 1, text)
+                plain = g._fill(text, '')
+                self.assertTrue(plain and plain == plain.strip('，') and '，？' not in plain and '{n}' not in plain, text)
+
+    def test_greeting_dates(self):
+        import datetime
+        from app import greetings as g
+        # 每组先用完再重复，包括同一天的两个节日。闰五月不再过一次端午。
+        for day, count, keyword in [('2026-02-10', 4, '小年'), ('2026-02-11', 4, '小年'),
+                                    ('2026-05-04', 4, '青年节'), ('2026-05-10', 4, '母亲节'),
+                                    ('2026-06-21', 4, '父亲节'), ('2026-12-24', 6, '平安夜'),
+                                    ('2026-12-25', 6, '圣诞快乐'), ('2027-02-05', 4, '除夕'),
+                                    ('2027-02-06', 6, '拜年'), ('2028-04-04', 4, '清明'),
+                                    ('2028-05-28', 4, '端午'), ('2028-10-03', 4, '中秋'),
+                                    ('2041-01-10', 4, '腊八'), ('2041-09-10', 8, '中秋'),
+                                    ('2041-12-30', 4, '腊八')]:
+            now = datetime.datetime.fromisoformat(day)
+            templates = g._holiday_templates(now)
+            self.assertEqual(len(templates), count, day)
+            self.assertIn(keyword, ''.join(templates), day)
+            last = ''
+            for name in ('小禾', ''):
+                for _ in range(2):
+                    cycle = [g.greeting(name, now) for _ in templates]
+                    self.assertNotEqual(cycle[0], last)
+                    self.assertEqual(set(cycle), {g._fill(t, name) for t in templates})
+                    last = cycle[-1]
+        self.assertFalse(g._holiday_templates(datetime.datetime(2028, 6, 27)))
+        for year, entries in g.LUNAR_HOLIDAYS.items():
+            for entry in entries:
+                datetime.datetime.strptime(year + entry[:4], '%Y%m%d')
+                self.assertIn(entry[4:], g.LUNAR_TEXT)
 
     def test_colors(self):
         # 不导入 Qt，少装依赖的 Linux 检查也能跑。
@@ -830,6 +936,35 @@ class SharedRulesTest(unittest.TestCase):
         for k, v in rows:
             self.assertIn(v, DANMAKU_AREAS[int(k)])
         self.assertIn(f'getInt("danmaku_area", {Settings().danmaku_area})', src)
+
+    def test_video_resolutions(self):
+        """「默认清晰度」：手机设置里的几档，和电脑输入框右下方的「清晰度」一样"""
+        phone = re.findall(r'(\d+) to "([^"]+)"', one(r'^internal val VIDEO_RESOLUTIONS = mapOf\((.*)\)$', read(KOTLIN, 'Models.kt'), 'VIDEO_RESOLUTIONS'))
+        code = read(APP, 'results_page.py').split('PRESETS = [', 1)[1].split('AUDIO_PRESETS', 1)[0]
+        rows = re.findall(r"\('(\d+)', '全部 (\w+)', (\d+), ", code)
+        self.assertEqual([('0', '最高'), *((value, name) for _, name, value in rows)], phone)
+        self.assertEqual([key for key, *_ in rows], [value for *_, value in rows])
+
+    def test_quality_preference(self):
+        from app.config import Settings, QUALITY_PREFERENCES
+        self.assertFalse(Settings().save_data)
+        self.assertIn('getBoolean("save_data", false)', read(KOTLIN, 'SettingsModel.kt'))
+        self.assertIn('putBoolean("save_data",', read(KOTLIN, 'SettingsModel.kt'))
+        choices = one(r'^internal val QUALITY_PREFERENCES = listOf\((.*)\)$', read(KOTLIN, 'Models.kt'), 'QUALITY_PREFERENCES')
+        self.assertEqual(list(QUALITY_PREFERENCES.items()), [(v == 'true', label) for v, label in re.findall(r'(true|false) to "([^"]+)"', choices)])
+
+    def test_parse_gap(self):
+        """「批量解析间隔」的滑块：两端最多都是这么多秒"""
+        from app.config import MAX_PARSE_GAP
+        self.assertEqual(MAX_PARSE_GAP, int(one(r'^internal const val MAX_PARSE_GAP = (\d+)$', read(KOTLIN, 'SettingsModel.kt'), 'MAX_PARSE_GAP')))
+
+    def test_keep_parsed(self):
+        """「解析结果留多久」：两端的几档、怎么说、平时选哪个都一样"""
+        from app.config import KEEP_PARSED, Settings
+        src = read(KOTLIN, 'SettingsModel.kt')
+        phone = re.findall(r'(\d+) to "(.+?)"', one(r'^internal val KEEP_PARSED = mapOf\((.+)\)$', src, 'KEEP_PARSED'))
+        self.assertEqual(list(KEEP_PARSED.items()), [(int(n), said) for n, said in phone])
+        self.assertEqual(Settings.keep_parsed, int(one(r'^internal const val USUAL_KEEP = (\d+)$', src, 'USUAL_KEEP')))
 
 
 # ---------------------------------------------------------------- 版本号

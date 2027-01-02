@@ -147,8 +147,21 @@ class ExplainTest(unittest.TestCase):
             w = self.why('https://www.instagram.com/share/reel/abc', f'Unsupported URL: https://www.instagram.com/accounts/{page}/?next=x')
             self.assertEqual((w.act, w.site), (e.LOGIN, 'instagram.com'), page)
         # 转到个人主页的，和直接粘贴主页一样：不给「重试」「从网页里找视频」
-        home = e.wrong_page('https://www.kuaishou.com/profile/3x')
+        home = e.wrong_page('https://www.kuaishou.com/user/3x')
         self.assertEqual(self.why('https://v.kuaishou.com/abc', f'[kuaishou:share] {home.head}：{home.body}'), home)
+
+    def test_douyin_paid(self):
+        """抖音的付费内容：直说，不给「重试」「从网页里找视频」，不叫人去登录、更新内核。说不准的（没看成作品的网页）还可以重试"""
+        from app import explain as e
+        with mock.patch.object(e.login_check, 'check', side_effect=AssertionError('不该去问登录')):
+            for phone in (False, True):
+                for url in ('https://www.douyin.com/video/1', 'https://v.douyin.com/abc/'):
+                    w = self.why(url, '[douyin:share] 1: ' + e.PAID, phone=phone)
+                    self.assertEqual((w.head, w.act, w.dead, w.help, e.stops(w), e.outdated(w, e.PAID)), ('这是抖音的付费内容，软件下不了', '', True, '', 0, False))
+                    self.assertTrue(w.body.endswith('短剧里免费的那几集照常能下。'))
+                    w = self.why(url, '[douyin:share] 1: ' + e.NO_FILE, phone=phone)
+                    self.assertEqual((w.head, w.act, w.dead, e.stops(w), e.outdated(w, e.NO_FILE)), ('抖音没有给出这个视频的文件', '', False, 0, False))
+                    self.assertIn('要付费', w.body)
 
     def test_bilibili_refuses(self):
         """B站 限制访问：多半是代理节点用的人太多，关掉代理就好。别的网站不这么说"""
@@ -156,6 +169,23 @@ class ExplainTest(unittest.TestCase):
         for url, phone, word in (('https://b23.tv/abc', False, '开着代理的话，先关掉再试'), ('https://www.bilibili.com/video/BV1', True, '开着 VPN 的话，先关掉再试')):
             self.assertIn(word, self.why(url, raw, phone=phone).body)
         self.assertNotIn('关掉', self.why('https://abc.com/v/1', raw).body)
+
+    def test_change_the_network(self):
+        """按上网的 IP 拦人的（国内网站嫌太频繁、小红书说 IP 有风险）：说到怎么换一个 IP。要开代理才能上的网站说的是换节点；和网络没有关系的不说"""
+        busy = 'Unable to download webpage: HTTP Error 412: Precondition Failed'
+        for url, raw in (('https://www.xiaohongshu.com/explore/65f0', '[XiaoHongShuNote] 65f0: 小红书不让访问：IP存在风险，请切换可靠网络环境后重试'), ('https://www.bilibili.com/video/BV1', busy),
+                         ('https://abc.com/v/1', 'HTTP Error 429: Too Many Requests'), ('https://www.douyin.com/video/1', '[DouyinShare] 1: 抖音这次没有给出作品数据，过一会儿再试'),
+                         ('https://www.douyin.com/video/1', '[DouyinShare] 1: 无法获取视频地址'), ('https://space.bilibili.com/1', '读取 B站 列表失败：B站暂时限制了访问（请求太频繁），过一会儿再试')):
+            for phone, words in ((False, '重启路由器多半会换 IP，也可以连手机热点'), (True, '用流量的重启手机，用 Wi-Fi 的重启路由器，多半会换 IP')):
+                with self.subTest(raw, phone=phone):
+                    body = self.why(url, raw, phone=phone).body
+                    self.assertIn(words, body)
+                    self.assertRegex(body, r'[^。）]。$|）。$')
+                    self.assertNotIn('。。', body)
+        for url, raw in (('https://x.com/a/status/1', 'HTTP Error 429: Too Many Requests'), ('https://www.xiaohongshu.com/explore/65f0', '[XiaoHongShuNote] 65f0: 小红书不让访问：当前笔记暂时无法浏览'),
+                         ('https://www.douyin.com/video/1', '[DouyinShare] 1: 抖音未返回作品数据（可能已删除或设为私密）'), ('https://abc.com/v/1', 'HTTP Error 404: Not Found')):
+            with self.subTest(raw):
+                self.assertNotIn('换 IP', self.why(url, raw).body)
 
     def test_bilibili_gives_nothing(self):
         """番剧、课程下架了，B站 明说「没有」，内核没有认出来，报的错像是网站改版了：说清楚，也不叫人去更新内核。
@@ -184,12 +214,12 @@ class ExplainTest(unittest.TestCase):
             raise RuntimeError('联网了')
         with mock.patch.object(core.yt().YoutubeDL, 'extract_info', offline), mock.patch.object(core, 'folder_cookies', lambda: []):
             for url in ('https://x.com/NASA', 'https://x.com/', 'https://twitter.com/elonmusk/media', 'https://www.douyin.com/',
-                        'https://www.kuaishou.com/profile/3x', 'https://www.xiaohongshu.com/explore', 'https://www.xiaohongshu.com/user/profile/65f0', 'https://www.bilibili.com/'):
+                        'https://www.kuaishou.com/user/3x', 'https://www.xiaohongshu.com/explore', 'https://www.xiaohongshu.com/user/profile/65f0', 'https://www.bilibili.com/'):
                 with self.assertRaisesRegex(Exception, 'Unsupported URL') as got:
                     core.extract(opts, url)
                 self.assertTrue(self.why(url, str(got.exception)).dead, url)
             for url in ('https://x.com/a/status/1', 'https://weibo.com/u/2066652961', 'https://www.youtube.com/', 'https://space.bilibili.com/1', 'https://abc.com/',
-                        'https://www.douyin.com/user/MS4'):
+                        'https://www.douyin.com/user/MS4', 'https://www.kuaishou.com/profile/3x', 'https://c.kuaishou.com/fw/user/3x'):
                 with self.assertRaisesRegex(RuntimeError, '联网了'):
                     core.extract(opts, url)
 
@@ -250,7 +280,7 @@ class ExplainTest(unittest.TestCase):
                 self.assertEqual((w.head, w.act, w.site, '电脑版' in w.body), ('网站不让访问（403）', e.MAYBE, 'abc.com', phone))
                 for title in ('百度安全验证', '请稍候…', '請稍候...', 'Just a moment...', 'Attention Required! | Cloudflare', 'Verify you are human', 'Checking your browser'):
                     g = e.nothing_found(url, None, check=_login('none'), title=title)
-                    self.assertEqual((g.head, g.act), ('这个网站要先做人机验证', e.MAYBE), title)
+                    self.assertEqual((g.head, g.act), ('这个网站要先做人机验证', e.VERIFY), title)
                     self.assertIn(title, g.body)
                 for title in ('', '海边日落 免费视频', 'Are We There Yet? (2005)', '验证胶囊'):
                     self.assertEqual(e.nothing_found(url, None, check=_login('none'), title=title).head, '这个网页里没有找到视频', title)
@@ -464,7 +494,7 @@ class BotCheckTest(unittest.TestCase):
             said = []
             note = types.SimpleNamespace(show=lambda text, keep=keep: said.append(text) or keep)
             with mock.patch.object(b, '_core', core), mock.patch.object(b, '_plain_error', core.friendly_error), mock.patch.object(b, '_print'), \
-                    mock.patch.object(core, '_extract', run), mock.patch.object(b, '_video_result', lambda *_a: {'ok': 1}), \
+                    mock.patch.object(core, '_extract', run), mock.patch.object(b, '_video_result', lambda *_a, **_k: {'ok': 1}), \
                     mock.patch.object(core.explain, 'explain', lambda *_a, **_k: core.explain.Why('拦住了')):
                 r = json.loads(b.parse(self.URL, True, note))
             self.assertEqual((r.get('error', r), len(left), self.once(said)), (*want, ['YouTube 拦了一下，自动再试（2/3）…']))
@@ -574,24 +604,24 @@ class AndroidHintTest(unittest.TestCase):
     """手机上的报错不能写电脑版才有的位置（「设置 → 网络与登录」「程序目录」……）"""
 
     def test_places(self):
-        sys.path.insert(0, BRIDGE)
+        self.enterContext(mock.patch.object(sys, 'path', [BRIDGE, *sys.path]))
         import android_bridge as b
+        from app import explain
         errors = ['HTTP Error 403: Forbidden', 'Private video. Sign in', 'Private video', 'This video requires login', 'HTTP Error 404',
                   "Sign in to confirm you're not a bot", 'YouTube is requiring a captcha challenge before playback', 'timed out', '[Errno 13] Permission denied', 'Video unavailable',
                   'HTTP Error 429: Too Many Requests', 'No space left on device', 'geo restricted', 'Unsupported URL: x']
-        saved = b._core, core.friendly_error
-        b._core = core
-        try:
+        original = core.friendly_error
+        with mock.patch.multiple(b, _core=core, _plain_error=None), mock.patch.object(core, 'friendly_error', original), \
+                mock.patch.object(explain, 'PHONE', False):
             b._use_android_error_hints()
-            self.assertIsNot(core.friendly_error, saved[1])
+            self.assertTrue(explain.PHONE)
+            self.assertIsNot(core.friendly_error, original)
             for e in errors:
                 for url in (None, 'https://www.youtube.com/watch?v=x', 'https://x.com/a/status/1', 'https://example.com/a'):
                     msg = core.friendly_error(Exception(e), url)[0]
                     for word in ('网络与登录', '程序目录', '下载文件夹', '代理设置', '代理地址', '内置浏览器'):
                         self.assertNotIn(word, msg, e)
             self.assertIn('设置 → 后台与网站登录 → 网站登录信息', core.friendly_error(Exception('HTTP Error 403: Forbidden'))[0])
-        finally:
-            b._core, core.friendly_error = saved
 
 
 @needs('yt_dlp')
@@ -634,6 +664,12 @@ class CodeTest(unittest.TestCase):
                 e._dispatch({'id': 1, 'error': message, 'code': code})
                 self.assertEqual(seen, [message])
                 self.assertEqual(getattr(seen[0], 'code', None), want)
+
+    @needs('PySide6')
+    def test_batch_title(self):
+        from app.pan import batch_title
+        for title, want in (('相册 等 5 项', '相册 等 2 项'), ('相册', '相册 等 2 项'), ('', 'a 等 2 项'), (None, 'a 等 2 项'), ('何必等', '何必等 等 2 项')):
+            self.assertEqual(batch_title(title, ['a', 'b']), want)
 
     @needs('PySide6')
     def test_task_code_wins(self):

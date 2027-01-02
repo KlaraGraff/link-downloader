@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"pandl/internal/account"
 	"pandl/internal/engine"
@@ -142,7 +143,7 @@ func TestNoStagingWithoutProof(t *testing.T) {
 func TestStageMustHaveDurableIntent(t *testing.T) {
 	const name = "test.bin"
 	raw, _ := json.Marshal(task{Share: "ShareTest", ID: "source", Name: name, Size: 3})
-	for _, mode := range []string{"offline", "conflict", "lost", "cancelAfterSend"} {
+	for _, mode := range []string{"offline", "conflict", "unsent", "operation", "lost", "cancelAfterSend"} {
 		t.Run(mode, func(t *testing.T) {
 			parent, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -165,7 +166,12 @@ func TestStageMustHaveDurableIntent(t *testing.T) {
 					if mode == "lost" {
 						return Result{Error: "network"}
 					}
-					return Result{Error: "conflict"}
+					if mode == "unsent" && len(calls) > 2 {
+						return Result{Status: "OK", Dir: "trialdir", Backup: "copy1", Owned: true}
+					}
+					return Result{Error: mode}
+				case "saved":
+					return Result{Status: "OK", URL: "https://dl.xunlei.com/copy"}
 				case "trash":
 					return Result{Status: "OK"}
 				default:
@@ -184,7 +190,8 @@ func TestStageMustHaveDurableIntent(t *testing.T) {
 				current = task{}
 				return json.Unmarshal(last, &current)
 			})
-			if _, err := p.Resolve(ctx, raw, false); err == nil {
+			_, failed := p.Resolve(ctx, raw, false)
+			if failed == nil {
 				t.Fatal("不应继续下载")
 			}
 			bg := context.Background()
@@ -196,6 +203,17 @@ func TestStageMustHaveDurableIntent(t *testing.T) {
 			case "conflict":
 				if current.Pending || len(last) == 0 || p.Finish(bg, last) != nil || len(calls) != 2 {
 					t.Fatal("同名冲突不应误报发生了转存")
+				}
+			case "unsent", "operation":
+				// 浏览器没启动、网页没打开，请求根本没有发出去：不能说成“转存结果未确认”，要能自动重试（X-192）
+				if string(last) != string(raw) || engine.IsPermanent(failed) || errors.Is(failed, errPending) || p.Finish(bg, last) != nil {
+					t.Fatal("没有发出去的请求不应留下待确认标记", failed)
+				}
+				if mode == "unsent" {
+					src, err := p.Resolve(ctx, last, false)
+					if err != nil || src.URL == "" || current.Pending || len(current.Receipt) == 0 || !reflect.DeepEqual(calls, []string{"link", "stage", "link", "stage", "saved"}) {
+						t.Fatal("重试时应当重新转存一次", err, calls)
+					}
 				}
 			case "lost":
 				if _, err := p.Resolve(bg, last, true); !errors.Is(err, errPending) || !current.Pending || len(calls) != 2 {
@@ -210,5 +228,85 @@ func TestStageMustHaveDurableIntent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// 正在转存时点了暂停。还没交给网页的，界面马上回「没有发出去」，继续时重新转存；交出去的等到回执，继续时不重复转存（X-192）
+func TestPausedWhileStaging(t *testing.T) {
+	const name = "test.bin"
+	raw, _ := json.Marshal(task{Share: "ShareTest", ID: "source", Name: name, Size: 3})
+	for _, handed := range []bool{false, true} {
+		ctx, pause := context.WithCancel(context.Background())
+		defer pause()
+		var last json.RawMessage
+		var calls []string
+		p := testProvider(t, nil)
+		p.web = sink(func(q Request) {
+			calls = append(calls, q.Op)
+			switch q.Op {
+			case "link":
+				p.Reply(q.ID, Result{Status: "OK", File: File{ID: "source", Name: name, Kind: "drive#file", Size: "3"}, Digest: strings.Repeat("a", 40)})
+			case "stage":
+				if ctx.Err() == nil {
+					pause()
+					return
+				}
+				p.Reply(q.ID, Result{Status: "OK", Dir: "trialdir", Backup: "copy1", Owned: true})
+			case "cancel":
+				if handed {
+					time.AfterFunc(50*time.Millisecond, func() { p.Reply(q.ID, Result{Status: "OK", Dir: "trialdir", Backup: "copy1", Owned: true}) })
+				} else {
+					p.Reply(q.ID, Result{Error: "unsent"})
+				}
+			case "saved":
+				p.Reply(q.ID, Result{Status: "OK", URL: "https://dl.xunlei.com/copy"})
+			}
+		})
+		if err := p.accounts.Put(account.Account{Provider: share.Xunlei, UID: "8", Token: strings.Repeat("d", 32)}); err != nil {
+			t.Fatal(err)
+		}
+		save := func(b json.RawMessage) error { last = append(json.RawMessage(nil), b...); return nil }
+		begun := time.Now()
+		if _, err := p.Resolve(engine.WithSourcePersister(ctx, save), raw, false); err == nil || time.Since(begun) > 3*time.Second {
+			t.Error("暂停要马上停下", handed, err, time.Since(begun))
+		}
+		var kept task
+		if json.Unmarshal(last, &kept) != nil || kept.Pending || (len(kept.Receipt) > 0) != handed {
+			t.Errorf("交出去=%v：暂停后留下的记录不对 %s", handed, last)
+		}
+		want := []string{"link", "stage", "cancel"}
+		if !handed {
+			want = append(want, "link", "stage")
+		}
+		if src, err := p.Resolve(engine.WithSourcePersister(context.Background(), save), last, false); err != nil || src.URL == "" ||
+			!reflect.DeepEqual(calls, append(want, "saved")) {
+			t.Error("继续时接不上", handed, err, calls)
+		}
+	}
+}
+
+// 云添加还没交给网页就取消了：可以再点一次，不用先去云盘核对
+func TestMagnetCancelledBeforeHandover(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	p := testProvider(t, func(Request) Result {
+		return Result{Status: "OK", Title: "a", Files: []File{{Path: "a/b", Size: "1", Digest: strings.Repeat("d1", 20)}}}
+	})
+	if err := p.accounts.Put(account.Account{Provider: share.Xunlei, UID: "88", Token: strings.Repeat("c", 32)}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := p.Open(ctx, testMagnetLink(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.web = sink(func(q Request) {
+		if q.Op == "cancel" {
+			p.Reply(q.ID, Result{Error: "unsent"})
+		} else {
+			stop()
+		}
+	})
+	m := s.(*Magnet)
+	if _, err := m.Save(ctx); err == nil || errors.Is(err, errMagnetPending) || m.DownloadNote() == errMagnetPending.Error() {
+		t.Error("没有发出去，不应说成未能确认", err)
 	}
 }

@@ -20,7 +20,7 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
-from . import browser
+from . import browser, explain
 from .fragfix import private_key
 
 _HLS_MIME = {'application/vnd.apple.mpegurl', 'application/x-mpegurl', 'audio/mpegurl', 'audio/x-mpegurl',
@@ -74,6 +74,7 @@ class Resource:
     live: bool = False
     protected: bool = False     # DRM：不能下载
     small: bool = False
+    status: int = 0             # 服务器回的是什么（403 之类的）。0：没问成
     ts: float = 0.0
 
     def __post_init__(self):
@@ -205,6 +206,11 @@ AUTOPLAY_JS = r"""(() => {
 })()"""
 
 
+def autoplay_js():
+    """自动播放用的脚本，得到找到了几个。停在人机验证上的网页不碰，那要用户自己点（human_check.py），得到的是 'gate'。已经有视频的，标题再像也照样播放"""
+    return f"(({explain.gate_script("document.querySelector('video,audio')")}) === 'yes' ? 'gate' : {AUTOPLAY_JS})"
+
+
 class Sniffer:
     """一次嗅探：打开浏览器 → 监听 → resources 里是找到的资源。
     headless=True：后台无界面地打开（不弹窗口，自己的浏览器进程，stop() 时关掉）；False：用看得见的浏览器窗口。
@@ -304,13 +310,19 @@ class Sniffer:
         if b is None or not self.running:
             return 0
         with self._lock:
-            sessions = list(self._root)
-        n = 0
-        for session in sessions:
+            root = dict(self._root)
+        n, script, gates = 0, autoplay_js(), set()
+        for session in sorted(root, key=lambda s: root[s] != s):        # 先看整个网页：停在人机验证上的，里面嵌着的小窗口也不碰（它们看不到外面的标题）
+            if root[session] in gates:
+                continue
             try:
-                r = b.cdp.call('Runtime.evaluate', {'expression': AUTOPLAY_JS, 'returnByValue': True},
+                r = b.cdp.call('Runtime.evaluate', {'expression': script, 'returnByValue': True},
                                session=session, timeout=5)
-                n += int(((r.get('result') or {}).get('value')) or 0)
+                got = (r.get('result') or {}).get('value')
+                if got == 'gate':
+                    gates.add(session)
+                else:
+                    n += int(got or 0)
             except (browser.BrowserError, ValueError, TypeError):
                 continue
         return n

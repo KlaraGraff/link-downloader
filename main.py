@@ -52,17 +52,26 @@ if __name__ == '__main__':
             sys.exit(2)
         sys.exit(selftest(sys.argv[2:]))
     else:
-        if getattr(sys, 'frozen', False):
-            from app import core_update
-            core_update.install_override()
         from app.single_instance import SingleInstance
         instance = SingleInstance()
         try:
             if instance.primary:
                 from app import logsafe
                 from app.config import DATA
+                from app.legacy_data import prepare_data
+                try:
+                    notice = prepare_data()
+                except OSError:
+                    from PySide6.QtWidgets import QApplication, QMessageBox
+                    from app import APP_NAME
+                    app = QApplication(sys.argv)
+                    QMessageBox.critical(None, APP_NAME, '暂时无法安全打开数据目录。请检查文件是否被占用、磁盘空间和写入权限，再重新打开软件。')
+                    sys.exit(1)
                 logsafe.enable_crash_log(DATA)
+                if getattr(sys, 'frozen', False):
+                    from app import core_update
+                    core_update.install_override()
                 from app.gui import run
-                run(instance)
+                run(instance, startup_notice=notice)
         finally:
             instance.close()

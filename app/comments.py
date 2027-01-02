@@ -23,6 +23,7 @@ import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -50,11 +51,11 @@ _ERRORS = {12002: '这个视频的评论区已关闭', 12009: '评论区不存�
 
 
 class CommentError(Exception):
-    """fatal：换一种方式也没用（评论区关闭、视频不存在），不要再试别的抓取方式；need_login：见 Result"""
+    """fatal：换一种方式也没用（评论区关闭、视频不存在），不要再试别的抓取方式；need_login、verify：见 Result"""
 
-    def __init__(self, msg, fatal=False, need_login=False):
+    def __init__(self, msg, fatal=False, need_login=False, verify=''):
         super().__init__(msg)
-        self.fatal, self.need_login = fatal, need_login
+        self.fatal, self.need_login, self.verify = fatal, need_login, verify
 
 
 class Canceled(Exception):
@@ -78,6 +79,11 @@ def zh_ago(text):
     if not m:
         return t
     return f'{m.group(1)} {_AGO_UNITS[m.group(2).lower()]}前' + ('（编辑过）' if 'edited' in t.lower() else '')
+
+
+def about(sec):
+    """大约多久：一个半小时以内的按分钟说，再长的按小时说"""
+    return f'{sec / 3600:.1f}'.removesuffix('.0') + ' 小时' if sec >= 5400 else f'{math.ceil(sec / 60)} 分钟'
 
 
 def platform_of(url):
@@ -134,6 +140,15 @@ class Options:
                 setattr(o, k, tuple(v) if k == 'formats' else v)
         return o
 
+    @classmethod
+    def for_douyin(cls, saved, old=None):
+        """抖音上次选的。old：2.9.8 以前存的。那时「楼中楼」默认不要，开始抓时没动过的选项也一起存了下来，不能当成是用户不要"""
+        if saved:
+            return cls.from_dict(saved)
+        o = cls.from_dict({'max_main': 200, **(old or {})})
+        o.sub_mode = 'all' if o.sub_mode == 'none' else o.sub_mode
+        return o
+
 
 @dataclass
 class Result:
@@ -147,6 +162,7 @@ class Result:
     files: dict = field(default_factory=dict)      # 格式 → 文件路径
     media: dict = field(default_factory=dict)      # 原网址 → 相对路径
     need_login: bool = False          # 停下是因为没登录、登录过期了：窗口靠它提醒登录，不从 stopped 的文字里猜
+    verify: str = ''                  # 停下是因为要人机验证：是哪个网页要的。窗口靠它给「去验证」
 
     @property
     def n_main(self):
@@ -186,7 +202,7 @@ class Fetcher:
         fastdl.use_proxy(self.s, self.proxy)
         self.logged_in = bilibili.is_logged_in()
         self._mixin = None
-        self._state = {'count': 0, 'count_goal': 0, 'main': 0, 'main_target': 0, 'main_total': 0, 'sub': 0, 'sub_target': 0, 'media': 0, 'media_total': 0,
+        self._state = {'count': 0, 'count_goal': 0, 'main': 0, 'main_target': 0, 'main_total': 0, 'sub': 0, 'sub_target': 0, 'left': '', 'media': 0, 'media_total': 0,
                        'stage': 'start', 'wait': 0}
 
     # ------------------------------------------------------------ 网络

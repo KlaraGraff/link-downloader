@@ -557,6 +557,7 @@ class _Tab:
     def __init__(self, *got, captcha=False, under=()):
         self.got, self.captcha, self.now, self.scrolled, self.closed = list(got), captcha, 0.0, 0, 0
         self.under, self.pressed, self.looks, self.covered = {str(k): list(v) for k, v in dict(under).items()}, [], 0, False
+        self.slow = {}          # 点了一下以后，「展开更多」要过几次才画出来
 
     @classmethod
     def under_page(cls, *rows, more=0):
@@ -565,6 +566,7 @@ class _Tab:
     def press(self, x, y, width, height):
         self.pressed.append(str(x))
         got = self.under[str(x)].pop(0)
+        self.wait = self.slow.get(str(x), 0)
         if got is not None:
             self.got.append((self.REPLY.format(x), 200, None if got is self.LOST else got))
 
@@ -582,12 +584,19 @@ class _Tab:
         return self.got.pop(0) if self.got else None
 
     def readPosts(self, _key, js):
-        if 'captcha' in js:
+        if 'captcha_container' in js:
             return 'yes' if self.captcha else ''
         if 'tooltip_' in js:                    # 要点哪一层：先滚过去，下一次看才停稳了能点
-            cid = json.loads(js.rpartition('(')[2].rstrip(')'))
+            cid, hide = json.loads('[' + js.rpartition('(')[2].rstrip(')') + ']')
             self.looks += 1
-            return json.dumps([int(cid), 5, 750, 485, self.looks % 2 == 0 and not self.covered] if self.under.get(cid) else None)
+            if self.pressed and self.pressed[-1] == cid and self.wait:
+                self.wait -= 1
+                return 'null'
+            block = self.covered if self.covered in ('login', 'verify') else ''
+            ready, hid = self.looks % 2 == 0 and not self.covered, bool(hide and isinstance(self.covered, int) and self.covered > 0)
+            if hid:                             # 「保存登录信息」之类的弹窗，藏起来就露出来了。covered 是叠着几层，-1 是藏不掉的
+                self.covered -= 1
+            return json.dumps([int(cid), 5, 750, 485, ready, block, hid] if self.under.get(cid) else None)
         self.scrolled += 1
 
     def closePosts(self, _key):
@@ -599,13 +608,17 @@ class DouyinCommentTest(unittest.TestCase):
     URL = 'https://www.douyin.com/video/812'
 
     def setUp(self):
-        from app import core, douyin_comments, extractors, webpage
-        self.dc, self.core, self.web = douyin_comments, core, webpage
+        from app import core, douyin_comments, extractors, human_check, webpage
+        self.dc, self.core, self.web, self.check = douyin_comments, core, webpage, human_check
+        self.enterContext(mock.patch.multiple(human_check, _page={}, _done={}, _jar={}, _moved=float('-inf'), time=SimpleNamespace(monotonic=lambda: self.at)))
+        self.at = -1.0          # 用户什么时候做的验证：假网页的时钟从 0 开始走
         self.pace = extractors._Pace(20, 4)
         self.enterContext(mock.patch.object(extractors, '_douyin_pace', self.pace))
         self.enterContext(mock.patch.object(webpage, 'available', lambda: True))
+        # open_tab 打开假网页之前也会找浏览器，不能依赖跑测试的电脑装了什么
+        self.enterContext(mock.patch.object(webpage.browser, 'find_browser', return_value=('test', 'Edge')))
 
-    def run_tab(self, tab, login=True, total=100, **opts):
+    def run_tab(self, tab, login=True, total=100, took=0.0, **opts):
         """不开浏览器、不联网地走一遍完整流程"""
         o = comments.Options(**{'formats': ('csv',), 'images': False, 'avatars': False, 'sub_mode': 'none', **opts})
         o.out_root = tempfile.mkdtemp(dir=_TMP)
@@ -618,7 +631,7 @@ class DouyinCommentTest(unittest.TestCase):
             tab.now += sec
             if f.cancel.is_set():
                 raise comments.Canceled
-        with mock.patch.object(self.dc, '_work', lambda url, st: (dict(meta), [cookie])), mock.patch.object(self.dc, 'time', clock), \
+        with mock.patch.object(self.dc, '_work', lambda url, st: (dict(meta), [cookie], took)), mock.patch.object(self.dc, 'time', clock), \
                 mock.patch.object(self.web, 'PostsTab', lambda *a, **k: tab), mock.patch.object(f, '_sleep', nap):
             return f.fetch(self.URL)
 
@@ -629,8 +642,9 @@ class DouyinCommentTest(unittest.TestCase):
         r = self.run_tab(tab)
         self.assertEqual([c['id'] for c in r.comments], ['1', '2', '3', '4'])
         self.assertEqual((r.stopped, tab.scrolled, tab.closed, tab.pressed), ('', 1, 1, []))       # 选了不要楼中楼：一层都不点
-        self.assertEqual(len(r.notes), 1)
-        self.assertIn('100 条评论', r.notes[0])              # 抖音说有 100 条，实际只给了这些
+        self.assertEqual(len(r.notes), 2)
+        self.assertIn('还有 7 条回复，这次没有抓', r.notes[0])
+        self.assertIn('100 条评论', r.notes[1])              # 抖音说有 100 条，实际只给了这些
         with open(r.files['csv'], encoding='utf-8-sig', newline='') as f:
             head, first = list(csv.reader(f))[:2]
         self.assertIn('作者赞过', head)
@@ -677,11 +691,11 @@ class DouyinCommentTest(unittest.TestCase):
         self.assertEqual(([c['id'] for c in r.comments], len(tab.got)), (list('1234'), 25))
 
     def test_refused(self):
-        """抖音不给了：第一页就这样要说原因，后面才这样就留下已经拿到的。碰到限制，别的抖音链接也先歇一歇"""
-        for body, status, why, rest in [('', 200, '空白', True), ('{"status_code":0}', 200, '空白', True), ('<html>', 200, '空白', True),
-                                        ('', 429, '频繁', True), ('', 403, '验证', True), ('', 401, '登录', False),
+        """抖音不给了：第一页就这样要说原因，后面才这样就留下已经拿到的。要人机验证的，别的抖音链接也先歇一歇"""
+        for body, status, why, rest in [('', 200, '空白', False), ('{"status_code":0}', 200, '空白', False), ('<html>', 200, '空白', False),
+                                        ('', 429, '频繁', False), ('', 403, '验证', True), ('', 401, '登录', False),
                                         ('{"status_code":2154}', 200, '验证', True), ('{"status_code":8,"status_msg":"用户未登录"}', 200, '登录', False),
-                                        ('{"status_code":5,"status_msg":"操作太频繁"}', 200, '频繁', True), ('{"status_code":5}', 200, '没有给出', False)]:
+                                        ('{"status_code":5,"status_msg":"操作太频繁"}', 200, '频繁', False), ('{"status_code":5}', 200, '没有给出', False)]:
             with self.subTest(body=body, status=status):
                 self.pace.blocked = 0
                 with self.assertRaisesRegex(comments.CommentError, why) as e:
@@ -707,6 +721,74 @@ class DouyinCommentTest(unittest.TestCase):
             self.assertRegex(r.stopped, why)
             self.assertEqual((r.n_main, tab.scrolled), (1, 4))
 
+    def test_verify_it_yourself(self):
+        """要人机验证才停下的，写明是哪个网页要的。用户自己做完了，别的抖音链接还歇着也能接着抓；又要验证了，前面那次就不算数"""
+        for block in (_Tab(captcha=True), _Tab(_Tab.raw('', 403)), _Tab(_Tab.raw('{"status_code":2154}'))):
+            with self.assertRaises(comments.CommentError) as e:
+                self.run_tab(block)
+            self.assertEqual((e.exception.verify, self.check.page('douyin.com'), self.check.verified('douyin.com')), (self.URL, self.URL, False))
+            self.pace.blocked = time.monotonic() + 60
+            tab = _Tab(_Tab.page(_dy(1), more=0, total=1))
+            with self.assertRaisesRegex(comments.CommentError, '要求人机验证') as e:
+                self.run_tab(tab, total=1)
+            self.assertEqual((e.exception.verify, len(tab.got)), (self.URL, 1))         # 还歇着：没有去开网页
+            self.check.passed('douyin.com', [_cookie('ttwid', 'new')])
+            r = self.run_tab(tab, total=1)
+            self.assertEqual((r.n_main, r.stopped, r.verify), (1, '', ''))
+        self.pace.blocked, self.at = 0, 1.0             # 网页是在那之前打开的，带的是以前的访客：它要验证，不算刚做好的那次不管用
+        with self.assertRaisesRegex(comments.CommentError, '人机验证') as e:
+            self.check.passed('douyin.com', [_cookie('ttwid', 'new')])
+            self.run_tab(_Tab(captcha=True))
+        self.assertEqual((e.exception.verify, self.pace.blocked, self.check.verified('douyin.com')), (self.URL, 0, True))
+        with self.assertRaisesRegex(comments.CommentError, '人机验证'):         # 排队的时候做完的，打开网页带的已经是新的：它还要验证，就是不管用了，后面的歇着
+            self.run_tab(_Tab(captcha=True), took=2.0)
+        self.assertEqual((self.pace.blocked > 0, self.check.verified('douyin.com')), (True, False))
+        self.pace.blocked = 0
+        self.at = -1.0
+        self.check.passed('douyin.com', [_cookie('ttwid', 'new')])
+        r = self.run_tab(_Tab(_Tab.page(_dy(1)), _Tab.raw('', 403, at=10)))
+        self.assertEqual((r.n_main, r.verify, r.need_login, self.check.verified('douyin.com')), (1, self.URL, False, False))
+        self.assertIn('点「去验证」', r.stopped)
+
+    def test_moved_before_the_next_page(self):
+        """看着评论的时候换了网络，再往下滚、再点开回复才被拦：说的是现在这个网络，后面的要歇着。滚了、点了以后才换的不算"""
+        class Moves(_Tab):
+            def look(tab):
+                if tab.when(tab) and not tab.done:
+                    tab.done, self.at = True, tab.now + .1
+                    self.check.moved()
+
+            def next(tab, timeout):
+                tab.look()
+                return super().next(timeout)
+
+            def readPosts(tab, key, js):
+                got = super().readPosts(key, js)
+                if 'tooltip_' in js:            # 去看有没有「展开」可点的时候
+                    tab.look()
+                return got
+        first, shut = _Tab.page(_dy(1), at=0), _Tab.raw('', 403, at=10)
+        many = _Tab.page(_dy(1, reply_comment_total=9), more=0, total=10)
+        for name, when, rests, got, opts in (
+                ('滚之前换的', lambda t: t.now >= 1 and not t.scrolled, True, [first, *[None] * 8, shut], {}),
+                ('滚了才换的', lambda t: t.scrolled, False, [first, *[None] * 8, shut], {}),
+                ('点开回复之前换的', lambda t: t.looks and not t.pressed, True, [many], {'sub_mode': 'all'}),
+                ('点了才换的', lambda t: t.pressed, False, [many], {'sub_mode': 'all'})):
+            with self.subTest(name):
+                self.check.drop()
+                self.check._moved, self.pace.blocked = float('-inf'), 0
+                tab = Moves(*got, under={1: ['']})
+                tab.when, tab.done = when, False
+                tab.REPLY, press = _Tab.REPLY, tab.press
+
+                def refuse(*spot, tab=tab, press=press):       # 点了以后网页问回来的是 403
+                    press(*spot)
+                    url, _status, _body = tab.got.pop()
+                    tab.got += [None, (url, 403, '')]
+                tab.press = refuse
+                r = self.run_tab(tab, total=10, **opts)
+                self.assertEqual((r.n_main, r.verify, tab.done, self.pace.blocked > 0), (1, self.URL, True, rests))
+
     def test_whose_login(self):
         """没登录的、登录过期的，抖音只给看十来条：说清楚去哪登录，再标出来（手机上靠它给登录按钮）。
         登录好好的、抓了几百条才停，和登录没关系：不能叫人重新登录"""
@@ -725,7 +807,8 @@ class DouyinCommentTest(unittest.TestCase):
         """一共就十来条、都拿到了，网页却还说有：不是没给全，别叫人去登录"""
         for login in (True, False):
             r = self.run_tab(_Tab(_Tab.page(*map(_dy, range(9)), _dy(9, reply_comment_total=2), total=12)), login=login, total=12)
-            self.assertEqual((r.n_main, r.stopped, r.need_login, r.notes), (10, '', False, []))
+            self.assertEqual((r.n_main, r.stopped, r.need_login, len(r.notes)), (10, '', False, 1))
+            self.assertIn('还有 2 条回复，这次没有抓', r.notes[0])
 
     def test_replies(self):
         """一层一层点开，点到这一层没有更多了再点下一层。回复从早到晚排，写明回复的是谁，来回的串成一段对话"""
@@ -760,7 +843,7 @@ class DouyinCommentTest(unittest.TestCase):
         r = self.run_tab(_Tab(mains, under={1: [good], 2: [None], 3: [None], 4: [None], 5: [good]}), sub_mode='all', total=20)
         self.assertEqual(([len(t['replies']) for t in r.comments], r.stopped, r.notes), ([3, 0, 0, 0, 0], self.dc._WHY['replies'], []))
         self.assertEqual(self.pace.blocked, 0)
-        for body, why, rest in (('', '空白', True), ('{"status_code":2154}', '验证', True), ('{"status_code":8}', '登录', False)):
+        for body, why, rest in (('', '空白', False), ('{"status_code":2154}', '验证', True), ('{"status_code":8}', '登录', False)):
             with self.subTest(body=body):
                 self.pace.blocked = 0
                 tab = _Tab(mains, under={1: [good], 2: [body], 3: [good]})
@@ -791,6 +874,24 @@ class DouyinCommentTest(unittest.TestCase):
             self.assertEqual((r.n_main, r.n_sub, tab.pressed, r.need_login), (12, 0, list(map(str, deaf)), True))
             self.assertIn('重新登录', r.stopped)
 
+    def test_replies_not_asked_for(self):
+        """选了「不要」：不去点，但要说一声下面还有多少，不然像是抓不到（X-190）"""
+        page = _Tab.page(_dy(1, reply_comment_total=4), _dy(2), more=0, total=6)
+        r = self.run_tab(_Tab(page, under={1: []}), sub_mode='none', total=6)
+        self.assertEqual((r.n_sub, r.stopped, r.notes), (0, '', ['这些评论下面还有 4 条回复，这次没有抓：「楼中楼」选的是不要']))
+        self.assertEqual(self.run_tab(_Tab(_Tab.page(_dy(1), more=0, total=1)), sub_mode='none', total=1).notes, [])
+
+    def test_choices(self):
+        """默认每层的回复都要。2.9.8 以前默认不要、没动过的也存了下来：那个「不要」不算，别的选择都留着"""
+        def got(*a):
+            o = comments.Options.for_douyin(*a)
+            return o.sub_mode, o.max_main, o.formats
+        self.assertEqual(got(None), ('all', 200, ('html',)))
+        old = {**comments.Options(max_main=50, sub_mode='none', formats=('csv',)).to_dict()}
+        self.assertEqual(got(None, old), ('all', 50, ('csv',)))
+        self.assertEqual(got(None, {**old, 'sub_mode': 'limit'}), ('limit', 50, ('csv',)))
+        self.assertEqual(got(old, None), ('none', 50, ('csv',)))         # 这一版里自己选的「不要」照旧
+
     def test_gaps_in_replies(self):
         """一层里有一批没留住、是空的，网页却说还有：只少那几条，后面的接着点。连着几批都是空的才算到底。
         批与批之间有重复的，按去掉重复以后的条数算够没够"""
@@ -810,16 +911,85 @@ class DouyinCommentTest(unittest.TestCase):
     def test_nothing_to_press(self):
         """网页上没有「展开」、一直被弹窗挡着：不能几百条一条一条白等，说的也不能是「被删掉、折叠的」"""
         page = _Tab.page(*[_dy(i, reply_comment_total=5) for i in range(1, 101)], more=0, total=600)
-        for covered in (False, True):
+        for covered, why in ((0, 'replies'), (-1, 'covered')):
             tab = _Tab(page, under={i: [_Tab.under_page(_dy(i * 1000))] for i in range(1, 101)} if covered else ())
             tab.covered = covered
             r = self.run_tab(tab, sub_mode='all', total=600)
-            self.assertEqual((r.n_main, tab.pressed, r.stopped, r.need_login), (100, [], self.dc._WHY['replies'], False))
+            self.assertEqual((r.n_main, tab.pressed, r.stopped, r.need_login), (100, [], self.dc._WHY[why], False))
             self.assertLess(tab.now, 40)
+        # 挡着的是登录窗口：登录过期了，不用再等。弹出了人机验证（也可能是「身份验证」这样的，没有现成的记号）：马上停，不能去藏它
+        for covered, captcha, why in (('login', False, 'stale'), (-1, True, 'verify'), ('verify', False, 'verify')):
+            # 三个独立网页都从第 0 秒开始。上次模拟验证留下的暂停期限不能带到下一次
+            with self.subTest(covered=covered, captcha=captcha), mock.patch.object(self.pace, 'blocked', 0):
+                tab = _Tab(page, under={i: [_Tab.under_page(_dy(i * 1000))] for i in range(1, 101)}, captcha=captcha)
+                tab.covered = covered
+                r = self.run_tab(tab, sub_mode='all', total=600)
+                self.assertEqual((r.n_main, tab.pressed, r.need_login), (100, [], covered == 'login'))
+                self.assertRegex(r.stopped, {'stale': '重新登录', 'verify': '人机验证'}[why])
+                self.assertLess(tab.now, 15)
+                self.assertEqual(self.pace.blocked > tab.now, why == 'verify')
+        # 别的弹窗一直盖着：藏起来接着点，后面的不用再等。两层叠着的，一层一层藏，头一条的回复不能少
+        for layers in (1, 2, 4):
+            tab = _Tab(_Tab.page(*[_dy(i, reply_comment_total=1) for i in (1, 2, 3)], more=0, total=6), under={i: [_Tab.under_page(_dy(i * 1000))] for i in (1, 2, 3)})
+            tab.covered = layers
+            r = self.run_tab(tab, sub_mode='all', total=6)
+            self.assertEqual((r.n_sub, tab.pressed, r.stopped, r.notes), (3, ['1', '2', '3'], '', []))
         # 就一两条没有「展开」的，多半是那几条回复被删了
         r = self.run_tab(_Tab(_Tab.page(_dy(1, reply_comment_total=1), _dy(2), more=0, total=3)), sub_mode='all', total=3)
         self.assertEqual((r.stopped, r.need_login), ('', False))
         self.assertIn('标着 1 条回复，抖音的网页给了 0 条', r.notes[0])
+
+    def test_some_did_not_open(self):
+        """有几条评论的回复没点开：照实说有几条，不能说成「被删掉、折叠的」。一条都没点开、主评论又给得少的，
+        被弹窗挡着的不能说成登录过期"""
+        mains = _Tab.page(*[_dy(i, reply_comment_total=3) for i in range(1, 5)], more=0, total=16)
+        good, less = _Tab.under_page(*map(_dy, (11, 12, 13))), _Tab.under_page(_dy(11))
+        r = self.run_tab(_Tab(mains, under={1: [good], 2: [None], 3: [good], 4: [good]}), sub_mode='all', total=16)
+        self.assertEqual(r.notes[0], '这些评论下面标着 12 条回复，抖音的网页给了 9 条：有 1 条评论下面的没有点开，过一会儿再抓一次')
+        r = self.run_tab(_Tab(mains, under={1: [less], 2: [None], 3: [good], 4: [good]}), sub_mode='all', total=16)
+        self.assertRegex(r.notes[0], '有 1 条评论下面的没有点开，过一会儿再抓一次；别的多半是被删掉、折叠的$')
+        page = _Tab.page(*[_dy(i, reply_comment_total=int(i < 3)) for i in range(1, 9)], total=400)
+        for covered, need in ((-1, False), (0, True)):
+            tab = _Tab(page, under={1: [None], 2: [None]})
+            tab.covered = covered
+            r = self.run_tab(tab, sub_mode='all', total=400)
+            self.assertEqual((r.n_main, r.n_sub, r.need_login, '登录' in r.stopped), (8, 0, need, need))
+
+    def test_button_drawn_late(self):
+        """网页说还有，「展开更多」却画得慢：隔一会儿再看，不能当成没有了"""
+        tab = _Tab(_Tab.page(_dy(1, reply_comment_total=6), _dy(2), more=0, total=8),
+                   under={1: [_Tab.under_page(*map(_dy, (11, 12, 13)), more=1), _Tab.under_page(*map(_dy, (14, 15, 16)))]})
+        tab.slow = {'1': 2}
+        r = self.run_tab(tab, sub_mode='all', total=8)
+        self.assertEqual((r.n_sub, tab.pressed, r.notes), (6, ['1', '1'], []))
+
+    def test_same_replies_forever(self):
+        """网页一直说还有，给的却总是那几条：不能没完没了地点"""
+        tab = _Tab(_Tab.page(_dy(1, reply_comment_total=50), more=0, total=51), under={1: [_Tab.under_page(_dy(11), _dy(12), more=1)] * 40})
+        r = self.run_tab(tab, sub_mode='all', total=51)
+        self.assertEqual((r.n_sub, len(tab.pressed)), (2, 4))
+
+    def test_how_long(self):
+        """回复很多的，点开之前就说大约还要多久、随时可以停。热门作品要一两个小时，以前只写着「预计 10 分钟」"""
+        seen = []
+        n = {1: 2000, 2: 500, 3: 1}
+        under = {i: [_Tab.under_page(*(_dy(i * 10000 + k) for k in range(at, min(n[i], at + (10 if at else 3)))), more=1)
+                     for at in (0, *range(3, n[i], 10))] for i in n}
+        tab = _Tab(_Tab.page(*[_dy(i, reply_comment_total=c) for i, c in n.items()], more=0, total=2504), under=under)
+        real = comments.Fetcher._report
+
+        def report(f, **kw):
+            real(f, **kw)
+            seen.append((tab.now, f._state['left']))
+        with mock.patch.object(comments.Fetcher, '_report', report):
+            self.assertEqual(self.run_tab(tab, sub_mode='all', total=2504).n_sub, 2501)
+        rows = [(at, text) for at, text in seen if text]
+        self.assertRegex(rows[0][1], '^大约还要 .+，随时可以「停止并保存」$')
+        for at, text in rows[::25]:                 # 说的和真的差得不能太多
+            told = re.match('大约还要 (?:([0-9.]+) 小时|([0-9]+) 分钟)', text)
+            told = float(told[1]) * 60 if told[1] else int(told[2])
+            self.assertLess(abs(told - (tab.now - at) / 60), 4 + told * .25, (at, text))
+        self.assertEqual(seen[-1][1], '')
 
     def test_stop_inside_replies(self):
         """看回复的时候点了停止、网页关了：主评论和已经点开的都留着"""
@@ -856,7 +1026,7 @@ class DouyinCommentTest(unittest.TestCase):
         r = self.run_tab(tab)
         self.assertEqual((r.n_main, r.stopped, tab.closed), (1, '已停止', 1))
         # 还没打开网页就点了停止：不用再去打开
-        with mock.patch.object(self.dc, '_work', lambda url, st: self.f.cancel.set() or ({'video_id': '812', 'reply_total': 9, 'url': url}, [])), \
+        with mock.patch.object(self.dc, '_work', lambda url, st: self.f.cancel.set() or ({'video_id': '812', 'reply_total': 9, 'url': url}, [], 0.0)), \
                 mock.patch.object(self.web, 'PostsTab') as opened, self.assertRaisesRegex(comments.CommentError, '已停止'):
             self.f.cancel.clear()
             self.f.fetch(self.URL)
@@ -871,6 +1041,10 @@ class DouyinCommentTest(unittest.TestCase):
             self.run_tab(tab, total=0)
         self.assertEqual(tab.now, 0)                        # 本来就没有评论的，不用打开网页去等
         with mock.patch.object(self.web, 'available', lambda: False), self.assertRaisesRegex(comments.CommentError, '浏览器'):
+            self.run_tab(_Tab())
+        # 开始时还有浏览器，到真正打开网页时找不到了
+        with mock.patch.object(self.web.browser, 'find_browser', return_value=(None, '')), \
+                self.assertRaisesRegex(comments.CommentError, re.escape(self.web.browser.NOT_FOUND)):
             self.run_tab(_Tab())
 
     def test_one_at_a_time(self):
@@ -925,12 +1099,12 @@ class _Phone:
 
     def readPosts(self, key, js):
         assert key == self.key
-        if 'captcha' in js:
+        if 'captcha_container' in js:
             return 'yes' if self.captcha else ''
         if 'tooltip_' in js:
             self.mute -= 1
-            self.spot = json.loads(js.rpartition('(')[2].rstrip(')'))
-            return '' if self.mute >= 0 else json.dumps([320, 400, 1280, 800, True] if self.spot in self.under else None)
+            self.spot = json.loads('[' + js.rpartition('(')[2].rstrip(')') + ']')[0]
+            return '' if self.mute >= 0 else json.dumps([320, 400, 1280, 800, True, '', False] if self.spot in self.under else None)
         if '__ldSeen' not in js:
             self.scrolls.append(js)
             return ''
@@ -945,6 +1119,9 @@ class _Phone:
 
     def closePosts(self, key):
         self.closed.append(key)
+
+    def tooOld(self):
+        return not self.opens
 
     def sleep(self, sec):
         self.now += sec
@@ -966,7 +1143,7 @@ class DouyinPhoneTest(unittest.TestCase):
         o.out_root = tempfile.mkdtemp(dir=_TMP)
         meta = {'platform': '抖音', 'video_id': '812', 'title': '标题', 'owner': '作者', 'cover': '', 'reply_total': 100, 'url': DouyinCommentTest.URL}
         clock = SimpleNamespace(monotonic=lambda: phone.now, time=lambda: 1700000000, sleep=phone.sleep)
-        with mock.patch.object(dc, '_work', lambda url, st: (meta, list(cookies))), mock.patch.object(dc, 'time', clock), \
+        with mock.patch.object(dc, '_work', lambda url, st: (meta, list(cookies), 0.0)), mock.patch.object(dc, 'time', clock), \
                 mock.patch.multiple(douyin_posts, phone=phone, time=clock), mock.patch.object(extractors, '_douyin_pace', extractors._Pace(20, 4)), \
                 mock.patch.object(comments.Fetcher, '_sleep', lambda _self, sec: phone.sleep(sec)):
             return comments.Fetcher(o).fetch(DouyinCommentTest.URL)
@@ -1025,7 +1202,10 @@ class DouyinPhoneTest(unittest.TestCase):
         """抓到了一些、一条都没抓到，都要带上是不是因为登录：手机上只看这个标记给不给登录按钮"""
         for need in (True, False):
             self.assertEqual(self.screen(comments.Result({}, [], None, need_login=need))['need_login'], need)
-            self.assertEqual(self.screen(comments.CommentError('没有评论', need_login=need)), {'error': '没有评论', 'need_login': need})
+            self.assertEqual(self.screen(comments.CommentError('没有评论', need_login=need)), {'error': '没有评论', 'need_login': need, 'verify': ''})
+        for out in (comments.Result({}, [], None, verify='https://a/'), comments.CommentError('没有评论', verify='https://a/')):       # 要人机验证的：是哪个网页
+            got = self.screen(out)
+            self.assertEqual((got['verify'], got['need_login']), ('https://a/', False))
 
     def test_phone_is_full(self):
         """存储满了要直说，不能叫人去检查网络"""
@@ -1217,7 +1397,7 @@ class DouyinPhoneTest(unittest.TestCase):
 class PostsTabTest(unittest.TestCase):
     """后台网页（抖音主页、评论）：假的浏览器连接，不开浏览器"""
 
-    def tab(self, cookies=(), watch=('/comment/list/',), body=None):
+    def tab(self, cookies=(), watch=('/comment/list/',), body=None, url='https://www.douyin.com/video/812'):
         from app import webpage
         sent, handlers = [], {}
 
@@ -1232,9 +1412,22 @@ class PostsTabTest(unittest.TestCase):
             return {'browserContextId': 'c', 'targetId': 't', 'sessionId': 's'}
         cdp = SimpleNamespace(call=call, on=handlers.__setitem__, off=lambda name, fn: handlers.pop(name, None), closed=False)
         with mock.patch.object(webpage, '_get', lambda: SimpleNamespace(cdp=cdp)):
-            tab = webpage.PostsTab('https://www.douyin.com/video/812', cookies, watch=watch)
+            tab = webpage.PostsTab(url, cookies, watch=watch)
         self.addCleanup(webpage._posts.discard, tab.context)
         return tab, sent, handlers
+
+    def test_profiles_use_only_matching_cookies(self):
+        cookies = [_cookie('dy'), _cookie('ks', '1', '.kuaishou.com'), _cookie('other', '2', '.gifshow.com')]
+        for url, names in (('https://www.kuaishou.com/profile/3x', ['ks']),
+                           ('https://www.kuaishou.com/short-video/xy', ['ks']),
+                           ('https://www.douyin.com/user/self?showTab=favorite_collection', ['dy']),
+                           ('https://www.kuaishou.com@other.invalid/profile/3x', []),
+                           ('https://www.kuaishou.com/other', []),
+                           ('http://www.kuaishou.com/profile/3x', [])):
+            with self.subTest(url=url):
+                _, sent, _ = self.tab(cookies, url=url)
+                self.assertEqual([c['name'] for method, params in sent if method == 'Storage.setCookies'
+                                  for c in params['cookies']], names)
 
     def test_cookie_without_name(self):
         """#70：没有名字的 Cookie（网站只写了内容）。存下来再读是 name=内容、value=None，照样交给浏览器的话整批都会被退回"""

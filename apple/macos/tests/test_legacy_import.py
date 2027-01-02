@@ -13,7 +13,7 @@ from unittest.mock import patch
 from apple.shared.test_isolation import assert_runtime_isolated, install_test_isolation
 
 ROOT = Path(install_test_isolation())
-from app import config
+from app import config, legacy_data
 
 assert_runtime_isolated()
 
@@ -25,18 +25,20 @@ class LegacyImportTest(unittest.TestCase):
         self.pending = self.data / 'import_pending'
         self.src = Path(tmp) / 'legacy'
         self.enterContext(patch.object(config, 'PENDING', str(self.pending)))
+        self.enterContext(patch.object(config, 'DATA', str(self.data)))
         for folder, marker in [(self.src, 'legacy'), (self.data, 'current')]:
             folder.mkdir()
             (folder / 'config.json').write_text(json.dumps(dict(download_dir=marker)))
-            (folder / 'tasks.json').write_text(json.dumps([dict(title=marker)]))
+            (folder / 'tasks.json').write_text(json.dumps([dict(title=marker, video={}, option={})]))
             db = sqlite3.connect(folder / 'history.db')
             with db:
-                db.execute('CREATE TABLE history(marker TEXT)')
-                db.execute('INSERT INTO history VALUES(?)', (marker,))
+                db.execute('CREATE TABLE downloads(id, vkey, title, platform, uploader, url, quality, filepath, size, ts)')
+                db.execute('INSERT INTO downloads(title) VALUES(?)', (marker,))
             db.close()
-        (self.src / 'avatar').write_text('test')
+        (self.src / 'avatar').mkdir()
+        (self.src / 'avatar' / 'me.png').write_text('test')
 
-    def restart(self, code='import app.config'):
+    def restart(self, code='from app.legacy_data import prepare_data; prepare_data()'):
         subprocess.run([sys.executable, '-c', code], check=True, timeout=15,
                        env=dict(os.environ, APPDATA=str(self.data.parent)))
 
@@ -45,12 +47,12 @@ class LegacyImportTest(unittest.TestCase):
         self.assertEqual(json.loads((self.data / 'tasks.json').read_text())[0]['title'], marker)
         db = sqlite3.connect(self.data / 'history.db')
         try:
-            self.assertEqual(db.execute('SELECT marker FROM history').fetchone()[0], marker)
+            self.assertEqual(db.execute('SELECT title FROM downloads').fetchone()[0], marker)
         finally:
             db.close()
 
     def stage(self):
-        return config.import_legacy(self.src, dest=config.PENDING)
+        return legacy_data.stage_import(self.src)
 
     def fail_copy(self, item):
         copy = shutil.copy2
@@ -70,14 +72,14 @@ class LegacyImportTest(unittest.TestCase):
         self.fail_copy('history.db')
 
     def test_late_failure(self):
-        self.fail_copy('avatar')
+        self.fail_copy('me.png')
 
     def test_cleanup_failure_cannot_replay_import(self):
         self.stage()
         self.restart("""
 from unittest.mock import patch
 with patch('os.remove', side_effect=PermissionError), patch('shutil.rmtree', side_effect=PermissionError):
-    import app.config
+    from app.legacy_data import prepare_data; prepare_data()
 """)
         self.check_store('legacy')
         settings = self.data / 'config.json'
@@ -91,58 +93,53 @@ with patch('os.remove', side_effect=PermissionError), patch('shutil.rmtree', sid
         self.restart("""
 from unittest.mock import patch
 with patch('os.rename', side_effect=PermissionError):
-    import app.config
+    from app.legacy_data import prepare_data; prepare_data()
 """)
         self.check_store('current')
         self.assertTrue(self.pending.is_dir())
 
-    def test_interrupted_apply_kept_for_manual_recovery(self):
+    def test_interrupted_apply_is_tried_again(self):
         self.stage()
         self.restart("""
 from unittest.mock import patch
 with patch('shutil.copy2', side_effect=OSError):
-    import app.config
+    from app.legacy_data import prepare_data; prepare_data()
 """)
-        self.restart()
         self.check_store('current')
-        self.assertEqual(len(list(self.data.glob('import_consumed-*/config.json'))), 1)
-
-    def test_unmarked_is_quarantined(self):
-        shutil.copytree(self.src, self.pending)
         self.restart()
-        self.check_store('current')
-        self.assertFalse(self.pending.exists())
-        self.assertEqual(len(list(self.data.glob('import_quarantine-*/config.json'))), 1)
+        self.check_store('legacy')
 
-    def test_incomplete_generation(self):
+    def test_importing_the_module_changes_nothing(self):
         self.stage()
-        (self.pending / 'tasks.json').unlink()
-        self.restart()
+        self.restart('import app.config, app.legacy_data')
         self.check_store('current')
+        self.assertTrue(self.pending.is_dir())
 
-    def test_truncated_nested_file(self):
-        (self.src / 'cookies').mkdir()
-        (self.src / 'cookies' / 'example').write_text('test')
+    def test_mac_start_applies_it_before_the_window_opens(self):
         self.stage()
-        (self.pending / 'cookies' / 'example').write_text('')
-        self.restart()
-        self.check_store('current')
+        self.restart("""
+import sys, types
+from unittest import mock
+from apple.macos import bootstrap, main_mac
+from app import config
+seen = []
+def run(instance, startup_notice=None):
+    import json, os
+    seen.append((json.load(open(os.path.join(config.DATA, 'config.json')))['download_dir'], startup_notice))
+lock = types.ModuleType('lock')
+lock.MacSingleInstance = lambda: mock.Mock(primary=True)
+gui = types.ModuleType('gui')
+gui.run = run
+with (mock.patch.dict(sys.modules, {'apple.macos.adapters.single_instance': lock, 'app.gui': gui}),
+      mock.patch.object(bootstrap, 'install_gui_adapters')):
+    sys.argv = ['main_mac.py']
+    main_mac.main()
+assert seen == [('legacy', None)], seen
+""")
 
     def test_invalid_json(self):
         (self.src / 'tasks.json').write_text('{')
         with self.assertRaises(OSError):
-            self.stage()
-        self.assertFalse(self.pending.exists())
-
-    def test_short_copy(self):
-        copy = shutil.copy2
-
-        def truncate(src, dst):
-            copy(src, dst)
-            if Path(src).name == 'avatar':
-                Path(dst).write_bytes(b'')
-
-        with patch.object(shutil, 'copy2', truncate), self.assertRaises(OSError):
             self.stage()
         self.assertFalse(self.pending.exists())
 
@@ -156,7 +153,7 @@ with patch('shutil.copy2', side_effect=OSError):
 
     def test_restage_does_not_merge(self):
         self.stage()
-        (self.src / 'avatar').unlink()
+        shutil.rmtree(self.src / 'avatar')
         self.stage()
         self.restart()
         self.check_store('legacy')

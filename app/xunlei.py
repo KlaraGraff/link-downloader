@@ -18,6 +18,35 @@ _folders = Path(DATA) / 'xunlei'
 _lock = threading.Lock()
 _READ_SHARE = ('list', 'link', 'stage')
 _READ_DRIVE = ('account', 'saved', 'trash', 'magnetList', 'magnetSave', 'magnetFile')
+_OPEN = 30                  # 启动浏览器、打开网页最多这么久。加上执行脚本的 40 秒，要赶在引擎不等了（75 秒）之前回话
+_AGAIN = (0, .7, 1.5)       # 浏览器没启动成时，隔多久再试
+
+
+class Ask:
+    """引擎要网页办的一件事，tell(结果) 只回一次话。交给网页之前随时能收回来，照实说「没有发出去」，引擎可以重来；
+    交出去以后云盘可能已经动过了，不管出什么错都只能等网页回话（X-192）"""
+
+    def __init__(self, tell=lambda result: None):
+        self.stop, self.sent, self._tell = threading.Event(), False, tell
+        self._lock, self._told = threading.Lock(), False
+
+    def hand_over(self):
+        """要交给网页了。已经收回来的返回 False，不能再交"""
+        with self._lock:
+            self.sent = not self.stop.is_set()
+        return self.sent
+
+    def cancel(self):
+        with self._lock:
+            self.stop.set()
+        if not self.sent:
+            self.tell({'error': 'unsent'})
+
+    def tell(self, result):
+        with self._lock:
+            told, self._told = self._told, True
+        if not told:
+            self._tell(result)
 
 
 def _path(profile):
@@ -48,68 +77,91 @@ def _script(request):
     return f'({js})({json.dumps(params)})'
 
 
-def _read(profile, request, stop):
+def _ready(cdp, url, stop, end):
+    """打开网页，等官网自己准备好。返回网页的编号；到点还没好、中途取消了返回空的"""
+    tid = cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
+    sid = cdp.call('Target.attachToTarget', {'targetId': tid, 'flatten': True})['sessionId']
+    cdp.call('Network.enable', {}, sid)
+    cdp.call('Network.setBlockedURLs', {'urls': ['*.mp4*', '*.mp3*', '*.m3u8*', '*.webm*']}, sid)
+    cdp.call('Page.navigate', {'url': url}, sid)
+    while time.monotonic() < end and not cdp.closed and not stop.wait(.25):
+        try:
+            if cdp.call('Runtime.evaluate', {'expression':
+                    "location.origin === 'https://pan.xunlei.com' && document.readyState !== 'loading' && "
+                    "!!window.$nuxt?.$store?.state.users && !window.$nuxt.$store.state.users.isCheckingLogin",
+                    'returnByValue': True}, sid)['result'].get('value'):
+                return sid
+        except browser.BrowserError:
+            pass                    # 正在从登录页跳转
+    return ''
+
+
+def _read(profile, request, ask):
     share = request.get('shareId', '')
     url = ORIGIN + '/'
     if request.get('op') in _READ_SHARE:
         if not re.fullmatch(r'[A-Za-z0-9_-]{6,128}', share):
             return {'error': 'origin'}
         url += 's/' + share
-    b = browser.Browser(headless=True, profile=str(profile), extra=_FLAGS)
+    script = _script(request)
+    end = time.monotonic() + _OPEN
+    b = sid = None
     try:
-        cdp = b.cdp
-        tid = cdp.call('Target.createTarget', {'url': 'about:blank'})['targetId']
-        sid = cdp.call('Target.attachToTarget', {'targetId': tid, 'flatten': True})['sessionId']
-        cdp.call('Network.enable', {}, sid)
-        cdp.call('Network.setBlockedURLs', {'urls': ['*.mp4*', '*.mp3*', '*.m3u8*', '*.webm*']}, sid)
-        cdp.call('Page.navigate', {'url': url}, sid)
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline and b.alive and not stop.wait(.25):
+        # 交给网页之前，云盘上什么都没有动过：可以再试
+        for wait in _AGAIN:
+            if ask.stop.wait(wait) or time.monotonic() > end:
+                break
             try:
-                ready = cdp.call('Runtime.evaluate', {'expression':
-                    "location.origin === 'https://pan.xunlei.com' && document.readyState !== 'loading' && "
-                    "!!window.$nuxt?.$store?.state.users && !window.$nuxt.$store.state.users.isCheckingLogin",
-                    'returnByValue': True}, sid)['result'].get('value')
-                if not ready:
-                    continue
+                b = browser.Browser(headless=True, profile=str(profile), extra=_FLAGS)
+                sid = _ready(b.cdp, url, ask.stop, end)
+                break
             except browser.BrowserError:
-                continue  # 正在从登录页跳转
-            reply = cdp.call('Runtime.evaluate', {'expression': _script(request), 'awaitPromise': True,
-                                                   'returnByValue': True}, sid, timeout=40)
-            return reply['result'].get('value') or {'error': 'network'}
-        return {'error': 'timeout'}
+                if b:
+                    b.close()
+                    b = None
+        if not sid or not ask.hand_over():
+            return {'error': 'unsent'}
+        reply = b.cdp.call('Runtime.evaluate', {'expression': script, 'awaitPromise': True, 'returnByValue': True}, sid, timeout=40)
+        result = reply['result'].get('value') or {'error': 'network'}
+        ask.tell(result)            # 关浏览器还要一会儿，软件正在退出时等不及
+        return result
     finally:
-        b.close()
+        if b:
+            b.close()
 
 
-def execute(request, stop=None):
+def execute(request, ask=None):
     """只接受迅雷云盘指定操作，结果通过引擎管道原路返回，不写日志。"""
+    ask = ask or Ask()
     try:
-        stop = stop or threading.Event()
-        with _lock:
-            if stop.is_set():
-                return {'error': 'cancelled'}
-            profile = request.get('profile')
-            if request.get('op') == 'forget':
-                path = _managed(profile)
-                if path.is_dir():
-                    shutil.rmtree(path)
-                return {'status': 'OK'}
-            if request.get('op') not in _READ_SHARE + _READ_DRIVE:
-                return {'error': 'operation'}
-            if profile:
-                path = _managed(profile)
-                if not path.is_dir():
-                    return {'error': 'login'}
-                return _read(path, request, stop)
-            if request.get('op') != 'list':
-                return {'error': 'login'}
-            with tempfile.TemporaryDirectory(prefix='vd-xl-', ignore_cleanup_errors=True) as td:
-                return _read(td, request, stop)
-    except browser.BrowserError:
-        return {'error': 'browser'}
+        result = _execute(request, ask)
     except Exception:
-        return {'error': 'network'}
+        result = {'error': 'network' if ask.sent else 'unsent'}
+    ask.tell(result)
+    return result
+
+
+def _execute(request, ask):
+    with _lock:
+        if ask.stop.is_set():
+            return {'error': 'unsent'}
+        profile = request.get('profile')
+        if request.get('op') == 'forget':
+            path = _managed(profile)
+            if path.is_dir():
+                shutil.rmtree(path)
+            return {'status': 'OK'}
+        if request.get('op') not in _READ_SHARE + _READ_DRIVE:
+            return {'error': 'operation'}
+        if profile:
+            path = _managed(profile)
+            if not path.is_dir():
+                return {'error': 'login'}
+            return _read(path, request, ask)
+        if request.get('op') != 'list':
+            return {'error': 'login'}
+        with tempfile.TemporaryDirectory(prefix='vd-xl-', ignore_cleanup_errors=True) as td:
+            return _read(td, request, ask)
 
 
 def login(stop):

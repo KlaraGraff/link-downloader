@@ -18,31 +18,39 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-/** 选页任务不代表整部。Pixiv 同一选项的页数或章数也可能在重解析后改变。 */
+/** 同一档位也可能多了内容，如补全快手实况后有更多片段。 */
+private fun DownloadTask.sameEdition(other: QualityOpt) =
+    (platform != "Pixiv" && !(platform == "快手" && option.kind == "gallery")) || option.tag == other.tag
+
+/** 选图任务只涵盖所选页。重新解析还可能发现新增的图片或 Pixiv 小说章节。 */
 internal fun DownloadTask.coversBatch(item: VideoItem): Boolean =
     card === item.identity && section == null && (active || status == TaskStatus.DONE) &&
         option.choice == item.options[item.selected].choice &&
-        (platform != "Pixiv" || option.tag == item.options[item.selected].tag && pick == item.pick?.sorted())
+        sameEdition(item.options[item.selected]) &&
+        (option.kind != "gallery" || imageCount == item.images.size && pick == item.pick?.sorted())
 
 internal fun DownloadTask.duplicates(other: DownloadTask): Boolean =
     (active || status == TaskStatus.PAUSED && !unsupported) &&
         (source.isNotEmpty() && source == other.source || card === other.card && option.choice == other.option.choice) &&
-        (platform != "Pixiv" || option.tag == other.option.tag) &&
+        sameEdition(other.option) &&
+        (option.kind != "gallery" || imageCount == other.imageCount) &&
         section == other.section && pick == other.pick && burn == other.burn
 
-internal fun DownloadTask.newJob() = VideoJob(source = source, title = title, platform = platform, kind = option.kind,
+internal fun DownloadTask.newJob() = VideoJob(created = addedAt, source = source, title = title, platform = platform, kind = option.kind,
     tag = option.tag, duration = duration, section = section, picked = pick, imageCount = imageCount,
-    burn = burn, cover = saveCover, total = total)
+    burn = burn, cover = saveCover, total = total, nameRules = nameRules, episode = episode)
 
 internal fun VideoJob.pausedTask(nextId: Long): DownloadTask {
     val item = VideoItem(nextId, "", 0).also {
         it.platform = platform
         it.title = title.ifBlank { "待恢复的下载" }
+        it.episode = episode
         it.duration = duration
         it.options = listOf(QualityOpt(tag, tag, kind, total, 0, 0))
     }
-    return DownloadTask(nextId, item, 0, burn, cover, section).also {
+    return DownloadTask(nextId, item, 0, burn, cover, section, addedAt = created).also {
         it.job = this
+        it.nameRules = nameRules
         it.source = source
         it.status = TaskStatus.PAUSED
         it.pick = picked
@@ -50,12 +58,18 @@ internal fun VideoJob.pausedTask(nextId: Long): DownloadTask {
         it.done = done
         it.total = total
         it.progress = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+        if (it.fanqieBook && chapterCount > 0) {
+            it.chapterCount = chapterCount
+            it.chapters = chapters.coerceIn(0, chapterCount)
+            it.progress = it.chapters.toFloat() / chapterCount
+        }
         it.unsupported = token.isEmpty()
         it.needsRestart = state == TaskStatus.SAVING || state == TaskStatus.FINISHING || state == VideoJob.REVIEW
         it.note = when {
             it.unsupported -> "无法核实原链接，请重新解析后下载。"
             state == VideoJob.REVIEW -> "原来的缓存无法安全续用，请确认是否从头下载。"
             it.needsRestart -> "上次正在保存，可能已有文件。请先检查，再决定是否重新下载。"
+            it.fanqieBook -> "继续时会核对目录和阅读权限，只下载缺少的章节。"
             state == TaskStatus.FAILED -> "上次下载失败，继续时会联网核对来源和已下载内容，可能额外消耗流量。"
             else -> "继续时会联网核对来源、清晰度和已下载内容，可能额外消耗流量。"
         }
@@ -86,28 +100,35 @@ internal data class VideoJob(
     val workFiles: Set<String>? = null,
     val history: Long = 0,
     val mime: String = "",
+    val nameRules: FileNaming = FileNaming.OLD,
+    val episode: String = "",
+    val chapters: Int = 0,
+    val chapterCount: Int = 0,
 ) {
     fun json(): JSONObject {
         val row = JSONObject().put("v", 1).put("id", id).put("created", created)
         if (history > 0) return row.put("history", history).put("mime", mime)
+        if (chapterCount > 0) row.put("chapters", chapters).put("chapterCount", chapterCount)
         return row.put("token", safeToken(token)).put("source", source)
             .put("title", display(title)).put("platform", display(platform)).put("kind", kind).put("tag", display(tag))
             .put("duration", duration).put("from", section?.first).put("to", section?.second)
             .put("picked", picked?.let { JSONArray(it) }).put("images", imageCount)
             .put("burn", burn).put("cover", cover).put("done", done).put("total", total)
-            .put("state", state).put("work", work).put("identity", identity)
+            .put("state", state).put("work", work).put("identity", identity).put("naming", nameRules.encoded)
+            .put("episode", episode.takeIf { FILE_EPISODE.matches(it) })
             .put("workFiles", workFiles?.let { JSONArray(it.toList()) })
     }
 
     /** 缓存已由应用清掉，任务不再引用原来的工作目录，进度从零算。之后重试或继续直接用新目录。 */
-    fun withoutWork() = copy(work = "", identity = "", workFiles = null, done = 0)
+    fun withoutWork() = copy(work = "", identity = "", workFiles = null, done = 0, chapters = 0, chapterCount = 0)
 
     companion object {
         const val REVIEW = "review"
         private val privateText = Regex("""(?i)(://|www\.|cookie\s*[:=]|authorization\s*[:=]|(?:token|secret|signature|password)=)""")
         private fun display(s: String) = if (privateText.containsMatchIn(s)) "" else s.take(512)
-        // 只允许解析记录行号与两个摘要。Python 将来若换格式，旧客户端也不能落盘网址和请求头。
-        private val resumeFormat = Regex("""\[\s*1,\s*[1-9][0-9]{0,18},\s*"[a-f0-9]{64}",\s*"[a-f0-9]{64}"\s*]""")
+        // 只允许解析记录行号、两个摘要，抖音的还有选的是哪几档（bridge_resume.py 的 video_resume_token）。
+        // Python 将来若换格式，旧客户端也不能落盘网址和请求头。
+        private val resumeFormat = Regex("""\[\s*1,\s*[1-9][0-9]{0,18},\s*"[a-f0-9]{64}",\s*"[a-f0-9]{64}"(?:,\s*\["[\w.+-]{1,40}"(?:,\s*"[\w.+-]{1,40}"){0,3}])?\s*]""")
         private fun safeToken(s: String) = s.takeIf { it.length <= 4096 && resumeFormat.matches(it) }.orEmpty()
 
         fun source(videoKey: String, choice: String): String {
@@ -134,7 +155,9 @@ internal data class VideoJob(
                 row.optString("title"), row.optString("platform"), row.getString("kind"), row.optString("tag"),
                 row.optDouble("duration", 0.0), section, picks, row.optInt("images"), row.optBoolean("burn"),
                 row.optBoolean("cover"), row.getLong("done").coerceAtLeast(0), row.getLong("total").coerceAtLeast(0),
-                row.getString("state"), row.optString("work"), row.optString("identity"), files)
+                row.getString("state"), row.optString("work"), row.optString("identity"), files,
+                nameRules = FileNaming.read(row.optString("naming")), episode = row.optString("episode"),
+                chapters = row.optInt("chapters"), chapterCount = row.optInt("chapterCount"))
         }
     }
 }
@@ -213,7 +236,8 @@ internal class VideoJobs(base: File) {
         check(target.mkdir())
         created += work
         File(target, OWNER).writeText(UUID.randomUUID().toString())
-        return job.copy(work = work, identity = identity(target), workFiles = emptySet(), done = 0, state = TaskStatus.PAUSED)
+        return job.copy(work = work, identity = identity(target), workFiles = emptySet(), done = 0,
+            chapters = 0, chapterCount = 0, state = TaskStatus.PAUSED)
     }
 
     /** 选出这一轮要用的工作目录。旧缓存不能直接续用时抛 [StaleWork]，用户确认从头下载后带 approved 再来。 */

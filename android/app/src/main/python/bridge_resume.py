@@ -1,8 +1,11 @@
 """重启后只根据本机已有解析记录重新找同一作品和档位，队列不保存播放地址。"""
 import hashlib
+import itertools
 import json
 import os
 import parse_results as results
+
+GONE = '这次没拿到原来的画质或格式。已保留进度，请稍后重试。'        # 解析是成功的，不能说成网络、登录的事
 
 
 def _hash(value):
@@ -10,17 +13,24 @@ def _hash(value):
 
 
 def _signature(info, opt):
+    if info.get('extractor_key') == 'FanqieNovel':
+        return _hash([results._choice(opt), info['vd_novel']])
     fmts = {f.get('format_id'): f for f in info.get('formats', [])}
     keys = ('width', 'height', 'vcodec', 'acodec', 'ext', 'language', 'dynamic_range')
     if info.get('extractor_key') == 'DouyinShare':
         keys += ('filesize',)
+    # 试听和整首可能有完全相同的格式编号。普通任务沿用旧标记，只有试听另作区分。
+    if any(fmts.get(fid, {}).get('vd_preview') for fid, _ in opt.streams):
+        keys += ('vd_preview',)
     return _hash([results._choice(opt), opt.res, [[fmts.get(fid, {}).get(k) for k in keys] for fid, _ in opt.streams]])
 
 
 def video_resume_token(key, choice):
     from app.history import video_key
     info, opts, idx = results.selection(key, choice)
-    if not info or info.get('is_live') or opts[idx].kind in ('gallery', 'text'):
+    if not info or info.get('is_live') or opts[idx].kind == 'gallery':
+        return ''
+    if opts[idx].kind == 'text' and info.get('extractor_key') != 'FanqieNovel':
         return ''
     row = bridge._history.video_source(key=video_key(info))
     if not row or not row[2]:
@@ -129,7 +139,8 @@ def _restart(info, opt, folder):
 
 
 def video_resume(token, out_dir, callback):
-    from app import fastdl
+    from app import fastdl, human_check
+    from app.explain import PAID
     from app.history import video_key
     core = bridge._core
     cancelled = json.dumps({'cancelled': True})
@@ -146,31 +157,61 @@ def video_resume(token, out_dir, callback):
     except (ValueError, TypeError, OverflowError):
         return gone
     try:
-        opts = dict(core.base_options(bridge._settings(), core._Logger()), writesubtitles=True, extract_flat='in_playlist', vd_want=want[0] if want else [])
+        if 'fanqienovel.com' in row[2].lower():
+            from app import fanqie
+            from bridge_login import _cookie_path
+            if item := fanqie.match(row[2]):
+                try:
+                    info = fanqie.resolve(item, bridge._settings(), cookie_path=_cookie_path(fanqie.DOMAIN))
+                except fanqie.FanqieError as exc:
+                    return json.dumps(dict(error=str(exc)), ensure_ascii=False)
+                if callback.is_cancelled():
+                    return cancelled
+                options = core.build_options(info)
+                opt = next((o for o in options if _signature(info, o) == signature), None)
+                if not opt or video_key(info) != row[1]:
+                    return json.dumps(dict(error='番茄小说目录或阅读权限已变化，请检查登录或重新解析。原进度已保留。'), ensure_ascii=False)
+                return json.dumps(dict(key=results.remember((info, options)), choice=results._choice(opt), restart=False))
+        opts = dict(core.base_options(bridge._settings(), core._Logger()), writesubtitles=True, extract_flat='in_playlist', vd_reparse_stop=callback.is_cancelled, vd_want=dict.fromkeys(want[0]) if want else {})
         raw = fastdl.cancellable(lambda: core.extract(opts, row[2], again=lambda _: not callback.is_cancelled()), callback.is_cancelled)
-        info = core.yt().YoutubeDL.sanitize_info(raw, True)
+        info = core.yt().YoutubeDL.sanitize_info(core.same_one(raw, row[1]), True)
         if info.get('_type') == 'playlist' or info.get('is_live') or video_key(info) != row[1]:
             return gone
-        info, options = bridge._phone_options(info)
-        opt = next((o for o in options if _signature(info, o) == signature), None)
-        if not opt and want:        # 同样分辨率的这次多了更合适的编码，列表里就没有列它：只拿原来那一档再列一次
-            left = [f for f in info.get('formats') or [] if f.get('format_id') in want[0]]
-            more = bridge._phone_options(dict(info, formats=left))[1] if left else []
-            opt = next((o for o in more if _signature(info, o) == signature), None)
-            options = [*options, opt]
+        given = info
+        # 已经选好的，和现在列不列 HDR、偏好哪种编码没有关系：照现在的找不到，换着设置再列。提取声音的，选的时候列没列 HDR，挑的也不一定是同一份
+        for codec, hdr in itertools.product(dict.fromkeys((bridge._codec_pref, *core.CODEC_PREFS)), (True, False)):
+            info, options = bridge._phone_options(given, hdr=hdr, codec=codec)
+            opt = next((o for o in options if signature in (_signature(info, o), info.get('vd_single') and _signature({'formats': []}, o))), None)          # 后一种：2.9.8 留下的，那时没有记是哪一档
+            if opt:
+                break
+        for f in info.get('formats') or [] if want and not opt else ():
+            # 列表里没有列它（同样分辨率的这次多了更合适的编码），或者同一份文件这次从别的播放入口拿到、换了叫法：一份一份照原来的叫，看哪一份是它
+            fid = want[0][0]
+            mine = f if f.get('format_id') == fid else core.called(f, fid)
+            if core.which_file(f) != core.which_file(mine):         # 没说有多大的，换了叫法就分不出是不是同一份
+                continue
+            one, more = bridge._phone_options(dict(info, formats=[mine]), hdr=True)
+            opt = next((o for o in more if _signature(one, o) == signature), None)
+            if opt:
+                info['formats'] = [g for g in info['formats'] if g is not f and g.get('format_id') != fid] + one['formats']
+                options = [opt, *options]
+                break
         if callback.is_cancelled():
             return cancelled
         if not opt:
-            return json.dumps({'error': '这次没拿到原来的画质或格式。已保留进度，请稍后重试。'}, ensure_ascii=False)
+            core.need_verify(info)
+            return json.dumps({'error': GONE}, ensure_ascii=False)
         restart = _restart(info, opt, out_dir)
         info['_vd_restored'] = True
         key = results.remember((info, options))
         return json.dumps(dict(key=key, choice=results._choice(opt), restart=restart))
     except fastdl.Cancelled:
         return cancelled
-    except Exception:  # noqa: BLE001 - 不把含临时地址的异常写进队列
-        return cancelled if callback.is_cancelled() else json.dumps(
-            {'error': '暂时没能重新解析，请检查网络和登录状态后重试。进度已保留。'}, ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001 - 不把含临时地址的异常写进队列
+        if callback.is_cancelled():
+            return cancelled
+        text = core.friendly_error(e)[0] if human_check.asked(str(e), row[2]) or PAID in str(e) else '暂时没能重新解析，请检查网络和登录状态后重试。进度已保留。'
+        return json.dumps({'error': text}, ensure_ascii=False)
 
 
 import android_bridge as bridge  # noqa: E402

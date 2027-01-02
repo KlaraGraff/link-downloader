@@ -1,5 +1,6 @@
 """直播、ffmpeg 下载和杜比视界合并。"""
 import io
+import json
 import os
 import re
 import socket
@@ -11,9 +12,9 @@ import threading
 import time
 import unittest
 from unittest import mock
-from testkit import PROGRAMS, needs, needs_program
+from testkit import BRIDGE, PROGRAMS, needs, needs_program
 from app import core, ffdl, ffprog, task_store
-from .support import _Server, core_settings
+from .support import _Server, _cookie, core_settings
 from . import _TMP
 
 
@@ -619,7 +620,7 @@ class LiveTest(unittest.TestCase):
             t.out_dir = out = tempfile.mkdtemp(dir=_TMP)
 
             class Ydl:
-                __enter__, __exit__ = lambda me: me, lambda me, *_a: False
+                __enter__, __exit__, cookiejar = lambda me: me, lambda me, *_a: False, ()
                 prepare_filename = staticmethod(lambda _i: os.path.join(out, 'a.ts'))
 
                 @staticmethod
@@ -655,44 +656,61 @@ class LiveTest(unittest.TestCase):
         self.addCleanup(srv.close)
         site, s = f'http://127.0.0.1:{srv.port}/', core_settings()
         s.embed_cover = True
-        info = {'id': '1', 'title': '某某的直播', 'is_live': True, 'extractor': 'generic', 'extractor_key': 'Generic', 'webpage_url': site,
-                'thumbnail': site + 'cover.jpg', 'formats': [{'format_id': '0', 'ext': 'ts', 'vcodec': 'avc1', 'acodec': 'mp4a', 'url': site + 'live.flv'}]}
-        t = self.task(info)
-        t.out_dir = out = tempfile.mkdtemp(dir=_TMP)
-        core.DownloadManager(lambda: s, lambda _t: None, lambda *a: None)._download(t)
-        self.assertEqual((t.status, os.listdir(out), t.filepath[-4:]), (core.DONE, [os.path.basename(t.filepath)], '.mp4'), t.error)
-        with open(t.filepath, 'rb') as f:
-            data = f.read()
-        self.assertLess(data.index(b'mdat'), data.index(b'moov'))
-        self.assertIn(b'covr', data)
-        self.assertEqual(*(ff('-i', name, '-map', '0:v:0', '-map', '0:a:0', '-f', 'md5', '-') for name in ('live.flv', t.filepath)))
+        one = {'format_id': '0', 'ext': 'ts', 'vcodec': 'avc1', 'acodec': 'mp4a', 'url': site + 'live.flv'}
+        for given in ({'formats': [one]}, one):         # 后一种：内核只给了一个地址，没有另外列出各档
+            t = self.task({'id': '1', 'title': '某某的直播', 'is_live': True, 'extractor': 'generic', 'extractor_key': 'Generic', 'webpage_url': site, 'thumbnail': site + 'cover.jpg', **given})
+            t.out_dir = out = tempfile.mkdtemp(dir=_TMP)
+            with self.subTest(given):
+                core.DownloadManager(lambda: s, lambda _t: None, lambda *a: None)._download(t)
+                self.assertEqual((t.status, os.listdir(out), t.filepath[-4:]), (core.DONE, [os.path.basename(t.filepath)], '.mp4'), t.error)
+                with open(t.filepath, 'rb') as f:
+                    data = f.read()
+                self.assertLess(data.index(b'mdat'), data.index(b'moov'))
+                self.assertIn(b'covr', data)
+                self.assertEqual(*(ff('-i', name, '-map', '0:v:0', '-map', '0:a:0', '-f', 'md5', '-') for name in ('live.flv', t.filepath)))
 
     @needs('yt_dlp')
     def test_flv_address(self):
-        """直播间网页里找到的 .flv 地址：服务器不说有多大的是直播，说了的是普通文件"""
+        """直播间网页里找到的 .flv 地址：服务器不说有多大的是直播，说了的是普通文件。不说是什么类型的（内核只给一个地址，没有各档）也一样，
+        原来当成了普通文件，手机上一直下、停了也存不下来"""
         def handler(h, _n):
             whole = b'FLV' + bytes(4000)
-            part = h.path == '/range.flv' and h.headers.get('Range')
+            if h.path[1:] in pages:         # 网页里写明了有多长、有多大：是普通视频，只是服务器不说有多大
+                whole = ('<title>x</title><script type="application/ld+json">' + json.dumps({'@context': 'https://schema.org', '@type': 'VideoObject', 'name': 'x', 'contentUrl': f'http://127.0.0.1:{srv.port}/{"plain-" * (h.path[1:] != "typed")}live.flv', **pages[h.path[1:]]}) + '</script>').encode()
+                h.send_response(200)
+                h.send_header('Content-Type', 'text/html')
+                h.send_header('Content-Length', str(len(whole)))
+                h.end_headers()
+                return h.wfile.write(whole)
+            live, part = 'live' in h.path, 'range' in h.path and h.headers.get('Range')
             h.send_response(206 if part else 200)
-            h.send_header('Content-Type', 'video/x-flv')
+            h.send_header('Content-Type', 'application/octet-stream' if h.path.startswith('/plain') else 'video/x-flv')
             if part:
                 whole = whole[:2]
                 h.send_header('Content-Range', 'bytes 0-1/4003')
-            if h.path != '/live.flv':
+            if not live:
                 h.send_header('Content-Length', str(len(whole)))
             h.end_headers()
             h.wfile.write(whole)
-            for _ in range(100 if h.path == '/live.flv' else 0):        # 一直有新内容，等对方断开
+            for _ in range(100 if live else 0):         # 一直有新内容，等对方断开
                 time.sleep(0.05)
                 h.wfile.write(whole)
+        pages = {'long': {'duration': 'PT10S'}, 'big': {'contentSize': 4003}, 'typed': {'contentSize': 4003}, 'unknown': {}}          # typed：服务器说了是 FLV 的，内核列得出各档，多大写在外面
         srv = _Server(handler)
         try:
             opts = core.base_options(core_settings(), core._Logger())
-            got = {p: core.extract(opts, f'http://127.0.0.1:{srv.port}/{p}.flv') for p in ('live', 'range', 'file')}
+            got = {p: core.extract(opts, f'http://127.0.0.1:{srv.port}/{p}.flv') for p in ('live', 'range', 'file', 'plain-live', 'plain-range', 'plain-file')}
+            told = {p: core.extract(opts, f'http://127.0.0.1:{srv.port}/{p}') for p in pages}
         finally:
             srv.close()
-        self.assertEqual({p: (bool(i.get('is_live')), i['formats'][0]['ext']) for p, i in got.items()},
-                         {'live': (True, 'ts'), 'range': (False, 'flv'), 'file': (False, 'flv')})
+        self.assertEqual({p: (bool(i.get('is_live')), 'formats' in i, *{f['ext'] for f in core._listed(i)}) for p, i in got.items()},
+                         {k + p: (live, not k, 'ts' if live else 'flv') for k in ('', 'plain-') for p, live in (('live', True), ('range', False), ('file', False))})
+        self.assertEqual({p: bool((i.get('entries') or [i])[0].get('is_live')) for p, i in told.items()}, {'long': False, 'big': False, 'typed': False, 'unknown': True})
+        self.enterContext(mock.patch.object(sys, 'path', [BRIDGE, *sys.path]))
+        import android_bridge as b
+        with mock.patch.object(b, '_core', core):
+            for p in ('live', 'plain-live'):
+                self.assertIn('正在直播的在手机上录不了', b._video_result(got[p], got[p]['webpage_url'], None, core._Logger(), probe=False).get('error', ''))
 
     def test_not_saved_for_next_time(self):
         t = self.task(self.info())
@@ -943,7 +961,8 @@ class SectionTroubleTest(unittest.TestCase):
             self.hold.wait(1)
         h.wfile.write(data[a:z + 1])
 
-    def cut(self, how='', times=0, name='v.mp4', gone=(), section=(5, 18), audio='', length=20, convert=''):
+    def cut(self, how='', times=0, name='v.mp4', gone=(), section=(5, 18), audio='', length=20, convert='', change=lambda f: f, reopen=False):
+        """reopen：还没开始下就退出软件，再打开接着来"""
         self.how, self.times, self.gone = how, times, gone
         self.asked.clear()
         base = f'http://127.0.0.1:{self.srv.port}/'
@@ -952,6 +971,7 @@ class SectionTroubleTest(unittest.TestCase):
         if audio:
             f.append({'format_id': 'y', 'url': base + audio, 'ext': 'm4a', 'vcodec': 'none', 'acodec': 'mp4a', 'protocol': kind.get(audio[-4:], 'http'),
                       'manifest_stream_number': int(audio.endswith(('.mpd', '.m3u8')))})
+        f = [change(x) for x in f]
         info = {'id': 'v1', 'title': '测试', 'webpage_url': base + name, 'extractor': 'generic', 'extractor_key': 'Generic', 'duration': length, 'formats': f}
         opt = core.QualityOption('原画', '原画', '+'.join(x['format_id'] for x in f), 'audio' if convert else 'video', streams=[(x['format_id'], 0) for x in f], convert=convert)
         v = core.ParsedVideo(url=base + name, info=info, title='测试', platform='网页', duration=length, uploader='', options=[opt])
@@ -962,11 +982,33 @@ class SectionTroubleTest(unittest.TestCase):
         mgr._wait = lambda t, seconds: self.waits.append(round(seconds, 1)) or wait(t, seconds)
         task = core.DownloadTask(v, opt, tempfile.mkdtemp(dir=_TMP))
         task.section = section
+        if reopen:
+            with mock.patch.object(task_store, 'PATH', os.path.join(tempfile.mkdtemp(dir=_TMP), 'tasks.json')):
+                task_store.save([task])
+                task, = task_store.load()
         mgr._download(task)
         if task.status != core.DONE:
             return task, b''
         with open(task.filepath, 'rb') as f:
             return task, f.read()
+
+    def test_nothing_private_on_the_command_line(self):
+        """剪一段由 ffmpeg 自己去下，Cookie 会写在它的启动参数里，别的程序看得到：用核实过的直接地址，访客编号不交给它"""
+        from app import human_check
+        real, seen = ffdl.subprocess.Popen.__init__, []
+
+        def start(p, args, *rest, **kw):
+            seen.append(args if isinstance(args, str) else ' '.join(map(str, args)))
+            return real(p, args, *rest, **kw)
+        c = _cookie('ttwid', 'secret-visitor', '127.0.0.1')
+        info = lambda f: {**f, 'url': f['url'].replace('v.mp4', 'entry'), 'vd_verified_url': f['url']}         # noqa: E731
+        with mock.patch.object(ffdl.subprocess.Popen, '__init__', start), mock.patch.object(human_check, 'cookies', lambda key='': (c,)):
+            task, data = self.cut(change=info)
+        self.assertEqual((task.status, len(data) > 500_000, 'entry' in self.asked), (core.DONE, True, False))
+        self.assertTrue(any('-ss' in x for x in seen))
+        self.assertNotIn('secret-visitor', ' '.join(seen))
+        task, _ = self.cut(change=info, reopen=True)        # 重开以后还是读它：播放入口有时给低一档的，ffmpeg 不核对，文件名却写着原来那一档
+        self.assertEqual((task.status, 'entry' in self.asked), (core.DONE, False))
 
     def test_whole_download_goes_on(self):
         """剪过一段以后，整个下载由 ffmpeg 下的（X 的 Space 回放）：断一下、缺几片，照样下完，说一声；这种没有人会从头再来，不能报失败"""

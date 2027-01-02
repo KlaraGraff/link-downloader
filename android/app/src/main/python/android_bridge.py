@@ -1,6 +1,6 @@
 """安卓端桥接层：复用电脑版的解析核心（app/core/ 等，打包时从电脑版源码同步过来）。
 
-手机上随包的 FFmpeg 只会换封装（不能转码、不联网）：音视频分离的格式（B站、YouTube 高清）由这里分别下载视频流和音频流，
+手机上随包的 FFmpeg 用于换封装和本机 MP3 转码（不联网）：音视频分离的格式（B站、YouTube 高清）由这里分别下载视频流和音频流，
 再交给 Kotlin 端合并成 MP4（见 Muxer.kt）。
 """
 import json
@@ -20,6 +20,7 @@ import bridge_login as _part_login
 import bridge_js as _part_js
 import bridge_updates as _part_updates
 import bridge_comments as _part_comments
+import bridge_results as _part_results
 
 _choice = results._choice
 _infos, _cols = results._infos, results._cols  # 兼容原来的 Python 测试入口
@@ -29,6 +30,8 @@ _core_override = False
 _core_override_error = ['']
 _core = None
 _history = None
+_kept = None
+_parsed = None
 
 
 def direct_media_url(key, choice):
@@ -51,7 +54,7 @@ def release_result(key):
 def init(files_dir, cache_dir, crypto=None):
     """App 启动时调用：把登录信息、下载历史等放到 App 私有目录。
     crypto：Kotlin 端的 SecureStore（encrypt / decrypt，收发都是 base64 字符串），密钥在 Android Keystore 里。"""
-    global _ready, _core, _history
+    global _ready, _core, _history, _kept, _parsed
     if _ready:
         return
     os.environ['APPDATA'] = files_dir          # bilibili.py 把登录信息存在 %APPDATA%\\VideoDownloader
@@ -74,6 +77,9 @@ def init(files_dir, cache_dir, crypto=None):
             lambda blob: base64.b64decode(str(crypto.decrypt(base64.b64encode(blob).decode('ascii')))))
     from app import core
     from app.history import History
+    from app.favorites import Favorites
+    from app.parse_cache import ParseCache
+    from app.result_store import ResultStore
     _core = core
     core.fragfix.aes_cbc = _part_download._aes_cbc          # 要在第一次用 yt-dlp 之前
     # 导入的登录信息（如 YouTube cookies）放在 App 私有目录，解析核心自动读取（和电脑版的 cookies 文件夹同一机制）
@@ -82,7 +88,15 @@ def init(files_dir, cache_dir, crypto=None):
     _part_login.recover_import()
     _use_android_error_hints()
     _history = History(os.path.join(files_dir, 'history.db'))
+    _kept = ResultStore(os.path.join(files_dir, 'results.db'))
+    # 解析过的链接留着的那一份。这里不读：留多久还不知道，等 set_keep_parsed 说了再读，免得按别的时间先清掉一批
+    _parsed = ParseCache(os.path.join(files_dir, 'parsed.db'), lambda: _keep_parsed or 0, lambda: _core.login_marks(_settings()))
+    Favorites(os.path.join(files_dir, 'favorites.db'), _parsed)
     _ready = True
+
+
+def favorites(request):
+    return json.dumps(_parsed.favorites.run(json.loads(request)), ensure_ascii=False)
 
 
 def preload():
@@ -128,7 +142,7 @@ def _use_android_error_hints():
         elif msg == _core.NO_WRITE_ACCESS:        # 手机上不能换下载文件夹
             msg = '没有权限写入文件：在系统设置里检查本 App 的存储权限后重试'
         # 剩下的（403、私密视频…）写的是电脑版的位置
-        return msg.replace('设置 → 网络与登录', '设置 → 后台与网站登录 → 网站登录信息'), raw
+        return explain.offer(msg).replace('设置 → 网络与登录', '设置 → 后台与网站登录 → 网站登录信息'), raw
 
     friendly._android = True
     _core.friendly_error = friendly
@@ -144,6 +158,7 @@ def _settings():
     from app.config import Settings
     s = Settings()
     s.codec_preference = 'compat'
+    s.parse_gap = _parse_gap
     return s
 
 
@@ -159,6 +174,8 @@ _show_hdr = True                     # 列出 HDR / 杜比视界版本
 _codec_pref = 'compat'               # 编码偏好：compat 兼容优先 / quality 体积优先 / best 画质优先 / 指定编码 h264…，和电脑版同名
 _CONTAINER = '_vd_container'         # 写在格式信息里：这条视频流合并成 mp4 还是 webm
 _connections = 8                     # 直链多连接下载：每个文件同时用几条连接（设置里改，和电脑版同一个意思）
+_parse_gap = 0                       # 一次解析很多个时，同一个网站平均隔几秒解析一个（app/pacing.py），0 = 自动
+_keep_parsed = None                  # 解析结果留几分钟（app/parse_cache.py），0 = 不留。None：刚打开，界面还没说
 
 
 def set_media_caps(caps):
@@ -173,10 +190,10 @@ _page_watch = None                   # 后台打开网页、自动播放，看�
 def set_page_fetcher(f):
     """App 启动时由 Kotlin 传入 PageFetcher：用隐藏的网页组件打开网页，拿源码（抖音实况图）、找视频地址（没有专门解析器的网站）"""
     global _page_watch
-    from app import douyin_posts, sniffer
-    douyin_posts.phone = f
+    from app import douyin_posts, ks_lists, sniffer
+    douyin_posts.phone = ks_lists.phone = f
     _core.page_fetch = lambda url, marks: f.fetch(url, '\n'.join(marks)) or None
-    _page_watch = lambda url, note=None: json.loads(f.watch(url, sniffer.AUTOPLAY_JS, 25000, note))
+    _page_watch = lambda url, note=None: json.loads(f.watch(url, sniffer.autoplay_js(), 25000, note))
 
 
 def set_show_hdr(on):
@@ -193,6 +210,21 @@ def set_connections(n):
         _connections = 8
 
 
+def set_parse_gap(n):
+    """设置里改了「批量解析间隔」（0–30 秒，0 = 自动）"""
+    global _parse_gap
+    from app.config import MAX_PARSE_GAP
+    _parse_gap = min(max(int(n), 0), MAX_PARSE_GAP)
+
+
+def set_keep_parsed(n):
+    """设置里的「解析结果留多久」（几分钟，0 = 不留）。软件打开时也叫一次，这时候才去读上次留下了哪些"""
+    global _keep_parsed
+    from app.config import KEEP_PARSED, Settings
+    first, _keep_parsed = _keep_parsed is None, int(n) if int(n) in KEEP_PARSED else Settings.keep_parsed
+    (_parsed.load if first else _parsed.sweep)()
+
+
 def set_codec_pref(pref):
     """设置里改了编码偏好（之后新解析的视频生效）。"""
     global _codec_pref
@@ -203,28 +235,46 @@ def set_codec_pref(pref):
 _only_audio = _part_formats._only_audio
 _is_aac = _part_formats._is_aac
 _is_opus = _part_formats._is_opus
+_formats = _part_formats._formats
 _phone_formats = _part_formats._phone_formats
 _vp9_first = _part_formats._vp9_first
 _phone_options = _part_formats._phone_options
-_GALLERY_SAVE = _part_formats._GALLERY_SAVE
 _usable = _part_formats._usable
 _merged_ext = _part_formats._merged_ext
+_option_rows = _part_formats._option_rows
 
 _col_summary = _part_parse._col_summary
 needs_queue = _part_parse.needs_queue
+plan_batch = _part_parse.plan_batch
+turn = _part_parse.turn
+try_now = _part_parse.try_now
+moved = _part_parse.moved
+at_hand = _part_parse.at_hand
 parse = _part_parse.parse
+complete_ks_live = _part_parse.complete_ks_live
+ks_settings = _part_parse.ks_settings
+auto_ks_live = _part_parse.auto_ks_live
 _failed = _part_parse._failed
 _bili_error = _part_parse._bili_error
 _bili_list_result = _part_parse._bili_list_result
 _list_record = _part_parse._list_record
 _list_sheet = _part_parse._list_sheet
+mark_unseen = _part_parse.mark_unseen
 collection_switch = _part_parse.collection_switch
 collection_more = _part_parse.collection_more
+accept_sources = _part_parse.accept_sources
+accept_series_page = _part_parse.accept_series_page
 pixiv_verify_private = _part_parse.pixiv_verify_private
 bili_favorites = _part_parse.bili_favorites
-_is_full_video = _part_parse._is_full_video
+import_ks_catalog = _part_parse.import_ks_catalog
+douyin_favorites = _part_parse.douyin_favorites
+fanqie_shelf = _part_parse.fanqie_shelf
+fanqie_shelf_current = _part_parse.fanqie_shelf_current
+verify_douyin_favorites = _part_parse.verify_douyin_favorites
 _playlist_result = _part_parse._playlist_result
 _video_result = _part_parse._video_result
+_shown = _part_parse._shown
+_video_card = _part_parse._video_card
 _sniff_page = _part_parse._sniff_page
 _first_video = _part_parse._first_video
 collection_entries = _part_parse.collection_entries
@@ -236,6 +286,8 @@ no_link_reason = _part_parse.no_link_reason
 
 _halfway = _part_download._halfway
 download = _part_download.download
+tag_mp3 = _part_download.tag_mp3
+extract_motion_video = _part_download.extract_motion_video
 _Cancelled = _part_download._Cancelled
 _NET_WAIT = 180         # 连不上最多等几秒（隔 1、2、4、8、10、10… 秒试一次）。坐电梯、过隧道、切换 Wi-Fi 一般都够
 _try_later = _part_download._try_later
@@ -286,6 +338,8 @@ parsed_details = _part_history.parsed_details
 history_list = _part_history.history_list
 history_targets = _part_history.history_targets
 history_delete_selected = _part_history.history_delete_selected
+history_file_plan = _part_history.history_file_plan
+remove_empty_album = _part_history.remove_empty_album
 history_sections = _part_history.history_sections
 section_create = _part_history.section_create
 parse_add = _part_history.parse_add
@@ -326,6 +380,8 @@ cookies_import = _part_login.cookies_import
 cookies_preview = _part_login.cookies_preview
 cookies_accept = _part_login.cookies_accept
 site_cookies_save = _part_login.site_cookies_save
+verify_start = _part_login.verify_start
+verified = _part_login.verified
 _login_expires = _part_login._login_expires
 cookies_status = _part_login.cookies_status
 cookies_clear = _part_login.cookies_clear
@@ -345,3 +401,13 @@ app_download = _part_updates.app_download
 
 comments_fetch = _part_comments.comments_fetch
 _net_error = _part_comments._net_error
+
+kept_ids = _part_results.kept_ids
+keep_order = _part_results.keep_order
+keep_result = _part_results.keep_result
+kept_open = _part_results.kept_open
+kept_drop_pixiv = _part_results.kept_drop_pixiv
+kept_leave = _part_results.kept_leave
+recall = _part_results.recall
+drop_parsed = _part_results.drop_parsed
+forget_parsed = _part_results.forget_parsed

@@ -7,14 +7,15 @@ import re
 import urllib.parse
 from dataclasses import dataclass, replace
 
-from . import help_guide, login_check
+from . import help_guide, human_check, login_check
 from .login_check import BAD, NONE, OK, SAVED, match
 
 PHONE = False           # 手机版由 android_bridge 设成 True：按钮和位置不一样
 
-# 卡片上多给的按钮：去登录 / 重新登录 / 登录这个网站（不一定是登录的问题，不抢眼）/ 代理设置 / 怎么导入登录信息（手机上的 YouTube）
-LOGIN, AGAIN, MAYBE, PROXY, IMPORT = 'login', 'again', 'maybe', 'proxy', 'import'
+# 卡片上多给的按钮：去登录 / 重新登录 / 登录这个网站（不一定是登录的问题，不抢眼）/ 代理设置 / 怎么导入登录信息（手机上的 YouTube）/ 去验证
+LOGIN, AGAIN, MAYBE, PROXY, IMPORT, VERIFY = 'login', 'again', 'maybe', 'proxy', 'import', 'verify'
 SNIFF = 'sniff'         # 没有专门的解析器：不是失败，改为从网页里找视频
+VERIFY_TIP = '打开网站的验证网页，自己点一下、拖一下，做完接着往下走'
 
 
 @dataclass(frozen=True)
@@ -22,7 +23,8 @@ class Why:
     head: str
     body: str = ''
     act: str = ''
-    site: str = ''      # 要登录的是哪个网站（主域名）
+    site: str = ''      # 要登录、要做人机验证的是哪个网站（主域名）
+    page: str = ''      # 要做人机验证的是哪个网页
     dead: bool = False  # 链接不对、加了密：重试、更新内核都没有用
 
     @property
@@ -40,6 +42,8 @@ class Why:
             return help_guide.YT_BOT
         if self.head.startswith(('连不上', '网络连接失败')):
             return help_guide.PROXY
+        if self.act == VERIFY:
+            return help_guide.VERIFY if self.site in human_check.SITES else help_guide.FAIL
         if self.site and self.act != MAYBE:
             return {'tencent.com': help_guide.CHANNELS, 'bilibili.com': help_guide.BILI, 'x.com': help_guide.X_VIDEO}.get(self.site, help_guide.LOGIN)
         return help_guide.FAIL
@@ -85,6 +89,10 @@ def page_kind(url):
     host, path, query = _split(url)
     if _PICKED_RE.search(query):
         return ''
+    if match(host, 'kuaishou.com'):
+        from .ks_lists import profile_id
+        if profile_id(url):
+            return ''
     for domain, home, user, _what in _PAGES:
         if match(host, domain) or domain == 'x.com' and match(host, 'twitter.com'):
             if re.fullmatch(home, path, re.I):
@@ -124,6 +132,8 @@ _NO_MOVE = ('b23.tv', 'bili2233.cn', 'qishui.douyin.com')
 _LOGIN_PAGE_RE = re.compile(r'(?:^|/)(?:website-)?login\b|^accounts/', re.I)
 DEAD_SHARE = '这条分享链接打不开：可能已经失效，也可能没复制完整。请在原来的 App 里重新复制一次'
 NOT_GIVEN = 'B站没有给出这个作品'
+PAID = '这是抖音的付费内容，软件下不了：付费、看广告解锁以后，也只能在抖音里看，抖音网页上放的是加了密的。短剧里免费的那几集照常能下'
+NO_FILE = '抖音没有给出这个视频的文件：多半是要付费、看广告解锁的内容，也可能刚下架。在抖音里打开看看，不用解锁就能看完整的话，过一会儿再点「重试」'
 
 
 def login_page(url):
@@ -157,15 +167,60 @@ def _closed(name):
                f'想留着看，可以用{name if re.match(r"[一-鿿]", name) else " " + name + " "}自己 App 里的缓存功能。', dead=True)
 
 
-# 网页标题里有这些字：打开的不是要的那一页，是要真人点一下、拖一下的验证页（百度安全验证、Cloudflare 的「请稍候…」）
-_GATE_RE = re.compile(r'(?:安全|人[机機]|访问|訪問|滑动|身份)[验驗][证證]|验证码|[请請]稍[候等]|just a moment|attention required|security check|captcha|access denied|'
-                      r'(?:verify|checking|are) (?:you|that you|if you|your)\b', re.I)
+# 网页标题说的是这些：打开的不是要的那一页，是要真人点一下、拖一下的验证页（百度安全验证、Cloudflare 的「请稍候…」）。
+# 要整个标题说的就是它：剧名、教程名里也常有「are you」「验证码」这几个字（X-200）。手机上网页脚本也用它，写法两边都要认得
+_GATE_RE = re.compile(r'^.{0,8}(?:(?:安全|人[机機]|访问|訪問|滑动|身份)[验驗][证證]|验证码)(?:.{0,4}$|\s*[-|_—])|^[请請]稍[候等后後][\s.…。]*$|^(?:just a|one) moment(?:, please)?[\s.…]*$|^attention required\b|'
+                      r'^(?:vercel )?security check(?:point| required)?\s*(?:$|[-|])|^.{0,24}captcha(?:.{0,12}| interception)$|^(?:human|bot) verification[\s.…]*$|^access (?:denied|to this page has been denied)\b|'
+                      r'^(?:please )?verify(?:ing)? (?:that |if )?you(?:\'re| are) (?:not )?(?:an? )?(?:real |automated )?(?:human|robot|bot|person)\b|'
+                      r'^(?:please )?verify(?:ing)? your (?:browser|identity)(?:[\s.…!,]*(?:$|please wait|this (?:may|will) take|(?:one|just a) moment)|\s*[-|:]| before | to (?:continue|proceed|access|enter|view|visit|log|sign) ?)|'
+                      r'^(?:verify|check)ing your connection[\s.…,]*(?:$|please wait|this (?:may|will) take)|^checking (?:your browser|if (?:you|the site)\b)|\bare you (?:a |not a )?(?:human|robot)[\s?.]*$', re.I)
 
 
-def _gate(title, key):
-    do = ('点「登录这个网站」，在打开的网页里把验证做完、看得到视频了，再点右上角的「完成」，会自动重新解析' if PHONE else
-          '点「登录这个网站」，在打开的浏览器窗口里把验证做完、看得到视频了，再关掉窗口，软件会重新查找')
-    return Why('这个网站要先做人机验证', f'打开这个网页，看到的是「{title}」：要真人来点，软件不能代替。可以试试{do}。还不行就换一个网络，或者过一会儿再试。', MAYBE, key)
+# 作品的标题里也可能有「验证」这几个字：抖音、快手自己的网页，后面都带着网站的名字
+_WORK_RE = re.compile(r'- (?:抖音|快手)$')
+
+
+def gated(title):
+    """网页的标题说的是要人机验证"""
+    return bool(_GATE_RE.search(title or '') and not _WORK_RE.search(title))
+
+
+def gate_script(fine='false'):
+    """在网页里跑的一小段：还停在验证上的，得到 'yes'。标题说的是验证，或者弹着验证的小窗口。fine：满足这个（网页脚本里的一个条件）的，标题再像也不算"""
+    from .douyin_comments import CAPTCHA
+    return f"/{_GATE_RE.pattern}/i.test(document.title) && !/{_WORK_RE.pattern}/.test(document.title) && !({fine}) ? 'yes' : {CAPTCHA}"
+
+
+def new_ip():
+    """具体怎么换网络：网站认的是上网的 IP，断开重新连，多半会分到另一个。手机连着 Wi-Fi 时重启手机没有用，两种分开说"""
+    return '用流量的重启手机，用 Wi-Fi 的重启路由器，多半会换 IP' if PHONE else '重启路由器多半会换 IP，也可以连手机热点'
+
+
+def elsewhere():
+    return f'换一个网络（{new_ip()}）'
+
+
+def offer(text):
+    """旁边放着「去验证」按钮的，话里也说一声。core 的原话没有提：AI 助手那边没有这个按钮"""
+    return text.replace('过一个小时左右，或者换一个网络再', f'点「去验证」自己做一下，或者过一个小时左右、{elsewhere()}再')
+
+
+def _gate(title, key, url):
+    do = ('点「去验证」，在打开的网页里自己点一下、拖一下，看得到视频了，再点右上角的「完成」，会自动重新解析' if PHONE else
+          '点「去验证」，在打开的浏览器窗口里自己点一下、拖一下，看得到视频了，再关掉窗口，软件会重新查找')
+    return Why('这个网站要先做人机验证', f'打开这个网页，看到的是「{title}」：要真人来点，软件不能代替。{do}。还不行就换一个网络，或者过一会儿再试。',
+               VERIFY, key, url)
+
+
+def _verify(key, head, url):
+    """抖音、快手觉得这个网络要得太多，要真人点一下：把拦人的那个网页打开给用户自己点（human_check.py）"""
+    name, page = login_check.name_of(key), human_check.page(key, url)
+    if human_check.recently(key, page if PHONE else ''):
+        body = f'刚才已经验证过了，{name}还是要求验证，多半是限制了这个网络：过一个小时左右，或者{elsewhere()}再试。'
+    else:
+        body = (f'这个网络短时间里解析得太多，{name}要看看是不是真人，软件不能代替。点「去验证」，在打开的{"网页" if PHONE else "浏览器窗口"}里'
+                f'自己点一下、拖一下，做完会接着解析。不想做的话，过一个小时左右，或者{elsewhere()}再试。')
+    return Why(head, body, VERIFY, key, page)
 
 
 _DRM = Why('这个视频加了密（DRM 版权保护），下不了', '网站不允许保存，登录了会员也解不开，这不是软件坏了。', dead=True)
@@ -219,9 +274,45 @@ def outdated(why, raw):
     return core.looks_outdated(raw) and not why.dead and not (why.head == NOT_GIVEN and 'KeyError' in raw)
 
 
+# 和作品没有关系，过一会儿、换个网络就好了的（core.errors 里的编号）
+_PASSING = {'bot', 'limited', 'geo', 'ip', '403', '429', '412', '5xx', 'network', 'partial', 'full', 'size', 'io', 'lock', 'access'}
+
+
+def passing(why, raw):
+    """没解析成，是不是一时的：断网、要人机验证、问得太频繁、内核过期。不是的话，早先留着的解析结果也不能再用了（parse_cache）"""
+    from .core.errors import matching
+    rule = next((r for r in matching(raw) if r.hint), None)
+    return not why.dead and bool(why.act in (VERIFY, PROXY) or stops(why) or _bad_ip(why) or outdated(why, raw) or re.search('^网络|人机验证', why.head) or '人机验证' in (raw or '')
+                                 or rule and rule.key in _PASSING)
+
+
+def stops(why):
+    """一次解析很多个时，这一个没成，后面的是不是也一样：2 = 要人机验证，一个就停住；1 = 网站嫌太频繁、抖音不给数据和地址，连着两个就停住；
+    0 = 只是这一个的事，或者断了一下网，接着来（X-200）"""
+    return 2 if why.act == VERIFY else 1 if re.search('[太于]频繁|没有给出作品数据|无法获取视频地址', why.head + why.body) else 0
+
+
 def explain(url, msg, raw, settings, saved=False, log=None, check=login_check.check, looked=False):
     """解析失败：core.friendly_error 给的 (提示, 原始报错) → Why。会联网问一下登录还有没有效，别在界面线程里叫。
     saved(主域名)：保存过这个网站的登录信息没有；looked：已经从网页里找过视频了，没有找到"""
+    from . import core
+    why = _explain(url, msg, raw, settings, saved, log, check, looked)
+    if core._PROXY_HOST_RE.search(_split(url)[0]):          # 要开代理才能上的，说的是换节点
+        return why
+    if stops(why) == 1:                                     # 嫌这个网络要得太多
+        soon = '' if re.search('过一会儿|等几分钟', why.head + why.body) else '过一会儿再试，'
+        return replace(why, body=f'{why.body}{soon}还不行就{elsewhere()}再试。')
+    if _bad_ip(why):
+        return replace(why, body=f'{why.body.rstrip("。")}（{new_ip()}）。')
+    return why
+
+
+def _bad_ip(why):
+    """小红书说的是这个网络有风险，不是这篇笔记看不了"""
+    return why.head == '小红书不让访问' and bool(re.search('网络|IP', why.body))
+
+
+def _explain(url, msg, raw, settings, saved, log, check, looked):
     from . import core
     from .core.errors import matching
     raw = raw or ''
@@ -236,6 +327,8 @@ def explain(url, msg, raw, settings, saved=False, log=None, check=login_check.ch
             known['x'] = check(key, settings, saved=bool(saved and saved(key)), log=log) if key else None
         return known['x']
 
+    if human_check.asked(msg, url):
+        return _verify(human_check.key_of(url), re.split('[（，：]', msg)[0], url)
     if msg.startswith('抖音主页'):
         if '登录' in msg:
             return Why(msg, '请在软件里登录抖音，再粘贴一次主页链接。', LOGIN, 'douyin.com')
@@ -250,6 +343,8 @@ def explain(url, msg, raw, settings, saved=False, log=None, check=login_check.ch
         return replace(plain(DEAD_SHARE), dead=True)
     if '的个人主页，不是某一个视频' in raw:             # 分享短链转到了个人主页：和直接粘贴主页一样，不给「重试」
         return replace(plain(msg), dead=True)
+    if PAID in raw:
+        return replace(plain(PAID), dead=True)
     if to and _SHARE_RE.match(url) and login_page(to[1]):              # 分享链接转到了登录页
         return _login(url, state())
     if key == 'bilibili.com' and re.search(r"KeyError\('(?:result|data)'\)|\[BiliBiliBangumi(?:Season|Media)\] \S+ Unable to extract", raw):
@@ -320,8 +415,8 @@ def nothing_found(url, settings, saved=False, log=None, check=login_check.check,
         return _closed(closed_site(url))
     if drm:
         return _DRM
-    if _GATE_RE.search(title or ''):
-        return _gate(title.strip()[:40], login_check.key_of(url))
+    if gated(title):
+        return _gate(title.strip()[:40], login_check.key_of(url), url)
     page = wrong_page(url)
     if page:
         return page

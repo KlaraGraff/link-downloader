@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from .ui_kit import wrapped_label as _label
-from . import bilibili, comments, core, task_files
+from . import bilibili, comments, core, explain, human_check, task_files
 from .config import DEFAULT_DOWNLOAD_DIR
 from .ui import Combo, spark_paths
 from .widgets import ElidedLabel
@@ -52,7 +52,7 @@ def _restyle(w, name):
 class _Bridge(QObject):
     progress = Signal(dict)
     done = Signal(object)
-    failed = Signal(str)
+    failed = Signal(str, str)       # 出了什么事；要人机验证的，是哪个网页要的
 
 
 _SCALES = [(50, '前 50 条'), (100, '前 100 条'), (200, '前 200 条'), (500, '前 500 条'), (1000, '前 1000 条'),
@@ -74,14 +74,16 @@ class CommentDialog(QDialog):
         who = comments.platform_of(url)
         self.yt, self.dy = who == 'youtube', who == 'douyin'
         self.pf = {'youtube': 'YouTube', 'douyin': '抖音'}.get(who, 'B站')
-        self.saved_as = 'comments_douyin' if self.dy else 'comments'      # 抖音能选的少，单独记，不盖掉 B站的选择
+        self.saved_as = 'comments_dy' if self.dy else 'comments'          # 抖音能选的少，单独记，不盖掉 B站的选择
         self.done_info = None             # 抓完 / 上次抓的结果：{files, out_dir, title}
         self.cancel = threading.Event()
         self.running, self.job = False, None
+        self.verify = ''                  # 停下是因为要人机验证：是哪个网页要的
         self.short = False                # 上次没抓到，或者没登录、没抓全
         self.setWindowTitle('抓取评论')
         self.setMinimumWidth(600)
-        saved = comments.Options.from_dict(win.settings.extra.get(self.saved_as) or ({'sub_mode': 'none', 'max_main': 200} if self.dy else None))
+        saved = win.settings.extra.get(self.saved_as)
+        saved = comments.Options.for_douyin(saved, win.settings.extra.get('comments_douyin')) if self.dy else comments.Options.from_dict(saved)
 
         v = QVBoxLayout(self)
         v.setContentsMargins(24, 20, 24, 18)
@@ -197,7 +199,16 @@ class CommentDialog(QDialog):
         v.addWidget(self.bar)
         self.status = _label('', 'rowDesc')
         self.status.hide()
-        v.addWidget(self.status)
+        self.verify_btn = QPushButton('去验证')
+        self.verify_btn.setObjectName('link')
+        self.verify_btn.setCursor(Qt.PointingHandCursor)
+        self.verify_btn.setToolTip(explain.VERIFY_TIP)
+        self.verify_btn.clicked.connect(self._verify)
+        self.verify_btn.hide()
+        row = QHBoxLayout()
+        row.addWidget(self.status, 1)
+        row.addWidget(self.verify_btn, 0, Qt.AlignTop)
+        v.addLayout(row)
 
         v.addSpacing(8)
         btns = QHBoxLayout()
@@ -238,6 +249,8 @@ class CommentDialog(QDialog):
             self._show_done({'files': prev['files'], 'out_dir': prev.get('out_dir') or '', 'title': prev.get('title') or ''},
                             f'上次抓取（{when}）：' + summary_text(prev.get('n_main', 0), prev.get('n_sub', 0),
                                                               prev.get('n_pics', 0), prev.get('stopped', '')))
+            if human_check.asked(prev.get('stopped'), url):
+                self._stopped(False, url)
 
     # ------------------------------------------------------------ 表单
     def _spin(self, value):
@@ -272,6 +285,13 @@ class CommentDialog(QDialog):
                 self.status.setText('登录好了，再抓一次')
                 _restyle(self.status, 'rowDesc')
         self.win.login_for_url(self.url, done)
+
+    def _verify(self):
+        self.win.verify_for_url(self.url, self.verify, self._start, host=self)
+
+    def _stopped(self, short, verify):
+        self.running, self.short, self.verify = False, short, verify
+        self.verify_btn.setVisible(bool(verify))
 
     def _update_way(self):
         key = (self.win.settings.yt_api_key or '').strip()
@@ -338,6 +358,8 @@ class CommentDialog(QDialog):
         if self.dy:             # 大约三成的评论下面有回复，点开一层、再点一次「展开更多」都要四秒
             more = 0 if o.sub_mode == 'none' else want * 0.35 + min((total - mains) * share, want * 0.35 * (o.sub_limit if o.sub_mode == 'limit' else 99)) / 8
             sec, tail = 8 + want * 0.35 + more * 4, '抖音一次只抓一个作品，翻页时会像人看一样停一下。'
+            if o.sub_mode == 'all':
+                tail += '热门评论的回复可能特别多，看到那里会告诉你还要多久。'
         elif self.yt:
             sec = 10 + want / 20 * 1.2 + (0 if o.sub_mode == 'none' else want * 0.25 * 1.2 + subs / 10 * 1.2)
             if (self.win.settings.yt_api_key or '').strip():
@@ -347,7 +369,7 @@ class CommentDialog(QDialog):
             sec = (math.ceil(want / 20) + 1 + (0 if o.sub_mode == 'none' else want * 0.18 + subs / 20)) * 0.9 \
                 + (want + subs) * 0.01 + 3
             tail = '每页之间会停半秒左右，免得被 B站限流。'
-        t = '不到 1 分钟' if sec < 60 else f'大约 {math.ceil(sec / 60)} 分钟'
+        t = '不到 1 分钟' if sec < 60 else f'大约 {comments.about(sec)}'
         self.est.setText(f'预计{t}（只是估计）。{tail}')
 
     def _validate(self):
@@ -374,6 +396,7 @@ class CommentDialog(QDialog):
         self.win.settings.extra[self.saved_as] = o.to_dict()
         self.win._save_settings()
         self.running = True
+        self.verify_btn.hide()
         self.done_info = None
         self.cancel.clear()
         self.form.setEnabled(False)
@@ -409,9 +432,9 @@ class CommentDialog(QDialog):
                 comments.remember(r, self.url)
                 self.bridge.done.emit(r)
             except comments.CommentError as e:
-                self.bridge.failed.emit(str(e))
+                self.bridge.failed.emit(str(e), e.verify)
             except Exception as e:  # noqa: BLE001
-                self.bridge.failed.emit(f'出错了：{e.__class__.__name__}: {e}')
+                self.bridge.failed.emit(f'出错了：{e.__class__.__name__}: {e}', '')
         self.job = threading.Thread(target=work, daemon=True, name='comments')
         self.job.start()
 
@@ -428,6 +451,8 @@ class CommentDialog(QDialog):
             parts.append(f'主评论 {d["main"]:,}')
         if stage in ('sub', 'media', 'export') and d['sub_target']:
             parts.append(f'楼中楼 {d["sub"]:,} / {d["sub_target"]:,}')
+        if stage == 'sub' and d['left']:
+            parts.append(d['left'])
         if stage in ('media', 'export') and d['media_total']:
             parts.append(f'图片和头像 {d["media"]:,} / {d["media_total"]:,}')
         if stage == 'export':
@@ -463,7 +488,7 @@ class CommentDialog(QDialog):
         self._validate()
 
     def _on_done(self, r):
-        self.running, self.short = False, r.need_login
+        self._stopped(r.need_login, r.verify)
         notes = [n for n in r.notes if not n.startswith('没有登录')]      # 没登录的提示上面已经有了
         self._show_done({'files': dict(r.files), 'out_dir': r.out_dir, 'title': r.meta.get('title') or ''},
                         '已保存：' + summary_text(r.n_main, r.n_sub, r.n_pics, r.stopped) +
@@ -474,8 +499,8 @@ class CommentDialog(QDialog):
         if not self.isVisible():                     # 在后台抓完的：主界面提示
             self.win.notice.show_notice(f'「{(r.meta.get("title") or "")[:20]}」的评论已保存', '打开', self._open_main)
 
-    def _on_failed(self, msg):
-        self.running, self.short = False, True
+    def _on_failed(self, msg, verify=''):
+        self._stopped(True, verify)
         self.bar.hide()
         self.status.setText(msg)
         _restyle(self.status, 'metaError')

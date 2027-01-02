@@ -15,11 +15,24 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** 「批量解析间隔」最多几秒，0 = 自动。和电脑版 config.MAX_PARSE_GAP 一样 */
+internal const val MAX_PARSE_GAP = 30
+internal fun savedGap(value: Int) = value.coerceIn(0, MAX_PARSE_GAP)
+
+/** 「解析结果留多久」，几分钟，0 = 不留。和电脑版 config.KEEP_PARSED 一样 */
+internal val KEEP_PARSED = mapOf(0 to "不留", 5 to "5 分钟", 60 to "1 小时", 1440 to "1 天（默认）", 4320 to "3 天", 10080 to "7 天")
+internal const val USUAL_KEEP = 1440
+internal fun savedKeep(value: Int) = value.takeIf { it in KEEP_PARSED } ?: USUAL_KEEP
+
 internal class SettingsModel(private val vm: MainViewModel) {
     var wantSubs by mutableStateOf(true)
     var wantCover by mutableStateOf(false)
+    var preferMp3 by mutableStateOf(vm.prefs.getBoolean("prefer_mp3", false))
+        private set
     var wantAudioOnly by mutableStateOf(false)       // 仅音频：解析出来默认选声音
     var defaultRes by mutableIntStateOf(savedResolution(vm.prefs.getInt("default_resolution", 0)))
+        private set
+    var saveData by mutableStateOf(vm.prefs.getBoolean("save_data", false))
         private set
     var wantDanmaku by mutableStateOf(false)
     var danmakuFps by mutableStateOf(60)
@@ -53,6 +66,10 @@ internal class SettingsModel(private val vm: MainViewModel) {
     var codecPref by mutableStateOf("compat")
     var showHdr by mutableStateOf(true)                        // 列出 HDR / 杜比视界版本
     var connections by mutableStateOf(8)                       // 直链多连接下载：每个文件的连接数
+    var parseGap by mutableIntStateOf(savedGap(vm.prefs.getInt("parse_gap", 0)))     // 一次解析很多个时平均隔几秒一个，0 = 自动
+        private set
+    var keepParsed by mutableIntStateOf(savedKeep(vm.prefs.getInt("keep_parsed", USUAL_KEEP)))
+        private set
 
     fun changeShowTips(on: Boolean) {
         showTips = on
@@ -193,32 +210,57 @@ internal class SettingsModel(private val vm: MainViewModel) {
         vm.prefs.edit().putBoolean("want_cover", on).apply()
     }
 
-    /** 也改当前视频卡片，不动音频、图文和动图。已加入下载的任务用的是加入时的选项。 */
+    internal val repicks = Repicks(vm.items)
+
+    /** 也改当前视频卡片。已加入下载的任务用的是加入时的选项。 */
     fun chooseDefaultRes(value: Int) {
         val res = savedResolution(value)
         if (res == defaultRes) return
         defaultRes = res
         vm.prefs.edit { putInt("default_resolution", res) }
-        for (item in vm.items) {
-            if (item.state == "ok" && item.options.firstOrNull()?.kind == "video" &&
-                    item.options.getOrNull(item.selected)?.kind == "video") item.selected = pickByRes(item.options, res)
-        }
+        repicks.resolution(res, saveData)
     }
 
-    /** 打开时选声音，关闭时选着声音的回到默认画质，手动挑过的视频不动。 */
+    fun chooseSaveData(on: Boolean) {
+        if (on == saveData) return
+        saveData = on
+        vm.prefs.edit { putBoolean("save_data", on) }
+        repicks.resolution(defaultRes, on)
+    }
+
+    var novelEpub by mutableStateOf(vm.prefs.getBoolean("novel_epub", false))        // Pixiv 小说默认选 EPUB，不然选 TXT
+
+    /** 已经在列表里的小说跟着换 */
+    fun toggleNovelEpub(on: Boolean) {
+        novelEpub = on
+        vm.prefs.edit { putBoolean("novel_epub", on) }
+        repicks.novels(on)
+    }
+
     fun toggleAudioOnly(on: Boolean) {
         wantAudioOnly = on
         vm.prefs.edit().putBoolean("audio_only", on).apply()
-        for (item in vm.items) {
-            if (item.state != "ok") continue
-            if (on) {
-                val index = pickAudio(item.options)
-                if (item.options.getOrNull(index)?.kind == "audio") item.selected = index
-            } else if (item.options.getOrNull(item.selected)?.kind == "audio") item.selected = pickByRes(item.options, defaultRes)
-        }
+        repicks.audioOnly(on, defaultRes, saveData, preferMp3)
+    }
+
+    fun toggleMp3(on: Boolean) {
+        preferMp3 = on
+        vm.prefs.edit { putBoolean("prefer_mp3", on) }
+        if (wantAudioOnly) repicks.audioOnly(true, defaultRes, saveData, preferMp3)
     }
 
     // ------------------------------------------------------------ 保存位置（设置 → 下载）
+
+    fun loadNameRules(fresh: Boolean) {
+        val saved = vm.prefs.getString("filename_rules", null)
+        val rules = FileNaming.read(saved, fresh)
+        if (saved == null) changeNameRules(rules) else DownloadRepo.nameRules = rules
+    }
+
+    fun changeNameRules(rules: FileNaming) {
+        vm.prefs.edit { putString("filename_rules", rules.encoded) }
+        DownloadRepo.nameRules = rules
+    }
 
     var saveLocation by mutableStateOf(vm.prefs.getString("save_location", "download") ?: "download")
     var saveTreeLabel by mutableStateOf("")      // 自己选的文件夹（给用户看）；空 = 没选或者授权没了
@@ -235,7 +277,7 @@ internal class SettingsModel(private val vm: MainViewModel) {
     fun chooseSaveLocation(loc: String) {
         vm.prefs.edit().putString("save_location", loc).apply()
         refreshSaveLocation()
-        vm.toast("以后下载的视频存到「${Storage.describe(vm.getApplication())}」")
+        vm.toast("以后下载的视频存到${Storage.describe(vm.getApplication())}")
     }
 
     fun onSaveTreePicked(uri: Uri) {
@@ -257,6 +299,25 @@ internal class SettingsModel(private val vm: MainViewModel) {
         vm.prefs.edit().putBoolean("show_hdr", on).apply()
         vm.viewModelScope.launch(Dispatchers.IO) { if (vm.awaitReady()) runCatching { PyBridge.setShowHdr(on) } }
         vm.toast(if (on) "之后解析的视频会列出 HDR / 杜比视界版本" else "之后解析的视频只列出普通（SDR）版本")
+    }
+
+    fun chooseParseGap(seconds: Int) {
+        val gap = savedGap(seconds)
+        if (gap == parseGap) return
+        parseGap = gap
+        vm.prefs.edit { putInt("parse_gap", gap) }
+        vm.viewModelScope.launch(Dispatchers.IO) { if (vm.awaitReady()) runCatching { PyBridge.setParseGap(gap) } }
+    }
+
+    fun chooseKeepParsed(minutes: Int) {
+        keepParsed = savedKeep(minutes)
+        vm.prefs.edit { putInt("keep_parsed", keepParsed) }
+        vm.viewModelScope.launch(Dispatchers.IO) { if (vm.awaitReady()) runCatching { PyBridge.setKeepParsed(keepParsed) } }
+    }
+
+    fun clearParsed() = vm.bridgeJob("没有清空成，请检查手机剩余空间后重试") {
+        PyBridge.forgetParsed("")
+        withContext(Dispatchers.Main) { vm.toast("✓ 已清空普通解析缓存。收藏夹缓存和首页卡片保留") }
     }
 
     fun chooseConnections(n: Int) {

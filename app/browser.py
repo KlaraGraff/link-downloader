@@ -15,6 +15,7 @@
 import logging
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -35,6 +36,7 @@ _platform = None
 def set_platform_backend(backend):
     global _platform
     _platform = backend
+_BUSY = '内置浏览器没有启动成功（可能上一个还没完全关闭，请稍后再试）'
 
 
 class BrowserError(RuntimeError):
@@ -133,6 +135,11 @@ def _make_profile(name):
     return path
 
 
+def clean_env():
+    """给浏览器用的环境变量：系统给本软件加的兼容性设置不传给它，不然 Edge 会自己重开一次"""
+    return {k: v for k, v in os.environ.items() if k.upper() != '__COMPAT_LAYER'}
+
+
 # ---------------------------------------------------------------- CDP 连接
 class Cdp:
     """一条 CDP 连接（WebSocket 上的 JSON）：call() 发命令等结果，on() 订阅事件。事件回调在读线程里调用。"""
@@ -220,7 +227,12 @@ class Cdp:
 # ---------------------------------------------------------------- 浏览器进程
 class Browser:
     """一个用独立配置目录启动的浏览器进程 + 它的 CDP 连接。name：用哪个浏览器（不写用设置里选的）。
-    profile：用别的配置目录（不写用登录的那个）；extra：另外加的启动参数。"""
+    profile：用别的配置目录（不写用登录的那个）；extra：另外加的启动参数。
+
+    系统给 Edge 加了兼容性设置时（本软件自己的那份也会传给它），它会自己重开一次：最初那个进程（proc）马上退出，
+    真的浏览器是另一个。所以启动、关闭都看配置目录有没有人在用，不看 proc 在不在（X-192）"""
+    WAIT = 5            # 配置目录正被用着时，启动前最多等几秒
+    proc, _folder = None, ''
 
     def __init__(self, headless=False, url='about:blank', name='', profile='', extra=()):
         if _platform is not None and not _platform.launch_allowed():
@@ -232,7 +244,9 @@ class Browser:
             os.makedirs(profile, exist_ok=True)
         else:
             profile = _make_profile(self.name)
-        self._port_file = os.path.join(profile, 'DevToolsActivePort')
+        self._folder, self._port_file = profile, os.path.join(profile, 'DevToolsActivePort')
+        if not self._free(self.WAIT):       # 不等的话，新开的只会把网址交给还没关完的那个就退出
+            raise BrowserError(_BUSY)
         try:
             os.remove(self._port_file)      # 上次留下的端口号已经没用了
         except OSError:
@@ -243,16 +257,20 @@ class Browser:
                 '--no-first-run', '--no-default-browser-check', '--disable-background-mode']
         if headless:
             args += ['--headless=new', '--disable-gpu', '--mute-audio']
+        if self.name == 'Edge':
+            args.append('--edge-skip-compat-layer-relaunch')
         args += [*extra, url]
         # 这个进程在软件的 Job 里：软件退出（包括崩溃）时它跟着结束，不会留下开着调试端口的浏览器
         from .stdio import quiet_popen
-        self.proc = quiet_popen(args, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
+            self.proc = quiet_popen(args, env=clean_env(), creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             self.cdp = Cdp(self._wait_ws())
         except Exception as fallback:
-            logging.getLogger(__name__).info('关闭浏览器超时：%s', type(fallback).__name__)
+            logging.getLogger(__name__).info('内置浏览器没有启动成功：%s', type(fallback).__name__)
             self.kill()
-            raise
+            if isinstance(fallback, BrowserError):
+                raise
+            raise BrowserError('内置浏览器没有启动成功，请重试') from fallback      # 被安全软件拦着、连不上：用它的地方都只认 BrowserError
 
     def _wait_ws(self, timeout=20):
         t0 = time.monotonic()
@@ -264,11 +282,29 @@ class Browser:
                     return f'ws://127.0.0.1:{int(lines[0])}{lines[1].strip()}'
             except OSError:
                 pass
-            if self.proc.poll() is not None and time.monotonic() - t0 > 3:
-                # 进程马上退出了：多半是这个配置目录已经有一个浏览器开着（它把请求转交过去就退出）
-                raise BrowserError('内置浏览器没有启动成功（可能上一个还没完全关闭，请稍后再试）')
+            if self.proc.poll() is not None and time.monotonic() - t0 > 8 and not self._in_use():
+                raise BrowserError(_BUSY)       # 进程退出了，也没有重开
             time.sleep(0.1)
         raise BrowserError('内置浏览器启动超时')
+
+    def _in_use(self):
+        """有没有浏览器在用这个配置目录：开着时里面有一个删不掉的 lockfile，完全退出了才没有"""
+        try:
+            os.remove(os.path.join(self._folder, 'lockfile'))
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return False
+
+    def _free(self, wait):
+        """等到没有浏览器在用这个配置目录。等到了返回 True"""
+        end = time.monotonic() + wait
+        while self._in_use():
+            if time.monotonic() >= end:
+                return False
+            time.sleep(.05)
+        return True
 
     @property
     def alive(self):
@@ -298,8 +334,10 @@ class Browser:
                 self.cdp.call('Browser.close', timeout=3)
         except BrowserError:
             pass
+        end = time.monotonic() + wait
+        self._free(wait)
         try:
-            self.proc.wait(timeout=wait)
+            self.proc.wait(timeout=max(0, end - time.monotonic()))
         except subprocess.TimeoutExpired:
             pass
         self.kill()
@@ -309,11 +347,18 @@ class Browser:
             self.cdp.close()
         except AttributeError:
             pass
-        if self.proc.poll() is None:
+        if self.proc and self.proc.poll() is None:
             # 浏览器是多进程的：连它启动的子进程一起结束
             _kill_pid(self.proc.pid, force=True)
             if _platform is not None:
                 self.proc.wait()
+        if self._folder and not self._free(.5):         # 自己重开过的：最初那个早就退出了，真的那个还在。当场去认，不能照以前记的进程号去结束
+            pid = next((p for p, main in profile_processes(self._folder) if main), 0)
+            if pid:
+                _kill_pid(pid, force=True)
+                self._free(3)
+        if self.proc:
+            self.proc.poll()        # taskkill 在外部结束进程，收回启动进程的退出状态
         try:
             os.remove(self._port_file)
         except OSError:
@@ -336,16 +381,19 @@ def _kill_pid(pid, force=False):
     subprocess.run(cmd, capture_output=True, creationflags=_NO_WINDOW)
 
 
-def profile_processes():
+def profile_processes(folder=''):
     """用我们的配置目录（profile_dir，几个浏览器的开头都一样）运行着的浏览器进程：[(进程号, 是不是主进程)]。
-    后台打开网页用的（webpage.py，browser-page-…）不算：它没有窗口，自己会关。"""
+    后台打开网页用的（webpage.py，browser-page-…）不算：它没有窗口，自己会关。
+    folder：只要正好用这个目录、带着调试端口的主进程，登录用的普通窗口不算。引号不看：自己重开出来的把它写在等号后面。"""
     if _platform is not None:
-        return _platform.profile_processes(PROFILE_DIR)
-    needle = PROFILE_DIR.replace("'", "''")
+        return _platform.profile_processes(folder or PROFILE_DIR)
+    needle = (folder or PROFILE_DIR).replace("'", "''")
     names = ' OR '.join(f"Name='{k[1]}'" for k in _KNOWN)
+    mine = (f"($_.CommandLine.Replace('\"', '') + ' ').Contains('--user-data-dir={needle} ') -and "
+            "$_.CommandLine -notmatch '--type=' -and $_.CommandLine.Contains('--remote-debugging-port')") if folder else \
+        f"$_.CommandLine.Contains('{needle}') -and -not $_.CommandLine.Contains('{needle}-page-')"
     ps = (f"Get-CimInstance Win32_Process -Filter \"{names}\" | "
-          f"Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{needle}') -and "
-          f"-not $_.CommandLine.Contains('{needle}-page-') }} | "
+          f"Where-Object {{ $_.CommandLine -and {mine} }} | "
           "ForEach-Object { '{0} {1}' -f $_.ProcessId, ($(if ($_.CommandLine -match '--type=') { 0 } else { 1 })) }")
     try:
         out = subprocess.run(['powershell', '-NoProfile', '-Command', ps], capture_output=True, text=True,
@@ -360,8 +408,16 @@ def profile_processes():
     return rows
 
 
-def open_plain(url, name=''):
-    """用普通方式（没有调试端口、没有自动化标记）在软件自己的配置里打开一个浏览器窗口。"""
+def proxy_arg(proxy):
+    """软件里填的代理 → 浏览器认的写法。带着账号密码的给不了：命令行里别的程序都看得见，浏览器也不认。返回空的"""
+    proxy = (proxy or '').strip()
+    return '' if '@' in proxy else re.sub(r'(?i)^socks5h(?=://)', 'socks5', proxy)
+
+
+def open_plain(url, name='', app=False, proxy=''):
+    """用普通方式（没有调试端口、没有自动化标记）在软件自己的配置里打开一个浏览器窗口。
+    app：只有这一个网页，没有地址栏和标签页，看着像软件自己的窗口；窗口标题就是网页的标题（见 plain_titles）。
+    proxy：走这个代理（见 proxy_arg），不写就用电脑自己的网络"""
     if _platform is not None and not _platform.launch_allowed():
         raise BrowserError(NOT_FOUND)
     exe, name = find_browser(name)
@@ -374,7 +430,8 @@ def open_plain(url, name=''):
         _platform.on_open_plain()
     from .stdio import quiet_popen
     quiet_popen([exe, f'--user-data-dir={_make_profile(name)}', '--no-first-run', '--no-default-browser-check',
-                 '--disable-background-mode', url])
+                 '--disable-background-mode', *(['--proxy-server=' + proxy] if proxy else []),
+                 *(['--window-size=1000,760', '--app=' + url] if app else [url])])
 
 
 def plain_open():
@@ -383,6 +440,33 @@ def plain_open():
     if _platform is not None:
         return _platform.plain_open(mains)
     return bool(mains)
+
+
+def _titles(pids):
+    """这几个进程看得见的窗口的标题"""
+    import ctypes
+    from ctypes import wintypes
+    user32, out = ctypes.WinDLL('user32'), []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def look(hwnd, _):
+        pid, text = wintypes.DWORD(), ctypes.create_unicode_buffer(300)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value in pids and user32.IsWindowVisible(hwnd) and user32.GetWindowTextW(hwnd, text, len(text)):
+            out.append(text.value)
+        return True
+    user32.EnumWindows(look, 0)
+    return out
+
+
+def plain_titles(pids=()):
+    """open_plain 打开的窗口现在的标题 → (标题, 是哪几个进程)。进程下一次原样传进来，不用再找一遍（找一遍要半秒多）。
+    只有进程、没有标题：还没有画出来，或者正在关；都没有：关掉了"""
+    titles = _titles(pids) if pids else []
+    if not titles:
+        pids = [pid for pid, main in profile_processes() if main]
+        titles = _titles(pids)
+    return titles, pids
 
 
 def close_plain(timeout=10):

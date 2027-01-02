@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -36,6 +37,7 @@ class PixivAndroidTest(unittest.TestCase):
         self.enterContext(mock.patch.object(pixiv_lists, 'PixivClient', self.client_type))
         self.client = self.client_type.return_value.__enter__.return_value
         self.client.uid = '99001122'
+        self.client.settings.parse_gap = 0
         self.enterContext(mock.patch.object(pixiv, '_current_user', side_effect=lambda ydl: self.client.uid))
         self.responses = {}
         self.client.get.side_effect = lambda path, params=None: self.responses[path]
@@ -49,8 +51,8 @@ class PixivAndroidTest(unittest.TestCase):
         self.addCleanup(self.results.release_result, parsed['key'])
         return parsed
 
-    def download(self, parsed, pick=''):
-        return json.loads(self.b.download(parsed['key'], parsed['options'][0]['choice'], self.folder, self.cb, True, pick))
+    def download(self, parsed, pick='', option=0):
+        return json.loads(self.b.download(parsed['key'], parsed['options'][option]['choice'], self.folder, self.cb, True, pick))
 
     def sign_out(self, site='pixiv.net'):
         with mock.patch.object(self.login, '_clear', return_value='{}'):
@@ -311,6 +313,37 @@ class PixivAndroidTest(unittest.TestCase):
             self.assertEqual(self.history.add_record.call_args.args[5], expected)
         self.assertEqual(parsed['options'][0]['tag'], '原图 · 59 张')
 
+    def test_compressed_gallery_still_checks_originals_and_records_selected_pages(self):
+        import bridge_download
+        from yt_dlp.networking import Response
+        parsed = self.artwork(3)
+        original, small = parsed['options']
+        self.assertFalse(original['compressed'])
+        self.assertTrue(small['compressed'])
+        self.assertEqual(small['tag'], '压缩图 · 3 张')
+        pages = self.results.video(parsed['key'])[0]['vd_gallery']
+        pages[1]['compressed'] = {'url': 'https://invalid.invalid/untrusted.webp'}
+        def fetch(req):
+            self.assertEqual(req.url, pages[1]['url'])
+            self.assertEqual(req.headers['Referer'], 'https://www.pixiv.net/')
+            return Response(io.BytesIO(b'\xff\xd8\xff\xe0' + b'image' * 50), req.url, {'Content-Type': 'image/jpeg'})
+        def encode(src, dest, jpeg, compact):
+            self.assertTrue(compact and not jpeg)
+            Path(dest).write_bytes(b'RIFF....WEBPcompact')
+            return True
+        self.client.ydl.urlopen.side_effect = fetch
+        with mock.patch.object(bridge_download, '_encode_image', encode):
+            result = self.download(parsed, '2', option=1)
+        self.assertEqual(result['numbers'], [2])
+        self.assertEqual(result['tag'], '压缩图选页 · 1/3 张')
+        self.assertEqual(Path(result['files'][0]).suffix, '.webp')
+        files = [{'role': 'image', 'number': 2, 'uri': 'file:///002.webp'}]
+        self.b.history_add(parsed['key'], small['choice'], files[0]['uri'], 123, '', json.dumps(files))
+        self.assertEqual(self.history.add_record.call_args.args[5], result['tag'])
+        self.client.uid = 'another'
+        self.assertIn('error', self.download(parsed, '2', option=1))
+        self.client.ydl.urlopen.assert_called_once()
+
     def test_page_mismatch_and_non_image_replies_are_never_published(self):
         parsed = self.artwork(2)
         for pick in ('0', '3', '1,1', 'bad'):
@@ -388,8 +421,27 @@ class PixivAndroidTest(unittest.TestCase):
         # 记录和卡片都按这一次存下来的写，不然下次「全部下载」又当成没下过
         self.assertEqual(self.saved(parsed), 'TXT · 1 章（共 3 章）')
         self.assertEqual(result['label'], '能看的 1 章 TXT')
+        self.assertEqual(['TXT · 1 章（共 3 章）', 'EPUB · 1 章（共 3 章）'], [o['tag'] for o in result['options']])
         self.assertIn('能看 1 章，共 3 章', result['novel'])
         self.assertIn('2 章当前账号看不了', result['notice'])
+
+    def test_epub_with_pictures_goes_through_the_same_door(self):
+        parsed = self.book()
+        self.assertEqual([('TXT', '单章 TXT'), ('EPUB', '单章 EPUB（带插图）')], [(o['tag'], o['label']) for o in parsed['options']])
+        self.responses['/ajax/novel/345'].update(content='[uploadedimage:1][uploadedimage:2]正文', textEmbeddedImages={
+            '1': {'urls': {'original': 'https://i.pximg.net/1.jpg'}}})
+        self.client.image.side_effect = lambda url: (b'\xff\xd8\xff', 'jpg')
+        result = self.download(parsed, option=1)
+        file, = result['files']
+        self.assertEqual(('epub', '.epub', 'EPUB'), (result['ext'], os.path.splitext(file)[1], result['tag']))
+        self.assertEqual('1 张插图没下载下来，书里写明了位置', result['note'])
+        self.assertIn(mock.call(333, 1000, 0, '已读取 0/1 章 · 插图 1/2'), self.cb.on_progress.mock_calls)     # 前两个数画进度条用
+        with zipfile.ZipFile(file) as book:
+            self.assertEqual(b'\xff\xd8\xff', book.read('book/img/u1.jpg'))
+            self.assertIn('正文', book.read('book/c0001.xhtml').decode())
+        self.assertEqual([os.path.basename(file)], os.listdir(self.folder))
+        self.b.history_add(parsed['key'], parsed['options'][1]['choice'], 'content://media/7', 9)
+        self.assertEqual('EPUB', self.history.add_record.call_args.args[5])
 
     def saved(self, parsed):
         """存进手机以后，下载记录里写的清晰度"""

@@ -15,6 +15,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -25,44 +27,48 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
 @Composable
-internal fun DownloadOptionRows(vm: MainViewModel) {
-    val tips = LocalShowTips.current
+internal fun DownloadOptions(vm: MainViewModel) {
+    SettingsGroup("画质与编码") { VideoOptionRows(vm) }
+    SettingsGroup("音频与附件") { ExtraOptionRows(vm) }
+    SettingsGroup("解析与连接") { ParseOptionRows(vm) }
+}
+
+@Composable
+private fun VideoOptionRows(vm: MainViewModel) {
     var choosingRes by remember { mutableStateOf(false) }
     SettingsRow(LineIcons.Film, "默认清晰度",
         if (vm.wantAudioOnly) "已打开「仅音频」，有声音时优先选音频"
-        else "当前和以后解析的视频都按这个档位选。没有时优先选低一档，还能在卡片上单独改",
+        else "当前和以后的视频都跟着改。缺少这档时优先选较低的，也能在卡片上单独改",
         subtitleIsTip = !vm.wantAudioOnly, onClick = { choosingRes = true }) {
-        Box {
-            Row(Modifier.background(P.subtle, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text(VIDEO_RESOLUTIONS.getValue(vm.defaultRes), fontSize = 14.sp, color = P.text)
-                Spacer(Modifier.width(5.dp))
-                LIcon(LineIcons.ChevronDown, P.text3, 16.dp)
-            }
-            DropdownMenu(choosingRes, { choosingRes = false }, containerColor = P.surface, shape = RoundedCornerShape(14.dp)) {
-                VIDEO_RESOLUTIONS.forEach { (value, label) ->
-                    DropdownMenuItem(text = { Text(label, color = P.text) },
-                        trailingIcon = { if (value == vm.defaultRes) LIcon(LineIcons.Check, P.accent, 18.dp) },
-                        onClick = { choosingRes = false; vm.chooseDefaultRes(value) })
-                }
-            }
-        }
+        DropChoice(VIDEO_RESOLUTIONS, vm.defaultRes, choosingRes, { choosingRes = false }) { vm.chooseDefaultRes(it) }
+    }
+    SettingsRow(LineIcons.Monitor, "画质偏好",
+        "同一分辨率下，省流优先选普通版。只有原画时保留原画。当前和以后的视频都跟着改", subtitleIsTip = true) {
+        Choice(QUALITY_PREFERENCES, vm.saveData, vm::chooseSaveData)
     }
     SettingsRow(LineIcons.Monitor, "编码偏好", when (vm.codecPref) {
-            "quality" -> "同一清晰度优先选 AV1 / H.265：画质差不多，文件小一半左右；很老的手机、电视可能放不了"
-            "best" -> "同一清晰度选码率最高的版本，不管是什么编码：文件最大，画质最稳妥"
-            in MainViewModel.CODECS -> "这个清晰度有 ${MainViewModel.CODECS[vm.codecPref]} 就选它，没有的按「兼容」选；这台手机放不了的编码不会列出来"
-            else -> "同一清晰度优先选 H.264：文件稍大，但任何手机、电脑、电视都能放"
+            "quality" -> "优先选 AV1 或 H.265，文件通常更小。老设备可能放不了"
+            "best" -> "同一清晰度选码率最高的版本，文件通常更大"
+            in MainViewModel.CODECS -> "优先用 ${MainViewModel.CODECS[vm.codecPref]}，没有就按「兼容」选。只列出这台手机能播放的编码"
+            else -> "优先选 H.264，老手机和电视也容易播放"
         }, subtitleIsTip = true, divider = vm.codecPref !in MainViewModel.CODECS) {
         Choice(listOf("compat" to "兼容", "quality" to "体积", "best" to "画质", "pick" to "指定"),
             if (vm.codecPref in MainViewModel.CODECS) "pick" else vm.codecPref) { vm.chooseCodecPref(if (it == "pick") "h264" else it) }
@@ -71,23 +77,51 @@ internal fun DownloadOptionRows(vm: MainViewModel) {
         Choice(MainViewModel.CODECS.toList(), vm.codecPref) { vm.chooseCodecPref(it) }
     }
     SettingsRow(LineIcons.Sun, "显示 HDR / 杜比视界版本", if (vm.showHdr)
-                "开：清晰度列表里会多出 HDR、杜比视界版本。任何手机都能下载；要在支持 HDR 的屏幕上看，颜色才会更鲜艳"
-                else "关：只列出普通版本。如果视频只有 HDR 版本，会提示到这里打开", subtitleIsTip = true) {
+                "下载后需要支持 HDR 的屏幕才能正常显示色彩"
+                else "只列普通版本。视频只有 HDR 版本时会提示你打开", subtitleIsTip = true, divider = false) {
         Switch(vm.showHdr, { vm.toggleShowHdr(it) })
     }
-    SettingsRow(LineIcons.Link, "每个文件的连接数", "下载视频时同时用几条连接分段下载：越多一般越快；网络差或经常失败时调小",
+}
+
+@Composable
+private fun ParseOptionRows(vm: MainViewModel) {
+    SettingsRow(LineIcons.Link, "每个文件的连接数", "多条连接可以分段下载。网络不稳或经常失败时调小",
         subtitleIsTip = true) {
         Choice(listOf(1 to "1", 4 to "4", 8 to "8", 16 to "16"), vm.connections) { vm.chooseConnections(it) }
     }
-    SettingsRow(LineIcons.Subtitles, "同时下载字幕", "视频有中文或原语言字幕、歌曲有歌词时一起下载，存在「字幕」文件夹里", subtitleIsTip = true) {
+    ParseGapRow(vm)
+    KsSettingsRow(vm)
+    var choosingKeep by remember { mutableStateOf(false) }
+    SettingsRow(LineIcons.Refresh, "解析结果留多久", "有效期内复用上次的结果。点「重新解析」可查看最新内容。清空后仍保留首页卡片和收藏夹缓存",
+        subtitleIsTip = true, divider = false, onClick = { choosingKeep = true }) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            DropChoice(KEEP_PARSED, vm.keepParsed, choosingKeep, { choosingKeep = false }, 130.dp) { vm.chooseKeepParsed(it) }     // 不管选了哪一档都一样宽，不然这一行的排法会跟着变
+            Spacer(Modifier.width(8.dp))
+            OutlineButton("清空") { vm.clearParsed() }
+        }
+    }
+}
+
+@Composable
+private fun ExtraOptionRows(vm: MainViewModel) {
+    val tips = LocalShowTips.current
+    SettingsRow(LineIcons.Subtitles, "同时下载字幕", "把中文或原语言字幕、歌词存到「字幕」文件夹", subtitleIsTip = true) {
         Switch(vm.wantSubs, { vm.toggleSubs(it) })
     }
-    SettingsRow(LineIcons.Image, "同时保存封面", "把视频封面原图存到相册", subtitleIsTip = true) {
+    SettingsRow(LineIcons.Image, "同时保存封面", "跟随主文件名保存原图，默认存到相册", subtitleIsTip = true) {
         Switch(vm.wantCover, { vm.toggleCover(it) })
     }
-    SettingsRow(LineIcons.Music, "仅音频", "解析出来默认选声音，只下载音频。没有单独音轨的会先下视频再取出声音；没有声音的视频、图文不受影响",
+    SettingsRow(LineIcons.Music, "仅音频", "默认选音频。没有单独音轨时会先下载视频再提取声音。无声视频和图文不受影响",
         subtitleIsTip = true) {
         Switch(vm.wantAudioOnly, { vm.toggleAudioOnly(it) })
+    }
+    if (vm.wantAudioOnly) SettingsRow(LineIcons.Music, "默认选 MP3", "在手机上转成 MP3，兼容更多播放器。转码会花时间，不能提高原音质。单个作品可在卡片里另选格式",
+        subtitleIsTip = true) {
+        Switch(vm.preferMp3, { vm.toggleMp3(it) })
+    }
+    SettingsRow(LineIcons.Book, "小说默认存成 EPUB", if (vm.novelEpub) "番茄和 Pixiv 小说默认保存 EPUB，含封面、简介和目录。卡片上也可以选 TXT"
+                else "番茄和 Pixiv 小说默认保存 TXT，只有文字。卡片上也可以选 EPUB", subtitleIsTip = true) {
+        Switch(vm.novelEpub, { vm.toggleNovelEpub(it) })
     }
     if (vm.cloud.loggedIn) {
         SettingsRow(LineIcons.CloudUp, "同时上传到谷歌云盘", "下载完成后自动上传。已经下好的视频，长按它选「上传到谷歌云盘」", subtitleIsTip = true) {
@@ -122,6 +156,59 @@ internal fun DownloadOptionRows(vm: MainViewModel) {
     }
 }
 
+/** 设置右边的下拉：写着现在选的哪一个，点这一行就打开 */
+@Composable
+internal fun DropChoice(options: Map<Int, String>, now: Int, open: Boolean, close: () -> Unit, width: Dp = 0.dp, choose: (Int) -> Unit) {
+    Box {
+        Row(Modifier.widthIn(min = width).background(P.subtle, RoundedCornerShape(10.dp)).padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(options.getValue(now), fontSize = 14.sp, color = P.text)
+            Spacer(Modifier.width(5.dp))
+            LIcon(LineIcons.ChevronDown, P.text3, 16.dp)
+        }
+        DropdownMenu(open, close, containerColor = P.surface, shape = RoundedCornerShape(14.dp)) {
+            options.forEach { (value, label) ->
+                DropdownMenuItem(text = { Text(label, color = P.text) },
+                    trailingIcon = { if (value == now) LIcon(LineIcons.Check, P.accent, 18.dp) },
+                    onClick = { close(); choose(value) })
+            }
+        }
+    }
+}
+
+/** 拖动时只预览，松手才保存。窄屏可用两侧按钮逐秒调节。 */
+@Composable
+private fun ParseGapRow(vm: MainViewModel) {
+    var at by remember(vm.parseGap) { mutableFloatStateOf(vm.parseGap.toFloat()) }
+    val seconds = at.roundToInt()
+    val said = if (seconds == 0) "自动" else "$seconds 秒"
+    SettingsRow(LineIcons.Clock, "批量解析间隔", "番茄小说选自动可加快逐章下载，遇网站限速会放慢。抖音超过 5 条时默认放慢。手动可设同站链接、番茄和 Pixiv 小说章节的平均间隔（1～$MAX_PARSE_GAP\u00a0秒）。命中缓存不用等",
+        divider = false, subtitleIsTip = true) {
+        // 为两位数和单位留足固定宽度，切换自动和手动时滑块不跳动。
+        Box(Modifier.width(with(LocalDensity.current) { 48.sp.toDp() }), contentAlignment = Alignment.CenterEnd) {
+            Text(said, fontSize = 14.sp, color = P.text)
+        }
+    }
+    @Composable
+    fun step(delta: Int, label: String) {
+        val target = vm.parseGap + delta
+        IconButton(onClick = { vm.chooseParseGap(target) }, enabled = target in 0..MAX_PARSE_GAP,
+            modifier = Modifier.semantics { contentDescription = label }) {
+            Text(if (delta < 0) "−" else "+", fontSize = 20.sp,
+                color = if (target in 0..MAX_PARSE_GAP) P.text else P.text4)
+        }
+    }
+    Row(Modifier.padding(start = 36.dp, end = 6.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        step(-1, if (seconds == 1) "恢复自动间隔" else "减少一秒")
+        Slider(at, { at = it }, Modifier.weight(1f).padding(horizontal = 4.dp).semantics { stateDescription = said },
+            valueRange = 0f..MAX_PARSE_GAP.toFloat(), steps = MAX_PARSE_GAP - 1, onValueChangeFinished = { vm.chooseParseGap(at.roundToInt()) },
+            colors = SliderDefaults.colors(thumbColor = P.accent, activeTrackColor = P.accent, inactiveTrackColor = P.border,
+                activeTickColor = Color.Transparent, inactiveTickColor = Color.Transparent))
+        step(1, "增加一秒")
+    }
+    Box(Modifier.padding(start = 52.dp).fillMaxWidth().height(1.dp).background(P.border))
+}
+
 /** 设置 → 下载 → 保存位置：默认「下载/链接解析下载器」/「影片/链接解析下载器」/ 自己选的文件夹（可以是隐藏文件夹） */
 @Composable
 private fun SaveLocationRows(vm: MainViewModel) {
@@ -131,11 +218,23 @@ private fun SaveLocationRows(vm: MainViewModel) {
     }
     val loc = vm.saveLocation
     val treeOk = vm.saveTreeLabel.isNotEmpty()
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val unavailable = loc == "tree" && !treeOk
+    val location = when (loc) {
+        "tree" -> vm.saveTreeLabel.ifEmpty { "原文件夹不可用，暂存到「下载/${Storage.FOLDER}」" }
+        "movies" -> "影片/${Storage.FOLDER}"
+        else -> "下载/${Storage.FOLDER}"
+    }
+    SettingsRow(LineIcons.Download, "保存位置", location, subtitleColor = if (unavailable) P.warn else null,
+        divider = expanded, onClick = { expanded = !expanded }) {
+        LIcon(if (expanded) LineIcons.ChevronUp else LineIcons.ChevronDown, P.text3, 18.dp)
+    }
+    if (!expanded) return
     @Composable
     fun mark(on: Boolean) { if (on) LIcon(LineIcons.Check, P.accent, 20.dp) else Spacer(Modifier.size(20.dp)) }
     SettingsRow(LineIcons.Download, "下载（默认）", "「下载/${Storage.FOLDER}」，文件管理里好找；个别手机的相册不显示这里的视频",
         onClick = { vm.chooseSaveLocation("download") }) { mark(loc == "download") }
-    SettingsRow(LineIcons.Film, "影片", "「影片/${Storage.FOLDER}」（Movies）：相册里一定能看到下载的视频",
+    SettingsRow(LineIcons.Film, "影片", "「影片/${Storage.FOLDER}」（Movies），方便在相册里找视频",
         onClick = { vm.chooseSaveLocation("movies") }) { mark(loc == "movies") }
     SettingsRow(LineIcons.Folder, "自己选文件夹",
         when {
@@ -152,7 +251,8 @@ private fun SaveLocationRows(vm: MainViewModel) {
             Switch(vm.saveHide, { vm.toggleSaveHide(it) })
         }
     }
-    Text("网盘、磁力和 Telegram 下载的文件还在「下载/${Storage.FOLDER}」里；改保存位置只影响以后的下载",
+    Text("音频和小说各有自己的文件夹。「影片」只存视频，声音、小说、字幕和弹幕数据仍在「下载」。" +
+        "网盘、磁力和 Telegram 的文件仍按原名存到「下载/${Storage.FOLDER}」。",
         fontSize = 12.sp, color = P.text3, lineHeight = 17.sp, modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp))
 }
 
@@ -264,13 +364,15 @@ internal fun SettingsScreen(vm: MainViewModel, chooseAvatar: () -> Unit, back: (
     val tips = LocalShowTips.current
     // 当前打开的分类；null = 设置首页（只列分类）
     var section by rememberSaveable { mutableStateOf<String?>(null) }
+    val menuScroll = rememberScrollState()
+    val scroll = if (section == null) menuScroll else key(section) { rememberScrollState() }
     BackHandler(enabled = section != null) { section = null }
     val sections = listOf(
         Triple("personal", "个人与外观", LineIcons.User) to "头像、称呼、浅色 / 深色、字号与字体",
-        Triple("download", "下载", LineIcons.Download) to "清晰度偏好、HDR、字幕、封面、弹幕版",
-        Triple("pan", "网盘与 Telegram", LineIcons.Folder) to "百度、夸克、123 云盘、UC、迅雷、PikPak 和 Telegram 账号，网盘下载速度",
+        Triple("download", "下载", LineIcons.Download) to "文件名、保存位置、画质、字幕和解析间隔",
+        Triple("pan", "网盘与 Telegram", LineIcons.Folder) to "登录和管理账号、调整网盘下载速度",
         Triple("cloud", "谷歌云盘", LineIcons.CloudUp) to "把下载的文件备份到谷歌云盘",
-        Triple("background", "后台与网站登录", LineIcons.Globe) to "锁屏后继续下载、用移动数据时、导入网站登录信息",
+        Triple("background", "后台与网站登录", LineIcons.Globe) to "锁屏下载、流量保护、导入登录信息",
         Triple("core", "解析内核", LineIcons.Refresh) to "网站改版解析不了时，在这里更新",
         Triple("help", "新手帮助", LineIcons.Help) to "每个功能怎么用、常见问题、QQ 交流群",
         Triple("about", "关于", LineIcons.Info) to "版本、检查更新、QQ 群、GitHub",
@@ -278,7 +380,7 @@ internal fun SettingsScreen(vm: MainViewModel, chooseAvatar: () -> Unit, back: (
     val title = sections.firstOrNull { it.first.first == section }?.first?.second ?: "设置"
     Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
         TopBar(title, onBack = { if (section != null) section = null else back() })
-        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 6.dp),
+        Column(Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = 16.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp)) {
             val b = vm.bili
             if (section == null) {
@@ -322,7 +424,7 @@ internal fun SettingsScreen(vm: MainViewModel, chooseAvatar: () -> Unit, back: (
             }
             // 这句是声明（不是官方作品），不属于功能说明，一直显示
             Text("这个软件的代码几乎全部由 Claude 编写。图标「星芒落点」和界面风格是向 Claude 应用致敬的原创设计，" +
-                "不是 Anthropic 的官方作品，本项目与 Anthropic 没有任何官方关系。",
+                "不是 Anthropic 的官方作品，本项目与 Anthropic 没有任何官方关系。\n\n版本 ${vm.appVersion}",
                 fontSize = 12.sp, color = P.text3, lineHeight = 18.sp, modifier = Modifier.padding(horizontal = 6.dp))
             }
             if (section == "personal") {
@@ -354,22 +456,21 @@ internal fun SettingsScreen(vm: MainViewModel, chooseAvatar: () -> Unit, back: (
                         }
                     }
                 }
-                SettingsRow(null, "深色时用纯黑背景", if (vm.darkOled)
-                        "开：深色模式下背景是纯黑，OLED 屏更省电。已调柔文字、减少滚动拖影，但长时间看仍比深灰更容易累"
-                    else "关：深色模式用和 Claude 官方一样的深灰色，长时间看更舒服", subtitleIsTip = true) {
+                SettingsRow(null, "深色时用纯黑背景", "只改变深色主题的背景。关闭后恢复深灰色", subtitleIsTip = true) {
                     Switch(vm.darkOled, { vm.changeOled(it) })
                 }
-                SettingsRow(null, "显示功能说明", "关掉后，每个选项下面解释它是做什么的小字不再显示，界面更干净；" +
-                        "状态（已登录、当前版本……）、错误和警告不受影响", subtitleIsTip = true, divider = false) {
+                SettingsRow(null, "显示功能说明", "关闭后隐藏设置项下方的说明，保留状态、错误和警告", subtitleIsTip = true, divider = false) {
                     Switch(vm.showTips, { vm.changeShowTips(it) })
                 }
             }
             SettingsGroup("字号与字体") { FontRows(vm) }
             }
             if (section == "download") {
-                SettingsGroup { DownloadOptionRows(vm) }
-                Spacer(Modifier.height(16.dp))
-                SettingsGroup("保存位置") { SaveLocationRows(vm) }
+                SettingsGroup("文件名与分类") {
+                    FileNamingRows(vm)
+                    SaveLocationRows(vm)
+                }
+                DownloadOptions(vm)
             }
             if (section == "pan") {
                 LaunchedEffect(Unit) { vm.pan.refreshAccounts(check = true) }
@@ -493,7 +594,6 @@ internal fun CookieManagerDialog(vm: MainViewModel) {
         if (it.resultCode == android.app.Activity.RESULT_OK)
             vm.onSiteLoggedIn(it.data)
     }
-    var other by remember { mutableStateOf("") }
     LaunchedEffect(Unit) { vm.checkLogins() }
     // 固定列出的几个常用网站 + 登录 / 导入过的其它网站
     val saved = vm.cookieSites.associateBy { it.site }
@@ -505,44 +605,38 @@ internal fun CookieManagerDialog(vm: MainViewModel) {
         title = { Text("网站登录信息", color = P.text, fontSize = 18.sp) },
         text = {
             FitAboveKeyboard()
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                if (vm.loginNote.isNotEmpty()) Text(vm.loginNote, fontSize = 13.sp, color = P.accent, lineHeight = 19.sp,
-                    modifier = Modifier.padding(bottom = 8.dp))
-                else if (LocalShowTips.current) Text("有些网站要登录才能下载。点「登录」在 App 里打开网站登录，登录信息加密保存在本机。",
-                    fontSize = 12.sp, color = P.text3, lineHeight = 18.sp, modifier = Modifier.padding(bottom = 6.dp))
-                rows.forEach { (site, s) ->
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 2.dp)) {
-                        Column(Modifier.weight(1f)) {
-                            Text((site?.name ?: s?.name ?: "") + if (site?.use.isNullOrEmpty()) "" else "（${site?.use}）", fontSize = 15.sp, color = P.text)
-                            // 问过网站了：写登录有没有效；还没问到：写什么时候保存的
-                            val st = s?.let { vm.loginStates[it.site] }
-                            Text(when {
-                                s == null -> "未登录"
-                                st != null -> st.text
-                                vm.checkingLogins -> "正在问网站认不认这个登录…"
-                                else -> (if (s.ageDays > 0) "${s.ageDays} 天前保存" else "今天保存") + if (s.expired) " · 已过期" else ""
-                            }, fontSize = 12.sp, lineHeight = 17.sp, color = if (st?.state == "bad") P.err else if (st?.state == "ok") P.ok else P.text3)
+            Column {
+                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                    if (vm.loginNote.isNotEmpty()) Text(vm.loginNote, fontSize = 13.sp, color = P.accent, lineHeight = 19.sp,
+                        modifier = Modifier.padding(bottom = 8.dp))
+                    else if (LocalShowTips.current) Text("有些网站要登录才能下载。点「登录」在 App 里打开网站登录，登录信息加密保存在本机。",
+                        fontSize = 12.sp, color = P.text3, lineHeight = 18.sp, modifier = Modifier.padding(bottom = 6.dp))
+                    rows.forEach { (site, s) ->
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(vertical = 2.dp)) {
+                            Column(Modifier.weight(1f)) {
+                                Text((site?.name ?: s?.name ?: "") + if (site?.use.isNullOrEmpty()) "" else "（${site?.use}）", fontSize = 15.sp, color = P.text)
+                                // 问过网站了：写登录有没有效；还没问到：写什么时候保存的
+                                val st = s?.let { vm.loginStates[it.site] }
+                                Text(when {
+                                    s == null -> "未登录"
+                                    st != null -> st.text
+                                    vm.checkingLogins -> "正在问网站认不认这个登录…"
+                                    else -> (if (s.ageDays > 0) "${s.ageDays} 天前保存" else "今天保存") + if (s.expired) " · 已过期" else ""
+                                }, fontSize = 12.sp, lineHeight = 17.sp, color = if (st?.state == "bad") P.err else if (st?.state == "ok") P.ok else P.text3)
+                            }
+                            if (site != null && site.key != "youtube.com") TextButton(onClick = { login.launch(SiteLoginActivity.intent(ctx, site, s != null)) }) {
+                                Text(if (s == null) "登录" else "重新登录", color = P.accent)
+                            }
+                            if (s != null) TextButton(onClick = { vm.clearCookies(s) }) { Text("清除", color = P.err) }
                         }
-                        if (site != null && site.key != "youtube.com") TextButton(onClick = { login.launch(SiteLoginActivity.intent(ctx, site, s != null)) }) {
-                            Text(if (s == null) "登录" else "重新登录", color = P.accent)
-                        }
-                        if (s != null) TextButton(onClick = { vm.clearCookies(s) }) { Text("清除", color = P.err) }
                     }
+                    Text("YouTube 不能在 App 里登录（谷歌不允许），需要的话在电脑浏览器里导出 cookies.txt 再「导入」。",
+                        fontSize = 12.sp, color = P.text3, lineHeight = 18.sp, modifier = Modifier.padding(top = 10.dp))
+                    if (vm.cookieSites.isNotEmpty() && !vm.checkingLogins) Text("重新检查登录有没有效", fontSize = 13.sp, color = P.accent,
+                        modifier = Modifier.padding(top = 6.dp).clip(RoundedCornerShape(8.dp)).clickable { vm.checkLogins(force = true) }.padding(vertical = 6.dp))
                 }
                 Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(other, { other = it }, singleLine = true, shape = RoundedCornerShape(12.dp),
-                        placeholder = { Text("其它网址", fontSize = 14.sp) }, modifier = Modifier.weight(1f))
-                    TextButton(onClick = {
-                        val site = loginSiteFor(other)
-                        if (site == null) vm.toast("请填要登录的网站网址，例如 www.example.com")
-                        else { other = ""; login.launch(SiteLoginActivity.intent(ctx, site)) }
-                    }) { Text("登录", color = P.accent) }
-                }
-                Text("YouTube 不能在 App 里登录（谷歌不允许），需要的话在电脑浏览器里导出 cookies.txt 再「导入」。",
-                    fontSize = 12.sp, color = P.text3, lineHeight = 18.sp, modifier = Modifier.padding(top = 10.dp))
-                if (vm.cookieSites.isNotEmpty() && !vm.checkingLogins) Text("重新检查登录有没有效", fontSize = 13.sp, color = P.accent,
-                    modifier = Modifier.padding(top = 6.dp).clip(RoundedCornerShape(8.dp)).clickable { vm.checkLogins(force = true) }.padding(vertical = 6.dp))
+                CustomSiteLogin { login.launch(SiteLoginActivity.intent(ctx, it)) }
             }
         },
         confirmButton = { TextButton(onClick = { vm.showCookieManager = false }) { Text("关闭", color = P.text2) } },
@@ -555,6 +649,29 @@ internal fun CookieManagerDialog(vm: MainViewModel) {
             }
         },
     )
+}
+
+/** 让网址框独立于滚动区。输入时只更新这一行，光标和输入法不用反复滚动整个网站列表。 */
+@Composable
+private fun CustomSiteLogin(open: (LoginSite) -> Unit) {
+    var address by remember { mutableStateOf("") }
+    var invalid by remember { mutableStateOf(false) }
+    fun submit() {
+        val site = loginSiteFor(address)
+        if (site == null) invalid = true
+        else {
+            address = ""
+            open(site)
+        }
+    }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(address, { address = it; invalid = false }, singleLine = true, shape = RoundedCornerShape(12.dp),
+            label = { Text(if (invalid) "请填写完整网址" else "其它网址", fontSize = 14.sp, maxLines = 1) },
+            modifier = Modifier.weight(1f), isError = invalid,
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+            keyboardActions = KeyboardActions(onGo = { submit() }))
+        TextButton(onClick = { submit() }) { Text("登录", color = P.accent) }
+    }
 }
 
 @Composable
@@ -646,6 +763,7 @@ fun restartApp(ctx: Context) {
     // （安卓 14 起不允许用定时器从后台拉起界面）
     val component = ctx.packageManager.getLaunchIntentForPackage(ctx.packageName)?.component ?: return
     ctx.startActivity(Intent.makeRestartActivityTask(component))
+    KeptResults.finish()
     Runtime.getRuntime().exit(0)
 }
 
@@ -714,7 +832,7 @@ internal fun DuplicateDialog(item: VideoItem, hit: HistoryHit, vm: MainViewModel
         dismissButton = {
             Row {
                 TextButton(onClick = { vm.duplicate = null }) { Text("取消", color = P.text2) }
-                TextButton(onClick = { vm.duplicate = null; openSaved(ctx, hit.uri, vm, item.isText) }) { Text("打开已有文件", color = P.text) }
+                TextButton(onClick = { vm.duplicate = null; openSaved(ctx, hit.uri, vm, hit.quality) }) { Text("打开已有文件", color = P.text) }
             }
         },
     )

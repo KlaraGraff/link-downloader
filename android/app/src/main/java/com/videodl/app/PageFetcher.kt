@@ -30,6 +30,16 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
+internal fun douyinSession(header: String?): String? = header.orEmpty().split(';', '\n')
+    .map { it.trim() }.filter { it.startsWith("sessionid=") }.map { it.substringAfter('=') }
+    .filter { it.isNotBlank() }.distinct().singleOrNull()
+
+internal fun postsOrigin(url: String): String? = when {
+    url.startsWith("https://www.douyin.com/") -> "https://www.douyin.com"
+    Regex("""https://www\.kuaishou\.com/(?:profile|short-video)/[a-zA-Z0-9_-]+/?(?:[?#].*)?""").matches(url) -> "https://www.kuaishou.com"
+    else -> null
+}
+
 /** 和浏览器菜单里的「桌面版网站」一样，网站就会给电脑版的网页。system：写什么系统。安卓的 Chrome 选了那一项，写的就是默认的这个 */
 internal fun desktopAgent(ctx: Context, system: String = "X11; Linux x86_64"): String {
     val chrome = Regex("Chrome/(\\d+)").find(WebSettings.getDefaultUserAgent(ctx))?.groupValues?.get(1) ?: "120"
@@ -46,19 +56,22 @@ internal fun desktopAgent(ctx: Context, system: String = "X11; Linux x86_64"): S
  */
 class PageFetcher(private val ctx: Context) {
     private val main = Handler(Looper.getMainLooper())
+    private val privateLogins = mutableMapOf<String, Pair<String, String>>()
     private val posts = mutableMapOf<String, WebView>()   // 只在主线程读写，Python 在末页或闲置后关闭
 
-    /** 后台打开抖音的作者主页、作品（看评论）。要像「桌面版网站」那样打开：手机版网页只会叫人打开抖音，不给看。不点登录或验证弹窗。
-     *  [login]：软件里存着的登录，见 [lend]。网页组件太旧、看不到网页加载了什么的，返回 false */
+    /** 以桌面布局打开作者主页、作品和收藏夹。不点登录或验证弹窗。
+     *  [login]：软件里存着的登录，见 [lend]。没有打开的返回 false，是不是网页组件太旧见 [tooOld] */
     fun openPosts(key: String, url: String, observer: String, login: String): Boolean {
+        val origin = postsOrigin(url) ?: return false
         val done = CountDownLatch(1)
         var opened = false
         main.post {
             runCatching {
-                if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return@runCatching
+                if (tooOld()) return@runCatching
                 val client = object : Client() {
                     override fun shouldOverrideUrlLoading(v: WebView, r: WebResourceRequest): Boolean =
-                        r.url.scheme != "https" || r.url.host !in setOf("www.douyin.com", "www.iesdouyin.com", "m.douyin.com")
+                        if (origin == "https://www.kuaishou.com") postsOrigin(r.url.toString()) != origin
+                        else r.url.scheme != "https" || r.url.host !in setOf("www.douyin.com", "www.iesdouyin.com", "m.douyin.com")
 
                     // 网页里的视频不下，省流量：请求视频时总是带着 Range
                     override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest): WebResourceResponse? =
@@ -71,7 +84,12 @@ class PageFetcher(private val ctx: Context) {
                 val d = ctx.resources.displayMetrics.density
                 v.layout(0, 0, (1280 * d).toInt(), (800 * d).toInt())        // 和电脑上的窗口一样宽，网页才会把作品、评论排出来
                 lend(url, login)
-                WebViewCompat.addDocumentStartJavaScript(v, observer, setOf("https://www.douyin.com"))
+                if (url.substringBefore('?').trimEnd('/') == "https://www.douyin.com/user/self") {
+                    val identity = douyinSession(login) ?: return@runCatching
+                    if (douyinSession(CookieManager.getInstance().getCookie(url)) != identity) return@runCatching
+                    privateLogins[key] = url to identity
+                }
+                WebViewCompat.addDocumentStartJavaScript(v, observer, setOf(origin))
                 v.loadUrl(url)
                 opened = true
             }
@@ -82,11 +100,36 @@ class PageFetcher(private val ctx: Context) {
         return false
     }
 
+    /** 系统的网页组件太旧（或者被停用了），看不到网页加载了什么：再试也一样，更新它才行 */
+    fun tooOld() = !runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) }.getOrDefault(false)
+
+    private fun currentAccount(account: Pair<String, String>): Boolean =
+        runCatching { douyinSession(CookieManager.getInstance().getCookie(account.first)) }.getOrNull() == account.second
+
+    /** 切回已读的收藏夹和提交选中项时也要核对，不依赖下一次翻页。 */
+    fun verifyFavoriteLogin(key: String): Boolean {
+        fun valid() = posts.containsKey(key) && privateLogins[key]?.let(::currentAccount) == true
+        if (main.looper.isCurrentThread) return valid()
+        val done = CountDownLatch(1)
+        var same = false
+        main.post {
+            same = valid()
+            done.countDown()
+        }
+        return done.await(3, TimeUnit.SECONDS) && same
+    }
+
     fun readPosts(key: String, script: String): String {
         val done = CountDownLatch(1)
         var answer = ""
         main.post {
             val v = posts[key]
+            val personal = privateLogins[key]
+            if (personal != null && !currentAccount(personal)) {
+                answer = """{"block":"login"}"""
+                done.countDown()
+                return@post
+            }
             if (v == null) done.countDown() else runCatching {
                 v.evaluateJavascript(script) {
                     answer = runCatching { JSONTokener(it).nextValue() as? String }.getOrNull().orEmpty()
@@ -111,7 +154,10 @@ class PageFetcher(private val ctx: Context) {
     }
 
     fun closePosts(key: String) {
-        main.post { posts.remove(key)?.let { v -> runCatching { v.stopLoading(); v.destroy() } } }
+        main.post {
+            privateLogins.remove(key)
+            posts.remove(key)?.let { v -> runCatching { v.stopLoading(); v.destroy() } }
+        }
     }
 
     /** 导入的登录只有软件里存着，网页组件还不知道，放进去。一行一条，第一条是表示登录的：
@@ -179,7 +225,7 @@ class PageFetcher(private val ctx: Context) {
     }
 
     /** 后台打开网页、自动播放，看它去请求哪些视频地址。视频只记下地址、不真的下载：不费流量，也不会出声。
-     *  play：自动播放用的脚本（sniffer.AUTOPLAY_JS）。返回 {title, url, html, ua, drm, hits: [{url, referer}]}，打不开时是空的。 */
+     *  play：自动播放用的脚本（sniffer.autoplay_js）。返回 {title, url, html, ua, drm, hits: [{url, referer}]}，打不开时是空的。 */
     @JvmOverloads
     fun watch(url: String, play: String, timeoutMs: Long = 25_000, note: ParseNote? = null): String {
         fun stopped() = note?.show("正在从网页里找视频…") == false

@@ -20,13 +20,15 @@ from PySide6.QtWidgets import (
     QPushButton, QSizePolicy, QSystemTrayIcon, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from .ui_kit import label as _label, clear_widget as _clear
+from .icon_motion import MotionButton
+from .ui_kit import label as _label, clear_widget as _clear, set_btn_icon
+from .favorites_ui import favorite_heading
 from . import icons, theme, ui
 from .folder_dialog import TextDialog
 from .history import PAN
 from .pan import (
     BROWSER_LOGIN, COMPLETED, FAILED, LOGIN_PROVIDERS, PAUSED, PROVIDERS, QUEUED, RUNNING, Batch, Engine, fmt_bytes, human_eta,
-    error_code, needs_login, now,
+    batch_title, error_code, needs_login, now,
 )
 from .theme import c
 from .ui import Card, HLine, IconButton, PlatformTag, ProgressLine, SelectButton, Spark
@@ -89,14 +91,14 @@ def pixmap_from_data_uri(uri):
 
 
 def _button(text, slot=None, name='', tip='', icon=None):
-    b = QPushButton(text)
+    b = MotionButton(text) if icon else QPushButton(text)
     if name:
         b.setObjectName(name)
     if tip:
         b.setToolTip(tip)
     if icon:
         role = 'on_primary' if name == 'primary' else 'text2'
-        b.setIcon(icons.icon(icon, c(role), 16))
+        set_btn_icon(b, icon, role)
         b._icon_name, b._icon_role = icon, role
     b.setCursor(Qt.PointingHandCursor)
     if slot:
@@ -516,6 +518,7 @@ class PanCard(Card):
         self.magnet_retry = False
         self.magnet_status = ''
         self._opening = 0
+        self.retrying = False
         self.state, self.error = 'opening', ''
         self.result, self.session = None, ''
         self.pwd = link.get('pwd') or ''
@@ -589,6 +592,7 @@ class PanCard(Card):
         self._stage_blocked = False
         if pwd is not None:
             self.pwd = pwd
+        self.retrying = self.state == 'error'
         self.state, self.error = 'opening', ''
         self.render()
         self.win._update_res_label()
@@ -847,7 +851,7 @@ class PanCard(Card):
         title = res.get('title') or (entries[0]['name'] if len(entries) == 1 else self.link.get('url', ''))
         t = ElidedLabel(title, 'cardTitle')
         t.set_full_text(title, f'{title}\n{self.link.get("url", "")}')
-        col.addWidget(t)
+        favorite_heading(self.win, col, t, self.link.get('url', ''), title, self.name)
         line = QHBoxLayout()
         line.setSpacing(6)
         line.addWidget(PlatformTag(self.name))
@@ -1182,8 +1186,7 @@ class PanCard(Card):
         elif len(picked) == 1:
             title = picked[0]['name']
         else:
-            first = res.get('title') or picked[0]['name']
-            title = f'{first} 等 {len(picked)} 项'
+            title = batch_title(res.get('title'), [e['name'] for e in picked])
         save_dir = self.save_dir
         owner = self.win.cloud_account() if self.win.cloud_wanted() else ''
         adding = self.win.pan_add_begin()
@@ -2066,7 +2069,7 @@ class PanMixin:
                            ' · '.join(b for b in bits if b), len(entries), size)
 
     # ---- 解析页
-    def _pan_submit_links(self, links):
+    def _pan_submit_links(self, links, renew=False):
         """把识别到的网盘分享放进解析页（已经在列表里的不重复加）。返回新加的个数。"""
         n = 0
         for link in links:
@@ -2075,7 +2078,7 @@ class PanMixin:
                 old = self.pan_cards[key]
                 if old.state in ('error', 'password') and link.get('pwd') and link.get('pwd') != old.pwd:
                     old.open(link['pwd'])
-                elif old.state == 'error':
+                elif old.state == 'error' or renew and old.state == 'list':
                     old.open()
                 self._pan_last_hit = old
                 continue
@@ -2171,7 +2174,7 @@ class PanMixin:
 
     def _pan_add_line(self, b, card):
         line = PanBatchView(self, b, compact=True)
-        card.lines.addWidget(line)
+        card.lines.insertWidget(0, line)
         self.pan_lines[b.id] = line
 
     def _pan_recover_batches(self, updated):
@@ -2201,10 +2204,9 @@ class PanMixin:
         if b.id in self.pan_views:
             return
         view = PanBatchView(self, b, compact=False)
-        self.task_list.insertWidget(0, view)
+        self._insert_download_view(view)
         self.pan_views[b.id] = view
         self._task_cards.pan_added(b.id)
-        self.tasks_empty.hide()
 
     def _pan_drop_views(self, bid):
         self._task_cards.pan_removed(bid)
@@ -2356,7 +2358,7 @@ class PanMixin:
             m.addAction(ic('refresh'), f'重试失败的 {st["failed"]} 个文件', lambda: self.pan_retry_failed(b))
         if b.url:
             m.addAction(ic('copy'), '复制分享链接', lambda: QGuiApplication.clipboard().setText(b.url))
-            m.addAction(ic('refresh'), '重新解析这个分享', lambda: self._submit_text(b.url))
+            m.addAction(ic('refresh'), '重新解析这个分享', lambda: self._reparse_url(b.url, renew=True))
         if st['done']:
             self.cloud_batch_menu(m, b)
             if self.cloud and (self.cloud.group_state(f'batch:{b.id}') or ('',))[0] == 'failed':
