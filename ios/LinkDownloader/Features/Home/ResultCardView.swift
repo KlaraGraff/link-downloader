@@ -294,7 +294,7 @@ struct ResultCardView: View {
                     .accessibilityLabel("保存封面")
                 }
 
-                if selectedOption?.kind == .video || selectedOption?.kind == .audio {
+                if let selectedOption, media.canClip(selectedOption) {
                     Button {
                         selectionFeedbackCount += 1
                         onOpenClipSheet()

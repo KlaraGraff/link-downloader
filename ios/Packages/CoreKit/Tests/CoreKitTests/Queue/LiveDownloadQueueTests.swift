@@ -40,6 +40,18 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertEqual(LiveDownloadQueue.numbered(outputs, []), outputs)
     }
 
+    func testOnlyTheSoundOfAPicturePostCanBeClipped() {
+        let options = [MediaOptionKind.video, .gallery, .audio].enumerated().map {
+            MediaOption(id: $0.offset, label: "", container: "", kind: $0.element)
+        }
+        func clippable(_ pictures: [GalleryImageItem]) -> [Bool] {
+            let media = ParsedMedia(id: "g", key: "g", title: "t", platform: "", sourceURL: "", options: options, galleryImages: pictures)
+            return options.map(media.canClip)
+        }
+        XCTAssertEqual(clippable([GalleryImageItem(index: 1, thumbnailURL: "", isLivePhoto: false, originalURL: "")]), [false, false, true])
+        XCTAssertEqual(clippable([]), [true, false, true])
+    }
+
     func testPhotoWithMusicBecomesAVideoBeforeTheMerge() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

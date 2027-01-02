@@ -467,6 +467,11 @@ public struct ParsedMedia: Identifiable, Sendable, Equatable, Codable {
     }
 
     public var isGallery: Bool { !gallerySummary.isEmpty || !galleryImages.isEmpty }
+
+    /// Only a part of it can be downloaded. The video of a picture post is made from a photo and music.
+    public func canClip(_ option: MediaOption) -> Bool {
+        option.kind == .audio || (option.kind == .video && !isGallery)
+    }
 }
 
 /// Top-level result returned by `android_bridge.parse` / `ios_bridge.parse`.
