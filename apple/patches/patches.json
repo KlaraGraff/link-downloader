@@ -267,8 +267,8 @@
         "pan/internal/fsutil/rename_darwin.go",
         "pan/internal/fsutil/rename_darwin_test.go"
       ],
-      "max_changed_lines": 640,
-      "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Mirrors rename_linux.go with renamex_np(RENAME_EXCL).",
+      "max_changed_lines": 960,
+      "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Mirrors rename_linux.go with renamex_np(RENAME_EXCL). Volumes without that flag (ExFAT, FAT32) get an exclusively created empty placeholder that is replaced by a rename, and a verified copy when that is not possible.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Same shape as rename_linux.go; fixes pan finishing on macOS/iOS and the darwin test run."
