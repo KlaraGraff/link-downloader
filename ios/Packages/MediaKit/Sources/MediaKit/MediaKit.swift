@@ -17,6 +17,8 @@ public enum MediaKitError: Error, Sendable, Equatable, LocalizedError {
     case remuxFailed(String)
     case livePhotoFailed(String)
     case cancelled
+    /// iOS took the video encoder away, usually because the app left the screen.
+    case interrupted
 
     public var errorDescription: String? {
         switch self {
@@ -27,6 +29,7 @@ public enum MediaKitError: Error, Sendable, Equatable, LocalizedError {
         case .remuxFailed(let msg): return "转封装失败：\(msg)"
         case .livePhotoFailed(let msg): return "实况照片写入失败：\(msg)"
         case .cancelled: return "已取消"
+        case .interrupted: return "系统中断了视频处理，请重试"
         }
     }
 }

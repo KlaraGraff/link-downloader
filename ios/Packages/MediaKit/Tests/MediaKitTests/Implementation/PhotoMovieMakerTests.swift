@@ -75,4 +75,9 @@ final class PhotoMovieMakerTests: XCTestCase {
     }
 
     private func XCTUnwrapAsync<T>(_ value: T?) async throws -> T { try XCTUnwrap(value) }
+
+    func testAnEncoderTakenAwayBySystemIsAnInterruption() {
+        XCTAssertEqual(PhotoMovieMaker.failure(AVError(.operationInterrupted), "x"), .interrupted)
+        XCTAssertEqual(PhotoMovieMaker.failure(nil, "x"), .writerFailed("x"))
+    }
 }

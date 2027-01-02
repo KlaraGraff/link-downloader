@@ -84,6 +84,78 @@ final class LiveDownloadQueueTests: XCTestCase {
         }
     }
 
+    /// iOS takes the encoder away when the app leaves the screen.
+    func testPhotoVideoInterruptedInTheBackgroundWaitsAndThenFinishes() async throws {
+        actor Phone {
+            var isAway = true
+            var attempts = 0
+            func begin() -> Bool { attempts += 1; return isAway }
+            func comeBack() { isAway = false }
+        }
+        struct Interrupted: Error {}
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        for pausesMeanwhile in [false, true] {
+            let phone = Phone()
+            let processor = MediaPostProcessor(merge: { _, _, output, _ in
+                try Data("merged".utf8).write(to: output)
+                return output
+            }, photoMovie: { _, _, output, _ in
+                let retry = ForegroundRetry(pollInterval: .milliseconds(5)) { await phone.isAway }
+                return try await retry.run(isInterruption: { $0 is Interrupted }) {
+                    if await phone.begin() { throw Interrupted() }
+                    try Data("silent".utf8).write(to: output)
+                    return output
+                }
+            })
+            let queue = LiveDownloadQueue(store: FakeDownloadStore(), progressStore: LiveProgressStore(),
+                pythonRuntime: PhotoChoiceRuntime(gallery: false, photoMovie: true), mediaSaver: FakeMediaSaver(),
+                library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .photos)),
+                paths: StoragePaths.temporary(root: root), postProcessor: processor, notifier: NoopNotifier())
+            let media = ParsedMedia(id: "test", key: "parse:1", videoKey: "Fixture:A", title: "A", platform: "Fixture",
+                sourceURL: "https://example.invalid/A",
+                options: [MediaOption(id: 0, label: "配乐视频", container: "mp4", streamCount: 2)])
+            let task = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+            try await waitUntil(timeout: 5) { await phone.attempts == 1 }
+            try await Task.sleep(for: .milliseconds(50))
+            let waiting = await queue.tasks().first?.status
+            XCTAssertEqual(waiting, .merging, "waits instead of failing")
+            let attempts = await phone.attempts
+            XCTAssertEqual(attempts, 1, "no work while the app is away")
+
+            if pausesMeanwhile {
+                await queue.pause(taskID: task.id, reason: .backgroundSuspended)
+                try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .paused }
+                await phone.comeBack()
+                await queue.resume(taskID: task.id)
+            } else {
+                await phone.comeBack()
+            }
+            try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .done }
+            let end = await queue.tasks().first
+            XCTAssertEqual(end?.status, .done)
+        }
+    }
+
+    func testForegroundRetryGivesUpOnRealErrorsAndAfterFiveInterruptions() async {
+        actor Count { var value = 0; func add() { value += 1 } }
+        struct Broken: Error {}
+        for (interrupted, expected) in [(false, 1), (true, 5)] {
+            let count = Count()
+            do {
+                _ = try await ForegroundRetry { false }.run(isInterruption: { _ in interrupted }) { () -> Int in
+                    await count.add()
+                    throw Broken()
+                }
+                XCTFail("must throw")
+            } catch { XCTAssertTrue(error is Broken) }
+            let value = await count.value
+            XCTAssertEqual(value, expected)
+        }
+    }
+
     private func exerciseRestoredPhotosChoices(hasPlaceholder: Bool, unavailable: Bool = false) async throws {
         for gallery in [false, true] {
             for choice: PhotosSaveChoice? in [.alreadySaved, .saveAgain, nil] {

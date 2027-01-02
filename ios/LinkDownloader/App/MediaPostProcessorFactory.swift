@@ -3,6 +3,7 @@ import CoreKit
 import Foundation
 import MediaKit
 import PanKit
+import UIKit
 import os
 
 /// Bridges Python `clip_read` / `clip_close` into `MediaKit.ClipByteSource` for on-demand remote clipping.
@@ -81,8 +82,11 @@ enum MediaPostProcessorFactory {
                 }
             },
             photoMovie: { photoURL, audioURL, outputURL, onProgress in
-                try await mapCancellation {
-                    try await PhotoMovieMaker.make(photo: photoURL, audio: audioURL, output: outputURL, onProgress: onProgress)
+                let retry = ForegroundRetry { await MainActor.run { UIApplication.shared.applicationState == .background } }
+                return try await retry.run(isInterruption: { $0 as? MediaKitError == .interrupted }) {
+                    try await mapCancellation {
+                        try await PhotoMovieMaker.make(photo: photoURL, audio: audioURL, output: outputURL, onProgress: onProgress)
+                    }
                 }
             },
             isMPEGTS: { fileURL in

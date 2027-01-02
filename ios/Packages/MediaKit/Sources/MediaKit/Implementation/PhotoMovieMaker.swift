@@ -31,6 +31,11 @@ public enum PhotoMovieMaker {
         if Task.isCancelled { throw MediaKitError.cancelled }
     }
 
+    static func failure(_ error: Error?, _ text: String) -> MediaKitError {
+        if (error as? AVError)?.code == .operationInterrupted { return .interrupted }
+        return .writerFailed(error?.localizedDescription ?? text)
+    }
+
     private static func soundDuration(_ audio: URL) async throws -> CMTime {
         let asset = AVURLAsset(url: audio)
         guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
@@ -112,7 +117,7 @@ public enum PhotoMovieMaker {
         guard writer.canAdd(input) else { throw MediaKitError.unsupportedFormat("无法编码照片视频") }
         writer.add(input)
         guard writer.startWriting() else {
-            throw MediaKitError.writerFailed(writer.error?.localizedDescription ?? "无法创建视频文件")
+            throw failure(writer.error, "无法创建视频文件")
         }
         writer.startSession(atSourceTime: .zero)
         do {
@@ -125,7 +130,7 @@ public enum PhotoMovieMaker {
                 try checkCancelled()
                 let time = CMTime(seconds: duration.seconds * Double(index) / Double(frames), preferredTimescale: 90_000)
                 guard adaptor.append(buffer, withPresentationTime: time) else {
-                    throw MediaKitError.writerFailed(writer.error?.localizedDescription ?? "写入视频画面失败")
+                    throw failure(writer.error, "写入视频画面失败")
                 }
                 onProgress(Double(index + 1) / Double(frames))
             }
@@ -138,7 +143,7 @@ public enum PhotoMovieMaker {
         writer.endSession(atSourceTime: duration)
         await writer.finishWriting()
         guard writer.status == .completed else {
-            throw MediaKitError.writerFailed(writer.error?.localizedDescription ?? "视频没有写完")
+            throw failure(writer.error, "视频没有写完")
         }
     }
 }
