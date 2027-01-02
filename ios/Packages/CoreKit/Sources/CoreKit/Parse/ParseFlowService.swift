@@ -14,7 +14,18 @@ public struct ParsePlace: Sendable, Equatable {
     }
 }
 
-/// Lines per site and pausing. The rules are in Python, in `app/pacing.py`.
+public struct HumanCheckPage: Sendable, Equatable {
+    public let page: String
+    /// JavaScript that gives `yes` while the page still shows the check.
+    public let script: String
+
+    public init(page: String, script: String) {
+        self.page = page
+        self.script = script
+    }
+}
+
+/// Lines per site, pausing and human checks. The rules are in Python, in `app/pacing.py` and `app/human_check.py`.
 public protocol ParseFlowService: Sendable {
     func planBatch(urls: [String]) async -> [ParsePlace]
     /// Seconds until this link may start; 0 = now. `busy`: how many of its line are being parsed.
@@ -24,6 +35,9 @@ public protocol ParseFlowService: Sendable {
     func networkMoved() async
     /// Links that can be parsed even while their site asks for a check.
     func urlsAtHand(_ urls: [String]) async -> Set<String>
+    func humanCheckPage(site: String, url: String, page: String) async -> HumanCheckPage
+    /// Hands over the visitor cookies of the page where the user passed the check. They stay in memory.
+    func humanCheckPassed(site: String, page: String, cookies: [String: [String: String]]) async throws
     /// `more`: other links of the same batch follow.
     func parseOutcome(
         url: String, probeCollection: Bool, cardID: String, more: Bool, onNote: @escaping @Sendable (String) -> Bool
@@ -62,5 +76,16 @@ extension PythonParseService: ParseFlowService {
 
     public func urlsAtHand(_ urls: [String]) async -> Set<String> {
         Set((try? await results("at_hand", ["urls": urls]))?["urls"] as? [String] ?? [])
+    }
+
+    public func humanCheckPage(site: String, url: String, page: String) async -> HumanCheckPage {
+        let answer = (try? await results("verify_start", ["site": site, "url": url, "page": page])) ?? [:]
+        let found = answer["page"] as? String ?? ""
+        return HumanCheckPage(page: found.isEmpty ? url : found, script: answer["look"] as? String ?? "")
+    }
+
+    public func humanCheckPassed(site: String, page: String, cookies: [String: [String: String]]) async throws {
+        let answer = try await results("verified", ["site": site, "page": page, "cookies": cookies])
+        if let error = answer["error"] as? String, !error.isEmpty { throw ParseErrorInfo(title: error, body: "") }
     }
 }

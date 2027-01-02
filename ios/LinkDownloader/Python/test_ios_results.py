@@ -49,6 +49,17 @@ class ParseFlowTests(unittest.TestCase):
         call("moved")
         self.assertEqual(call("at_hand", urls=DOUYIN)["urls"], [])
 
+    def test_the_answer_of_a_check_stays_in_memory(self):
+        from app import human_check
+        self.addCleanup(human_check.drop)
+        page = "https://www.douyin.com/video/1"
+        start = call("verify_start", site="douyin.com", url=DOUYIN[0], page=page)
+        self.assertEqual(start["page"], page)
+        self.assertIn("yes", start["look"])
+        self.assertIn("error", call("verified", site="douyin.com", page=page, cookies={}))
+        self.assertEqual(call("verified", site="douyin.com", page=page, cookies={"douyin.com": {"ttwid": "1"}}), {})
+        self.assertTrue(human_check.verified("douyin.com"))
+
     def test_a_cancelled_parse_ends_while_the_site_is_still_silent(self):
         ab = ios_bridge._ensure_bridge()
         seen, silent = {}, threading.Event()

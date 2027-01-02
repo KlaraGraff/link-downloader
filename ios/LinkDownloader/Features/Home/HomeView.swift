@@ -172,6 +172,13 @@ struct HomeView: View {
                 viewModel.parseNotice = nil
                 router.showToast(notice)
             }
+            .sheet(item: $viewModel.humanCheck) { check in
+                if let flow = env.core.parseService as? any ParseFlowService {
+                    HumanCheckSheet(check: check, flow: flow, auth: env.core.authService) {
+                        Task { await viewModel.humanCheckPassed(site: check.site) }
+                    }
+                }
+            }
             .sheet(isPresented: $viewModel.isBatchQualityPresented) {
                 BatchQualitySheet(viewModel: viewModel) { router.showToast($0) }
                     .presentationDetents([.medium, .large])
@@ -391,6 +398,9 @@ struct HomeView: View {
                             },
                             onPause: {
                                 viewModel.pauseParsing(cardID: card.id)
+                            },
+                            onHumanCheck: { info in
+                                viewModel.startHumanCheck(url: card.sourceURL, site: info.site, page: info.page)
                             },
                             onRetry: {
                                 Task { await viewModel.retryCard(id: card.id) }

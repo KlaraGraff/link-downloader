@@ -121,6 +121,7 @@ enum ErrorCardPrimaryAction: Equatable, Sendable {
     case none
     case openLogin(label: String, isProminent: Bool)
     case importCookies(label: String)
+    case humanCheck
 }
 
 /// Pure, unit-testable mapping from `ParseErrorInfo` to error card buttons (WO-05).
@@ -147,7 +148,9 @@ struct ErrorCardActionPlan: Equatable, Sendable {
         case .maybeLogin:
             let label = error.site == "bilibili.com" ? "登录 B站" : "登录这个网站"
             self.primaryAction = .openLogin(label: label, isProminent: false)
-        case .sniff, .verify, .none:
+        case .verify:
+            self.primaryAction = HumanCheck.isOffered(site: error.site) ? .humanCheck : .none
+        case .sniff, .none:
             self.primaryAction = .none
         }
     }
@@ -360,6 +363,7 @@ final class HomeViewModel {
     private var flow: (any ParseFlowService)? { parseService as? any ParseFlowService }
     /// A message to show once.
     var parseNotice: String?
+    var humanCheck: HumanCheck?
     var isBatchQualityPresented = false
     private(set) var savedNotice: SavedNotice?
 
@@ -635,11 +639,24 @@ final class HomeViewModel {
         await lookAgain(cards.toContinue(busy: busy))
     }
 
-    /// The user passed the check of `site`: cards that waited for it go on.
+    func startHumanCheck(url: String, site: String, page: String) {
+        humanCheck = HumanCheck(site: site, url: url, page: page)
+    }
+
+    /// The user passed the check of `site`: cards and downloads that waited for it go on.
     func humanCheckPassed(site: String) async {
         stops.verified(site)
         let waiting = cards.filter { $0.waits(for: site) || $0.asksForCheck(of: site) }
-        parseNotice = waiting.isEmpty ? "验证做好了" : "验证做好了，正在接着来"
+        let asked = HumanCheck.errorText(site: site)
+        let tasks = await downloadQueue.tasks().filter { !asked.isEmpty && $0.errorMessage?.contains(asked) == true }
+        for task in tasks {
+            switch task.status {
+            case .failed: await downloadQueue.retry(taskID: task.id)
+            case .paused: await downloadQueue.resume(taskID: task.id)
+            default: break
+            }
+        }
+        parseNotice = waiting.isEmpty && tasks.isEmpty ? "验证做好了" : "验证做好了，正在接着来"
         await lookAgain(waiting)
     }
 

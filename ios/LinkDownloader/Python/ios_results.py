@@ -1,6 +1,6 @@
-"""The Home page's parse flow: which links wait in line.
+"""The Home page's parse flow: which links wait in line, and the human check of a site.
 
-One bridge function, `results`, with an `op`. The rules are upstream's (app/pacing.py);
+One bridge function, `results`, with an `op`. The rules are upstream's (app/pacing.py, app/human_check.py);
 which card waits or stops is decided in Swift (ParseLines.swift, ParseStops.swift)."""
 
 from __future__ import annotations
@@ -29,7 +29,16 @@ def _at_hand(ab: Any, a: dict[str, Any]) -> Any:
     return {"urls": json.loads(ab.at_hand(json.dumps(a["urls"])))}
 
 
-_OPS = {"plan": _plan, "turn": _turn, "try_now": _try_now, "moved": _moved, "at_hand": _at_hand}
+def _verify_start(ab: Any, a: dict[str, Any]) -> Any:
+    return json.loads(ab.verify_start(a["site"], a["url"], a.get("page") or ""))
+
+
+def _verified(ab: Any, a: dict[str, Any]) -> Any:
+    return json.loads(ab.verified(a["site"], json.dumps(a["cookies"]), a["page"]))
+
+
+_OPS = {"plan": _plan, "turn": _turn, "try_now": _try_now, "moved": _moved, "at_hand": _at_hand,
+        "verify_start": _verify_start, "verified": _verified}
 
 
 def run(ab: Any, args: dict[str, Any]) -> Any:

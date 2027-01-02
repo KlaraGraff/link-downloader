@@ -16,6 +16,7 @@ struct ResultCardView: View {
     let onOpenDownloaded: () -> Void
     let onDownload: () -> Void
     let onPause: () -> Void
+    let onHumanCheck: (ParseErrorInfo) -> Void
     let onRetry: () -> Void
     let onRemove: () -> Void
     let onOpenLogin: () -> Void
@@ -678,6 +679,15 @@ struct ResultCardView: View {
                         onOpenLogin()
                     } label: {
                         Label(label, systemImage: "doc.badge.plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(palette.accent)
+                    .controlSize(.small)
+                case .humanCheck:
+                    Button {
+                        onHumanCheck(info)
+                    } label: {
+                        Label("去验证", systemImage: "person.crop.circle.badge.checkmark")
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(palette.accent)

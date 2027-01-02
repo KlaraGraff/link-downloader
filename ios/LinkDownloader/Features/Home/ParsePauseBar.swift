@@ -41,7 +41,17 @@ struct ParsePauseBar: View {
     private func stopRow(_ stop: ParseStop, queued: Int, paused: Int) -> some View {
         if stop.isGate {
             let held = viewModel.cards.filter { $0.waits(for: stop.site) }.count
-            row("\(stop.head)，\(held) 个先停着") {}
+            row("\(stop.head)，\(held) 个先停着") {
+                if HumanCheck.isOffered(site: stop.site) {
+                    Button {
+                        viewModel.startHumanCheck(url: stop.url, site: stop.site, page: stop.page)
+                    } label: {
+                        Label("去验证", systemImage: "person.crop.circle.badge.checkmark")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(palette.accent)
+                }
+            }
         } else {
             row("\(stop.head)，过几分钟再继续") {
                 // The other switch would pause, or continue what the user paused too.

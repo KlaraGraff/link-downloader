@@ -28,6 +28,8 @@ private actor FlowParseService: ParseService, ParseFlowService {
     func tryParsingNow(urls: [String], resuming: [String]) async { tried.append(resuming) }
     func networkMoved() async {}
     func urlsAtHand(_ urls: [String]) async -> Set<String> { atHand.intersection(urls) }
+    func humanCheckPage(site: String, url: String, page: String) async -> HumanCheckPage { .init(page: url, script: "") }
+    func humanCheckPassed(site: String, page: String, cookies: [String: [String: String]]) async throws {}
     func parseOutcome(
         url: String, probeCollection: Bool, cardID: String, more: Bool, onNote: @escaping @Sendable (String) -> Bool
     ) async throws -> ParseOutcome {
@@ -222,5 +224,33 @@ final class ParseFlowTests: XCTestCase {
         XCTAssertEqual(viewModel.parseNotice, "解析得太频繁：剩下的 2 个先停着，过几分钟再点「继续解析」")
         viewModel.pauseParsing()
         XCTAssertEqual(viewModel.cards.toContinue(busy: "douyin.com").count, 2)
+    }
+
+    func testTheCheckIsPassedOnlyAfterItWasSeenAndGoneTwice() {
+        var watch = HumanCheckWatch()
+        XCTAssertEqual([false, false, false].map { watch.look($0) }, [false, false, false])
+        XCTAssertEqual([true, false, true, false, false].map { watch.look($0) }, [false, false, false, false, true])
+    }
+
+    func testVisitorCookiesNeverReplaceASavedLogin() {
+        let vimeo = HumanCheck(site: "vimeo.com", url: "", page: "")
+        XCTAssertNil(vimeo.loginToSave(["vimeo.com": ["cf_clearance": "1"]], before: []))
+        XCTAssertNil(vimeo.loginToSave(["vimeo.com": ["vimeo": "old"]], before: ["old"]))
+        XCTAssertNotNil(vimeo.loginToSave(["vimeo.com": ["vimeo": "new"]], before: ["old"]))
+        let douyin = HumanCheck(site: "douyin.com", url: "", page: "")
+        let found = ["douyin.com": ["sessionid": "a"], "snssdk.com": ["ttwid": "b"]]
+        XCTAssertEqual(douyin.loginToSave(found, before: []), ["douyin.com": ["sessionid": "a"]])
+        XCTAssertNil(HumanCheck(site: "kuaishou.com", url: "", page: "").loginToSave(["kuaishou.com": ["did": "1"]], before: []))
+        XCTAssertNotNil(HumanCheck(site: "example.com", url: "", page: "").loginToSave(["example.com": ["cf_clearance": "1"]], before: []))
+        XCTAssertFalse(HumanCheck.isOffered(site: "bilibili.com"))
+    }
+
+    func testOnlyCookiesOfTheCheckedSiteAreTaken() throws {
+        let check = HumanCheck(site: "com.vn", url: "", page: "") // Python's key for a name ending that many sites share
+        let page = try XCTUnwrap(URL(string: "https://www.other.com.vn/v"))
+        let scope = check.scope(page: page, browserSites: ["shop.com.vn", "other.com.vn"])
+        XCTAssertEqual(scope?.site, "other.com.vn")
+        XCTAssertEqual(scope?.domains, ["other.com.vn"])
+        XCTAssertNil(check.scope(page: page, browserSites: ["shop.com.vn"]))
     }
 }
