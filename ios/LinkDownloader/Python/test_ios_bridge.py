@@ -199,7 +199,33 @@ else:
             douyin_posts.first("uid", ())
         with self.assertRaisesRegex(comments.CommentError, "iPhone/iPad"):
             douyin_comments.fetch(None, "https://www.douyin.com/video/1")
-        self.assertEqual(douyin_detail.higher("1", 1, 1080), [])
+        # The shared caller unpacks the answer, so check it through the caller as well.
+        self.assertEqual(douyin_detail.higher("1", 1, 1080), ([], ""))
+        from app import extractors
+        ie = next(c for c in vars(extractors).values() if isinstance(c, type) and "_page_formats" in vars(c))()
+        self.assertEqual(ie._page_formats("1", 1, 1080, (), None, {}, {}), ([], ""))
+
+    def test_link_that_only_mentions_pixiv_is_parsed_as_usual(self):
+        self._init_bridge()
+        import bridge_parse
+        self.assertIsNone(bridge_parse._pixiv_result("https://example.invalid/?u=pixiv.net", "", None))
+
+    def test_options_this_app_cannot_carry_out_are_not_listed(self):
+        self._init_bridge()
+        ab = ios_bridge._ensure_bridge()
+        url = "https://example.invalid/v.mp4"
+        info = {"id": "1", "title": "t", "extractor_key": "Generic", "webpage_url": url, "duration": 10, "formats": [
+            {"format_id": "v", "url": url, "ext": "mp4", "vcodec": "avc1.64001f", "acodec": "mp4a.40.2", "height": 720, "protocol": "https"}]}
+        kinds = [o.convert for o in ab._phone_options(info)[1]]
+        self.assertIn("m4a", kinds)
+        self.assertNotIn("mp3", kinds)
+        post = {"id": "2", "title": "p", "extractor_key": "KuaishouShare", "webpage_url": url, "vd_photo_movie": True, "duration": 5,
+                "vd_gallery": [{"url": "https://example.invalid/1.jpg", "ext": "jpg"}],
+                "formats": [{"format_id": "music", "url": "https://example.invalid/a.m4a", "ext": "m4a", "vcodec": "none",
+                             "acodec": "mp4a.40.2", "protocol": "https"}]}
+        options = ab._phone_options(post)[1]
+        self.assertEqual(options[0].kind, "gallery")
+        self.assertFalse([o.label for o in options if o.convert == "photo_movie" or o.format.endswith("+compressed")])
 
     def test_unsupported_links_get_a_plain_card(self):
         self._init_bridge()
