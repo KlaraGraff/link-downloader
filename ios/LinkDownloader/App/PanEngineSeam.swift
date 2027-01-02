@@ -28,7 +28,7 @@ struct PanTSRemuxerAdapter: TSRemuxer, Sendable {
 ///
 /// - When `Build/Pan.xcframework` is linked into the app target (`#if canImport(Pan)`), this wires
 ///   `LivePanEngine(transport: GomobilePanTransport(start:send:stop:), ...)` and
-///   `GomobileTSRemuxer(remux:isFragmentedMP4:fmp4Finalizer:)` backed directly by `Panmobile*` / `Remux*`.
+///   `GomobileTSRemuxer(remux:isFragmentedMP4:freeSpace:fmp4Finalizer:)` backed directly by `Panmobile*` / `Remux*`.
 /// - When `Pan.xcframework` is not yet linked, it cleanly falls back to `FakePanEngine` and `FakeTSRemuxer`
 ///   so the app, tests, and unsigned archive build cleanly with or without the Go xcframework.
 enum PanEngineSeam {
@@ -153,6 +153,7 @@ enum PanEngineSeam {
             isFragmentedMP4: { path in
                 RemuxIsFragmentedMP4(path)
             },
+            freeSpace: { LiveDownloadQueue.defaultAvailableDiskSpace(at: $0) },
             fmp4Finalizer: { fmp4URL, outputURL in
                 try await muxer.remuxFragmentedMP4(
                     inputURL: fmp4URL,
