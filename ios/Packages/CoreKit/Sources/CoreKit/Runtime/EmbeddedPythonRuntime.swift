@@ -230,6 +230,14 @@ public actor EmbeddedPythonRuntime: PythonRuntime {
             function: PythonBridgeFunction.setConnections,
             argsJSON: Self.encodeArgs(["n": prefs.connectionsPerFile])
         )
+        _ = try? await invokeTransport(
+            function: PythonBridgeFunction.setKeepParsed,
+            argsJSON: Self.encodeArgs(["n": prefs.keepParsedMinutes])
+        )
+        _ = try? await invokeTransport(
+            function: PythonBridgeFunction.setParseGap,
+            argsJSON: Self.encodeArgs(["n": prefs.parseGapSeconds])
+        )
     }
 
     public func setProxy(_ proxy: String) async {

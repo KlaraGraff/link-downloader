@@ -102,6 +102,7 @@ struct SettingsView: View {
         Form {
             personalAndAppearanceSection(vm: vm)
             downloadAndStorageSection(vm: vm)
+            parsingSection(vm: vm)
             defaultExtrasSection(vm: vm)
             networkGuardSection(vm: vm)
             networkProxySection(vm: vm)
@@ -302,6 +303,49 @@ struct SettingsView: View {
             Text("下载与保存")
         } footer: {
             Text("不支持硬件播放的编码（如老机型 AV1）会自动保存到「文件」App 目录；VP9/WebM 清晰度在 iOS 端自动隐藏。")
+        }
+    }
+
+    // MARK: - 链接解析
+
+    @ViewBuilder
+    private func parsingSection(vm: SettingsViewModel) -> some View {
+        @Bindable var bindableVM = vm
+
+        Section {
+            Picker("解析结果留多久", selection: $bindableVM.preferences.keepParsedMinutes) {
+                ForEach(SettingsViewModel.keepParsedChoices, id: \.self) { minutes in
+                    Text(SettingsViewModel.keepParsedLabel(minutes)).tag(minutes)
+                }
+            }
+            .onChange(of: vm.preferences.keepParsedMinutes) { _, _ in
+                persistPreferences(vm)
+            }
+
+            Button("清空解析结果") {
+                feedbackTrigger += 1
+                Task {
+                    await vm.clearParsedResults()
+                    if let message = vm.statusMessage {
+                        router.showToast(message)
+                    }
+                }
+            }
+            .disabled(vm.isClearingParsedResults)
+
+            Stepper(value: $bindableVM.preferences.parseGapSeconds, in: 0...SettingsViewModel.maxParseGapSeconds) {
+                LabeledContent(
+                    "批量解析间隔",
+                    value: vm.preferences.parseGapSeconds == 0 ? "自动" : "\(vm.preferences.parseGapSeconds) 秒"
+                )
+            }
+            .onChange(of: vm.preferences.parseGapSeconds) { _, _ in
+                persistPreferences(vm)
+            }
+        } header: {
+            Text("链接解析")
+        } footer: {
+            Text("有效期内再次解析同一链接，直接用上次的结果。自动间隔时，抖音超过 5 条会逐步放慢。手动可设同一网站链接之间的平均间隔（1～30 秒）。间隔太短容易触发验证。")
         }
     }
 

@@ -68,10 +68,37 @@ final class SettingsViewModel {
         await loadAvatarIfPresent()
     }
 
+    /// The same choices as `KEEP_PARSED` and `MAX_PARSE_GAP` in app/config.py.
+    static let keepParsedChoices = [0, 5, 60, 1440, 4320, 10080]
+    static func keepParsedLabel(_ minutes: Int) -> String {
+        switch minutes {
+        case 0: return "不留"
+        case ..<60: return "\(minutes) 分钟"
+        case ..<1440: return "\(minutes / 60) 小时"
+        default: return "\(minutes / 1440) 天" + (minutes == 1440 ? "（默认）" : "")
+        }
+    }
+    static let maxParseGapSeconds = 30
+
     /// Saved as nil while the old names are used, so nothing changes for downloads.
     var fileNaming: FileNaming {
         get { FileNaming(encoded: preferences.fileNaming) }
         set { preferences.fileNaming = newValue.isLegacy ? nil : newValue.encoded }
+    }
+
+    var isClearingParsedResults = false
+
+    func clearParsedResults() async {
+        guard !isClearingParsedResults else { return }
+        isClearingParsedResults = true
+        defer { isClearingParsedResults = false }
+        do {
+            let raw = try await pythonRuntime.call(function: PythonBridgeFunction.forgetParsed, argsJSON: "{}")
+            let answer = try JSONDecoder().decode(PythonBridgeEnvelope<String>.self, from: Data(raw.utf8))
+            statusMessage = answer.ok ? "✓ 已清空普通解析缓存。收藏夹缓存和首页卡片保留" : "没有清空成，请检查剩余空间后重试"
+        } catch {
+            statusMessage = "没有清空成，请检查剩余空间后重试"
+        }
     }
 
     func savePreferences() async {

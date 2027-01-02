@@ -1294,6 +1294,22 @@ def _fn_set_connections(args: dict[str, Any]) -> Any:
 _PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
 
 
+def _fn_set_keep_parsed(args: dict[str, Any]) -> Any:
+    _ensure_bridge().set_keep_parsed(int(args.get("n", 1440)))
+
+
+def _fn_set_parse_gap(args: dict[str, Any]) -> Any:
+    _ensure_bridge().set_parse_gap(int(args.get("n", 0)))
+
+
+def _fn_forget_parsed(_args: dict[str, Any]) -> Any:
+    """Settings: clear the kept results. Cards on the home page stay."""
+    ab = _ensure_bridge()
+    ab.forget_parsed()
+    if ab._parsed.pending_delete():
+        raise OSError("parsed results could not be cleared")
+
+
 def _fn_naming_facts(args: dict[str, Any]) -> Any:
     import ios_naming
 
@@ -1949,6 +1965,9 @@ DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
     "set_show_hdr": _fn_set_show_hdr,
     "set_connections": _fn_set_connections,
     "set_proxy": _fn_set_proxy,
+    "set_keep_parsed": _fn_set_keep_parsed,
+    "set_parse_gap": _fn_set_parse_gap,
+    "forget_parsed": _fn_forget_parsed,
     # Link intake & parse
     "unwrap_links": _fn_unwrap_links,
     "extract_urls": _fn_extract_urls,

@@ -86,6 +86,9 @@ public enum PythonBridgeFunction {
     public static let noLinkReason = "no_link_reason"
     public static let needsQueue = "needs_queue"
     public static let namingFacts = "naming_facts"
+    public static let setKeepParsed = "set_keep_parsed"
+    public static let setParseGap = "set_parse_gap"
+    public static let forgetParsed = "forget_parsed"
     public static let parse = "parse"
     public static let disposeTask = "dispose_task"
     public static let releaseResult = "release_result"
@@ -1255,6 +1258,10 @@ public struct AppPreferences: Sendable, Equatable, Codable {
     public var proxyURL: String
     /// `FileNaming.encoded`; nil keeps the old names.
     public var fileNaming: String?
+    /// Minutes, 0 = not kept (`KEEP_PARSED` in app/config.py).
+    public var keepParsedMinutes: Int = 1440
+    /// Seconds between links of one site, 0 = automatic.
+    public var parseGapSeconds: Int = 0
 
     private enum CodingKeys: String, CodingKey {
         case nickname
@@ -1270,6 +1277,8 @@ public struct AppPreferences: Sendable, Equatable, Codable {
         case avatarFilename
         case proxyURL
         case fileNaming
+        case keepParsedMinutes
+        case parseGapSeconds
     }
 
     public init(
@@ -1317,6 +1326,8 @@ public struct AppPreferences: Sendable, Equatable, Codable {
             proxyURL: try container.decodeIfPresent(String.self, forKey: .proxyURL) ?? ""
         )
         fileNaming = try container.decodeIfPresent(String.self, forKey: .fileNaming)
+        keepParsedMinutes = try container.decodeIfPresent(Int.self, forKey: .keepParsedMinutes) ?? 1440
+        parseGapSeconds = try container.decodeIfPresent(Int.self, forKey: .parseGapSeconds) ?? 0
     }
 }
 
