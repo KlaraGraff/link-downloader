@@ -24,7 +24,10 @@ final class EpisodeList {
     private var pages: [String: (entries: [EpisodeEntry], cursor: EpisodeCursor)] = [:]
     /// Python has kept the page already, so it is shown even after a stop.
     private var isAccepting = false
+    /// A private list cannot be opened again.
     private var isClosed = false
+    /// Changes when the page is closed, so that a source that opens late is dropped.
+    private var turn = 0
 
     init(
         sheet: PlaylistSheet,
@@ -75,23 +78,25 @@ final class EpisodeList {
         message = ""
         if !isPrivate, restore(key) { return }
         isBusy = true
-        defer { isBusy = false }
+        let mine = turn
+        defer { if mine == turn { isBusy = false } }
         do {
             if isPrivate, pages[key] != nil {
                 try await service.verifyDouyinFavorites(key: sheet.key)
-                if !isClosed { _ = restore(key) }
+                if mine == turn { _ = restore(key) }
                 return
             }
             let page = try await service.openSource(key: sheet.key, source: key)
-            guard !isClosed else { return }
+            guard mine == turn else { return }
             if isProfile, page.hasSources {
                 let sources = try await service.acceptSources(key: sheet.key, source: key, page: page)
-                guard !isClosed else { return }
+                guard mine == turn else { return }
                 if !sources.isEmpty { sheet.sources = sources }
             }
             select(key, entries: page.entries, cursor: page.cursor)
             sheet.extra.note = page.note
         } catch {
+            guard mine == turn else { return }
             fail(error) { "读取列表失败：\($0)" }
         }
     }
@@ -205,27 +210,28 @@ final class EpisodeList {
         guard isPrivate else { return true }
         stopReading()
         isBusy = true
-        defer { isBusy = false }
+        let mine = turn
+        defer { if mine == turn { isBusy = false } }
         do {
             try await service.verifyDouyinFavorites(key: sheet.key)
-            return !isClosed
+            return mine == turn
         } catch {
-            guard !isClosed else { return false }
+            guard mine == turn else { return false }
             close(saying: (error as? EpisodeListError)?.message ?? "未能确认登录账号，请重试")
             return false
         }
     }
 
-    /// Stops all work. Nothing of a private list is kept.
+    /// Stops all work. Nothing of a private list is kept: without its sheet, Python closes the web page as well.
     func close() {
+        turn += 1
         stopReading()
+        isBusy = false
         message = ""
         guard isPrivate else { return }
         isClosed = true
         pages = [:]
-        sheet.sources = []
-        sheet = sheet.switchingSource(to: "", entries: [])
-        sheet.extra = PlaylistExtra()
+        sheet = PlaylistSheet(key: "", kind: sheet.kind, title: "", platform: sheet.platform)
     }
 
     private func close(saying text: String) {

@@ -100,6 +100,33 @@ final class EpisodeListTests: XCTestCase {
         XCTAssertEqual(list.closedMessage, "登录已更换")
     }
 
+    func testASourceThatOpensAfterTheListWasClosedIsDropped() async {
+        let service = ListStub(pages: [], holds: true)
+        let list = list(sheet("快手主页", platform: "快手", source: "ks:1", isPrivate: false), service)
+        let opening = Task { await list.switchSource(to: "other") }
+        await wait { service.isWaiting }
+        list.close()
+        XCTAssertFalse(list.isBusy)
+        service.letGo()
+        await opening.value
+        XCTAssertEqual(list.source, "ks:1")
+        XCTAssertEqual(list.sheet.entries.count, 1)
+        XCTAssertFalse(list.isBusy)
+    }
+
+    func testClosingAPrivateListLeavesNothingWhileAPageIsRead() async {
+        let service = ListStub(pages: [page(2, next: 3)], holds: true)
+        let list = list(sheet(), service)
+        list.read(.all)
+        await wait { service.isWaiting }
+        list.close()
+        XCTAssertEqual(list.sheet.key, "", "the sheet that keeps the page open in Python is gone at once")
+        service.letGo()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(list.sheet.entries.isEmpty)
+        XCTAssertTrue(list.sheet.sources.isEmpty)
+    }
+
     func testASeriesPageIsKeptByPythonFirst() async {
         let service = ListStub(pages: [page(2, next: 3, #","quick_pause":true,"note":"有集号 2 / 9 集""#), page(3, next: 4)])
         let list = list(sheet("短剧", platform: "快手", source: "ksseries:1", isPrivate: false), service)
@@ -151,6 +178,7 @@ private final class ListStub: EpisodeListReading {
     }
 
     func openSource(key: String, source: String) async throws -> EpisodeListPage {
+        if holds { await withCheckedContinuation { waiter = $0 } }
         try check()
         return EpisodeListPage()
     }
