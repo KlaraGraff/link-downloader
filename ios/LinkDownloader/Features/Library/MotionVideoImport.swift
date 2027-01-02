@@ -15,6 +15,26 @@ struct MotionVideoProblem: LocalizedError {
     init(_ text: String) { errorDescription = text }
 }
 
+/// Folders for the copies this page works on. They hold personal photos, so none may outlive its job.
+enum MotionVideoFolder {
+    private static let prefix = "motion-"
+    private static let launch = UUID().uuidString
+
+    static func make(in parent: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        let folder = parent.appendingPathComponent("\(prefix)\(launch)-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    /// Left behind when iOS or the user closed the app during a job. Folders of this launch are in use.
+    static func removeLeftovers(in parent: URL = FileManager.default.temporaryDirectory) async {
+        let files = (try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil)) ?? []
+        for url in files where url.lastPathComponent.hasPrefix(prefix) && !url.lastPathComponent.hasPrefix(prefix + launch) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
 /// Takes the clip out of one Live Photo or motion photo and saves it like a downloaded video.
 /// The original is only read; no download task or history record is made. Nothing here runs on the main thread.
 struct MotionVideoExtractor: Sendable {
@@ -24,15 +44,14 @@ struct MotionVideoExtractor: Sendable {
 
     /// Returns the clip's name and where it went.
     func run(_ source: MotionVideoSource) async throws -> (name: String, place: String) {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("motion-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder = try MotionVideoFolder.make()
         defer { try? FileManager.default.removeItem(at: folder) }
         let clip: (url: URL, name: String)
         switch source {
         case .photo(let item): clip = try await picked(item, in: folder)
         case .file(let url):
             let copy = folder.appendingPathComponent("photo")
-            try Self.copy(url, to: copy)
+            try await Self.copy(url, to: copy)
             clip = try await embeddedClip(of: copy, named: url.lastPathComponent, in: folder)
         }
         try Task.checkCancellation()
@@ -61,6 +80,9 @@ struct MotionVideoExtractor: Sendable {
             let ext: String?
             let error: String?
         }
+        try Task.checkCancellation()
+        // The app may have just been opened: joins a start in progress, returns at once afterwards.
+        try await runtime.start()
         let raw = folder.appendingPathComponent("clip")
         let args = try JSONEncoder().encode(["source": photo.path, "destination": raw.path])
         let answer = try await runtime.call(function: PythonBridgeFunction.extractMotionVideo,
@@ -74,16 +96,37 @@ struct MotionVideoExtractor: Sendable {
         return (url, Self.clipName(name, extension: ext))
     }
 
-    /// A file in iCloud Drive is fetched first.
-    private static func copy(_ source: URL, to target: URL) throws {
+    /// A file in iCloud Drive is fetched first. That wait blocks its thread and ends only through the coordinator.
+    static func copy(_ source: URL, to target: URL) async throws {
+        let coordinator = Coordinator()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    done.resume(with: Result { try copy(source, to: target, with: coordinator.value) })
+                }
+            }
+        } onCancel: {
+            coordinator.value.cancel()
+        }
+    }
+
+    /// `cancel()` may be called from any thread.
+    private final class Coordinator: @unchecked Sendable {
+        let value = NSFileCoordinator()
+    }
+
+    private static func copy(_ source: URL, to target: URL, with coordinator: NSFileCoordinator) throws {
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-        var coordination: NSError?
+        if let size = try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize, size > 512 << 20 {
+            throw MotionVideoProblem("单张实况照片不能超过 512 MB")
+        }
+        var problem: NSError?
         var result: Result<Void, Error> = .success(())
-        NSFileCoordinator().coordinate(readingItemAt: source, options: .withoutChanges, error: &coordination) { url in
+        coordinator.coordinate(readingItemAt: source, options: .withoutChanges, error: &problem) { url in
             result = Result { try FileManager.default.copyItem(at: url, to: target) }
         }
-        if let coordination { throw coordination }
+        if let problem { throw problem }
         try result.get()
     }
 
@@ -101,11 +144,15 @@ private struct PickedPicture: Transferable {
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType: .image) { received in
-            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("motion-\(UUID().uuidString)")
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let url = folder.appendingPathComponent(received.file.lastPathComponent)
-            try FileManager.default.copyItem(at: received.file, to: url)
-            return PickedPicture(url: url)
+            let folder = try MotionVideoFolder.make()
+            do {
+                let url = folder.appendingPathComponent(received.file.lastPathComponent)
+                try FileManager.default.copyItem(at: received.file, to: url)
+                return PickedPicture(url: url)
+            } catch {
+                try? FileManager.default.removeItem(at: folder)
+                throw error
+            }
         }
     }
 }

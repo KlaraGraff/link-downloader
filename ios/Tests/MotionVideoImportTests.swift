@@ -18,6 +18,26 @@ final class MotionVideoImportTests: XCTestCase {
         XCTAssertEqual(MotionVideoExtractor.clipName("", extension: "mp4"), "实况视频.mp4")
     }
 
+    func testCopyKeepsTheOriginalAndOnlyLeftoversOfAnEarlierLaunchAreRemoved() async throws {
+        let files = FileManager.default
+        let parent = files.temporaryDirectory.appendingPathComponent("MotionVideoImportTests-\(UUID().uuidString)")
+        try files.createDirectory(at: parent, withIntermediateDirectories: true)
+        defer { try? files.removeItem(at: parent) }
+        let original = parent.appendingPathComponent("IMG_1.livp")
+        try Data("photo".utf8).write(to: original)
+        let old = parent.appendingPathComponent("motion-\(UUID().uuidString)-1")
+        try files.createDirectory(at: old, withIntermediateDirectories: true)
+
+        let current = try MotionVideoFolder.make(in: parent)
+        let copy = current.appendingPathComponent("photo")
+        try await MotionVideoExtractor.copy(original, to: copy)
+        await MotionVideoFolder.removeLeftovers(in: parent)
+
+        XCTAssertEqual(try Data(contentsOf: copy), Data("photo".utf8))
+        XCTAssertTrue(files.fileExists(atPath: original.path))
+        XCTAssertFalse(files.fileExists(atPath: old.path))
+    }
+
     func testOnePhotoWithoutAClipDoesNotStopTheOthers() async throws {
         let job = MotionVideoImport()
         job.start(files("a", "b", "c")) { source in
