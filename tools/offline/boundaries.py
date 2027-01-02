@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app import bili_lists, config, gdrive, task_store
+from apple.shared import test_isolation
 from testkit import BRIDGE, ROOT, needs
 from . import _TMP
 
@@ -85,12 +86,13 @@ runpy.run_path('main.py', run_name='__main__')
         report.parent.mkdir(mode=0o700)
         self.child(f"""
 import runpy, sys
+from apple.shared import test_isolation
+test_isolation._TEMP_PARENT = {test_isolation._temp_parent()!r}    # Windows 上改过 USERPROFILE 就查不到了，由这边告诉它
 sys.argv = ['main.py', '--selftest', {str(report)!r}, *{urls!r}]
 runpy.run_path('main.py', run_name='__main__')
 """)
         return report.read_text('utf-8')
 
-    @needs('PySide6')         # 这个分支的自检要用桌面版的依赖
     def test_selftest_keeps_pending_settings_and_kernel(self):
         self.stage()
         self.current.write_bytes(b'{"proxy":"http://example.invalid"}')
@@ -102,7 +104,6 @@ runpy.run_path('main.py', run_name='__main__')
         self.assertEqual((self.pending / 'config.json').read_bytes(), self.after)
         self.assertTrue(mark.exists())
 
-    @needs('PySide6')         # 这个分支的自检要用桌面版的依赖
     def test_selftest_with_url_does_not_consume_plain_login_files(self):
         self.stage()
         cookies = [self.legacy / 'cookies' / 'bilibili.txt', self.data / 'cookies' / 'example.txt',

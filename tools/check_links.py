@@ -67,16 +67,17 @@ def probe_stream(ydl, info, fid):
 
 
 def check_links(root, live):
-    from app import browser, core, pan
+    from app import browser, core
     from app.config import Settings
 
-    fixture = 'https://example.invalid/fixture.mp4'
-    urls = [u for u in core.extract_urls(sys.stdin.read() if live else fixture) if not pan.is_pan_url(u)]
     if not live:
         from io import BytesIO
+        fixture = 'https://example.invalid/fixture.mp4'
         ydl = SimpleNamespace(urlopen=lambda request: BytesIO(b'fixture'))
-        return int(urls == [fixture] and probe_stream(ydl, {'url': fixture}, None)), 1
+        return int(core.extract_urls(fixture) == [fixture] and probe_stream(ydl, {'url': fixture}, None)), 1
 
+    from app import pan     # needs PySide6, which the offline check must not require
+    urls = [u for u in core.extract_urls(sys.stdin.read()) if not pan.is_pan_url(u)]
     browser.available = lambda: False
     browser.installed = lambda: []
     settings = Settings()
