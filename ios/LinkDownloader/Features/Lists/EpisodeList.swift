@@ -198,7 +198,7 @@ final class EpisodeList {
 
     /// The human check is done. Its web page is gone, so reading starts again from the card.
     func humanCheckDone() {
-        sheet.extra.cursor = cursor?.verified(note: "验证做好了。前面读到的可以先勾选下载；要接着往下读，点卡片上的「重新解析」")
+        sheet.extra.cursor = cursor?.verified(note: "验证做好了。前面读到的可以先勾选下载；要接着往下读，请重新解析这个链接")
         message = ""
     }
 

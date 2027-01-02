@@ -23,6 +23,7 @@ struct HomeView: View {
     @State private var isDownloadOptionsPresented: Bool = false
     @State private var pendingPostOptionsAction: (() -> Void)?
     @State private var isTorrentImporterPresented: Bool = false
+    @State private var isCatalogImporterPresented = false
     @State private var isFanqieShelfPresented: Bool = false
     @State private var deferredAutoSubmitText: String?
     @State private var playerTarget: MediaPlayerTarget?
@@ -169,20 +170,11 @@ struct HomeView: View {
                 }
             }
             .sheet(isPresented: episodeSheetBinding) {
-                if let sheet = viewModel.activeEpisodeSheet {
+                if let list = viewModel.episodeList {
                     EpisodePickerSheet(
-                        sheet: sheet,
+                        list: list,
                         existingURLs: Set(viewModel.cards.map(\.sourceURL)),
-                        isSwitchingSource: viewModel.isSwitchingEpisodeSource,
-                        onSwitchSource: { sourceKey in
-                            Task {
-                                do {
-                                    try await viewModel.switchEpisodeSource(key: sheet.key, source: sourceKey)
-                                } catch {
-                                    router.showToast("切换来源失败：\(error.localizedDescription)")
-                                }
-                            }
-                        },
+                        loginViewModel: LoginViewModel(authService: env.core.authService),
                         onSubmit: { episodes, autoDownload, maxRes in
                             Task {
                                 let enqueued = await viewModel.submitEpisodes(
@@ -199,6 +191,11 @@ struct HomeView: View {
                     )
                     .presentationCornerRadius(24)
                 }
+            }
+            .onChange(of: viewModel.episodeList?.closedMessage) { _, message in
+                guard let message else { return }
+                viewModel.closeEpisodeList()
+                router.showToast(message)
             }
             .sheet(isPresented: $isFanqieShelfPresented) {
                 FanqieShelfSheet(
@@ -606,6 +603,19 @@ struct HomeView: View {
                     }
 
                     Button {
+                        router.showToast("正在读取我的抖音收藏夹…")
+                        openList("读取收藏夹失败") { try await viewModel.openDouyinFavorites() }
+                    } label: {
+                        Label("我的抖音收藏夹", systemImage: "star.square.on.square")
+                    }
+
+                    Button {
+                        isCatalogImporterPresented = true
+                    } label: {
+                        Label("导入快手选集清单", systemImage: "list.bullet.rectangle")
+                    }
+
+                    Button {
                         isFanqieShelfPresented = true
                     } label: {
                         Label("我的番茄书架", systemImage: "books.vertical")
@@ -629,6 +639,11 @@ struct HomeView: View {
                         .contentShape(Circle())
                 }
                 .accessibilityLabel("更多操作")
+                // Not beside the torrent importer: a view keeps only one of them.
+                .fileImporter(isPresented: $isCatalogImporterPresented, allowedContentTypes: [.text, .json, .data]) { result in
+                    guard case .success(let file) = result else { return }
+                    openList("导入失败") { try await viewModel.importKuaishouCatalog(from: file) }
+                }
 
                 // Native PasteButton reads clipboard without system permission prompt (PLAN.md §2).
                 PasteButton(payloadType: String.self) { items in
@@ -725,6 +740,16 @@ struct HomeView: View {
         .animation(Motion.resolve(Motion.composerExpand, reduceMotion: reduceMotion), value: trimmedInput.isEmpty)
     }
 
+    private func openList(_ failure: String, _ open: @escaping () async throws -> Void) {
+        Task {
+            do {
+                try await open()
+            } catch {
+                router.showToast("\(failure)：\(error.localizedDescription)")
+            }
+        }
+    }
+
     // MARK: - Sheet Bindings
 
     private var qualitySheetBinding: Binding<Bool> {
@@ -736,8 +761,8 @@ struct HomeView: View {
 
     private var episodeSheetBinding: Binding<Bool> {
         Binding(
-            get: { viewModel.activeEpisodeSheet != nil },
-            set: { if !$0 { viewModel.activeEpisodeSheet = nil } }
+            get: { viewModel.episodeList != nil },
+            set: { if !$0 { viewModel.closeEpisodeList() } }
         )
     }
 

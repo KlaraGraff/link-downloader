@@ -150,6 +150,37 @@ final class EpisodeListTests: XCTestCase {
         XCTAssertEqual(list.message, "快手未返回新的一页，已保留读到的作品，请稍后重试")
         XCTAssertTrue(service.accepted.isEmpty)
     }
+
+    func testRowsAreNamedAsOnAndroid() {
+        func row(_ title: String, no: Int = 0, episode: String = "", paid: Bool = false) -> EpisodeEntry {
+            var entry = EpisodeEntry(index: 4, url: "u\(no)", title: title, episodeNumber: no)
+            entry.extra.episode = episode
+            entry.extra.isPaid = paid
+            return entry
+        }
+        XCTAssertEqual(EpisodeRows.title(of: row("甲"), kind: "视频"), "5. 甲")
+        XCTAssertEqual(EpisodeRows.title(of: row("甲", no: 2), kind: "短剧"), "甲")
+        XCTAssertEqual(EpisodeRows.title(of: row("甲 第2集 第12集", no: 2, episode: "第02集"), kind: "短剧"), "第02集 甲 第12集")
+        XCTAssertEqual(EpisodeRows.title(of: row("P3 乙"), kind: "分P"), "P3 乙")
+        XCTAssertEqual(EpisodeRows.heading("课程 p1 P10", episode: "第02集 P001"), "第02集 P001 课程 P10")
+        XCTAssertEqual(EpisodeRows.heading("第02集", episode: "第02集"), "第02集")
+        XCTAssertEqual(EpisodeRows.paidPart([row("a", no: 1), row("b", no: 6, paid: true), row("c", no: 7, paid: true), row("d", no: 9, paid: true)]), "第 6～7、9 集")
+        XCTAssertEqual(EpisodeRows.paidPart([row("b", paid: true)]), "有 1 个")
+        XCTAssertEqual(EpisodeRows.paidPart([row("b")]), "")
+    }
+
+    func testACatalogFileMustBeShortText() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("catalog-\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try Data("选集".utf8).write(to: file)
+        let text = await KuaishouCatalogFile.text(of: file)
+        XCTAssertEqual(text, "选集")
+        try Data(repeating: 65, count: KuaishouCatalogFile.maximumBytes + 1).write(to: file)
+        let long = await KuaishouCatalogFile.text(of: file)
+        XCTAssertNil(long)
+        let missing = await KuaishouCatalogFile.text(of: file.appendingPathExtension("x"))
+        XCTAssertNil(missing)
+    }
 }
 
 @MainActor

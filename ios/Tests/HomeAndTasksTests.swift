@@ -441,7 +441,7 @@ final class HomeAndTasksTests: XCTestCase {
         ]
         await mockParse.setSwitchedEntries(switchedEntries, for: "pages")
 
-        try await vm.switchEpisodeSource(key: "key-collection", source: "pages")
+        await vm.episodeList?.switchSource(to: "pages")
         XCTAssertEqual(vm.activeEpisodeSheet?.activeSource, "pages")
         XCTAssertEqual(vm.activeEpisodeSheet?.entries.count, 2)
 

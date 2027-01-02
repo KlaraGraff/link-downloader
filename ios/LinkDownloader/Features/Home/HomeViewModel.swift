@@ -314,8 +314,12 @@ final class HomeViewModel {
     var downloadDefaults: DownloadFlags = DownloadFlags(subtitles: true)
 
     var activeQualityCardID: String?
-    var activeEpisodeSheet: PlaylistSheet?
-    var isSwitchingEpisodeSource: Bool = false
+    /// The list that is open.
+    private(set) var episodeList: EpisodeList?
+    var activeEpisodeSheet: PlaylistSheet? { episodeList?.sheet }
+    /// Lists of cards on this page. Opened again, they show what was read before.
+    private var keptLists: [String: EpisodeList] = [:]
+    private var isOpeningList = false
     var activeGalleryCardID: String?
     var activeClipCardID: String?
     var activeCommentsCardID: String?
@@ -773,23 +777,52 @@ final class HomeViewModel {
     // MARK: - Episodes / Collections / Bilibili Favorites
 
     func openEpisodeSheet(forKey key: String) async throws {
-        activeEpisodeSheet = try await parseService.collectionEntries(key: key)
+        show(EpisodeList(sheet: try await parseService.collectionEntries(key: key), service: parseService))
     }
 
     func openPlaylistSheet(_ sheet: PlaylistSheet) {
-        activeEpisodeSheet = sheet
+        let keys = Set(cards.compactMap { if case .playlist(let sheet) = $0.state { sheet.key } else { nil } })
+        keptLists = keptLists.filter { keys.contains($0.key) }
+        let list = keptLists[sheet.key] ?? EpisodeList(sheet: sheet, service: parseService)
+        if keys.contains(sheet.key) { keptLists[sheet.key] = list }
+        show(list)
     }
 
     func openBiliFavorites() async throws {
-        activeEpisodeSheet = try await parseService.biliFavorites()
+        try await openList { try await parseService.biliFavorites() }
     }
 
-    func switchEpisodeSource(key: String, source: String) async throws {
-        isSwitchingEpisodeSource = true
-        defer { isSwitchingEpisodeSource = false }
-        let entries = try await parseService.collectionSwitch(key: key, source: source)
-        guard let current = activeEpisodeSheet else { return }
-        activeEpisodeSheet = current.switchingSource(to: source, entries: entries)
+    func openDouyinFavorites() async throws {
+        try await openList { try await parseService.douyinFavorites() }
+    }
+
+    func importKuaishouCatalog(from file: URL) async throws {
+        try await openList {
+            guard let text = await KuaishouCatalogFile.text(of: file) else {
+                throw EpisodeListError(message: "无法读取快手选集清单，请选择有效的文本文件")
+            }
+            return try await parseService.importKuaishouCatalog(text: text)
+        }
+    }
+
+    /// One at a time. A list that the user opened in the meantime stays.
+    private func openList(_ read: () async throws -> PlaylistSheet) async throws {
+        guard !isOpeningList, episodeList == nil else { return }
+        isOpeningList = true
+        defer { isOpeningList = false }
+        let sheet = try await read()
+        if episodeList == nil { show(EpisodeList(sheet: sheet, service: parseService)) }
+    }
+
+    private func show(_ list: EpisodeList) {
+        closeEpisodeList()
+        list.showSeriesProgress()
+        episodeList = list
+    }
+
+    func closeEpisodeList() {
+        episodeList?.close()
+        episodeList = nil
     }
 
     /// Adds selected episodes from `EpisodePickerSheet` to Home cards and optionally auto-enqueues them.
@@ -1019,7 +1052,7 @@ final class HomeViewModel {
                 } else {
                     card.state = .playlist(sheet)
                 }
-                activeEpisodeSheet = sheet
+                openPlaylistSheet(sheet)
             }
         } catch PythonBridgeError.cancelled {
             // Card was removed or explicitly cancelled; do not overwrite with error.

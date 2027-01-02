@@ -61,11 +61,17 @@ final class LoginViewModel {
     )
     nonisolated static let fanqieShelfURL = URL(string: "https://fanqienovel.com/bookshelf")!
 
-    nonisolated static let sitePresets = WebLoginSitePreset.presets + [fanqiePreset]
+    nonisolated static let kuaishouPreset = WebLoginSitePreset(
+        site: "kuaishou.com",
+        displayName: "快手",
+        loginURL: URL(string: "https://www.kuaishou.com/")!
+    )
+
+    nonisolated static let sitePresets = WebLoginSitePreset.presets + [fanqiePreset, kuaishouPreset]
 
     /// Sites whose login only works on their computer page.
     nonisolated static func usesDesktopPage(_ site: String) -> Bool {
-        site == fanqiePreset.site
+        site == fanqiePreset.site || site == kuaishouPreset.site
     }
 
     /// Sites where the shared code asks the site about the login before it saves anything.
@@ -356,6 +362,10 @@ final class LoginViewModel {
             return ["web_session"]
         case "weibo.com":
             return ["SUB"]
+        case "douyin.com":
+            return ["sessionid"]
+        case "kuaishou.com":
+            return ["kuaishou.server.webday7_st", "kuaishou.server.web_st"]
         case "fanqienovel.com":
             return ["sessionid", "sessionid_ss"]
         default:
