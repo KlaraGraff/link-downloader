@@ -1660,6 +1660,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
             paths: paths,
             sessionConfiguration: sessionConfig
         )
+        transfer.availableDiskSpace = { _ in 8 << 30 }
 
         let ranges = try await transfer.prepareHandoff(taskID: taskID)
         XCTAssertEqual(ranges.count, 80)
@@ -1674,6 +1675,14 @@ final class LiveBackgroundTransferTests: XCTestCase {
         let pendingRows = try await backingStore.fetchChunks(taskID: taskID, states: [.pending])
         XCTAssertEqual(downloadingRows.count, 80)
         XCTAssertEqual(pendingRows.count, 0)
+
+        // With little room only what fits is asked for, but never fewer than four parts.
+        for (free, expected) in [(Int64(1 << 30), 14), (100 << 20, 4)] {
+            transfer.availableDiskSpace = { _ in free }
+            _ = try await transfer.prepareHandoff(taskID: taskID)
+            let asked = try await backingStore.fetchChunks(taskID: taskID, states: [.downloading])
+            XCTAssertEqual(asked.count, expected)
+        }
 
         let reclaimed = await transfer.cancelAndReclaim(taskID: taskID, flushCompleted: false)
         XCTAssertTrue(reclaimed)

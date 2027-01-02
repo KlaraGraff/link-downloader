@@ -114,6 +114,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     private var finishingParts: [String: UUID] = [:]
     /// The counts of a resumed app may lag behind, so look only after `settle`. Give up after `stall` without a byte.
     var partTiming: (settle: Duration, tick: Duration, stall: Duration) = (.seconds(1), .milliseconds(500), .seconds(10))
+    var availableDiskSpace: LiveDownloadQueue.AvailableDiskSpaceProvider = { LiveDownloadQueue.defaultAvailableDiskSpace(at: $0) }
     private var onFollowedDownloadEnded: (@Sendable (String) async -> Void)?
 
     func setFollowedDownloadEndHandler(_ handler: @escaping @Sendable (String) async -> Void) {
@@ -653,6 +654,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         guard !isReclaiming(taskID), !isHeld(taskID), !isFinishingStartedParts(taskID) else { return 0 }
 
         let slots: Int
+        var bytesAhead: Int64 = 0
         let pendingRows: [BackgroundChunkRecord]
         if let initialPendingChunks {
             slots = maxConcurrentTasks
@@ -662,6 +664,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             let inFlightCount = activeRows.reduce(0) { $0 + ($1.state == .downloading ? 1 : 0) }
             slots = max(0, maxConcurrentTasks - inFlightCount)
             guard slots > 0 else { return 0 }
+            bytesAhead = activeRows.reduce(0) { $0 + ($1.state == .downloading ? max(0, $1.endOffset - $1.startOffset) : 0) }
             pendingRows = activeRows.filter { $0.state == .pending }
         }
 
@@ -671,11 +674,17 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         let streamsByIndex = Dictionary(uniqueKeysWithValues: (plan?.streams ?? []).map { ($0.streamIndex, $0) })
         let allowsCellular = await netGuard.allowsCellularAccess
         let urlSession = getOrCreateURLSession()
+        // Finished parts wait on disk until the app runs. They must leave room to copy a part into the file, or none
+        // of them can be used. With too little room only a few are asked for.
+        let room = availableDiskSpace(paths.workDirectory(forTaskID: taskID)).map { $0 - 512 * 1024 * 1024 }
+        let inFlight = maxConcurrentTasks - slots
 
         var updates: [(chunkID: Int64, sessionTaskIdentifier: Int)] = []
         var tasksToResume: [URLSessionDownloadTask] = []
 
         for chunk in pendingRows where tasksToResume.count < slots {
+            let bytes = max(0, chunk.endOffset - chunk.startOffset)
+            if let room, bytesAhead + bytes > room, inFlight + tasksToResume.count >= 4 { break }
             let candidates: [String]
             let expectedTotal: Int64?
             let headers: [String: String]
@@ -704,6 +713,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             )
             updates.append((chunkID: chunk.id, sessionTaskIdentifier: downloadTask.taskIdentifier))
             tasksToResume.append(downloadTask)
+            bytesAhead += bytes
         }
 
         guard !updates.isEmpty else { return 0 }
