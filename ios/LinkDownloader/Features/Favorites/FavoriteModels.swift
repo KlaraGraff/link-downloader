@@ -55,6 +55,15 @@ struct FavoriteFolder: Identifiable, Hashable, Decodable, Sendable {
     let name: String
 }
 
+enum FavoriteOrder: String, CaseIterable, Identifiable, Sendable {
+    case recent = "最近收藏"
+    case oldest = "最早收藏"
+    case title = "按标题"
+    case platform = "按平台"
+
+    var id: Self { self }
+}
+
 /// Everything in the favourites file. Separate from History: clearing History leaves it alone.
 struct FavoriteBook: Equatable, Sendable, Decodable {
     /// Starts with 「未分类」.
@@ -73,6 +82,39 @@ struct FavoriteBook: Equatable, Sendable, Decodable {
         items = try values.decode([FavoriteLink].self, forKey: .items)
         bytes = try values.decode(Int64.self, forKey: .bytes)
         counts = items.reduce(into: [:]) { $0[$1.folder, default: 0] += 1 }
+    }
+
+    func folderName(_ id: Int) -> String {
+        folders.first { $0.id == id }?.name ?? FavoriteFolder.none.name
+    }
+
+    /// `folder` nil means all of them.
+    func filtered(folder: Int?, search: String, order: FavoriteOrder) -> [FavoriteLink] {
+        let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        func matches(_ text: String) -> Bool { text.range(of: query, options: .caseInsensitive) != nil }
+        let named = Set(folders.filter { matches($0.name) }.map(\.id))
+        let rows = items.filter { item in
+            (folder == nil || item.folder == folder)
+                && (query.isEmpty || named.contains(item.folder)
+                    || [item.title, item.platform, item.uploader, item.url].contains(where: matches))
+        }
+        switch order {
+        case .recent: return rows
+        case .oldest: return rows.reversed()
+        case .title: return rows.sorted { $0.title.caseInsensitiveCompare($1.title) == .orderedAscending }
+        case .platform: return rows.sorted { $0.platform.caseInsensitiveCompare($1.platform) == .orderedAscending }
+        }
+    }
+
+    func isValidFolderName(_ raw: String, renaming current: Int? = nil) -> Bool {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !name.isEmpty && name.unicodeScalars.count <= 40 && name != "全部" && name != FavoriteFolder.none.name
+            && !folders.contains { $0.id != current && $0.name.caseInsensitiveCompare(name) == .orderedSame }
+    }
+
+    static func isValidTitle(_ raw: String) -> Bool {
+        let title = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !title.isEmpty && title.unicodeScalars.count <= 200
     }
 }
 

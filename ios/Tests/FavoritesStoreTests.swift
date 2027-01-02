@@ -156,4 +156,33 @@ final class FavoritesStoreTests: XCTestCase {
             XCTFail("expected an error")
         } catch {}
     }
+
+    func testListIsFilteredAndSorted() throws {
+        let book = try JSONDecoder().decode(FavoriteBook.self, from: Data(MockFavorites.bookJSON.utf8))
+        func urls(_ folder: Int?, _ search: String, _ order: FavoriteOrder = .recent) -> [String] {
+            book.filtered(folder: folder, search: search, order: order).map(\.url)
+        }
+        XCTAssertEqual(urls(nil, " "), [link, other])
+        XCTAssertEqual(urls(nil, "", .oldest), [other, link])
+        XCTAssertEqual(urls(nil, "", .platform), [link, other])
+        for query in [" 猫 ", "画图", "ALIce", "B站", "watch/1"] {
+            XCTAssertEqual(urls(nil, query), [link], query)
+            XCTAssertEqual(urls(0, query), [], query)
+        }
+        XCTAssertEqual(urls(5, ""), [link])
+        XCTAssertEqual(book.bytes, 4_294_967_296)
+        XCTAssertEqual(book.counts, [0: 1, 5: 1])
+        XCTAssertEqual(book.folders.map(\.name), ["未分类", "画图"])
+    }
+
+    func testNamesAreCheckedBeforeSaving() throws {
+        let book = try JSONDecoder().decode(FavoriteBook.self, from: Data(MockFavorites.bookJSON.utf8))
+        for bad in ["  ", " 全部", "未分类", " 画图 ", String(repeating: "a", count: 41)] {
+            XCTAssertFalse(book.isValidFolderName(bad), bad)
+        }
+        XCTAssertTrue(book.isValidFolderName("画图", renaming: 5))
+        XCTAssertTrue(book.isValidFolderName(String(repeating: "🌈", count: 40)))
+        XCTAssertTrue(FavoriteBook.isValidTitle(String(repeating: "字", count: 200)))
+        XCTAssertFalse(FavoriteBook.isValidTitle(String(repeating: "字", count: 201)))
+    }
 }
