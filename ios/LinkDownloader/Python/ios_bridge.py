@@ -567,8 +567,8 @@ def _install_unsupported_patch() -> None:
         shared = bridge_formats._usable
 
         def usable(info: Any, opt: Any) -> bool:
-            # The download queue cannot make MP3 files or photo videos.
-            if opt.convert in ("mp3", "photo_movie"):
+            # The download queue cannot make MP3 files.
+            if opt.convert == "mp3":
                 return False
             return shared(info, opt)
 
@@ -886,6 +886,13 @@ def handoff_export(
                 "taskID": task_id,
                 "supportsBackgroundHandoff": False,
                 "reason": "图文任务不支持后台 URLSession 交接",
+                "streams": [],
+            }
+        if getattr(opt, "convert", "") == "photo_movie":
+            return {
+                "taskID": task_id,
+                "supportsBackgroundHandoff": False,
+                "reason": "配乐照片不支持后台 URLSession 交接",  # the plan could not tell the photo from a video
                 "streams": [],
             }
         fmts = {f.get("format_id"): f for f in info.get("formats") or []}
@@ -1493,6 +1500,11 @@ def _fn_handoff_import(args: dict[str, Any]) -> Any:
 
 def _fn_clip_prepare(args: dict[str, Any]) -> Any:
     ab = _ensure_bridge()
+    import parse_results  # type: ignore[import-not-found]
+
+    _info, options, index = parse_results.selection(str(args.get("key") or ""), int(args.get("index", 0)))
+    if options and options[index].convert == "photo_movie":
+        return {"error": "配乐照片暂不支持截取片段"}
     task_id = str(args.get("task_id") or "")
     cancel_ev = threading.Event()
     if task_id:

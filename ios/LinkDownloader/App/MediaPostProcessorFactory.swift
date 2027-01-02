@@ -80,6 +80,11 @@ enum MediaPostProcessorFactory {
                     )
                 }
             },
+            photoMovie: { photoURL, audioURL, outputURL, onProgress in
+                try await mapCancellation {
+                    try await PhotoMovieMaker.make(photo: photoURL, audio: audioURL, output: outputURL, onProgress: onProgress)
+                }
+            },
             isMPEGTS: { fileURL in
                 media.muxer.isMPEGTS(at: fileURL)
             },

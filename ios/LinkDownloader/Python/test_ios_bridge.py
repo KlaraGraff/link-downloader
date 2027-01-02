@@ -224,8 +224,18 @@ else:
                 "formats": [{"format_id": "music", "url": "https://example.invalid/a.m4a", "ext": "m4a", "vcodec": "none",
                              "acodec": "mp4a.40.2", "protocol": "https"}]}
         options = ab._phone_options(post)[1]
-        self.assertEqual(options[0].kind, "gallery")
-        self.assertFalse([o.label for o in options if o.convert == "photo_movie"])
+        self.assertEqual((options[0].convert, options[0].kind), ("photo_movie", "video"))
+        with parse_results._lock:
+            parse_results._infos["TestPhotoMovie"] = (post, options)
+        try:
+            self.assertIn("不支持截取", ios_bridge._fn_clip_prepare({"key": "TestPhotoMovie", "index": 0})["error"])
+            with tempfile.TemporaryDirectory() as tmp:
+                plan = ios_bridge.handoff_export(task_id="t", work_dir=tmp, key="TestPhotoMovie", index=0)
+            self.assertFalse(plan["supportsBackgroundHandoff"])
+            self.assertIn("配乐照片", plan["reason"])
+        finally:
+            with parse_results._lock:
+                parse_results._infos.pop("TestPhotoMovie", None)
         rows = {row["save"] + str(row["compressed"]) for row in ab._option_rows(post, options)}
         self.assertEqual(rows & {"图片False", "图片True"}, {"图片False", "图片True"})
 

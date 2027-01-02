@@ -40,6 +40,38 @@ final class LiveDownloadQueueTests: XCTestCase {
         XCTAssertEqual(LiveDownloadQueue.numbered(outputs, []), outputs)
     }
 
+    func testPhotoWithMusicBecomesAVideoBeforeTheMerge() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        for canMake in [true, false] {
+            let processor = MediaPostProcessor(merge: { video, audio, output, _ in
+                XCTAssertEqual([video.lastPathComponent, audio.lastPathComponent], ["photo-movie.mp4", "b.m4a"])
+                try Data("merged".utf8).write(to: output)
+                return output
+            }, photoMovie: canMake ? { photo, audio, output, _ in
+                XCTAssertEqual([photo.lastPathComponent, audio.lastPathComponent], ["a.jpg", "b.m4a"])
+                try Data("silent".utf8).write(to: output)
+                return output
+            } : nil)
+            let queue = LiveDownloadQueue(store: FakeDownloadStore(), progressStore: LiveProgressStore(),
+                pythonRuntime: PhotoChoiceRuntime(gallery: false, photoMovie: true), mediaSaver: FakeMediaSaver(),
+                library: FakeLibrary(), backgroundTransfer: FakeBackgroundTransfer(),
+                netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+                preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .photos)),
+                paths: paths, postProcessor: processor, notifier: NoopNotifier())
+            let media = ParsedMedia(id: "test", key: "parse:1", videoKey: "Fixture:A", title: "A", platform: "Fixture",
+                sourceURL: "https://example.invalid/A",
+                options: [MediaOption(id: 0, label: "配乐视频", container: "mp4", streamCount: 2)])
+            _ = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+            let end: DownloadStatus = canMake ? .done : .failed
+            try await waitUntil(timeout: 5) { await queue.tasks().first?.status == end }
+            let task = await queue.tasks().first
+            XCTAssertEqual(task?.status, end)
+            if !canMake { XCTAssertEqual(task?.errorMessage, "没有拿到完整的照片和配乐，请重新解析") }
+        }
+    }
+
     private func exerciseRestoredPhotosChoices(hasPlaceholder: Bool, unavailable: Bool = false) async throws {
         for gallery in [false, true] {
             for choice: PhotosSaveChoice? in [.alreadySaved, .saveAgain, nil] {
@@ -2403,7 +2435,12 @@ private actor UncertainPhotos: PhotoLibraryBackend, PhotoReceiptLookup {
 private actor PhotoChoiceRuntime: PythonRuntime {
     let gallery: Bool
     let note: String
-    init(gallery: Bool, note: String = "") { self.gallery = gallery; self.note = note }
+    let photoMovie: Bool
+    init(gallery: Bool, note: String = "", photoMovie: Bool = false) {
+        self.gallery = gallery
+        self.note = note
+        self.photoMovie = photoMovie
+    }
     func start() async throws {}
     func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
     func diagnostics() async -> RuntimeDiagnostics { RuntimeDiagnostics(pythonVersion: "3.13", ytdlpVersion: "test", extractorCount: 1, preloadDurationMs: 1, isReady: true) }
@@ -2411,13 +2448,14 @@ private actor PhotoChoiceRuntime: PythonRuntime {
         guard function == PythonBridgeFunction.download else { return "{}" }
         let args = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(argsJSON.utf8)) as? [String: Any])
         let directory = URL(fileURLWithPath: try XCTUnwrap(args["out_dir"] as? String))
-        let names = gallery ? ["a.jpg", "b.jpg"] : ["b.mp4"]
+        let names = gallery ? ["a.jpg", "b.jpg"] : photoMovie ? ["a.jpg", "b.m4a"] : ["b.mp4"]
         let files = try names.map { name -> String in
             let url = directory.appendingPathComponent(name)
             try Data([1]).write(to: url)
             return url.path
         }
-        let data: [String: Any] = ["files": files, "video_key": "Fixture:A", "title": "A", "gallery": gallery, "ext": "mp4", "note": note]
+        let data: [String: Any] = ["files": files, "video_key": "Fixture:A", "title": "A", "gallery": gallery, "ext": "mp4", "note": note,
+                                   "photoMovie": photoMovie]
         return String(decoding: try JSONSerialization.data(withJSONObject: ["ok": true, "data": data]), as: UTF8.self)
     }
 }

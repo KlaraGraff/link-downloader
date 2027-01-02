@@ -82,6 +82,8 @@ public struct MediaPostProcessor: Sendable {
     }
 
     public var merge: MergeHandler
+    /// A silent video of one picture (photo, sound, target), as long as the sound.
+    public var photoMovie: MergeHandler?
     public var isMPEGTS: TSCheckHandler
     public var remuxTS: TSRemuxHandler
     public var makeGIF: GifHandler
@@ -92,6 +94,7 @@ public struct MediaPostProcessor: Sendable {
 
     public init(
         merge: @escaping MergeHandler = { try await MediaPostProcessor.defaultMerge(videoURL: $0, audioURL: $1, outputURL: $2, onProgress: $3) },
+        photoMovie: MergeHandler? = nil,
         isMPEGTS: @escaping TSCheckHandler = { MediaPostProcessor.defaultIsMPEGTS(fileURL: $0) },
         remuxTS: @escaping TSRemuxHandler = { try await MediaPostProcessor.defaultRemuxTS(inputURL: $0, outputURL: $1) },
         makeGIF: @escaping GifHandler = { try await MediaPostProcessor.defaultMakeGIF(sourceVideoURL: $0, outputGIFURL: $1, maxBytes: $2, onProgress: $3) },
@@ -101,6 +104,7 @@ public struct MediaPostProcessor: Sendable {
         burnDanmaku: DanmakuBurnHandler? = nil
     ) {
         self.merge = merge
+        self.photoMovie = photoMovie
         self.isMPEGTS = isMPEGTS
         self.remuxTS = remuxTS
         self.makeGIF = makeGIF
@@ -1284,7 +1288,9 @@ public actor LiveDownloadQueue: DownloadQueue {
                     downloadedBytes: resolvedDownloadedBytes > 0 ? resolvedDownloadedBytes : nil,
                     totalBytes: resolvedTotalBytes
                 )
-                updateStageProgress(taskID: taskID, fraction: 0, stage: "合并音视频")
+                let isPhotoMovie = response.photoMovie == true
+                let mergeStage = isPhotoMovie ? "合成配乐视频" : "合并音视频"
+                updateStageProgress(taskID: taskID, fraction: 0, stage: mergeStage)
                 let mergedURL = workDir.appendingPathComponent("merged.mp4", isDirectory: false)
                 Self.removeFileIfExists(mergedURL)
                 Self.removeFileIfExists(Self.readyArtifactManifestURL(in: workDir))
@@ -1305,12 +1311,25 @@ public actor LiveDownloadQueue: DownloadQueue {
                 let mergeProgressThrottle = PostProcessProgressThrottle(
                     minIntervalSeconds: Self.postProcessProgressMinIntervalSeconds
                 )
+                let report: @Sendable (Double) -> Void = { [weak self] fraction in
+                    guard mergeProgressThrottle.shouldEmit(fraction: fraction), let self else { return }
+                    Task.detached(priority: .utility) {
+                        await self.reportPostProcessProgress(taskID: taskID, fraction: fraction, stage: mergeStage)
+                    }
+                }
+                let silentURL = workDir.appendingPathComponent("photo-movie.mp4", isDirectory: false)
+                defer { if isPhotoMovie { Self.removeFileIfExists(silentURL) } }
                 do {
-                    outputURL = try await postProcessor.merge(files[0], files[1], mergedURL) { [weak self] fraction in
-                        guard mergeProgressThrottle.shouldEmit(fraction: fraction), let self else { return }
-                        Task.detached(priority: .utility) {
-                            await self.reportPostProcessProgress(taskID: taskID, fraction: fraction, stage: "合并音视频")
+                    var video = files[0]
+                    if isPhotoMovie {
+                        guard files.count == 2, let make = postProcessor.photoMovie else {
+                            throw QueueControlError.downloadFailed("没有拿到完整的照片和配乐，请重新解析")
                         }
+                        video = try await make(files[0], files[1], silentURL, report)
+                        if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
+                    }
+                    outputURL = try await postProcessor.merge(video, files[1], mergedURL) { fraction in
+                        if !isPhotoMovie { report(fraction) }
                     }
                 } catch {
                     Self.removeFileIfExists(mergedURL)
@@ -1833,7 +1852,7 @@ public actor LiveDownloadQueue: DownloadQueue {
             extractAudio: plan.extractAudio, audioOnly: plan.audioOnly, video_key: plan.videoKey,
             files: files.map(\.path), subs: nil, title: plan.title, tag: plan.tag, index: plan.index, fallback: nil,
             ext: files.count == 1 ? files[0].pathExtension : "mp4", note: note, gallery: nil, count: nil, images: nil, numbers: nil,
-            gif: plan.gifMaxBytes, live_pairs: nil, error: nil, cancelled: nil
+            gif: plan.gifMaxBytes, photoMovie: nil, live_pairs: nil, error: nil, cancelled: nil
         )
     }
 
@@ -2506,6 +2525,7 @@ private struct RawDownloadResult: Decodable {
     let images: Int?
     let numbers: [Int]?
     let gif: Int?
+    let photoMovie: Bool?
     let live_pairs: [RawLivePhotoPair]?
     let error: String?
     let cancelled: Bool?
