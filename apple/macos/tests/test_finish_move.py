@@ -16,10 +16,11 @@ from app import config, core, task_files, task_store
 assert_runtime_isolated()
 
 LINK, UNLINK, RENAME, SYNC, LSTAT = os.link, os.unlink, os.rename, task_files._sync, os.lstat
+MOVE = task_files._move_reserved
 
 
 class Drive:
-    """A volume that breaks at one step. Without links it copies, like ExFAT."""
+    """A volume that breaks at one step. Without links it moves over a placeholder, like ExFAT."""
 
     def __init__(self, root, links, fault):
         self.root, self.links, self.fault, self.broken, self.shift = root, links, fault, False, 0
@@ -89,10 +90,11 @@ class FinishMoveTest(unittest.TestCase):
     def start(self, links, fault, audio):
         """A download whose last step is running: a finished audio file, or a video with a subtitle."""
         self.root = Path(tempfile.mkdtemp(dir=self.base))
-        self.drive = Drive(self.root, links, fault)
+        self.drive = Drive(self.root, links is True, fault)
         for p in (patch.object(task_files, 'os', self.drive), patch.object(task_files, '_sync', self.drive.sync),
                   # macOS renames with a system call that Linux lacks; both then link or copy here.
-                  patch.object(task_files, '_rename_exclusive', side_effect=OSError(errno.ENOTSUP, 'none'))):
+                  patch.object(task_files, '_rename_exclusive', side_effect=OSError(errno.ENOTSUP, 'none')),
+                  patch.object(task_files, '_move_reserved', MOVE if links != 'copy' else lambda *_: None)):
             p.start()
             self.addCleanup(p.stop)
         info = {'id': 'v', 'title': 'a', 'webpage_url': 'https://example.invalid/v'}
@@ -121,8 +123,8 @@ class FinishMoveTest(unittest.TestCase):
         self.drive.fault, self.drive.broken = '', False
 
     def cases(self):
-        for links in (True, False):
-            for fault in ('folder', 'gone', 'delete', 'source', *(() if links else ('name',))):
+        for links, faults in ((True, ('source',)), (False, ('name',)), ('copy', ('source', 'name'))):     # a move has no source to delete
+            for fault in ('folder', 'gone', 'delete', *faults):
                 for audio in (True, False):
                     yield links, fault, audio
 
@@ -156,18 +158,22 @@ class FinishMoveTest(unittest.TestCase):
                 self.assertEqual(task.status, core.CANCELED)
                 self.assertFalse(list(self.root.glob('.vd-*')))
                 # What could not be taken back stays, whole and visible. An empty file never does.
-                left = {} if fault in ('folder', 'source', 'name') else self.names
+                left = {} if fault in ('folder', 'source', 'name') or not links and fault == 'delete' else self.names
                 self.assertEqual({k: v for k, v in self.files().items() if left.get(k) != v}, {})
                 self.assertEqual(bool(self.files()), bool(left))
 
     def test_replaced_file_is_left_alone(self):
-        for links in (True, False):
+        for links, fault in ((True, 'delete'), (False, 'gone'), ('copy', 'delete')):
             with self.subTest(links=links):
-                task = self.start(links, 'delete', True)
+                task = self.start(links, fault, True)
                 self.repair()
                 final = self.root / 'a.m4a'
                 final.unlink()
                 final.write_bytes(b'someone else')
+                if not links:       # the only copy was the replaced one: an empty placeholder is not a finished file
+                    self.assert_downloads_again(task)
+                    self.assertEqual(self.files(), {'a.m4a': b'someone else'})
+                    continue
                 task.status = core.RUNNING
                 self.manager._download(task)
                 self.assertEqual(task.status, core.DONE, task.error_raw)

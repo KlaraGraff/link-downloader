@@ -94,16 +94,15 @@ def _move_reserved(source, dest, expected, made):
             raise OSError('下载文件已变化，请重新下载')
         try:
             _replace_reserved(source, dest, stamp, digest, made)
-        except FileExistsError:
-            raise
-        except OSError:
-            if signature(source) != stamp:
-                raise
+        except OSError as exc:
+            if exc.errno not in (*_NO_LINK, errno.EINVAL) or signature(source) != stamp:
+                raise           # 硬盘出错时不再整份复制
             return None
         now = os.lstat(dest)        # 按打开着的句柄核对：改名后编号即使变了，也认得出是不是同一个
         if not os.path.samestat(now, os.fstat(f.fileno())) or now.st_size != stamp[2]:
             raise OSError('下载文件已变化，请重新下载')
     made(_stamp(now), digest)
+    flush(os.path.dirname(dest))        # 名字也写到盘上才算完成，不然马上拔掉可能只剩空的占位文件
     return _stamp(now), digest
 
 
@@ -835,6 +834,8 @@ class TaskFiles:
                     if here and not here[2]:        # 上次放回时只占了名字
                         os.unlink(p)
                     _move_new(target, p, (now, digest), lambda s, _, p=p: self._files.__setitem__(p, s))
+            elif digest != _EMPTY and (here := signature(p)) and not here[2]:
+                os.unlink(p)        # 成品被换掉了，临时目录里只剩上次占名字的空文件：不能当成下好的
             if signature(p):        # 两边都看不到，可能是硬盘没接上
                 del self._placed[p]
 
