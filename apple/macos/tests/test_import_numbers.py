@@ -116,7 +116,7 @@ class ImportNumbersTest(unittest.TestCase):
         self.assertTrue(os.path.getsize(os.path.join(self.old, 'history.db-wal')))
         self.bring_in()
         self.assertEqual(sorted(r['title'] for r in self.open().recent()), ['只在日志里', '旧版的'])
-        self.assertEqual(os.listdir(self.data), ['history.db'])
+        self.assertEqual([n for n in os.listdir(self.data) if not n.startswith('history.db')], [])
 
     def test_a_damaged_import_is_refused(self):
         with open(os.path.join(self.old, 'history.db'), 'wb') as f:

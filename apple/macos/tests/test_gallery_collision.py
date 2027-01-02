@@ -98,7 +98,7 @@ class GalleryCollisionTest(unittest.TestCase):
         self.assertEqual(Path(b.filepath).read_bytes()[-2:], b'B2')
 
     def test_sequential_posts_and_unowned_file(self):
-        foreign = self.folder / 'Shared [图文].jpg'
+        foreign = self.folder / 'Shared.jpg'
         foreign.write_bytes(b'personal')
         a, b = self.post('A'), self.post('B')
         self.assertEqual(foreign.read_bytes(), b'personal')
@@ -110,7 +110,7 @@ class GalleryCollisionTest(unittest.TestCase):
         self.assertEqual(Path(a.filepath).read_bytes(), b'edited')
 
     def test_late_sniffed_collision(self):
-        foreign = self.folder / 'Shared [图文].jpg'
+        foreign = self.folder / 'Shared.jpg'
         self.before_read = lambda _: foreign.write_bytes(b'personal')
         task = self.post('A')
         self.assertEqual(foreign.read_bytes(), b'personal')
@@ -126,7 +126,7 @@ class GalleryCollisionTest(unittest.TestCase):
         self.assertEqual(Path(again.filepath).read_bytes()[-2:], b'A1')
 
     def test_numbered_file_replaced_during_retry(self):
-        foreign = self.folder / 'Shared [图文].jpg'
+        foreign = self.folder / 'Shared.jpg'
         self.before_read = lambda _: foreign.write_bytes(b'personal')
         numbered = Path(self.post('A').filepath)
         self.before_read = lambda _: numbered.write_bytes(b'edited')
@@ -168,7 +168,7 @@ class GalleryCollisionTest(unittest.TestCase):
 
     def test_collision_at_publication(self):
         from app import task_files
-        target, move = self.folder / 'Shared [图文].jpg', task_files._move_new
+        target, move = self.folder / 'Shared.jpg', task_files._move_new
 
         def intervene(src, dest):
             if Path(dest) == target and not target.exists():

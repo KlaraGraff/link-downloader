@@ -268,7 +268,7 @@ else:
         fmt = dict(url="https://example.invalid/v", format_id="18", ext="mp4", filesize=8)
         with patch.object(ab, "_core", core), patch.object(ab, "_settings", lambda: None), \
              patch.object(clip.RangeReader, "TRIES", 1), self.assertRaises(fastdl.DownloadFailed):
-            ab._clip_reader("k", None, {}, fmt, SimpleNamespace(is_cancelled=lambda: False))
+            ab._clip_reader("k", None, {"formats": [fmt]}, fmt, SimpleNamespace(is_cancelled=lambda: False))
 
     def test_httpfd_requires_exact_body_even_without_content_length(self):
         import io
@@ -692,11 +692,13 @@ else:
             return 8, path
 
         fake_core = SimpleNamespace(
-            gallery_files=lambda _info, _live, _pick, _pref: jobs,
+            gallery_files=lambda _info, _live, _pick, _pref, **_k: jobs,
             new_ydl=lambda _opts: _Ydl(),
             base_options=lambda _s, _logger: {},
             _Logger=lambda: None,
             fetch_file=fetch_file,
+            IMAGE_EXTS=("jpg", "webp"),
+            VIDEO_EXTS=("mp4", "mov"),
             _Stopped=type("_Stopped", (Exception,), {}),
             friendly_error=lambda e, *_a: (f"{type(e).__name__}: {e}", ""),
         )
@@ -717,6 +719,9 @@ else:
                 self.assertEqual(ios_bridge._tls.standalone_numbers, [2])
                 self.assertEqual(res["files"], [photo, video, other])
                 self.assertEqual(res["numbers"], [1, 1, 2])
+                with mock.patch.object(ab, "download", lambda *_a: (ios_bridge._ios_join_motion(jobs, [photo, video, other]), json.dumps(
+                        {"files": [photo, video, other], "note": "1 组实况无法安全合成动态照片，已分开保存图片和视频。字幕下载超时"}))[1]):
+                    self.assertEqual(ios_bridge._fn_download({"key": key})["note"], "字幕下载超时")
                 self.assertTrue(all(os.path.exists(p) for p in (photo, video, other)))
         finally:
             ios_bridge._tls.live_pairs = None

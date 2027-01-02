@@ -85,7 +85,7 @@ def _copy(src, dest, *, first_run=False, merge=None):
                     raise sqlite3.DatabaseError
                 # 换上以后打开历史时重新编号，旧编号会和云端备份的记号对不上（见 history.History.open）
                 db.execute(f'PRAGMA application_id={config.IMPORTED}')
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, UnicodeDecodeError) as exc:     # 后一种：表结构坏了，报错文字都读不出来
             raise OSError('无法读取旧版的历史记录，请先退出旧版软件。') from exc
     return copied
 

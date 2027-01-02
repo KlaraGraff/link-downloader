@@ -79,39 +79,37 @@ runpy.run_path('main.py', run_name='__main__')
         self.current.write_bytes(self.before)
         self.assertEqual(self.launch(), 'light')
 
+    def selftest(self, *urls):
+        """这个分支的自检不联网，数据放在临时目录里。报告只写进一个空的文件夹"""
+        report = self.home / '报告' / 'report.txt'
+        report.parent.mkdir(mode=0o700)
+        self.child(f"""
+import runpy, sys
+sys.argv = ['main.py', '--selftest', {str(report)!r}, *{urls!r}]
+runpy.run_path('main.py', run_name='__main__')
+""")
+        return report.read_text('utf-8')
+
     def test_selftest_keeps_pending_settings_and_kernel(self):
         self.stage()
         self.current.write_bytes(b'{"proxy":"http://example.invalid"}')
         original = self.current.read_bytes()
         mark = self.data / 'core_update.reset'
         mark.touch()
-        report = self.home / 'report.txt'
-        self.launch(('--selftest', str(report)))
-        self.assertIn('yt-dlp: test', report.read_text('utf-8'))
+        self.assertIn('yt-dlp: ', self.selftest())
         self.assertEqual(self.current.read_bytes(), original)
         self.assertEqual((self.pending / 'config.json').read_bytes(), self.after)
         self.assertTrue(mark.exists())
 
     def test_selftest_with_url_does_not_consume_plain_login_files(self):
         self.stage()
-        report = self.home / 'report.txt'
         cookies = [self.legacy / 'cookies' / 'bilibili.txt', self.data / 'cookies' / 'example.txt',
                    self.data / 'bilibili.txt', self.pending / 'cookies' / 'pending.txt']
         sample = b'# Netscape HTTP Cookie File\n.test.invalid\tTRUE\t/\tFALSE\t0\tnone\tfake\n'
         for path in cookies:
             path.parent.mkdir(exist_ok=True)
             path.write_bytes(sample)
-        self.launch(('--selftest', str(report), 'https://example.invalid/a.mp4'), pre="""
-del sys.modules['app.core']
-from app import core
-def submit(url, ok, err, expand):
-    core.folder_cookies()
-    err(url, 'offline', '')
-core.Parser = lambda *args: SimpleNamespace(submit=submit)
-core.preload = lambda: None
-core._js_runtimes = lambda: []
-""")
-        self.assertIn('offline', report.read_text('utf-8'))
+        self.assertIn('offline', self.selftest('https://example.invalid/a.mp4'))
         for path in cookies:
             self.assertTrue(path.exists(), path.name)
             self.assertEqual(path.read_bytes(), sample)

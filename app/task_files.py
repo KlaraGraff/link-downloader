@@ -183,12 +183,12 @@ class TaskNaming:
     @classmethod
     def capture(cls, video, settings):
         from .collection import current_episode
-        episode = ''
+        episode, info = '', video.info if isinstance(video.info, dict) else {}       # 存坏了的任务也要恢复出来
         if 'episode' in filename_parts(settings.filename_template):
-            label = current_episode(video.info, video.collection, video.episode)
+            label = current_episode(info, video.collection, video.episode)
             if isinstance(label, str) and _EPISODE.fullmatch(label):
                 episode = label
-        return cls(settings.filename_template, settings.subfolder, publication_date(video.info), episode=episode)
+        return cls(settings.filename_template, settings.subfolder, publication_date(info), episode=episode)
 
     @classmethod
     def restore(cls, data):

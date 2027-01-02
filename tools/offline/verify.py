@@ -164,6 +164,8 @@ class HumanCheckTest(_Clean):
     def test_my_own_cookie_file(self):
         """用户自己选的 cookies.txt，关掉会话时 yt-dlp 会写回去：网站换了新的照旧写；软件里的登录、网页里验证来的不能抄进去，
         这一次特意不带的登录也不能弄丢"""
+        from app.core import session
+        self.enterContext(mock.patch.object(session, 'WRITE_BACK', True))        # 别的系统上只读不写，见 test_cookie_file_is_only_read
         path = os.path.join(tempfile.mkdtemp(dir=_TMP), '我的 cookies.txt')
 
         def rows():
@@ -190,6 +192,8 @@ class HumanCheckTest(_Clean):
             human_check.sent(ydl.cookiejar)
             self.assertEqual({c.name: c.value for c in ydl.cookiejar if c.domain == '.douyin.com'}, {'sessionid': 'mine', 'ttwid': 'later', 's_v_web_id': 'v'})
         self.assertEqual(rows(), left)
+        if getattr(os, 'geteuid', lambda: 1)() == 0:    # root 不受文件权限限制，下面这一段测不了
+            return
         os.chmod(path, 0o444)                           # 只读的：写不回去，不影响解析
         self.addCleanup(os.chmod, path, 0o666)
         with core.new_ydl({'quiet': True, 'logger': core._Logger(), 'cookiefile': path}) as ydl:
