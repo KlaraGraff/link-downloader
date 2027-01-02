@@ -320,6 +320,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         let opt = media.options.indices.contains(optionIndex) ? media.options[optionIndex] : nil
         var flags = flags
         flags.hasDanmakuSource = media.hasDanmaku && opt?.kind == .video ? true : nil
+        flags.naming = await taskNaming(media: media, kind: opt?.kind ?? .video)
         let baseLabel = opt?.label ?? "默认清晰度"
         let id = UUID().uuidString
         let workDirURL = paths.workDirectory(forTaskID: id)
@@ -625,6 +626,26 @@ public actor LiveDownloadQueue: DownloadQueue {
             await progressStore.remove(taskID: id)
             broadcast(.taskRemoved(id))
         }
+    }
+
+    /// Nil keeps the old names. Asked now, while the parse result is certain to exist; a fact that Python
+    /// cannot give is left out of the name.
+    private func taskNaming(media: ParsedMedia, kind: MediaOptionKind) async -> TaskNaming? {
+        let rules = FileNaming(encoded: await preferencesStore.load().fileNaming)
+        guard !rules.isLegacy else { return nil }
+        var naming = TaskNaming(rules: rules, kind: kind)
+        guard !Set(rules.order).isDisjoint(with: [.author, .id, .published, .episode]) else { return naming }
+        naming.author = media.uploader
+        naming.episode = media.episode ?? ""
+        if let args = try? BridgeJSONCodec.encodeObject(["key": media.key, "episode": naming.episode]),
+           let raw = try? await pythonRuntime.call(function: PythonBridgeFunction.namingFacts, argsJSON: args),
+           let facts = try? BridgeJSONCodec.decodePayload(RawNamingFacts.self, from: raw) {
+            naming.author = facts.author ?? naming.author
+            naming.workID = facts.workId ?? ""
+            naming.published = facts.published ?? ""
+            naming.episode = facts.episode ?? naming.episode
+        }
+        return naming
     }
 
     /// Suspends an active/queued task for Tier 2 `URLSession` background handoff without
@@ -1590,7 +1611,13 @@ public actor LiveDownloadQueue: DownloadQueue {
         // Byte cap leaves room for the " [tag] [弹幕版].ext" suffix inside NativeMediaSaver.maxFilenameBytes,
         // so a long CJK / emoji title is shortened instead of losing the quality tag.
         let safeTitle = NativeMediaSaver.truncated(mediaSaver.safeFilename(title, maxLength: 80), maxUTF8Bytes: 150)
-        let baseName = burnedDanmaku ? "\(safeTitle) [\(tag)] [弹幕版]" : "\(safeTitle) [\(tag)]"
+        var baseName = burnedDanmaku ? "\(safeTitle) [\(tag)] [弹幕版]" : "\(safeTitle) [\(tag)]"
+        var coverBase = safeTitle
+        let naming = record.flags.naming
+        if let naming {
+            baseName = naming.baseName(title: title, tag: tag, range: record.clipRange, burned: burnedDanmaku,
+                                       clean: { mediaSaver.safeFilename($0, maxLength: $1) })
+        }
         let suggestedFilename = "\(baseName).\(fileExtension)"
 
         let prefs = await preferencesStore.load()
@@ -1616,6 +1643,15 @@ public actor LiveDownloadQueue: DownloadQueue {
         pausingIDs.remove(taskID)
         cancellingIDs.remove(taskID)
         updateStageProgress(taskID: taskID, fraction: 1.0, stage: "收尾处理")
+
+        // Own names can repeat, for example two qualities named by title alone, so the extra files follow the
+        // name that the video really got.
+        if naming != nil {
+            if let file = saved.secondaryFileURL ?? URL(string: saved.primaryURI), file.isFileURL {
+                baseName = file.deletingPathExtension().lastPathComponent
+            }
+            coverBase = baseName
+        }
 
         // Save extra files (subtitles, danmaku XML, cover) best-effort without failing the saved video.
         // Save retries only reuse the manifest XML. A permanent video key cannot replace a live handle.
@@ -1647,7 +1683,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                let coverResp = try? BridgeJSONCodec.decodePayload(RawCoverResult.self, from: coverRaw),
                let coverPath = coverResp.path {
                 let coverExt = (coverResp.ext?.isEmpty == false) ? coverResp.ext! : "jpg"
-                let coverName = "\(safeTitle) [封面].\(coverExt)"
+                let coverName = "\(coverBase) [封面].\(coverExt)"
                 if (try? await mediaSaver.saveExtra(
                     fileURL: URL(fileURLWithPath: coverPath),
                     category: .covers,
@@ -1665,7 +1701,7 @@ public actor LiveDownloadQueue: DownloadQueue {
                 _ = try? await mediaSaver.saveExtra(
                     fileURL: URL(fileURLWithPath: descPath),
                     category: .covers,
-                    filename: "\(safeTitle) [简介].txt"
+                    filename: "\(coverBase) [简介].txt"
                 )
             }
         }
@@ -2499,6 +2535,13 @@ private struct RawSubtitleItem: Codable, Sendable {
 private struct RawLivePhotoPair: Decodable {
     let photo: String
     let video: String
+}
+
+private struct RawNamingFacts: Decodable {
+    let author: String?
+    let workId: String?
+    let published: String?
+    let episode: String?
 }
 
 private struct RawCoverResult: Decodable {
