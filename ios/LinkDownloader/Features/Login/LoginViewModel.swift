@@ -224,6 +224,14 @@ final class LoginViewModel {
         cookieSites = try await authService.saveSiteCookies(site: site, cookiesByDomain: cookiesByDomain)
     }
 
+    /// For sites that are asked about the login before it is saved, so no second check is needed.
+    func saveVerifiedCookies(for preset: WebLoginSitePreset, cookiesByDomain: [String: [String: String]]) async throws {
+        try await saveSiteCookies(site: preset.site, cookiesByDomain: cookiesByDomain)
+        loginCheckResults[preset.site] = LoginCheckResult(state: .ok, text: "登录有效", offline: false)
+        statusMessage = "\(preset.displayName) 登录成功，登录信息已加密保存"
+        errorMessage = nil
+    }
+
     func clearCookies(site: String? = nil) async throws {
         // Otherwise the next web login finds the old session, saves it again and closes by itself.
         if let site, !site.isEmpty {

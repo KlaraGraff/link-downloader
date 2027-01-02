@@ -22,6 +22,7 @@ struct WebLoginSheet: View {
     @State private var didSaveSuccessfully: Bool = false
     /// The login the site refused last: it is not sent again by itself, only with 「完成」.
     @State private var refusedLogin: Set<String> = []
+    @State private var isCancelled = false
 
     private var startURL: URL {
         guard AppLaunchMode.current == .uiTest else { return verificationURL ?? preset.loginURL }
@@ -59,7 +60,10 @@ struct WebLoginSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        isCancelled = true
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
@@ -84,7 +88,7 @@ struct WebLoginSheet: View {
                     .accessibilityLabel("后退")
 
                     Button {
-                        webController.reload()
+                        webController.reload(orOpen: startURL)
                     } label: {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -117,6 +121,7 @@ struct WebLoginSheet: View {
             .onAppear {
                 bannerText = initialGuidanceText
             }
+            .onDisappear { isCancelled = true }
             .task {
                 await autoDetectCookieLoop()
             }
@@ -189,13 +194,14 @@ struct WebLoginSheet: View {
     }
 
     private func finish() {
+        guard !isCancelled else { return }
         didSaveSuccessfully = true
         dismiss()
         onFinish?()
     }
 
     private func saveCookies(manual: Bool) async {
-        guard !isSaving else { return }
+        guard !isSaving, !isCancelled else { return }
         isSaving = true
         defer { isSaving = false }
 
@@ -243,9 +249,7 @@ struct WebLoginSheet: View {
         if LoginViewModel.isVerifiedBeforeSaving(site) {
             bannerText = "正在向 \(preset.displayName) 确认登录…"
             do {
-                try await viewModel.saveSiteCookies(site: site, cookiesByDomain: grouped)
-                viewModel.statusMessage = "\(preset.displayName) 登录成功，登录信息已加密保存"
-                viewModel.errorMessage = nil
+                try await viewModel.saveVerifiedCookies(for: preset, cookiesByDomain: grouped)
                 finish()
             } catch {
                 refusedLogin = login
@@ -297,8 +301,9 @@ private final class WebLoginController {
         webView?.goBack()
     }
 
-    func reload() {
-        webView?.reload()
+    /// A page that never opened, for example offline, has nothing to reload.
+    func reload(orOpen url: URL) {
+        if webView?.url == nil { load(url: url) } else { webView?.reload() }
     }
 
     func fetchAllCookies() async -> [HTTPCookie] {

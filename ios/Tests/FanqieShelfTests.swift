@@ -207,4 +207,12 @@ final class FanqieShelfTests: XCTestCase {
         XCTAssertTrue(LoginViewModel.usesDesktopPage("fanqienovel.com"))
         XCTAssertFalse(LoginViewModel.usesDesktopPage("weibo.com"))
     }
+
+    func testASavedLoginReplacesAnOldWarning() async throws {
+        let model = LoginViewModel()
+        let preset = LoginViewModel.fanqiePreset
+        model.loginCheckResults[preset.site] = LoginCheckResult(state: .bad, text: "expired", offline: false)
+        try await model.saveVerifiedCookies(for: preset, cookiesByDomain: [preset.site: ["sessionid": "x"]])
+        XCTAssertEqual(model.loginCheckResults[preset.site]?.state, .ok)
+    }
 }
