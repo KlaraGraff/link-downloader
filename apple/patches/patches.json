@@ -1064,8 +1064,8 @@
       "files": [
         "app/comments.py"
       ],
-      "max_changed_lines": 26,
-      "reason": "yt-dlp throws away every YouTube comment already read when a later page fails, and half an emoji in a title or comment stopped the whole export. What was read is now exported with the reason, and half emoji are dropped. One more line in tools/offline/errors.py is counted under P04.",
+      "max_changed_lines": 34,
+      "reason": "yt-dlp throws away every YouTube comment already read when a later page fails, and half an emoji in a title or comment stopped the whole export. What was read is now exported with the reason, and half emoji are dropped. A Bilibili export that ends early because the saved login has expired says so. One more line in tools/offline/errors.py is counted under P04.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Keep the comments already read after an error, and survive half an emoji."
@@ -1120,6 +1120,28 @@
       "conflict_risk": "low",
       "verified_by": [
         "python tools/release_check.py go"
+      ],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P48",
+      "title": "Wait for Windows to let go of a stopped process's database in the AI assistant tests",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "windows"
+      ],
+      "files": [
+        "tools/agent_tests/test_mcp.py"
+      ],
+      "max_changed_lines": 25,
+      "reason": "When a process is killed, Windows frees its file locks a moment before it unmaps agent.db-shm. SQLite then finds no lock, tries to truncate the file and reports SQLITE_IOERR_TRUNCATE. The test helper that opens the database directly hit this right after an AI tool was closed (GitHub Windows runners, PRs 202 and 213). It now tries again for up to five seconds, for this error code only.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Removes a random Windows failure of test_leftovers_are_settled_when_the_app_starts without loosening it."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python -X utf8 tools/release_check.py \"AI 助手测试\" (Windows)"
       ],
       "removal_condition": "Merged upstream"
     }
