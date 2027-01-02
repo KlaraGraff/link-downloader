@@ -3,7 +3,7 @@ import Foundation
 /// Concrete `ParseService` delegating link extraction, parsing, collections, covers, and comments
 /// to embedded Python (`ios_bridge.py` → `android_bridge.py`). All JSON decoding runs off the main thread.
 public final class PythonParseService: ParseService, @unchecked Sendable {
-    private let runtime: any PythonRuntime
+    let runtime: any PythonRuntime
     private let hostServices: HostServicesImpl?
 
     public init(runtime: any PythonRuntime, hostServices: HostServicesImpl? = nil) {
@@ -87,7 +87,17 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
         cardID: String,
         onNote: @escaping @Sendable (String) -> Bool
     ) async throws -> ParseOutcome {
-        let queued = await needsQueue(url: url)
+        try await parseOutcome(url: url, probeCollection: probeCollection, cardID: cardID, more: false, onNote: onNote)
+    }
+
+    public func parseOutcome(
+        url: String,
+        probeCollection: Bool,
+        cardID: String,
+        more: Bool,
+        onNote: @escaping @Sendable (String) -> Bool
+    ) async throws -> ParseOutcome {
+        let queued = more ? false : await needsQueue(url: url) // a line already takes one at a time
         hostServices?.registerParseNoteHandler(cardID: cardID, handler: onNote)
         defer { hostServices?.unregisterParseNoteHandler(cardID: cardID) }
 
@@ -95,6 +105,7 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
             "url": url,
             "probe": probeCollection,
             "card_id": cardID,
+            "more": more,
             "needs_queue": queued
         ])
         let raw = try await runtime.call(function: PythonBridgeFunction.parse, argsJSON: args)

@@ -1,0 +1,28 @@
+"""The Home page's parse flow: which links wait in line.
+
+One bridge function, `results`, with an `op`. The rules are upstream's (app/pacing.py);
+the lines are in Swift (ParseLines.swift)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+
+def _plan(ab: Any, a: dict[str, Any]) -> Any:
+    return {"places": json.loads(ab.plan_batch(json.dumps(a["urls"]), json.dumps(a.get("reuse") or [])))}
+
+
+def _turn(ab: Any, a: dict[str, Any]) -> Any:
+    return {"wait": ab.turn(a["url"], a["site"], int(a["many"]), int(a["busy"]))}
+
+
+def _try_now(ab: Any, a: dict[str, Any]) -> Any:
+    ab.try_now(json.dumps(a["urls"]), json.dumps(a.get("resuming") or []))
+
+
+_OPS = {"plan": _plan, "turn": _turn, "try_now": _try_now}
+
+
+def run(ab: Any, args: dict[str, Any]) -> Any:
+    return _OPS[args["op"]](ab, args)

@@ -39,6 +39,7 @@ final class HomeResultCard: Identifiable {
     var autoResolution: Int?
     /// Set once its request is sent.
     var hasBegun = false
+    @ObservationIgnored var site = ""
     /// Ends the current run: its late answer no longer counts.
     @ObservationIgnored var endRun: (() -> Void)?
 
@@ -348,6 +349,10 @@ final class HomeViewModel {
     private var runCounter = 0
     private let parseSlots = AsyncSemaphore(limit: HomeViewModel.maxConcurrentVideoParses)
     private let slowParseSlots = AsyncSemaphore(limit: 1)
+    @ObservationIgnored private lazy var lines = ParseLines { [weak self] url, place, busy in
+        await self?.flow?.parseTurn(url: url, place: place, busy: busy) ?? 0
+    }
+    private var flow: (any ParseFlowService)? { parseService as? any ParseFlowService }
     var isBatchQualityPresented = false
     private(set) var savedNotice: SavedNotice?
 
@@ -615,13 +620,14 @@ final class HomeViewModel {
 
     func pauseParsing(cardID: String? = nil) {
         for card in cards where cardID == nil || card.id == cardID { card.pause() }
+        lines.wake()
     }
 
     func resumeParsing() async {
         await lookAgain(cards.filter { $0.state == .paused })
     }
 
-    /// The user wants another try.
+    /// The user wants another try, without the wait after an earlier check.
     private func lookAgain(_ list: [HomeResultCard]) async {
         let all = list.filter { !$0.isParsing }
         guard !all.isEmpty else { return }
@@ -631,7 +637,7 @@ final class HomeViewModel {
             activeParseBatches -= 1
             isProcessingInput = activeParseBatches > 0
         }
-        await parseAll(all)
+        await parseAll(all, again: true)
     }
 
     private func startRun(_ card: HomeResultCard) -> String {
@@ -648,23 +654,51 @@ final class HomeViewModel {
         return run
     }
 
-    private func parseAll(_ list: [HomeResultCard]) async {
-        let runs = list.map { (card: $0, run: startRun($0)) }
+    /// Parses these cards together. Many links of one site wait in a line, see `ParseLines`.
+    private func parseAll(_ list: [HomeResultCard], again: Bool = false) async {
+        let ids = Set(list.map(\.id))
+        let going = Set(cards.filter { $0.isParsing && !ids.contains($0.id) }.map(\.site))
+        let resuming = list.filter { $0.state == .paused && !going.contains($0.site) }.map(\.sourceURL)
+        let runs = list.map { startRun($0) }
+        var places = [ParsePlace](repeating: ParsePlace(), count: list.count)
+        if let flow {
+            if again { await flow.tryParsingNow(urls: list.map(\.sourceURL), resuming: resuming) }
+            let plan = await flow.planBatch(urls: list.map(\.sourceURL))
+            if plan.count == list.count { places = plan }
+            for (index, card) in list.enumerated() {
+                card.site = places[index].site
+                places[index] = lines.rejoin(places[index], again: again && going.contains(card.site))
+            }
+        }
         await withTaskGroup(of: Void.self) { group in
-            for (card, run) in runs {
-                // On the main actor from the start, so that the cards keep their order.
-                group.addTask { @MainActor [weak self] in await self?.ask(card, run: run) }
+            for (index, card) in list.enumerated() {
+                let (run, place) = (runs[index], places[index])
+                // On the main actor from the start, so that the lines keep the order of the cards.
+                group.addTask { @MainActor [weak self] in await self?.ask(card, run: run, place: place) }
             }
         }
     }
 
-    private func ask(_ card: HomeResultCard, run: String) async {
+    private func ask(_ card: HomeResultCard, run: String, place: ParsePlace) async {
+        let registry = activeCardRegistry
+        if !place.line.isEmpty {
+            await lines.run(
+                place, url: card.sourceURL,
+                isWanted: { registry.contains(run) },
+                say: { note in
+                    guard registry.contains(run) else { return }
+                    card.state = .parsing(waitingInQueue: !note.isEmpty, note: note)
+                },
+                work: { [weak self] in await self?.parseCard(card, run: run, more: true) }
+            )
+            return
+        }
         let isSlow = await parseService.needsQueue(url: card.sourceURL)
-        guard activeCardRegistry.contains(run) else { return }
+        guard registry.contains(run) else { return }
         if isSlow { card.state = .parsing(waitingInQueue: true, note: "排队中（需逐个解析）") }
         let slots = isSlow ? slowParseSlots : parseSlots
         do { try await slots.acquire() } catch { return }
-        await parseCard(card, run: run)
+        await parseCard(card, run: run, more: false)
         await slots.release()
     }
 
@@ -680,6 +714,7 @@ final class HomeViewModel {
 
     func removeCard(id: String, animation: Animation? = nil) async {
         cards.first { $0.id == id }?.endRun?()
+        lines.wake()
         let applyRemoval = {
             self.cards.removeAll { $0.id == id }
             if self.activeQualityCardID == id { self.activeQualityCardID = nil }
@@ -697,6 +732,7 @@ final class HomeViewModel {
     func clearAllCards() async {
         cards.forEach { $0.endRun?() }
         cards.removeAll()
+        lines.wake()
         activeQualityCardID = nil
         activeGalleryCardID = nil
         activeClipCardID = nil
@@ -827,7 +863,7 @@ final class HomeViewModel {
         guard !urls.isEmpty else { return 0 }
 
         let beforeIDs = Set(cards.map(\.id))
-        // A card the user paused downloads later, when it is parsed.
+        // A card that waits for a human check downloads later, when it is parsed.
         await submitVideoURLs(urls, probeCollection: false, autoResolution: autoDownload ? targetMaxResolution : nil)
         return cards.filter { !beforeIDs.contains($0.id) && $0.enqueuedCount > 0 }.count
     }
@@ -970,7 +1006,7 @@ final class HomeViewModel {
 
     // MARK: - Internal Parse Execution
 
-    private func parseCard(_ card: HomeResultCard, run: String) async {
+    private func parseCard(_ card: HomeResultCard, run: String, more: Bool) async {
         let registry = activeCardRegistry
         guard registry.contains(run) else { return }
         card.hasBegun = true
@@ -987,7 +1023,11 @@ final class HomeViewModel {
         }
         let (url, probe) = (card.sourceURL, card.probesCollection)
         do {
-            let outcome = try await parseService.parseOutcome(url: url, probeCollection: probe, cardID: run, onNote: onNote)
+            let outcome = if let flow {
+                try await flow.parseOutcome(url: url, probeCollection: probe, cardID: run, more: more, onNote: onNote)
+            } else {
+                try await parseService.parseOutcome(url: url, probeCollection: probe, cardID: run, onNote: onNote)
+            }
             guard registry.contains(run) else { return }
             finishRun(card, run)
             await show(outcome, in: card)
