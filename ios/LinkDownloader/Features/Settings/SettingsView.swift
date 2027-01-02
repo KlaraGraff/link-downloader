@@ -280,6 +280,11 @@ struct SettingsView: View {
                     persistPreferences(vm)
                 }
 
+            Toggle("小说默认存成 EPUB", isOn: $bindableVM.preferences.prefersNovelEPUB)
+                .onChange(of: vm.preferences.prefersNovelEPUB) { _, _ in
+                    persistPreferences(vm)
+                }
+
             Stepper(
                 value: $bindableVM.preferences.connectionsPerFile,
                 in: 1...32

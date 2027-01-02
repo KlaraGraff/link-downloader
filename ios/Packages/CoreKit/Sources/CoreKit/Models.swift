@@ -1262,6 +1262,8 @@ public struct AppPreferences: Sendable, Equatable, Codable {
     public var keepParsedMinutes: Int = 1440
     /// Seconds between links of one site, 0 = automatic.
     public var parseGapSeconds: Int = 0
+    /// Novels choose EPUB first instead of TXT (`novel_epub` upstream).
+    public var prefersNovelEPUB: Bool = false
 
     private enum CodingKeys: String, CodingKey {
         case nickname
@@ -1279,6 +1281,7 @@ public struct AppPreferences: Sendable, Equatable, Codable {
         case fileNaming
         case keepParsedMinutes
         case parseGapSeconds
+        case prefersNovelEPUB
     }
 
     public init(
@@ -1328,6 +1331,7 @@ public struct AppPreferences: Sendable, Equatable, Codable {
         fileNaming = try container.decodeIfPresent(String.self, forKey: .fileNaming)
         keepParsedMinutes = try container.decodeIfPresent(Int.self, forKey: .keepParsedMinutes) ?? 1440
         parseGapSeconds = try container.decodeIfPresent(Int.self, forKey: .parseGapSeconds) ?? 0
+        prefersNovelEPUB = try container.decodeIfPresent(Bool.self, forKey: .prefersNovelEPUB) ?? false
     }
 }
 
