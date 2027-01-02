@@ -18,7 +18,7 @@ struct GalleryPickerSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var chosenIndices: Set<Int>
-    @State private var selectedSaveOptionIndex: Int
+    @State private var choice: GallerySaveChoice
     @State private var previewImage: GalleryImageItem?
     @State private var tapFeedbackCount: Int = 0
 
@@ -50,20 +50,13 @@ struct GalleryPickerSheet: View {
         let allIndices = Set(media.galleryImages.map(\.index))
         _chosenIndices = State(initialValue: initialPicked ?? allIndices)
 
-        let saveOptions = media.options.enumerated().filter { !$0.element.gallerySaveLabel.isEmpty }
-        if saveOptions.contains(where: { $0.offset == initialSelectedOptionIndex }) {
-            _selectedSaveOptionIndex = State(initialValue: initialSelectedOptionIndex)
-        } else if let firstSave = saveOptions.first?.offset {
-            _selectedSaveOptionIndex = State(initialValue: firstSave)
-        } else {
-            _selectedSaveOptionIndex = State(initialValue: initialSelectedOptionIndex)
-        }
+        _choice = State(initialValue: GallerySaveChoice(options: media.options, selected: initialSelectedOptionIndex))
     }
 
-    private var saveModeOptions: [(offset: Int, option: MediaOption)] {
-        media.options.enumerated()
-            .filter { !$0.element.gallerySaveLabel.isEmpty }
-            .map { (offset: $0.offset, option: $0.element) }
+    private var optionIndex: Int? { choice.optionIndex(in: media.options) }
+
+    private var canDownload: Bool {
+        choice.canDownload(pictures: chosenIndices.count, clips: selectedLiveCount, isAvailable: optionIndex != nil)
     }
 
     private var selectedLiveCount: Int {
@@ -92,7 +85,7 @@ struct GalleryPickerSheet: View {
             }
             .background(palette.background.ignoresSafeArea())
             .sensoryFeedback(Motion.Feedback.buttonTap, trigger: tapFeedbackCount)
-            .navigationTitle("选择图片")
+            .navigationTitle(media.galleryImages.count == 1 ? "预览与保存" : "选择图片")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -100,10 +93,11 @@ struct GalleryPickerSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("仅保存勾选") {
-                        onSaveSelectionOnly(normalizedSelection(), selectedSaveOptionIndex)
+                        guard canDownload, let optionIndex else { return }
+                        onSaveSelectionOnly(normalizedSelection(), optionIndex)
                         dismiss()
                     }
-                    .disabled(chosenIndices.isEmpty)
+                    .disabled(!canDownload)
                 }
             }
             .fullScreenCover(item: $previewImage) { item in
@@ -237,37 +231,26 @@ struct GalleryPickerSheet: View {
 
     private var bottomBar: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if saveModeOptions.count > 1 {
-                HStack(spacing: 10) {
-                    Text("实况存法")
-                        .font(.subheadline)
-                        .foregroundStyle(palette.textSecondary)
+            GallerySaveControls(
+                options: media.options,
+                hasLivePhotos: media.galleryImages.contains(where: \.isLivePhoto),
+                choice: $choice
+            )
 
-                    Picker("实况存法", selection: $selectedSaveOptionIndex) {
-                        ForEach(saveModeOptions, id: \.offset) { offset, option in
-                            Text(option.gallerySaveLabel).tag(offset)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
-
-                Text("iOS 支持将实况配对直接写入系统相册「实况照片」，也可选择分别存图与视频。")
-                    .font(.caption)
-                    .foregroundStyle(palette.textTertiary)
-            }
-
-            Text("轻点勾选图片，长按查看大图。仅下载勾选的图片并保留原序号。")
+            let note = choice.note(pictures: chosenIndices.count, clips: selectedLiveCount)
+            Text(note.isEmpty ? "轻点勾选图片，长按查看大图。仅下载勾选的图片并保留原序号。" : note)
                 .font(.caption)
                 .foregroundStyle(palette.textTertiary)
 
             Button {
-                guard !chosenIndices.isEmpty else { return }
-                onApplyAndDownload(normalizedSelection(), selectedSaveOptionIndex)
+                guard canDownload, let optionIndex else { return }
+                onApplyAndDownload(normalizedSelection(), optionIndex)
                 dismiss()
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "arrow.down.circle.fill")
-                    Text(chosenIndices.isEmpty ? "先勾选图片" : "下载选中的 \(chosenIndices.count) 张")
+                    Text(choice.buttonTitle(pictures: chosenIndices.count, clips: selectedLiveCount,
+                                            isAvailable: optionIndex != nil))
                         .monospacedDigit()
                         .contentTransition(.numericText())
                         .animation(
@@ -282,7 +265,7 @@ struct GalleryPickerSheet: View {
             .buttonBorderShape(.roundedRectangle(radius: 14))
             .controlSize(.large)
             .tint(palette.accent)
-            .disabled(chosenIndices.isEmpty)
+            .disabled(!canDownload)
         }
         .padding(.horizontal, 16)
         .padding(.bottom, 12)
