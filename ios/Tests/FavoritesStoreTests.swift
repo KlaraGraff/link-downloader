@@ -116,14 +116,14 @@ final class FavoritesStoreTests: XCTestCase {
     func testRequestsRunInOrderAndASecondEditIsRefused() async throws {
         let service = MockFavorites()
         let store = FavoritesStore(service: service)
-        async let list: Void = store.refresh()
+        async let list = store.refresh()
         try await Task.sleep(for: .milliseconds(5))
         async let first = store.edit(FavoriteRequest(op: "rename", folder: 5, name: "名称"))
         try await Task.sleep(for: .milliseconds(5))
         let second = await store.edit(FavoriteRequest(op: "clear"))
         XCTAssertNotNil(second)
         let result = await first
-        await list
+        _ = await list
         XCTAssertNil(result)
         let ops = await service.requests.map(\.op)
         XCTAssertEqual(ops, ["list", "rename"])
