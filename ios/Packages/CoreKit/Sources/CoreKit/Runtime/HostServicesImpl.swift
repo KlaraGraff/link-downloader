@@ -27,6 +27,7 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
     private let pageFetcher: PageFetcher
     private let progressStore: any ProgressStore
     private let containerProbe: @Sendable (_ codec: String, _ width: Int, _ height: Int, _ fps: Double, _ isHDR: Bool) -> String
+    private let pictureEncoder: @Sendable (_ source: URL, _ target: URL) -> Bool
     private let progressThrottleInterval: Duration
     private let clock = ContinuousClock()
 
@@ -49,6 +50,7 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
         pageFetcher: PageFetcher = PageFetcher(),
         progressStore: any ProgressStore = FakeProgressStore(),
         containerProbe: (@Sendable (_ codec: String, _ width: Int, _ height: Int, _ fps: Double, _ isHDR: Bool) -> String)? = nil,
+        pictureEncoder: @escaping @Sendable (_ source: URL, _ target: URL) -> Bool = { _, _ in false },
         progressThrottleInterval: Duration = .milliseconds(250)
     ) {
         self.keychainStore = keychainStore
@@ -58,6 +60,7 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
         self.containerProbe = containerProbe ?? { codec, width, height, fps, isHDR in
             Self.defaultContainerProbe(codec: codec, width: width, height: height, fps: fps, isHDR: isHDR)
         }
+        self.pictureEncoder = pictureEncoder
         self.progressThrottleInterval = progressThrottleInterval
     }
 
@@ -454,6 +457,13 @@ public final class HostServicesImpl: HostServices, @unchecked Sendable {
             let isHDR = (payload["hdr"] as? Bool) ?? false
             let container = containerProbe(codec, width, height, fps, isHDR)
             return Self.encodeJSON(["container": container])
+
+        case HostCallbackKind.pictureEncode:
+            guard let source = payload["src"] as? String, let target = payload["dest"] as? String else {
+                return Self.encodeJSON(["ok": false, "error": "Missing picture paths"])
+            }
+            return Self.encodeJSON(["ok": pictureEncoder(
+                URL(fileURLWithPath: source), URL(fileURLWithPath: target))])
 
         case HostCallbackKind.jsAvailable:
             return Self.encodeJSON(["ok": jsRunner.isAvailable(), "available": jsRunner.isAvailable()])

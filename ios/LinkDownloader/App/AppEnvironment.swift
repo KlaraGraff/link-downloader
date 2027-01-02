@@ -308,7 +308,8 @@ final class AppEnvironment {
                     fps: fps,
                     isHDR: isHDR
                 )
-            }
+            },
+            pictureEncoder: { PictureCompactor.encode($0, to: $1) }
         )
 
         let resolvedPythonHome = pythonHome ?? CPythonHostTransport.defaultPythonHome()

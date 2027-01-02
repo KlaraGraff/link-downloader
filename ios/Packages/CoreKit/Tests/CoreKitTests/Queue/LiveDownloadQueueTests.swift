@@ -14,6 +14,32 @@ final class LiveDownloadQueueTests: XCTestCase {
         try await exerciseRestoredPhotosChoices(hasPlaceholder: true, unavailable: true)
     }
 
+    func testPicturePostKeepsItsNoteAndNamesWhatWasSaved() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths.temporary(root: root)
+        let note = "1 张图片保留原图，压缩后没有更小或无法安全转换"
+        let queue = LiveDownloadQueue(store: try GRDBDownloadStore(paths: paths), progressStore: LiveProgressStore(),
+            pythonRuntime: PhotoChoiceRuntime(gallery: true, note: note), mediaSaver: FakeMediaSaver(), library: FakeLibrary(),
+            backgroundTransfer: FakeBackgroundTransfer(),
+            netGuard: LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false),
+            preferencesStore: FakePreferencesStore(initial: AppPreferences(saveDestination: .photos)),
+            paths: paths, notifier: NoopNotifier())
+        let media = ParsedMedia(id: "test", key: "parse:1", videoKey: "Fixture:A", title: "A", platform: "Fixture",
+            sourceURL: "https://example.invalid/A", options: [MediaOption(id: 0, label: "图片", container: "jpg", kind: .gallery)])
+        _ = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+        try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .done }
+        let done = await queue.tasks().first
+        XCTAssertEqual(done?.note, note)
+
+        let files = ["a.jpg", "b.mp4", "c.heic"].map { URL(fileURLWithPath: $0) }
+        XCTAssertEqual(LiveDownloadQueue.gallerySummary(files: files, livePhotos: 3), "2 张图片、3 张实况照片、1 段实况视频")
+        XCTAssertEqual(LiveDownloadQueue.gallerySummary(files: [files[1]], livePhotos: 0), "1 段实况视频")
+        let outputs = [1, 2].map { SavedOutput(uri: "photos://\($0)", role: .image, format: "mp4", number: $0) }
+        XCTAssertEqual(LiveDownloadQueue.numbered(outputs, [3, 7]).map(\.number), [3, 7])
+        XCTAssertEqual(LiveDownloadQueue.numbered(outputs, []), outputs)
+    }
+
     private func exerciseRestoredPhotosChoices(hasPlaceholder: Bool, unavailable: Bool = false) async throws {
         for gallery in [false, true] {
             for choice: PhotosSaveChoice? in [.alreadySaved, .saveAgain, nil] {
@@ -2376,7 +2402,8 @@ private actor UncertainPhotos: PhotoLibraryBackend, PhotoReceiptLookup {
 
 private actor PhotoChoiceRuntime: PythonRuntime {
     let gallery: Bool
-    init(gallery: Bool) { self.gallery = gallery }
+    let note: String
+    init(gallery: Bool, note: String = "") { self.gallery = gallery; self.note = note }
     func start() async throws {}
     func preload() async throws -> RuntimeDiagnostics { await diagnostics() }
     func diagnostics() async -> RuntimeDiagnostics { RuntimeDiagnostics(pythonVersion: "3.13", ytdlpVersion: "test", extractorCount: 1, preloadDurationMs: 1, isReady: true) }
@@ -2390,7 +2417,7 @@ private actor PhotoChoiceRuntime: PythonRuntime {
             try Data([1]).write(to: url)
             return url.path
         }
-        let data: [String: Any] = ["files": files, "video_key": "Fixture:A", "title": "A", "gallery": gallery, "ext": "mp4"]
+        let data: [String: Any] = ["files": files, "video_key": "Fixture:A", "title": "A", "gallery": gallery, "ext": "mp4", "note": note]
         return String(decoding: try JSONSerialization.data(withJSONObject: ["ok": true, "data": data]), as: UTF8.self)
     }
 }

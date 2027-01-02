@@ -225,7 +225,81 @@ else:
                              "acodec": "mp4a.40.2", "protocol": "https"}]}
         options = ab._phone_options(post)[1]
         self.assertEqual(options[0].kind, "gallery")
-        self.assertFalse([o.label for o in options if o.convert == "photo_movie" or o.format.endswith("+compressed")])
+        self.assertFalse([o.label for o in options if o.convert == "photo_movie"])
+        rows = {row["save"] + str(row["compressed"]) for row in ab._option_rows(post, options)}
+        self.assertEqual(rows & {"图片False", "图片True"}, {"图片False", "图片True"})
+
+    def test_live_photo_parts_are_also_saved_alone_when_asked(self):
+        jobs = [(1, [], {}, "jpg", False), (1, [], {}, "mp4", True), (2, [], {}, "jpg", False)]
+        files = ["1.jpg", "1.mp4", "2.jpg"]
+        for image, video, alone in ((False, False, ["2.jpg"]), (True, False, ["1.jpg", "2.jpg"]),
+                                    (False, True, ["1.mp4", "2.jpg"]), (True, True, files)):
+            with self.subTest(image=image, video=video):
+                numbers: list[int] = []
+                self.assertEqual(ios_bridge._ios_join_motion(jobs, files, numbers, keep_image=image, keep_video=video), files)
+                self.assertEqual(ios_bridge._tls.live_pairs, [{"photo": "1.jpg", "video": "1.mp4"}])
+                self.assertEqual(ios_bridge._tls.standalone_files, alone)
+                self.assertEqual(numbers, [1, 1, 2])
+
+    def _save_gallery(self, fmt, encode, pick=""):
+        """Runs the shared download and the app's own step after it; the network and ImageIO are stand-ins."""
+        self._init_bridge()
+        ab = ios_bridge._ensure_bridge()
+        from unittest import mock
+
+        from app import core
+        site = "https://example.invalid/"
+        info = {"id": "g", "title": "p", "extractor_key": "Generic", "formats": [], "vd_gallery": [
+            {"url": site + "1.jpg", "ext": "jpg", "live": {"url": site + "1.mp4", "ext": "mp4"}},
+            {"url": site + "2.jpg", "ext": "jpg"}]}
+        options = [o for o in ab._phone_options(info)[1] if o.format == fmt]
+        self.assertEqual(len(options), 1, fmt)
+
+        def fetch(_ydl, urls, _headers, path, on_bytes, _stop):
+            Path(path).write_bytes((b"\0\0\0\x18ftypmp42" if path.endswith("mp4") else b"\xff\xd8\xff") + b"x" * 900)
+            return 900, path
+
+        key = "TestSave:" + fmt
+        with parse_results._lock:
+            parse_results._infos[key] = (info, options)
+        try:
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(core, "fetch_file", fetch), \
+                    mock.patch.object(ios_bridge, "_ensure_jsc_registered"):
+                ios_bridge._set_host_call_for_test(encode)
+                res = ios_bridge._fn_download({"key": key, "index": 0, "out_dir": tmp, "pick": pick, "want_subs": False})
+                self.assertNotIn("error", res)
+                paths = res["files"] + [p[k] for p in res.get("live_pairs") or [] for k in ("photo", "video")]
+                self.assertTrue(all(os.path.isfile(p) for p in paths), paths)
+                return res, [os.path.relpath(p, tmp) for p in res["files"]], [
+                    os.path.relpath(p["photo"], tmp) for p in res.get("live_pairs") or []]
+        finally:
+            ios_bridge._set_host_call_for_test(None)
+            with parse_results._lock:
+                parse_results._infos.pop(key, None)
+
+    @staticmethod
+    def _shrink(kind, raw):
+        if kind != "picture.encode":
+            return json.dumps({"ok": False})
+        Path(json.loads(raw)["dest"]).write_bytes(b"\xff\xd8\xffsmall")
+        return json.dumps({"ok": True})
+
+    def test_smaller_copies_replace_the_photo_of_a_live_photo_too(self):
+        res, files, photos = self._save_gallery("gallery+motion+compressed", self._shrink)
+        self.assertEqual((files, photos), (["encoded/p_02.jpg"], ["encoded/p_01.jpg"]))
+        self.assertEqual((res["numbers"], res["live_pairs"][0]["number"], res["note"]), ([2], 1, ""))
+        res, files, photos = self._save_gallery("gallery+live+motion+compressed", self._shrink)
+        self.assertEqual((files, photos), (["encoded/p_01.jpg", "p_01.mp4", "encoded/p_02.jpg"], ["encoded/p_01.jpg"]))
+        self.assertEqual(res["numbers"], [1, 1, 2])
+
+    def test_pictures_that_cannot_shrink_stay_original_and_say_so(self):
+        res, files, photos = self._save_gallery("gallery+motion+compressed", lambda *_a: json.dumps({"ok": False}))
+        self.assertEqual((files, photos), (["p_02.jpg"], ["p_01.jpg"]))
+        self.assertIn("2 张图片保留原图", res["note"])
+
+    def test_video_only_saves_no_picture(self):
+        res, files, photos = self._save_gallery("gallery+video", self._shrink)
+        self.assertEqual((files, photos, res["numbers"]), (["p_01.mp4"], [], [1]))
 
     def test_unsupported_links_get_a_plain_card(self):
         self._init_bridge()

@@ -489,6 +489,53 @@ final class HomeAndTasksTests: XCTestCase {
         XCTAssertEqual(record?.pickedImageIndices, [1, 4])
     }
 
+    /// Upstream's 13 options of a post with Live Photos, in its order.
+    private static let liveOptions: [MediaOption] = {
+        let rows = [("图片 + 视频", false), ("图片", false), ("图片 + 视频", true), ("图片", true),
+                    ("动态照片", false), ("动态照片", true), ("视频", false),
+                    ("图片 + 动态照片", false), ("图片 + 动态照片", true), ("视频 + 动态照片", false), ("视频 + 动态照片", true),
+                    ("图片 + 视频 + 动态照片", false), ("图片 + 视频 + 动态照片", true)]
+        return rows.enumerated().map {
+            MediaOption(id: $0, label: $1.0, container: "jpg", kind: .gallery, gallerySaveLabel: $1.0, isCompressed: $1.1)
+        } + [MediaOption(id: 13, label: "仅音频", container: "m4a", kind: .audio)]
+    }()
+
+    func testGallerySaveChoiceFindsTheOptionWithExactlyTheseParts() {
+        let options = Self.liveOptions
+        for (index, option) in options.enumerated() where option.kind == .gallery {
+            XCTAssertEqual(GallerySaveChoice(options: options, selected: index).optionIndex(in: options), index)
+        }
+        var choice = GallerySaveChoice(options: options, selected: 13)
+        XCTAssertEqual(choice.optionIndex(in: options), 0, "sound on the card starts with the original pictures")
+        choice.isCompressed = true
+        choice.parts = [.video]
+        XCTAssertEqual(choice.optionIndex(in: options), 6, "a clip has no smaller copy")
+        choice.parts = [.video, .motion]
+        XCTAssertEqual(choice.optionIndex(in: options), 10)
+        choice.parts = []
+        XCTAssertNil(choice.optionIndex(in: options))
+    }
+
+    func testFormatListShowsOneRowForThePicturesOfAPostWithLivePhotos() {
+        func media(live: Bool) -> ParsedMedia {
+            ParsedMedia(id: "g", key: "g", title: "t", platform: "", sourceURL: "https://example.invalid", options: Self.liveOptions,
+                        galleryImages: [GalleryImageItem(index: 1, thumbnailURL: "", isLivePhoto: live, originalURL: "")])
+        }
+        XCTAssertEqual(media(live: true).formatRows(selected: 5), [5, 13])
+        XCTAssertEqual(media(live: true).formatRows(selected: 13), [0, 13])
+        XCTAssertEqual(media(live: false).formatRows(selected: 0).count, 14)
+    }
+
+    func testGalleryVideoOnlyNeedsALivePhoto() {
+        var choice = GallerySaveChoice(options: Self.liveOptions, selected: 6)
+        XCTAssertFalse(choice.canDownload(pictures: 2, clips: 0, isAvailable: true))
+        XCTAssertEqual(choice.buttonTitle(pictures: 2, clips: 0, isAvailable: true), "所选图片没有实况视频")
+        XCTAssertEqual(choice.buttonTitle(pictures: 2, clips: 1, isAvailable: true), "下载 1 段实况视频")
+        choice.parts = [.image]
+        XCTAssertTrue(choice.canDownload(pictures: 2, clips: 0, isAvailable: true))
+        XCTAssertFalse(choice.canDownload(pictures: 0, clips: 0, isAvailable: true))
+    }
+
     // MARK: 5. A tap on the cover opens the downloaded file
 
     private struct FileSaver: MediaSaver {

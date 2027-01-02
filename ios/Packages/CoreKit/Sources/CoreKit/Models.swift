@@ -158,6 +158,7 @@ public enum PythonBridgeFunction {
 public enum HostCallbackKind {
     public static let cryptoEncrypt = "crypto.encrypt"
     public static let cryptoDecrypt = "crypto.decrypt"
+    public static let pictureEncode = "picture.encode"
     public static let capsContainerFor = "caps.container_for"
     public static let jsAvailable = "js.available"
     public static let jsEvaluate = "js.evaluate"
@@ -188,6 +189,8 @@ public struct MediaOption: Identifiable, Sendable, Equatable, Codable {
     public let resolution: Int
     public let streamCount: Int
     public let gallerySaveLabel: String
+    /// The smaller copy of a picture post, in place of the original pictures.
+    public let isCompressed: Bool
 
     public init(
         id: Int,
@@ -198,7 +201,8 @@ public struct MediaOption: Identifiable, Sendable, Equatable, Codable {
         kind: MediaOptionKind = .video,
         resolution: Int = 0,
         streamCount: Int = 1,
-        gallerySaveLabel: String = ""
+        gallerySaveLabel: String = "",
+        isCompressed: Bool = false
     ) {
         self.id = id
         self.label = label
@@ -209,6 +213,7 @@ public struct MediaOption: Identifiable, Sendable, Equatable, Codable {
         self.resolution = resolution
         self.streamCount = streamCount
         self.gallerySaveLabel = gallerySaveLabel
+        self.isCompressed = isCompressed
     }
 
     /// Compact label matching Android `QualityOpt.short` (drops bitrate when size is known).

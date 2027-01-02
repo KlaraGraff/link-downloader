@@ -25,6 +25,8 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+import ios_pictures  # type: ignore[import-not-found]
+
 try:
     import _ldhost  # type: ignore[import-not-found]
 except ImportError:
@@ -465,7 +467,7 @@ def _register_ios_jsc_provider(js_engine: _Js) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _ios_join_motion(jobs, files, numbers=None, _compact=None, stopped=None, **_kinds):
+def _ios_join_motion(jobs, files, numbers=None, _compact=None, stopped=None, *, keep_image=False, keep_video=False, **_kinds):
     """Records (photo, video) pairs for iOS Live Photos instead of synthesizing Google Motion Photo.
 
     Same contract as upstream `bridge_download._join_motion`: returns the kept files and, when `numbers`
@@ -474,27 +476,8 @@ def _ios_join_motion(jobs, files, numbers=None, _compact=None, stopped=None, **_
         import bridge_download  # type: ignore[import-not-found]
 
         raise bridge_download._Cancelled()
-    photo_by_idx: dict[Any, str] = {}
-    paired_photo_paths: set[str] = set()
-    paired_video_paths: set[str] = set()
-    live_pairs: list[dict[str, str]] = []
-
-    for job, path in zip(jobs, files):
-        if not path:
-            continue
-        item_idx = job[0]
-        is_live_video = bool(job[4])
-        if not is_live_video:
-            photo_by_idx[item_idx] = path
-        elif item_idx in photo_by_idx:
-            photo_path = photo_by_idx[item_idx]
-            live_pairs.append({"photo": photo_path, "video": path})
-            paired_photo_paths.add(photo_path)
-            paired_video_paths.add(path)
-
-    kept = [(job[0], p) for job, p in zip(jobs, files) if p]
-    standalone = [(n, p) for n, p in kept if p not in paired_photo_paths and p not in paired_video_paths]
-    _tls.live_pairs = live_pairs
+    kept, _tls.live_pairs, standalone = ios_pictures.pair_up(jobs, files, keep_image, keep_video)
+    _tls.kept_files = kept
     _tls.standalone_files = [p for _n, p in standalone]
     _tls.standalone_numbers = [n for n, _p in standalone]
     if numbers is not None:
@@ -512,6 +495,7 @@ def _install_motion_patch() -> None:
 
     bridge_download._join_motion = _ios_join_motion
     ab._join_motion = _ios_join_motion
+    ios_pictures.install(bridge_download, _host_call)
     _motion_patched = True
 
 
@@ -583,8 +567,8 @@ def _install_unsupported_patch() -> None:
         shared = bridge_formats._usable
 
         def usable(info: Any, opt: Any) -> bool:
-            # The download queue cannot make MP3 files or photo videos, and nothing here shrinks a picture.
-            if opt.convert in ("mp3", "photo_movie") or opt.kind == "gallery" and opt.format.endswith("+compressed"):
+            # The download queue cannot make MP3 files or photo videos.
+            if opt.convert in ("mp3", "photo_movie"):
                 return False
             return shared(info, opt)
 
@@ -1455,8 +1439,8 @@ def _fn_download(args: dict[str, Any]) -> Any:
     try:
         res = _parse_json_str(ab.download(key, index, out_dir, cb, want_subs, pick))
         if isinstance(res, dict) and _tls.live_pairs:
-            res["live_pairs"] = _tls.live_pairs
-            res["files"] = list(_tls.standalone_files or [])
+            res["live_pairs"], res["files"] = ios_pictures.renamed(
+                _tls.kept_files, res.get("files") or [], _tls.live_pairs, _tls.standalone_files or [])
             res["numbers"] = list(_tls.standalone_numbers or [])
             # Upstream counts every pair kept as two files as a failed merge. Here the pair becomes a Live Photo.
             res["note"] = "。".join(s for s in str(res.get("note") or "").split("。") if "组实况无法安全合成" not in s)

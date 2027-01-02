@@ -1108,7 +1108,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                 failedDuringDownload = false
                 try await completeGalleryPipeline(taskID: taskID, record: activeRecord, handle: nil,
                     files: gallery.files, livePairs: gallery.pairs, title: gallery.title,
-                    tag: gallery.tag, usedIndex: gallery.index, imageCount: gallery.count)
+                    tag: gallery.tag, usedIndex: gallery.index,
+                    numbers: [], note: gallery.note, imageCount: gallery.count)
                 await progressStore.remove(taskID: taskID)
                 return false
             }
@@ -1233,6 +1234,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                     title: resolvedTitle,
                     tag: resolvedTag,
                     usedIndex: usedIndex,
+                    numbers: (response.numbers ?? []) + (response.live_pairs ?? []).compactMap(\.number),
+                    note: response.note,
                     imageCount: response.images ?? response.count ?? max(files.count, response.live_pairs?.count ?? 0)
                 )
                 finalStatus = .done
@@ -1722,6 +1725,8 @@ public actor LiveDownloadQueue: DownloadQueue {
         title: String,
         tag: String,
         usedIndex: Int,
+        numbers: [Int],
+        note: String?,
         imageCount: Int
     ) async throws {
         if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
@@ -1733,7 +1738,7 @@ public actor LiveDownloadQueue: DownloadQueue {
 
         let gallery = GallerySave(taskID: taskID, mediaKey: record.mediaKey, source: record.sourceURL,
                                   title: title, tag: tag, index: usedIndex, count: imageCount,
-                                  files: files, pairs: livePairs)
+                                  files: files, pairs: livePairs, note: note)
         try JSONEncoder().encode(gallery).write(to: workDir.appendingPathComponent(".gallery-save.json"), options: .atomic)
 
         let safeTitle = mediaSaver.safeFilename(title, maxLength: 40)
@@ -1753,7 +1758,8 @@ public actor LiveDownloadQueue: DownloadQueue {
             downloadedBytes: saved.fileSizeBytes,
             totalBytes: saved.fileSizeBytes,
             savedURI: saved.primaryURI,
-            savedWhere: saved.locationDescription
+            savedWhere: saved.locationDescription,
+            note: note?.isEmpty == false ? note : nil
         )
         pausingIDs.remove(taskID)
         cancellingIDs.remove(taskID)
@@ -1761,7 +1767,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         if let handle {
             try? await library.recordDownload(mediaKey: handle, optionIndex: usedIndex,
                                               savedURI: saved.primaryURI, sizeBytes: saved.fileSizeBytes, qualitySuffix: "",
-                                              outputs: saved.outputs)
+                                              outputs: saved.outputs.map { Self.numbered($0, numbers) })
         }
 
         await cleanupWorkArtifacts(for: record)
@@ -1780,13 +1786,26 @@ public actor LiveDownloadQueue: DownloadQueue {
             downloadedBytes: saved.fileSizeBytes,
             totalBytes: saved.fileSizeBytes,
             savedURI: saved.primaryURI,
-            savedWhere: saved.locationDescription
+            savedWhere: saved.locationDescription,
+            note: note?.isEmpty == false ? note : nil
         )
 
         if let doneRecord = tasksByID[taskID] {
-            let toast = "✓ 已保存 \(max(1, imageCount)) 张图片到\(saved.locationDescription)"
+            let toast = "✓ 已保存 \(Self.gallerySummary(files: files, livePhotos: livePairs.count))到\(saved.locationDescription)"
             broadcast(.taskCompleted(doneRecord, toastMessage: toast))
         }
+    }
+
+    /// Each output's place in the post, which the history's label depends on.
+    static func numbered(_ outputs: [SavedOutput], _ numbers: [Int]) -> [SavedOutput] {
+        guard outputs.count == numbers.count else { return outputs }
+        return zip(outputs, numbers).map { SavedOutput(uri: $0.uri, role: $0.role, format: $0.format, number: $1) }
+    }
+
+    static func gallerySummary(files: [URL], livePhotos: Int) -> String {
+        let clips = files.filter { ["mp4", "mov", "webm"].contains($0.pathExtension.lowercased()) }.count
+        let parts = [(files.count - clips, "张图片"), (livePhotos, "张实况照片"), (clips, "段实况视频")]
+        return parts.filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: "、")
     }
 
     private static func isMissingParsedInfoError(_ error: Error) -> Bool {
@@ -1813,7 +1832,7 @@ public actor LiveDownloadQueue: DownloadQueue {
         return RawDownloadResult(
             extractAudio: plan.extractAudio, audioOnly: plan.audioOnly, video_key: plan.videoKey,
             files: files.map(\.path), subs: nil, title: plan.title, tag: plan.tag, index: plan.index, fallback: nil,
-            ext: files.count == 1 ? files[0].pathExtension : "mp4", note: note, gallery: nil, count: nil, images: nil,
+            ext: files.count == 1 ? files[0].pathExtension : "mp4", note: note, gallery: nil, count: nil, images: nil, numbers: nil,
             gif: plan.gifMaxBytes, live_pairs: nil, error: nil, cancelled: nil
         )
     }
@@ -2402,6 +2421,7 @@ private struct GallerySave: Codable {
     let count: Int
     let files: [URL]
     let pairs: [LivePhotoPairPath]
+    let note: String?
 
     static func load(for record: DownloadTaskRecord, in directory: URL) throws -> Self? {
         let url = directory.appendingPathComponent(".gallery-save.json")
@@ -2422,7 +2442,7 @@ private struct GallerySave: Codable {
         }
         return Self(taskID: taskID, mediaKey: mediaKey, source: source, title: title, tag: tag, index: index,
                     count: count, files: files.map(move),
-                    pairs: pairs.map { LivePhotoPairPath(photoURL: move($0.photoURL), videoURL: move($0.videoURL)) })
+                    pairs: pairs.map { LivePhotoPairPath(photoURL: move($0.photoURL), videoURL: move($0.videoURL)) }, note: note)
     }
 }
 
@@ -2484,6 +2504,7 @@ private struct RawDownloadResult: Decodable {
     let gallery: Bool?
     let count: Int?
     let images: Int?
+    let numbers: [Int]?
     let gif: Int?
     let live_pairs: [RawLivePhotoPair]?
     let error: String?
@@ -2499,6 +2520,7 @@ private struct RawSubtitleItem: Codable, Sendable {
 private struct RawLivePhotoPair: Decodable {
     let photo: String
     let video: String
+    let number: Int?
 }
 
 private struct RawCoverResult: Decodable {

@@ -300,7 +300,8 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
                 kind: kind,
                 resolution: res,
                 streamCount: streams,
-                gallerySaveLabel: save
+                gallerySaveLabel: save,
+                isCompressed: PythonBridgeJSON.boolValue(opt["compressed"]) ?? false
             )
         }
 

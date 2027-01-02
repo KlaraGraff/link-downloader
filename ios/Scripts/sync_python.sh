@@ -289,7 +289,7 @@ if [[ ! -f "$BUNDLED_FILE" ]] || [[ "$(cat "$BUNDLED_FILE")" != "$BUNDLED_CONTEN
 fi
 
 # 3. Sync the Android bridge modules (android_bridge.py imports parse_results, bridge_*.py, ...),
-#    ios_bridge.py, and ios_help.py
+#    and the app's own ios_*.py modules
 BRIDGE_DIR="$REPO_ROOT/android/app/src/main/python"
 ANDROID_BRIDGE="$BRIDGE_DIR/android_bridge.py"
 IOS_BRIDGE="$IOS_DIR/LinkDownloader/Python/ios_bridge.py"
@@ -309,8 +309,9 @@ fi
 for src_file in "$BRIDGE_DIR"/*.py; do
   rsync -rtu "$src_file" "$SRC_DIR/$(basename "$src_file")"
 done
-rsync -rtu "$IOS_BRIDGE" "$SRC_DIR/ios_bridge.py"
-rsync -rtu "$IOS_HELP" "$SRC_DIR/ios_help.py"
+for src_file in "$IOS_DIR/LinkDownloader/Python"/ios_*.py; do
+  rsync -rtu "$src_file" "$SRC_DIR/$(basename "$src_file")"
+done
 
 if [[ "$SOURCES_ONLY" -eq 1 ]]; then
   echo "sync_python.sh: staged sources only -> $SRC_DIR"

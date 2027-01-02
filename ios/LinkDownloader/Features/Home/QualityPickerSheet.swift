@@ -17,7 +17,8 @@ struct QualityPickerSheet: View {
         NavigationStack {
             List {
                 Section {
-                    ForEach(Array(media.options.enumerated()), id: \.offset) { index, option in
+                    ForEach(media.formatRows(selected: selectedIndex), id: \.self) { index in
+                        let option = media.options[index]
                         Button {
                             selectionTriggerCount += 1
                             onSelect(index)

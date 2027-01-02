@@ -217,7 +217,7 @@ struct ResultCardView: View {
             }
 
             // Gallery preview strip (multi-image posts)
-            if media.galleryImages.count > 1 {
+            if !media.galleryImages.isEmpty {
                 galleryStrip(media: media, pickedImages: pickedImages)
             }
 
@@ -375,7 +375,7 @@ struct ResultCardView: View {
     private func galleryStrip(media: ParsedMedia, pickedImages: Set<Int>?) -> some View {
         let previewItems = Array(media.galleryImages.prefix(4))
         let remaining = max(0, media.galleryImages.count - previewItems.count)
-        let label = pickedImages.map { "已选 \($0.count)/\(media.galleryImages.count) 张 · 改选" } ?? "选择图片（共 \(media.galleryImages.count) 张）"
+        let label = pickedImages.map { "已选 \($0.count)/\(media.galleryImages.count) 张 · 改选" } ?? (media.galleryImages.count == 1 ? "预览与保存" : "选择图片（共 \(media.galleryImages.count) 张）")
 
         return Button(action: onOpenGalleryPicker) {
             HStack(spacing: 6) {
