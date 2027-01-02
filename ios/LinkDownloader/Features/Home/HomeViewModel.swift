@@ -11,6 +11,7 @@ enum HomeCardState: Equatable, Sendable {
     case video(ParsedMedia, selectedOptionIndex: Int, pickedImages: Set<Int>?)
     case playlist(PlaylistSheet)
     case error(ParseErrorInfo)
+    case paused
 }
 
 /// One parsed link card displayed in `HomeView`.
@@ -32,6 +33,14 @@ final class HomeResultCard: Identifiable {
     /// Set while a download is being added, so another tap can't add it twice.
     var isEnqueuing = false
     var isSavingCover: Bool = false
+    /// False for a link from a list: its own collection is not looked up.
+    var probesCollection = true
+    /// Download by this resolution as soon as it is parsed (0 = highest).
+    var autoResolution: Int?
+    /// Set once its request is sent.
+    var hasBegun = false
+    /// Ends the current run: its late answer no longer counts.
+    @ObservationIgnored var endRun: (() -> Void)?
 
     init(
         id: String = UUID().uuidString,
@@ -261,7 +270,7 @@ enum HomeFormatting {
     }
 }
 
-/// Thread-safe set of currently live card IDs so `onNote` callbacks never block on MainActor.
+/// Thread-safe set of the runs that still count (one card can be parsed several times) so `onNote` callbacks never block on MainActor.
 private final class ActiveCardRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var ids: Set<String> = []
@@ -336,6 +345,9 @@ final class HomeViewModel {
     private var batchCounter: Int = 0
     private var activeParseBatches: Int = 0
     private var isEnqueuingAll = false
+    private var runCounter = 0
+    private let parseSlots = AsyncSemaphore(limit: HomeViewModel.maxConcurrentVideoParses)
+    private let slowParseSlots = AsyncSemaphore(limit: 1)
     var isBatchQualityPresented = false
     private(set) var savedNotice: SavedNotice?
 
@@ -546,7 +558,7 @@ final class HomeViewModel {
         return .none(reason: reason)
     }
 
-    func submitVideoURLs(_ urls: [String], probeCollection: Bool = true) async {
+    func submitVideoURLs(_ urls: [String], probeCollection: Bool = true, autoResolution: Int? = nil) async {
         let cleaned = urls
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -573,70 +585,87 @@ final class HomeViewModel {
                 orderInBatch: offset,
                 state: .parsing(waitingInQueue: false, note: "")
             )
-            activeCardRegistry.insert(card.id)
+            card.probesCollection = probeCollection
+            card.autoResolution = autoResolution
             newCards.append(card)
         }
         cards.insert(contentsOf: newCards, at: 0)
         revealedCardID = newCards.first?.id
 
-        // Dispatch parsing concurrently (capped at `maxConcurrentVideoParses`) so the backend parse pool works in parallel.
-        await parseCardsConcurrently(newCards, probeCollection: probeCollection)
+        await parseAll(newCards)
     }
 
     func retryCard(id: String) async {
-        guard let card = cards.first(where: { $0.id == id }) else { return }
-        activeCardRegistry.insert(card.id)
-        let needsQueue = await parseService.needsQueue(url: card.sourceURL)
-        card.state = .parsing(waitingInQueue: needsQueue, note: needsQueue ? "排队中…" : "")
-        await parseCard(card, probeCollection: true)
+        guard let card = cards.first(where: { $0.id == id }), !card.isParsing else { return }
+        await lookAgain([card])
     }
 
     func retryAllFailed() async {
-        let retryCards = cards.filter { card in
-            if case .error(let info) = card.state, !info.isDead {
-                return true
-            }
+        await lookAgain(cards.filter { card in
+            if case .error(let info) = card.state { return !info.isDead }
             return false
-        }
-        guard !retryCards.isEmpty else { return }
-        for card in retryCards {
-            activeCardRegistry.insert(card.id)
-            card.state = .parsing(waitingInQueue: false, note: "")
-        }
-        await parseCardsConcurrently(retryCards, probeCollection: true)
+        })
     }
 
-    private func parseCardsConcurrently(_ targetCards: [HomeResultCard], probeCollection: Bool) async {
-        let limit = max(1, Self.maxConcurrentVideoParses)
+    // MARK: - Pausing
+
+    var pausableCount: Int { cards.filter(\.isParsing).count }
+    var queuedCount: Int { cards.filter { $0.isParsing && !$0.hasBegun }.count }
+    var pausedCount: Int { cards.filter { $0.state == .paused }.count }
+
+    func pauseParsing(cardID: String? = nil) {
+        for card in cards where cardID == nil || card.id == cardID { card.pause() }
+    }
+
+    func resumeParsing() async {
+        await lookAgain(cards.filter { $0.state == .paused })
+    }
+
+    /// The user wants another try.
+    private func lookAgain(_ list: [HomeResultCard]) async {
+        let all = list.filter { !$0.isParsing }
+        guard !all.isEmpty else { return }
+        activeParseBatches += 1
+        isProcessingInput = true
+        defer {
+            activeParseBatches -= 1
+            isProcessingInput = activeParseBatches > 0
+        }
+        await parseAll(all)
+    }
+
+    private func startRun(_ card: HomeResultCard) -> String {
+        card.endRun?()
+        runCounter += 1
+        let run = "\(card.id)#\(runCounter)"
+        activeCardRegistry.insert(run)
+        card.endRun = { [activeCardRegistry, parseService] in
+            activeCardRegistry.remove(run)
+            Task { await parseService.cancel(cardID: run) }
+        }
+        card.hasBegun = false
+        card.state = .parsing(waitingInQueue: false, note: "")
+        return run
+    }
+
+    private func parseAll(_ list: [HomeResultCard]) async {
+        let runs = list.map { (card: $0, run: startRun($0)) }
         await withTaskGroup(of: Void.self) { group in
-            var nextIndex = 0
-            let initialCount = min(limit, targetCards.count)
-            while nextIndex < initialCount {
-                let card = targetCards[nextIndex]
-                nextIndex += 1
-                group.addTask { [weak self] in
-                    await self?.parseCardIfActive(card, probeCollection: probeCollection)
-                }
-            }
-            while await group.next() != nil {
-                guard nextIndex < targetCards.count else { continue }
-                let card = targetCards[nextIndex]
-                nextIndex += 1
-                group.addTask { [weak self] in
-                    await self?.parseCardIfActive(card, probeCollection: probeCollection)
-                }
+            for (card, run) in runs {
+                // On the main actor from the start, so that the cards keep their order.
+                group.addTask { @MainActor [weak self] in await self?.ask(card, run: run) }
             }
         }
     }
 
-    private func parseCardIfActive(_ card: HomeResultCard, probeCollection: Bool) async {
-        guard activeCardRegistry.contains(card.id) else { return }
-        let needsQueue = await parseService.needsQueue(url: card.sourceURL)
-        guard activeCardRegistry.contains(card.id) else { return }
-        if needsQueue, case .parsing = card.state {
-            card.state = .parsing(waitingInQueue: true, note: "排队中（需逐个解析）")
-        }
-        await parseCard(card, probeCollection: probeCollection)
+    private func ask(_ card: HomeResultCard, run: String) async {
+        let isSlow = await parseService.needsQueue(url: card.sourceURL)
+        guard activeCardRegistry.contains(run) else { return }
+        if isSlow { card.state = .parsing(waitingInQueue: true, note: "排队中（需逐个解析）") }
+        let slots = isSlow ? slowParseSlots : parseSlots
+        do { try await slots.acquire() } catch { return }
+        await parseCard(card, run: run)
+        await slots.release()
     }
 
     /// Copies a local `.torrent` file into the app cache directory off the main thread and hands its path to `panEngine`.
@@ -650,7 +679,7 @@ final class HomeViewModel {
     }
 
     func removeCard(id: String, animation: Animation? = nil) async {
-        activeCardRegistry.remove(id)
+        cards.first { $0.id == id }?.endRun?()
         let applyRemoval = {
             self.cards.removeAll { $0.id == id }
             if self.activeQualityCardID == id { self.activeQualityCardID = nil }
@@ -663,20 +692,15 @@ final class HomeViewModel {
         } else {
             applyRemoval()
         }
-        await parseService.cancel(cardID: id)
     }
 
     func clearAllCards() async {
-        let ids = cards.map(\.id)
-        activeCardRegistry.removeAll()
+        cards.forEach { $0.endRun?() }
         cards.removeAll()
         activeQualityCardID = nil
         activeGalleryCardID = nil
         activeClipCardID = nil
         activeCommentsCardID = nil
-        for id in ids {
-            await parseService.cancel(cardID: id)
-        }
     }
 
     // MARK: - Option / Gallery / Clip / Enqueue
@@ -803,20 +827,9 @@ final class HomeViewModel {
         guard !urls.isEmpty else { return 0 }
 
         let beforeIDs = Set(cards.map(\.id))
-        await submitVideoURLs(urls, probeCollection: false)
-
-        guard autoDownload else { return 0 }
-        var enqueuedCount = 0
-        let addedCards = cards.filter { !beforeIDs.contains($0.id) }
-        for card in addedCards {
-            guard case .video(let media, _, _) = card.state else { continue }
-            let chosenIndex = HomeFormatting.bestOptionIndex(in: media.options, maxResolution: targetMaxResolution)
-            selectOption(cardID: card.id, optionIndex: chosenIndex)
-            if (try? await enqueueCard(cardID: card.id, optionIndex: chosenIndex)) != nil {
-                enqueuedCount += 1
-            }
-        }
-        return enqueuedCount
+        // A card the user paused downloads later, when it is parsed.
+        await submitVideoURLs(urls, probeCollection: false, autoResolution: autoDownload ? targetMaxResolution : nil)
+        return cards.filter { !beforeIDs.contains($0.id) && $0.enqueuedCount > 0 }.count
     }
 
     // MARK: - Open Downloaded File
@@ -957,74 +970,86 @@ final class HomeViewModel {
 
     // MARK: - Internal Parse Execution
 
-    private func updateParsingNote(cardID: String, note: String) {
-        guard let card = cards.first(where: { $0.id == cardID }),
-              case .parsing = card.state else { return }
-        card.state = .parsing(waitingInQueue: false, note: note)
+    private func parseCard(_ card: HomeResultCard, run: String) async {
+        let registry = activeCardRegistry
+        guard registry.contains(run) else { return }
+        card.hasBegun = true
+        card.state = .parsing(waitingInQueue: false, note: "")
+        let onNote: @Sendable (String) -> Bool = { text in
+            let alive = registry.contains(run)
+            if alive {
+                Task { @MainActor in
+                    guard registry.contains(run), card.isParsing else { return }
+                    card.state = .parsing(waitingInQueue: false, note: text)
+                }
+            }
+            return alive
+        }
+        let (url, probe) = (card.sourceURL, card.probesCollection)
+        do {
+            let outcome = try await parseService.parseOutcome(url: url, probeCollection: probe, cardID: run, onNote: onNote)
+            guard registry.contains(run) else { return }
+            finishRun(card, run)
+            await show(outcome, in: card)
+        } catch {
+            guard registry.contains(run) else { return }
+            if case PythonBridgeError.cancelled = error { return } // removed or paused
+            let info = error as? ParseErrorInfo ?? ParseErrorInfo(title: "解析失败", body: error.localizedDescription)
+            finishRun(card, run)
+            card.state = .error(info)
+        }
     }
 
-    private func parseCard(_ card: HomeResultCard, probeCollection: Bool) async {
-        let cardID = card.id
-        let registry = activeCardRegistry
-        do {
-            let outcome = try await parseService.parseOutcome(
-                url: card.sourceURL,
-                probeCollection: probeCollection,
-                cardID: cardID,
-                onNote: { [weak self] text in
-                    let alive = registry.contains(cardID)
-                    if alive {
-                        Task { @MainActor [weak self] in
-                            self?.updateParsingNote(cardID: cardID, note: text)
-                        }
-                    }
-                    return alive
-                }
-            )
-            guard activeCardRegistry.contains(cardID) else { return }
+    private func finishRun(_ card: HomeResultCard, _ run: String) {
+        activeCardRegistry.remove(run)
+        card.endRun = nil
+    }
 
-            switch outcome {
-            case .video(let media):
-                card.state = .video(media, selectedOptionIndex: 0, pickedImages: nil)
-                prefetchCovers(for: [media])
-            case .multipleVideos(let list):
-                prefetchCovers(for: list)
-                if let first = list.first {
-                    card.state = .video(first, selectedOptionIndex: 0, pickedImages: nil)
-                }
-                if let anchorIndex = cards.firstIndex(where: { $0.id == cardID }) {
-                    var extras: [HomeResultCard] = []
-                    for (offset, extra) in list.dropFirst().enumerated() {
-                        let extraCard = HomeResultCard(
-                            sourceURL: extra.sourceURL,
-                            batchNumber: card.batchNumber,
-                            orderInBatch: card.orderInBatch + offset + 1,
-                            state: .video(extra, selectedOptionIndex: 0, pickedImages: nil)
-                        )
-                        activeCardRegistry.insert(extraCard.id)
-                        extras.append(extraCard)
-                    }
-                    cards.insert(contentsOf: extras, at: anchorIndex + 1)
-                }
-            case .playlist(let sheet):
-                card.state = .playlist(sheet)
-            case .videosAndPlaylist(let list, let sheet):
-                prefetchCovers(for: list)
-                if let first = list.first {
-                    card.state = .video(first, selectedOptionIndex: 0, pickedImages: nil)
-                } else {
-                    card.state = .playlist(sheet)
-                }
-                activeEpisodeSheet = sheet
+    private func show(_ outcome: ParseOutcome, in card: HomeResultCard) async {
+        var videos: [ParsedMedia] = []
+        var playlist: PlaylistSheet?
+        switch outcome {
+        case .video(let media): videos = [media]
+        case .multipleVideos(let list): videos = list
+        case .playlist(let sheet):
+            card.state = .playlist(sheet)
+            return
+        case .videosAndPlaylist(let list, let sheet): (videos, playlist) = (list, sheet)
+        }
+        prefetchCovers(for: videos)
+        var shown: [HomeResultCard] = []
+        if let first = videos.first {
+            card.state = .video(first, selectedOptionIndex: 0, pickedImages: nil)
+            shown = [card]
+        } else if let playlist {
+            card.state = .playlist(playlist)
+        } else {
+            card.state = .error(ParseErrorInfo(title: "未找到可下载的视频", body: ""))
+        }
+        if let anchor = cards.firstIndex(where: { $0.id == card.id }) {
+            let extras = videos.dropFirst().enumerated().map { offset, extra in
+                let extraCard = HomeResultCard(
+                    sourceURL: extra.sourceURL,
+                    batchNumber: card.batchNumber,
+                    orderInBatch: card.orderInBatch + offset + 1,
+                    state: .video(extra, selectedOptionIndex: 0, pickedImages: nil)
+                )
+                extraCard.probesCollection = card.probesCollection
+                extraCard.autoResolution = card.autoResolution
+                return extraCard
             }
-        } catch PythonBridgeError.cancelled {
-            // Card was removed or explicitly cancelled; do not overwrite with error.
-        } catch let parseError as ParseErrorInfo {
-            guard activeCardRegistry.contains(cardID) else { return }
-            card.state = .error(parseError)
-        } catch {
-            guard activeCardRegistry.contains(cardID) else { return }
-            card.state = .error(ParseErrorInfo(title: "解析失败", body: error.localizedDescription))
+            cards.insert(contentsOf: extras, at: anchor + 1)
+            shown += extras
+        }
+        if let playlist { activeEpisodeSheet = playlist }
+        for card in shown {
+            guard let resolution = card.autoResolution, let media = card.parsedMedia else { continue }
+            card.autoResolution = nil
+            let index = HomeFormatting.bestOptionIndex(in: media.options, maxResolution: resolution)
+            selectOption(cardID: card.id, optionIndex: index)
+            let tag = media.options.indices.contains(index) ? media.options[index].tag : ""
+            if media.historyHits.contains(where: { $0.quality == tag }) { continue } // downloaded before, as on Android
+            _ = try? await enqueueCard(cardID: card.id, optionIndex: index)
         }
     }
 

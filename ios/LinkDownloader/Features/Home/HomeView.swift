@@ -336,6 +336,10 @@ struct HomeView: View {
 
                     if viewModel.canSetBatchQuality { batchActionRow }
 
+                    if viewModel.cards.contains(where: { $0.isParsing || $0.state == .paused }) {
+                        ParsePauseBar(viewModel: viewModel)
+                    }
+
                     ForEach(viewModel.cards) { card in
                         ResultCardView(
                             card: card,
@@ -379,6 +383,9 @@ struct HomeView: View {
                             },
                             onDownload: {
                                 Task { await enqueueCardAndNotify(cardID: card.id) }
+                            },
+                            onPause: {
+                                viewModel.pauseParsing(cardID: card.id)
                             },
                             onRetry: {
                                 Task { await viewModel.retryCard(id: card.id) }

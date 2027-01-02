@@ -15,6 +15,7 @@ struct ResultCardView: View {
     let onSaveCover: () -> Void
     let onOpenDownloaded: () -> Void
     let onDownload: () -> Void
+    let onPause: () -> Void
     let onRetry: () -> Void
     let onRemove: () -> Void
     let onOpenLogin: () -> Void
@@ -42,6 +43,9 @@ struct ResultCardView: View {
                     .transition(.opacity)
             case .error(let errorInfo):
                 errorContent(info: errorInfo)
+                    .transition(.opacity)
+            case .paused:
+                pausedContent
                     .transition(.opacity)
             }
         }
@@ -103,7 +107,55 @@ struct ResultCardView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+
+                Button(action: onPause) {
+                    Label("暂停解析", systemImage: "pause")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
+        }
+    }
+
+    // MARK: - Paused State
+
+    private var pausedContent: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .top, spacing: 12) {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(palette.subtle)
+                    .frame(width: 112, height: 64)
+                    .overlay {
+                        Text("已暂停")
+                            .font(.caption)
+                            .foregroundStyle(palette.textTertiary)
+                    }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(card.sourceURL)
+                        .font(.subheadline)
+                        .foregroundStyle(palette.textSecondary)
+                        .lineLimit(2)
+
+                    if card.autoResolution != nil {
+                        Text("继续解析后会自动下载")
+                            .font(.caption)
+                            .foregroundStyle(palette.textTertiary)
+                    }
+                }
+
+                Spacer(minLength: 0)
+            }
+
+            HStack {
+                Spacer()
+                Button("移除", action: onRemove)
+                Button(action: onRetry) {
+                    Label("继续解析", systemImage: "play")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
     }
 
