@@ -33,12 +33,18 @@ public struct MediaPostProcessor: Sendable {
         public let duration: Double
         public let video: Bool
         public let audio: Bool
+        /// Where each track of the checked export ends. Nil in plans saved by older versions.
+        public let videoEnd: Double?
+        public let audioEnd: Double?
 
-        public init(range: TimeRangeSeconds?, duration: Double, video: Bool, audio: Bool) {
+        public init(range: TimeRangeSeconds?, duration: Double, video: Bool, audio: Bool,
+                    videoEnd: Double? = nil, audioEnd: Double? = nil) {
             self.range = range
             self.duration = duration
             self.video = video
             self.audio = audio
+            self.videoEnd = videoEnd
+            self.audioEnd = audioEnd
         }
     }
 
@@ -63,6 +69,8 @@ public struct MediaPostProcessor: Sendable {
         public let optionIndex: Int
         public let fileExtension: String
         public let note: String
+        public let videoEnd: Double?
+        public let audioEnd: Double?
 
         public init(
             outputURL: URL,
@@ -70,7 +78,9 @@ public struct MediaPostProcessor: Sendable {
             tag: String,
             optionIndex: Int,
             fileExtension: String = "mp4",
-            note: String = ""
+            note: String = "",
+            videoEnd: Double? = nil,
+            audioEnd: Double? = nil
         ) {
             self.outputURL = outputURL
             self.title = title
@@ -78,6 +88,8 @@ public struct MediaPostProcessor: Sendable {
             self.optionIndex = optionIndex
             self.fileExtension = fileExtension
             self.note = note
+            self.videoEnd = videoEnd
+            self.audioEnd = audioEnd
         }
     }
 
@@ -1157,7 +1169,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                     guard clipResult.title == activeRecord.title else { throw QueueControlError.expiredSelection }
                     if needsBoth || wantsM4A {
                         try await verifyExport(clipResult.outputURL, plan: .init(
-                            range: clipRange, duration: clipRange.duration, video: needsBoth, audio: true))
+                            range: clipRange, duration: clipRange.duration, video: needsBoth, audio: true,
+                            videoEnd: clipResult.videoEnd, audioEnd: clipResult.audioEnd))
                     }
                     failedDuringDownload = false
                     var clipXML: URL?

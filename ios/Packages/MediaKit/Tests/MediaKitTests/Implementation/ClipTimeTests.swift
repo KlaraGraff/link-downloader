@@ -61,6 +61,29 @@ final class ClipTimeTests: XCTestCase {
             outputURL: workDir.appendingPathComponent("rounded.mp4"))
     }
 
+    /// The file is 1.5 s shorter than the clip needs, so it is incomplete.
+    func testClipOfAnIncompleteFileIsRefused() async throws {
+        let source = try await movie(video: 3.5, audio: 3.5)
+        let output = workDir.appendingPathComponent("incomplete.mp4")
+        do {
+            _ = try await AVAssetClipReader().exportClip(
+                from: source, range: ClipRange(startSeconds: 2, endSeconds: 5), outputURL: output)
+            XCTFail("An incomplete clip was accepted")
+        } catch MediaKitError.writerFailed {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+        }
+    }
+
+    /// Sound that was lost in the export, not in the source, is still refused.
+    func testContractRefusesSoundShorterThanInTheSource() async throws {
+        let source = try await movie(video: 5, audio: 3)
+        try await MediaExportContract(duration: 5, video: true, audio: true, audioEnd: 3).verify(source)
+        do {
+            try await MediaExportContract(duration: 5, video: true, audio: true, audioEnd: 4.5).verify(source)
+            XCTFail("Lost sound was accepted")
+        } catch MediaKitError.writerFailed {}
+    }
+
     /// A fragmented file with the "dash" brand, as video sites serve it.
     func testFragmentedSoundIsExtracted() async throws {
         let source = workDir.appendingPathComponent("dash.m4a")
