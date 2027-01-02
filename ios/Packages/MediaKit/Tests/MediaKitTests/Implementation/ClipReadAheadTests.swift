@@ -68,7 +68,7 @@ final class ClipReadAheadTests: XCTestCase {
         let range = 3 * Self.megabyte ..< 13 * Self.megabyte
         let data = try await readAll(ClipReadAhead(source: source), range)
         XCTAssertEqual(data, SlowSource.bytes(range))
-        XCTAssertLessThanOrEqual(source.requests.count, 18)     // 40 with 256 KB each
+        XCTAssertLessThanOrEqual(source.requests.count, 20)     // 40 with 256 KB each
         XCTAssertEqual(source.mostAtOnce, 2)
         XCTAssertLessThanOrEqual(source.fetched, 12 * Self.megabyte)
     }
@@ -96,13 +96,14 @@ final class ClipReadAheadTests: XCTestCase {
     }
 
     func testShortReadsDoNotFetchMuchMore() async throws {
-        for used in [1, 200 * Self.kilobyte, 600 * Self.kilobyte, 2 * Self.megabyte] {
+        for (used, extra) in [(1, 256 * Self.kilobyte), (200 * Self.kilobyte, 256 * Self.kilobyte),
+                              (Self.megabyte, 256 * Self.kilobyte), (4 * Self.megabyte, 2 * Self.megabyte),
+                              (20 * Self.megabyte, 2 * Self.megabyte)] {
             let source = SlowSource(size: 40 * Self.megabyte)
             _ = try await readAll(ClipReadAhead(source: source), 9 * Self.megabyte ..< 9 * Self.megabyte + used)
-            XCTAssertLessThanOrEqual(source.fetched, used + max(Self.smallestPiece, used), "used \(used)")
+            XCTAssertLessThanOrEqual(source.fetched, used + extra, "used \(used)")
         }
     }
-    private static let smallestPiece = ClipReadAhead.smallest
 
     func testReadsStopAtTheEndOfTheFile() async throws {
         let source = SlowSource(size: 1_000_001)
@@ -128,18 +129,18 @@ final class ClipReadAheadTests: XCTestCase {
     func testPieceFetchedAheadWhileOfflineIsAskedAgain() async throws {
         let source = SlowSource(size: 20 * Self.megabyte, delay: .milliseconds(5))
         let reader = ClipReadAhead(source: source)
-        let first = try await readAll(reader, 0 ..< 2 * Self.megabyte)
+        let first = try await readAll(reader, 0 ..< 3 * Self.megabyte)
         source.setOffline(true)
         let before = source.requests.count
         do {
-            _ = try await readAll(reader, 2 * Self.megabyte ..< 6 * Self.megabyte)
+            _ = try await readAll(reader, 3 * Self.megabyte ..< 8 * Self.megabyte)
             XCTFail("The error must be reported")
         } catch MediaKitError.unreadableInput { }
         try await Task.sleep(for: .milliseconds(100))
         XCTAssertGreaterThanOrEqual(source.requests.count, before + 2)  // the next piece failed too
         source.setOffline(false)
-        let rest = try await readAll(reader, 2 * Self.megabyte ..< 6 * Self.megabyte)
-        XCTAssertEqual(first + rest, SlowSource.bytes(0 ..< 6 * Self.megabyte))
+        let rest = try await readAll(reader, 3 * Self.megabyte ..< 8 * Self.megabyte)
+        XCTAssertEqual(first + rest, SlowSource.bytes(0 ..< 8 * Self.megabyte))
     }
 
     func testCloseStopsRunningAndLaterReads() async throws {

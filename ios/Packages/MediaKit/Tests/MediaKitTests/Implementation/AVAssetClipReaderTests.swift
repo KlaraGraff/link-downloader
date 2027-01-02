@@ -227,22 +227,22 @@ final class AVAssetClipReaderTests: XCTestCase {
         XCTAssertLessThanOrEqual(info.durationSeconds, 2.3)
     }
 
-    /// A server that needs 0.1 s for every answer. The part of the file outside the clip stays there.
+    /// The part of the file outside the clip stays on the server, and the clip takes fewer requests than one per 256 KB.
     func testRemoteClipFromALongVideoReadsOnlyItsPartInFewRequests() async throws {
         let sourceURL = workDir.appendingPathComponent("long.mp4")
-        try await SyntheticMediaFactory.makeVideoMP4(at: sourceURL, width: 640, height: 360, durationSeconds: 60)
-        let spy = SpyClipByteSource(data: try Data(contentsOf: sourceURL), delay: .milliseconds(100))
-
-        let began = ContinuousClock.now
+        try await SyntheticMediaFactory.makeVideoMP4(at: sourceURL, width: 640, height: 360, durationSeconds: 60,
+                                                     bitRate: 6_000_000)
+        let spy = SpyClipByteSource(data: try Data(contentsOf: sourceURL), delay: .milliseconds(20))
         let out = try await AVAssetClipReader().exportRemoteClip(
-            RemoteClipRequest(videoSource: spy, audioSource: nil, range: ClipRange(startSeconds: 20, endSeconds: 30),
+            RemoteClipRequest(videoSource: spy, audioSource: nil, range: ClipRange(startSeconds: 20, endSeconds: 40),
                               outputURL: workDir.appendingPathComponent("long_clip.mp4")),
             onProgress: { _ in })
-        print("CLIPSPEED requests=\(spy.readCallCount) read=\(spy.totalBytesRead) file=\(spy.totalBytes) "
-            + "clip=\(try Data(contentsOf: out).count) time=\(ContinuousClock.now - began)")
+        let clipBytes = Int64(try Data(contentsOf: out).count)
+        print("CLIPSPEED requests=\(spy.readCallCount) read=\(spy.totalBytesRead) file=\(spy.totalBytes) clip=\(clipBytes)")
 
-        XCTAssertLessThan(spy.totalBytesRead, spy.totalBytes * 3 / 4)
-        XCTAssertLessThanOrEqual(spy.readCallCount, 20)
+        XCTAssertGreaterThan(clipBytes, 5 * 1024 * 1024, "The clip is too small to show a difference")
+        XCTAssertLessThan(spy.totalBytesRead, clipBytes + 4 * 1024 * 1024)
+        XCTAssertLessThan(Int64(spy.readCallCount), spy.totalBytesRead / (256 * 1024) * 3 / 4)
     }
 
     func testExportLocalClipRejectsInvalidRange() async throws {

@@ -3,11 +3,13 @@ import Foundation
 /// Reads a remote file for one clip in few, larger requests.
 ///
 /// Every `readRange` is a round trip to the server, so small requests one after the other are slow. This starts
-/// small, asks for more as a place in the file is read on, and then fetches the next piece while the current one
-/// is used. At most about as much as was already used in that place is fetched too much, and never over 2 MB.
+/// small, asks for more as a place in the file is read on, and after 2 MB fetches the next piece while the current
+/// one is used. Short clips therefore read no more than before, which matters on mobile data. Later about half of
+/// what was already used in that place can be fetched too much, and never over 2 MB.
 actor ClipReadAhead {
     static let smallest: Int64 = 256 * 1024
     static let largest: Int64 = 1024 * 1024
+    static let aheadAfter: Int64 = 2 * 1024 * 1024
     private static let keptPieces = 8
     private static let keptPlaces = 8
 
@@ -42,7 +44,7 @@ actor ClipReadAhead {
 
         let used = usedBytes(at: start)
         let piece = piece(at: start, used: used)
-        if used >= 2 * Self.smallest, piece.end < source.totalBytes {
+        if used >= Self.aheadAfter, piece.end < source.totalBytes {
             _ = self.piece(at: piece.end, used: used)
             touch(piece)
         }
@@ -69,7 +71,7 @@ actor ClipReadAhead {
             touch(known)
             return known
         }
-        let size = min(Self.largest, max(Self.smallest, used / 2))
+        let size = min(Self.largest, max(Self.smallest, used / 4))
         // Stop where a piece that is already here begins.
         let next = pieces.map(\.start).filter { $0 > start }.min() ?? .max
         let end = min(start + size, source.totalBytes, next)
