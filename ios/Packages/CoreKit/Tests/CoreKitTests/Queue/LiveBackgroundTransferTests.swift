@@ -632,6 +632,99 @@ final class LiveBackgroundTransferTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: workDir.path), "Work dir must be cleaned up after .done")
     }
 
+    /// The first of four parts is half done when the app opens; the others have not begun.
+    private func exerciseOpeningTheAppDuringAPart(
+        trickleMs: Int, stall: Duration = .seconds(10), _ body: (LiveDownloadQueue, LiveBackgroundTransfer, LiveProgressStore, URL, ActorBox<Int>) async throws -> Void
+    ) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("CoreKit-Started-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = StoragePaths(applicationSupport: root.appendingPathComponent("s"), documents: root.appendingPathComponent("d"),
+                                 caches: root.appendingPathComponent("c"))
+        let store = try GRDBDownloadStore(paths: paths)
+        let progress = LiveProgressStore()
+        let guardOpen = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        let payload = Data((0..<32_000).map { UInt8(($0 * 17 + 3) & 0xFF) })
+        let url = try XCTUnwrap(URL(string: "https://cdn.example.test/rest-\(trickleMs)-trickle-\(UUID().uuidString).mp4"))
+        RangeMockURLProtocol.register(url: url, data: payload, delayMs: trickleMs, holdFromRequestIndex: 1, sendsHalfFirst: true)
+        defer { RangeMockURLProtocol.unregister(url: url) }
+        let imports = ActorBox(0)
+        let runtime = Tier2EndToEndMockRuntime(fullPayload: payload, initialDownloadedBytes: 8_000, streamURL: url, maxChunkBytes: 6_000) {
+            await imports.mutate { $0 += 1 }
+        }
+        let transfer = LiveBackgroundTransfer(
+            store: store, pythonRuntime: runtime, progressStore: progress, netGuard: guardOpen, notifier: RecordingNotifier(),
+            paths: paths, sessionConfiguration: Self.mockSession())
+        transfer.partTiming = (.milliseconds(100), .milliseconds(50), stall)
+        let queue = LiveDownloadQueue(
+            store: store, progressStore: progress, pythonRuntime: runtime,
+            mediaSaver: NativeMediaSaver(paths: paths, photoLibrary: StubPhotoBackend()), library: FakeLibrary(),
+            backgroundTransfer: transfer, netGuard: guardOpen, preferencesStore: FakePreferencesStore(), paths: paths,
+            notifier: RecordingNotifier())
+        var media = ParsedMedia(
+            id: "m", key: "BiliBili:BV41", title: "t", platform: "B站", sourceURL: "https://www.bilibili.com/video/BV41",
+            options: [MediaOption(id: 0, label: "1080P", container: "mp4", sizeBytes: 32_000, tag: "1080P")])
+        media.parseOwner = ParseResultOwner(runtime: runtime, key: media.key)
+        _ = try await queue.enqueue(media: media, optionIndex: 0, flags: DownloadFlags())
+        while await runtime.downloadCalls == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        await queue.handOver(to: transfer) { false }
+        try await waitForStatus(.backgroundDownloading, in: queue)
+        for _ in 0..<200 where await !transfer.sessionTasks().contains(where: { $0.countOfBytesReceived > 0 }) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await Self.openApp(queue, transfer)
+        try await body(queue, transfer, progress, url, imports)
+    }
+
+    func testOpeningTheAppFinishesAStartedPartBeforeTheForegroundTakesOver() async throws {
+        try await exerciseOpeningTheAppDuringAPart(trickleMs: 1_500) { queue, transfer, progress, url, imports in
+            try await Task.sleep(for: .milliseconds(400))
+            let status = await queue.tasks().first?.status
+            XCTAssertEqual(status, .backgroundDownloading)
+            let states = await transfer.sessionTasks().map(\.state)
+            XCTAssertEqual(states.filter { $0 == .running }.count, 1, "Nothing new may start")
+            let shown = await progress.snapshot().values.first?.downloadedBytes
+            XCTAssertEqual(shown, 11_000)
+            try await waitForStatus(.running, in: queue)
+            let imported = await imports.value
+            XCTAssertEqual(imported, 1, "The part under way must be kept")
+            XCTAssertEqual(RangeMockURLProtocol.metrics(for: url).totalRequests, 4)
+        }
+    }
+
+    func testAStartedPartThatStallsDoesNotHoldUpTheForeground() async throws {
+        try await exerciseOpeningTheAppDuringAPart(trickleMs: 20_000, stall: .milliseconds(300)) { queue, _, _, _, imports in
+            try await waitForStatus(.running, in: queue)
+            let imported = await imports.value
+            XCTAssertEqual(imported, 0)
+        }
+    }
+
+    func testLeavingAgainGoesOnWithAllParts() async throws {
+        try await exerciseOpeningTheAppDuringAPart(trickleMs: 1_500) { queue, transfer, _, _, _ in
+            try await Task.sleep(for: .milliseconds(400))
+            await queue.handOver(to: transfer) { false }
+            let states = await transfer.sessionTasks().map(\.state)
+            XCTAssertEqual(states, Array(repeating: .running, count: 4))
+            try await Task.sleep(for: .milliseconds(1_500))
+            let status = await queue.tasks().first?.status
+            XCTAssertEqual(status, .backgroundDownloading, "The app is away, so the system keeps the task")
+            let id = await queue.tasks().first?.id
+            await queue.cancel(taskID: try XCTUnwrap(id))
+        }
+    }
+
+    func testPausingWhileAStartedPartIsFinishedWins() async throws {
+        try await exerciseOpeningTheAppDuringAPart(trickleMs: 1_000) { queue, transfer, _, _, _ in
+            let id = await queue.tasks().first?.id
+            await queue.pause(taskID: try XCTUnwrap(id), reason: .user)
+            try await Task.sleep(for: .milliseconds(1_200))
+            let status = await queue.tasks().first?.status
+            XCTAssertEqual(status, .paused)
+            let left = await transfer.sessionTasks().filter { $0.state == .running }.count
+            XCTAssertEqual(left, 0)
+        }
+    }
+
     /// Cold launch may finish assembling local bytes, but cannot select media through the old handle.
     func testRecoverAfterLaunchPreservesReconciledBackgroundTaskForReselection() async throws {
         try await exerciseRelaunchAfterBackgroundFinish(finish: nil, saves: false)
@@ -1305,7 +1398,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
                 netGuard: netGuard,
                 notifier: notifier,
                 paths: paths,
-                sessionConfiguration: session ?? Self.mockSession()
+                sessionConfiguration: session ?? Self.mockSession(),
+                maxConcurrentTasks: 4 // so that parts are left to ask for later
             )
             let queue = LiveDownloadQueue(
                 store: store,
@@ -1450,7 +1544,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
             netGuard: netGuard,
             notifier: notifier,
             paths: paths,
-            sessionConfiguration: sessionConfig
+            sessionConfiguration: sessionConfig,
+            maxConcurrentTasks: 4
         )
 
         let ranges = try await transfer.prepareHandoff(taskID: taskID)
@@ -1470,7 +1565,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
 
         let metrics = RangeMockURLProtocol.metrics(for: mockURL)
         XCTAssertEqual(metrics.totalRequests, remainingSlices)
-        XCTAssertLessThanOrEqual(metrics.peakInFlight, LiveBackgroundTransfer.defaultMaxConcurrentTasks)
+        XCTAssertLessThanOrEqual(metrics.peakInFlight, 4)
         XCTAssertGreaterThanOrEqual(metrics.peakInFlight, 2, "Sliding window should utilize concurrent slots up to 4")
 
         let bgDir = paths.backgroundChunksDirectory(forTaskID: taskID)
@@ -1484,7 +1579,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
         XCTAssertTrue(try VDStateFile.read(at: stateURL).isComplete)
     }
 
-    func testLargeStreamHandoffUsesTwoSQLiteTransactionsAndCapsInFlightAtFour() async throws {
+    func testLargeStreamHandoffUsesTwoSQLiteTransactionsAndGivesTheSystemAllParts() async throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("CoreKit-LargeTx-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
@@ -1504,7 +1599,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
         let workDir = paths.workDirectory(forTaskID: taskID)
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
 
-        let totalSize: Int64 = 2_963_527_434 // 2.76 GiB -> 45 x 64 MiB macro-chunks (44 full + 1 remainder)
+        let totalSize: Int64 = 2_963_527_434 // 2.76 GiB
         let partURL = workDir.appendingPathComponent("huge.mp4.part", isDirectory: false)
         let stateURL = workDir.appendingPathComponent("huge.mp4.part.vdstate", isDirectory: false)
         try VDStateFile.write(
@@ -1550,7 +1645,7 @@ final class LiveBackgroundTransferTests: XCTestCase {
         )
 
         let ranges = try await transfer.prepareHandoff(taskID: taskID)
-        XCTAssertEqual(ranges.count, 45)
+        XCTAssertEqual(ranges.count, 80)
 
         let counts = await countingStore.counts()
         XCTAssertEqual(counts.replaceChunks, 1, "Single atomic replaceChunks transaction expected")
@@ -1560,8 +1655,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
 
         let downloadingRows = try await backingStore.fetchChunks(taskID: taskID, states: [.downloading])
         let pendingRows = try await backingStore.fetchChunks(taskID: taskID, states: [.pending])
-        XCTAssertEqual(downloadingRows.count, 4)
-        XCTAssertEqual(pendingRows.count, 41)
+        XCTAssertEqual(downloadingRows.count, 80)
+        XCTAssertEqual(pendingRows.count, 0)
 
         let reclaimed = await transfer.cancelAndReclaim(taskID: taskID, flushCompleted: false)
         XCTAssertTrue(reclaimed)
@@ -1643,7 +1738,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
                 netGuard: netGuard,
                 notifier: notifier,
                 paths: paths,
-                sessionConfiguration: config1
+                sessionConfiguration: config1,
+            maxConcurrentTasks: 4
             )
             let scheduled = try await transfer1.prepareHandoff(taskID: taskID)
             XCTAssertEqual(scheduled.count, totalChunks)
@@ -1685,7 +1781,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
             netGuard: netGuard,
             notifier: notifier,
             paths: paths,
-            sessionConfiguration: config2
+            sessionConfiguration: config2,
+            maxConcurrentTasks: 4
         )
 
         // Process 2 has ZERO in-memory cache; pumping must recover URL candidates & headers from `handoff_plan.json`.
@@ -2047,6 +2144,7 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         let delayMs: Int
         let holdFromRequestIndex: Int?
         let error: URLError.Code?
+        let sendsHalfFirst: Bool
     }
 
     struct Metrics: Sendable {
@@ -2074,10 +2172,12 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
         data: Data,
         delayMs: Int = 0,
         holdFromRequestIndex: Int? = nil,
-        error: URLError.Code? = nil
+        error: URLError.Code? = nil,
+        sendsHalfFirst: Bool = false
     ) {
         lock.lock()
-        entries[url] = Entry(data: data, delayMs: delayMs, holdFromRequestIndex: holdFromRequestIndex, error: error)
+        entries[url] = Entry(data: data, delayMs: delayMs, holdFromRequestIndex: holdFromRequestIndex, error: error,
+                             sendsHalfFirst: sendsHalfFirst)
         metricsByURL[url] = Metrics()
         lock.unlock()
     }
@@ -2138,6 +2238,22 @@ private final class RangeMockURLProtocol: URLProtocol, @unchecked Sendable {
 
         if let holdIndex = entry.holdFromRequestIndex, requestIndex >= holdIndex {
             // Keep request in flight until URLSession cancels it (`stopLoading()`).
+            return
+        }
+
+        if entry.sendsHalfFirst, let range = request.value(forHTTPHeaderField: "Range")?.dropFirst(6).split(separator: "-"),
+           let start = Int(range[0]), let last = Int(range[1]) {
+            let middle = (start + last + 1) / 2
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(
+                url: url, statusCode: 206, httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "\(last + 1 - start)", "Content-Range": "bytes \(start)-\(last)/\(entry.data.count)"]
+            )!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: entry.data.subdata(in: start..<middle))
+            Self.responseQueue.asyncAfter(deadline: .now() + .milliseconds(entry.delayMs)) { [weak self] in
+                guard let self, self.markFinished(cancelled: false) else { return }
+                self.client?.urlProtocol(self, didLoad: entry.data.subdata(in: middle..<(last + 1)))
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
             return
         }
 

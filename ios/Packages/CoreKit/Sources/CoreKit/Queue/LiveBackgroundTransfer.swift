@@ -8,14 +8,17 @@ import UIKit
 
 /// Three-tier background download transfer manager (PLAN.md §8 / §15.2):
 /// - Tier 1 (iOS 26+): `BGContinuedProcessingTaskRequest` (`.queue`), updates `task.progress`, escalates to Tier 2 on expiration.
-/// - Tier 2: `handoff_export` -> 64 MB macro-chunks (or stream `maxChunkBytes`) -> bounded sliding-window background
-///   `URLSessionDownloadTask` (max 4 in-flight) -> sync move to `work/<id>/bg/` -> immediate streaming write back into
+/// - Tier 2: `handoff_export` -> 16-64 MB parts (or stream `maxChunkBytes`) -> up to 100 background
+///   `URLSessionDownloadTask`s at once -> sync move to `work/<id>/bg/` -> immediate streaming write back into
 ///   `.part` + delete `.bin` -> `reconcilePendingChunks` batches `handoff_import` to update `.part.vdstate`.
 /// - Tier 3: `UIApplication.beginBackgroundTask` fallback pause + local notification ("回到 App 继续下载").
 public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendable {
     public static var defaultSessionIdentifier: String { makeSessionIdentifier(bundleIdentifier: Bundle.main.bundleIdentifier) }
     public static var defaultContinuedIdentifierPrefix: String { makeContinuedIdentifierPrefix(bundleIdentifier: Bundle.main.bundleIdentifier) }
-    public static let defaultMaxConcurrentTasks: Int = 4
+    /// Parts the system gets at once for one task. It wakes a suspended app only when it has nothing left to do, and
+    /// later each time, so nearly everything has to be asked for up front. How many run at a time is up to the system.
+    /// Apple's engineers call thousands bad and put the limit in the low hundreds.
+    public static let defaultMaxConcurrentTasks: Int = 100
     public static let maxDefaultChunkBytes: Int64 = BackgroundChunkSlicer.defaultMacroChunkBytes
 
     internal static func makeSessionIdentifier(bundleIdentifier: String?) -> String {
@@ -106,6 +109,11 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     /// Paused downloads that only the system can go on with. Their session tasks are suspended, not cancelled.
     private var heldTaskIDs: Set<String> = []
     private var mayFollow = true // not while the app is in the background
+    /// The app was opened while the system had parts under way. Those are finished before the foreground takes over,
+    /// because a part that is stopped halfway is lost. Nothing new starts meanwhile.
+    private var finishingParts: [String: UUID] = [:]
+    /// The counts of a resumed app may lag behind, so look only after `settle`. Give up after `stall` without a byte.
+    var partTiming: (settle: Duration, tick: Duration, stall: Duration) = (.seconds(1), .milliseconds(500), .seconds(10))
     private var onFollowedDownloadEnded: (@Sendable (String) async -> Void)?
 
     func setFollowedDownloadEndHandler(_ handler: @escaping @Sendable (String) async -> Void) {
@@ -532,7 +540,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             return .dropped
         }
 
-        // 4. Slice remaining ranges via 64 MB macro-chunks (or stream `maxChunkBytes`), build sidecar plan,
+        // 4. Slice remaining ranges (size from `partBytes`, or stream `maxChunkBytes`), build sidecar plan,
         //    and atomically replace `bg_chunks` in a single SQLite write transaction.
         var chunkRecordsToInsert: [BackgroundChunkRecord] = []
         var allRanges: [BackgroundChunkRange] = []
@@ -540,10 +548,13 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         var totalPlanBytes: Int64 = 0
         var totalRemainingBytes: Int64 = 0
 
+        let partBytes = BackgroundChunkSlicer.partBytes(forRemaining: payload.streams.reduce(0) { sum, stream in
+            sum + stream.remainingRanges.reduce(0) { $0 + ($1.isWholeFile ? 0 : max(0, $1.length)) }
+        })
         for stream in payload.streams {
             // A missing URL must not turn an outstanding stream into pre-handoff bytes.
             guard stream.remainingRanges.isEmpty || !stream.urlCandidates.isEmpty else { return .unsupported }
-            let sliced = Self.sliceRanges(stream.remainingRanges, maxChunkBytes: stream.maxChunkBytes)
+            let sliced = Self.sliceRanges(stream.remainingRanges, maxChunkBytes: stream.maxChunkBytes > 0 ? stream.maxChunkBytes : partBytes)
             let isWholeFileStream = sliced.contains { $0.isWholeFile }
             if !isWholeFileStream && !sliced.isEmpty {
                 guard stream.totalBytes > 0, sliced.allSatisfy({
@@ -606,7 +617,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             stateLock.withLock { handoffPlansByTaskID[taskID] = plan }
             let insertedChunks = try await store.replaceChunks(taskID: taskID, with: records)
 
-            // 5. Submit only up to `maxConcurrentTasks` (4) slices in a single batched `markChunksDownloading` transaction.
+            // 5. Submit up to `maxConcurrentTasks` slices in a single batched `markChunksDownloading` transaction.
             _ = try await pumpPendingChunksLocked(
                 forTaskID: taskID,
                 initialPendingChunks: insertedChunks,
@@ -616,7 +627,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         }
     }
 
-    /// Pumps `.pending` chunks into `URLSession` up to `maxConcurrentTasks` (4) in-flight slices per task.
+    /// Pumps `.pending` chunks into `URLSession` up to `maxConcurrentTasks` slices per task.
     /// Cold-wake safe: recovers stream URLs & headers from `handoff_plan.json` (or `fallbackMeta`).
     @discardableResult
     internal func pumpPendingChunks(
@@ -639,7 +650,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         initialPendingChunks: [BackgroundChunkRecord]?,
         fallbackMeta: ChunkTaskMetadata?
     ) async throws -> Int {
-        guard !isReclaiming(taskID), !isHeld(taskID) else { return 0 }
+        guard !isReclaiming(taskID), !isHeld(taskID), !isFinishingStartedParts(taskID) else { return 0 }
 
         let slots: Int
         let pendingRows: [BackgroundChunkRecord]
@@ -716,6 +727,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         stateLock.withLock {
             heldTaskIDs.insert(taskID)
             followedTaskIDs.remove(taskID)
+            finishingParts.removeValue(forKey: taskID)
         }
         await pumpGate.withLock(for: taskID) {
             for task in await getOrCreateURLSession().allTasks
@@ -794,6 +806,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         stateLock.withLock {
             followedTaskIDs.remove(taskID)
             heldTaskIDs.remove(taskID)
+            finishingParts.removeValue(forKey: taskID)
             reclaimingTaskIDs.insert(taskID)
             if !flushCompleted { discardingTaskIDs.insert(taskID) }
         }
@@ -856,11 +869,94 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         let eligible = stateLock.withLock { canReclaimToForeground }
         for taskID in candidateIDs {
             if let eligible, !(await eligible(taskID)) { continue }
+            if await letStartedPartsFinish(taskID) { continue }
             if await cancelAndReclaim(taskID: taskID, flushCompleted: true) {
                 reclaimed.append(taskID)
             }
         }
         return reclaimed
+    }
+
+    /// The queue leaves such a task alone: it gets the task back when the parts are done.
+    func isFinishingStartedParts(_ taskID: String) -> Bool {
+        stateLock.withLock { finishingParts[taskID] != nil }
+    }
+
+    private func letStartedPartsFinish(_ taskID: String) async -> Bool {
+        let (check, giveBack) = stateLock.withLock { (isHandoffWanted, onHandoffDropped) }
+        guard let check, let giveBack, await check(taskID), await !runningTasks(taskID).isEmpty else { return false }
+        let id = UUID()
+        let (isFinishing, isNew) = stateLock.withLock {
+            guard finishingParts[taskID] == nil else { return (true, false) }
+            guard mayFollow else { return (false, false) }
+            finishingParts[taskID] = id
+            return (true, true)
+        }
+        guard isNew else { return isFinishing }
+        Task.detached(priority: .utility) { [weak self] in
+            await self?.followStartedParts(taskID, id: id)
+            guard let self, self.stateLock.withLock({
+                guard self.mayFollow, self.finishingParts[taskID] == id else { return false }
+                self.finishingParts.removeValue(forKey: taskID)
+                return true
+            }) else { return }
+            await giveBack(taskID)
+            // The user may have left just now, too late for the handoff of that trip to see this task.
+            guard self.stateLock.withLock({ !self.mayFollow }) else { return }
+            if case .unsupported = (try? await self.prepareHandoffDetailed(taskID: taskID)) ?? .unsupported {
+                await self.stateLock.withLock { self.onTier3PauseTask }?(taskID)
+            }
+        }
+        return true
+    }
+
+    private func followStartedParts(_ taskID: String, id: UUID) async {
+        func isCurrent() -> Bool { stateLock.withLock { finishingParts[taskID] == id } }
+        let timing = partTiming
+        try? await Task.sleep(for: timing.settle)
+        // Suspended, not cancelled: if the user leaves again, the system goes on with them.
+        await pumpGate.withLock(for: taskID) {
+            for task in await runningTasks(taskID) where task.countOfBytesReceived == 0 && isCurrent() { task.suspend() }
+        }
+        var (last, lastChange) = ((parts: -1, bytes: Int64(0)), ContinuousClock.now)
+        var previous: (bytes: Int64, time: ContinuousClock.Instant)?
+        while isCurrent() {
+            var tasks = await runningTasks(taskID)
+            if tasks.isEmpty {
+                // A failed part may be asked for again from another address.
+                await drainDelegateQueue()
+                await waitForPendingDelegateWrites()
+                tasks = await runningTasks(taskID)
+                if tasks.isEmpty { return }
+            }
+            let now = (parts: tasks.count, bytes: tasks.reduce(Int64(0)) { $0 + max(0, $1.countOfBytesReceived) })
+            if now != last { (last, lastChange) = (now, .now) }
+            if lastChange.duration(to: .now) > timing.stall { return }
+            await reportCumulativeProgress(forTaskID: taskID, receiving: now.bytes) { bytes in
+                defer { previous = (bytes, .now) }
+                guard let previous else { return 0 }
+                let seconds = previous.time.duration(to: .now) / .seconds(1)
+                return seconds > 0 ? Int64(max(0, Double(bytes - previous.bytes) / seconds)) : 0
+            }
+            try? await Task.sleep(for: timing.tick)
+        }
+    }
+
+    /// The user left again: the system goes on with all parts of these tasks.
+    private func goOnWithAllParts(_ taskIDs: [String]) async {
+        for taskID in taskIDs {
+            await pumpGate.withLock(for: taskID) {
+                guard !isReclaiming(taskID), !isHeld(taskID), !isFinishingStartedParts(taskID) else { return }
+                for task in await getOrCreateURLSession().allTasks
+                where task.state == .suspended && Self.taskID(from: task) == taskID { task.resume() }
+                _ = try? await pumpPendingChunksLocked(forTaskID: taskID, initialPendingChunks: nil, fallbackMeta: nil)
+            }
+        }
+    }
+
+    private func runningTasks(_ taskID: String) async -> [URLSessionTask] {
+        guard let session = stateLock.withLock({ session }) else { return [] }
+        return await session.allTasks.filter { $0.state == .running && Self.taskID(from: $0) == taskID }
     }
 
     public func handleBackgroundSessionEvents(
@@ -1059,10 +1155,13 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     ) async {
         // From here on the system wakes the app when a download is over, and the app has little time then.
         if isExpired?() != true {
-            stateLock.withLock {
+            let finishing = stateLock.withLock {
                 mayFollow = false
                 followedTaskIDs.removeAll()
+                defer { finishingParts.removeAll() }
+                return Array(finishingParts.keys)
             }
+            await goOnWithAllParts(finishing)
         }
         guard !activeTaskIDs.isEmpty || stateLock.withLock({ !latestTrips.isEmpty }) else { return }
 
@@ -1483,12 +1582,16 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         return loaded
     }
 
-    private func reportCumulativeProgress(forTaskID taskID: String) async {
+    /// `receiving`: bytes of unfinished parts, known only while the app follows them.
+    private func reportCumulativeProgress(
+        forTaskID taskID: String, receiving: Int64? = nil, speed: (Int64) -> Int64 = { _ in 0 }
+    ) async {
+        guard receiving != nil || !isFinishingStartedParts(taskID) else { return }
         guard let allChunks = try? await store.fetchChunks(taskID: taskID, states: nil) else { return }
         let plan = loadOrCacheHandoffPlan(forTaskID: taskID)
         let planStreamsByIndex = Dictionary(uniqueKeysWithValues: (plan?.streams ?? []).map { ($0.streamIndex, $0) })
 
-        let completedChunkBytes = allChunks
+        let completedChunkBytes = (receiving ?? 0) + allChunks
             .filter { ($0.state == .completed && $0.localFilePath == nil) || $0.state == .reconciled }
             .reduce(Int64(0)) { partial, chunk in
                 if chunk.isWholeFile {
@@ -1519,7 +1622,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             fractionCompleted: fraction,
             downloadedBytes: cumulativeDoneBytes,
             totalBytes: totalBytes > 0 ? totalBytes : nil,
-            speedBytesPerSecond: 0,
+            speedBytesPerSecond: speed(cumulativeDoneBytes),
             stageLabel: "后台下载中"
         ))
     }
