@@ -10,7 +10,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 
-from . import core, explain, login_check, pacing
+from . import core, explain, login_check, logsafe, pacing
 from .config import DATA
 from .favorites import Favorites
 from .parse_cache import ParseCache
@@ -287,7 +287,7 @@ class KeptResults:
         head = {'url': row.url, 'state': 'wait' if row.state == 'parsing' else row.state, 'gate': row.gate, 'busy': row.busy if row.held else '', 'again': row.again,
                 'auto': row.auto_download, 'listed': row.from_collection, 'episode': row.episode,
                 'playlet': row.playlet, 'extra': clean(row.extra), 'pick': row.pick, 'picked': row.picked,
-                'why': asdict(row.why) if row.why else None, 'raw': row.error_raw, 'outdated': row.outdated,
+                'why': asdict(row.why) if row.why else None, 'raw': logsafe.redact(row.error_raw), 'outdated': row.outdated,
                 'title': row.video.title if row.video else (row.collection or {}).get('title') or row.title, 'cached': row.cached}
         if head['state'] == 'list' and public(row.collection) is None:
             head.update(state='wait', title='')         # B站 的稍后再看、私密收藏夹：只留链接，照重开以后的登录重新读

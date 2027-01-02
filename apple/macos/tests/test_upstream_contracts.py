@@ -96,6 +96,30 @@ class UpstreamContractTests(unittest.TestCase):
         finally:
             proc_job.stay_awake(False)
 
+    def test_human_check_window_is_followed_without_reading_titles(self):
+        from app import browser
+
+        backend, rows = mock.Mock(), [(7, True), (8, False)]
+        with mock.patch.object(browser, "_platform", backend), mock.patch.object(browser, "profile_processes", lambda *_: rows):
+            backend.plain_open.return_value = True
+            self.assertEqual(browser.plain_titles(), ([""], [7]))
+            backend.plain_open.return_value = False     # the window was closed, the browser itself keeps running
+            self.assertEqual(browser.plain_titles([7]), ([], [7]))
+            rows.clear()
+            self.assertEqual(browser.plain_titles([7]), ([], []))
+
+    def test_human_check_text_asks_to_close_the_window(self):
+        from unittest.mock import patch
+
+        from apple.macos import wording
+
+        text = "做完以后窗口会自己收起来，接着往下走。没有弹出验证、网页能正常看的，或者做完了窗口还在：关掉那个 Chrome 窗口"
+        with patch.object(wording, "MAC", True):
+            self.assertTrue(wording.needs_wording(text))
+            self.assertEqual(wording.wording(text), "做完以后，关掉那个 Chrome 窗口")
+        with open(os.path.join(ROOT, "app", "login_ui.py"), encoding="utf-8") as f:
+            self.assertIn("做完以后窗口会自己收起来，接着往下走。没有弹出验证、网页能正常看的，或者做完了窗口还在：", f.read())
+
     @unittest.skipUnless(sys.platform == "darwin", "macOS only")
     def test_qt_wording_polish_filter_offscreen(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

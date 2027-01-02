@@ -462,6 +462,9 @@ def _titles(pids):
 def plain_titles(pids=()):
     """open_plain 打开的窗口现在的标题 → (标题, 是哪几个进程)。进程下一次原样传进来，不用再找一遍（找一遍要半秒多）。
     只有进程、没有标题：还没有画出来，或者正在关；都没有：关掉了"""
+    if _platform is not None:           # 读别的软件的窗口标题，苹果电脑要「录屏」权限：只看窗口还开没开着
+        pids = [pid for pid, main in profile_processes() if main]
+        return [''] if _platform.plain_open(pids) else [], pids
     titles = _titles(pids) if pids else []
     if not titles:
         pids = [pid for pid, main in profile_processes() if main]

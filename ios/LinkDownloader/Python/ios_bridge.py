@@ -465,11 +465,15 @@ def _register_ios_jsc_provider(js_engine: _Js) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _ios_join_motion(jobs, files, numbers=None):
+def _ios_join_motion(jobs, files, numbers=None, _compact=None, stopped=None, **_kinds):
     """Records (photo, video) pairs for iOS Live Photos instead of synthesizing Google Motion Photo.
 
     Same contract as upstream `bridge_download._join_motion`: returns the kept files and, when `numbers`
-    is a list, appends each kept file's gallery item number to it."""
+    is a list, appends each kept file's gallery item number to it. A Live Photo always keeps both parts."""
+    if stopped and stopped():
+        import bridge_download  # type: ignore[import-not-found]
+
+        raise bridge_download._Cancelled()
     photo_by_idx: dict[Any, str] = {}
     paired_photo_paths: set[str] = set()
     paired_video_paths: set[str] = set()
@@ -1442,6 +1446,8 @@ def _fn_download(args: dict[str, Any]) -> Any:
             res["live_pairs"] = _tls.live_pairs
             res["files"] = list(_tls.standalone_files or [])
             res["numbers"] = list(_tls.standalone_numbers or [])
+            # Upstream counts every pair kept as two files as a failed merge. Here the pair becomes a Live Photo.
+            res["note"] = "。".join(s for s in str(res.get("note") or "").split("。") if "组实况无法安全合成" not in s)
         if (
             task_id
             and not cancel_ev.is_set()

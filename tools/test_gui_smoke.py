@@ -3467,7 +3467,7 @@ class CardTest(kit.Smoke):
         button = lambda: WIN.hold_btn.isVisibleTo(WIN) and WIN.hold_btn.text()         # noqa: E731
         notice = lambda: WIN.notice.isVisibleTo(WIN) and (WIN.notice.label.text(), WIN.notice.btn.text())         # noqa: E731
         ours = [f'https://www.douyin.com/video/{n}' for n in range(6)]
-        with self.held_back() as calls, kit.expect('解析失败'), mock.patch.object(WIN, 'isActiveWindow', lambda: False), mock.patch.object(WIN, '_tray_message') as tray:
+        with self.held_back() as calls, kit.expect('解析失败'), mock.patch.object(WIN, 'isActiveWindow', lambda: False), mock.patch.object(WIN.settings, 'notify_done', True), mock.patch.object(WIN, '_tray_message') as tray:
             WIN._submit_urls([*ours[:2], 'https://example.com/9/video', *ours[2:]], auto_download=True)
             one, two, other, *rest = WIN.rows.values()
             for c in calls[:2]:
@@ -3539,7 +3539,7 @@ class CardTest(kit.Smoke):
 
     def test_stopped_a_little_late(self):
         """第一个没成的话传回来时，后面的都已经开始了：停住的是随后没成的那几个，提示照样有。关掉了提示条，个数再变也不弹回来"""
-        with self.held_back() as calls, kit.expect('解析失败'), mock.patch.object(WIN, 'isActiveWindow', lambda: False), mock.patch.object(WIN, '_tray_message') as tray:
+        with self.held_back() as calls, kit.expect('解析失败'), mock.patch.object(WIN, 'isActiveWindow', lambda: False), mock.patch.object(WIN.settings, 'notify_done', True), mock.patch.object(WIN, '_tray_message') as tray:
             WIN._submit_urls([f'https://www.douyin.com/video/{n}' for n in range(4)])
             for c in calls:
                 c.begin()
@@ -7621,7 +7621,7 @@ class QuitTest(kit.Smoke):
             WIN._force_quit = True
             kit.run_loop(WIN._quit)
             os.utime(os.path.join(kit.DATA, 'results.db'), (time.time() - 2 * 86400,) * 2)
-            with mock.patch.object(gui, 'History', lambda *a, _real=gui.History: (time.sleep(.3), _real(*a))[1]):        # 窗口还没搭好，后台就清完了：个数也要跟着减
+            with mock.patch.object(gui.History, 'open', lambda *a, _real=gui.History.open: (time.sleep(.3), _real(*a))[1]):        # 窗口还没搭好，后台就清完了：个数也要跟着减
                 self.reopen()
             kit.spin(lambda: WIN._kept_n == 2, why='同一条推文只留一张')
             kit.spin()
@@ -7787,6 +7787,8 @@ class QuitTest(kit.Smoke):
         row, = [r for r in WIN.hist_rows if r.rec['url'] == kit.INFOS['video']['webpage_url']]
         with mock.patch.dict(row.rec, url='https://example.com/video'):
             WIN.hist_targets = dict.fromkeys(WIN.hist_targets, 'https://example.com/video')
+            with WIN.history.conn as db:            # 这个分支送出去前按编号重新读一遍地址
+                db.execute("UPDATE parses SET url='https://example.com/video'")
             row.pick.click()
             WIN.hist_send.click()
             kit.spin(lambda: not WIN.hist_submitting, why='对过一遍')

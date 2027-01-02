@@ -20,10 +20,10 @@ class TaskCardsTest(unittest.TestCase):
         # This host represents a running window after startup registration.
         self.h = h = NS(page='history', fresh=False, task_views={}, task_lines={}, task_row={}, rows={}, pan_views={},
                         isVisible=Mock(return_value=True), isMinimized=Mock(return_value=False),
-                        task_list=NS(insertWidget=self.layout.insert), tasks_empty=Mock(),
+                        task_list=NS(insertWidget=self.layout.insert), tasks_empty=Mock(), task_scroll=Mock(),
                         _tasks_registered=True, _stale_views=set(), _prev_status={}, _dropping=set(), _tasks_save_timer=Mock(),
                         _check_all_done=Mock(), _first_time_hint=Mock(), _tray_message=Mock(),
-                        isActiveWindow=lambda: False, settings=config.Settings(notify_done=True), _batch_done=0,
+                        isActiveWindow=lambda: False, settings=config.Settings(notify_done=True), _batch_done=0, _follow=Mock(),
                         history=Mock(), _bg=lambda work, *_: work(), _download_recorded=Mock())
         h._on_status_changed = lambda task, prev: task_events.on_status_changed(h, task, prev, 'warning')
         h.manager = core.DownloadManager(config.Settings, lambda t: task_events.update(h, t), None)
@@ -160,7 +160,7 @@ class TaskCardsTest(unittest.TestCase):
         events = []
         h.task_list.insertWidget = lambda *_: events.append('insert')
         h.tasks_empty.hide.side_effect = lambda: events.append(('hide', t.id in h.task_views))
-        h.rows[1].card.tasks.addWidget.side_effect = lambda _: events.append('compact')
+        h.rows[1].card.tasks.insertWidget.side_effect = lambda *_: events.append('compact')
         h._tasks_save_timer.start.side_effect = lambda: events.append(('save', t.id in h.task_lines))
         line = Mock()
         line.refresh.side_effect = lambda: events.append('refresh')

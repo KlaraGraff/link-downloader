@@ -1522,6 +1522,8 @@ def blank():
         WIN.history.conn.commit()           # 一下子来很多条的解析记录，过一会儿才一起写（History.add_parse 的 soon）
         _first['db'].backup(WIN.history.conn)
     for path in _files() - _first['files']:
+        if sys.platform != 'win32' and os.path.basename(path).startswith(('results.db', 'parsed.db')):
+            continue        # 软件还开着它。Windows 上删不掉，别的系统上删得掉，接着写就报「只读」
         with contextlib.suppress(OSError):          # 还开着的（日志）删不掉，没关系
             os.remove(path)
     if WIN.favorites.links:

@@ -139,6 +139,9 @@ class TaskEventsTest(unittest.TestCase):
 
 class RestoreBatchTest(unittest.TestCase):
     def setUp(self):
+        from app.config import Settings
+        from app.core import manager
+        self.enterContext(mock.patch.object(manager.TaskNaming, 'capture', return_value=True))
         from app import task_events
         self.events = []
         self.host = h = mock.Mock(_prev_status={}, history=None, _batch_done=0)
@@ -155,11 +158,11 @@ class RestoreBatchTest(unittest.TestCase):
             task_events.advance(h._prev_status, task,
                                 lambda t, prev: task_events.on_status_changed(h, t, prev, 'warning'))
 
-        h.manager = core.DownloadManager(None, update, None)
+        h.manager = core.DownloadManager(Settings, update, None)
         h.manager._schedule = mock.Mock(side_effect=lambda: self.events.append('schedule'))
 
     def task(self, key, status):
-        return types.SimpleNamespace(id=key, status=status, downloaded=1, section=None,
+        return types.SimpleNamespace(id=key, status=status, downloaded=1, section=None, naming=True, novel_cache=None,
                                      video=types.SimpleNamespace(title='video'), error='offline')
 
     def test_restore_then_live_transitions(self):

@@ -2,7 +2,6 @@
 import json
 import os
 import re
-import sys
 import threading
 import time
 from functools import lru_cache
@@ -12,7 +11,6 @@ from . import config, fsutil, ks_live, ks_request, secure_store
 
 
 DEFAULT_ENDPOINT = 'https://api.bugpk.com/api/ksjx'
-AUTO_DEFAULT = sys.platform not in ('darwin', 'ios')     # 会把作品链接发给第三方：苹果设备上默认关闭，在设置里自己打开
 _ROUTE_REVISION = 1
 _refreshing = threading.Lock()
 _next_check = 0.
@@ -134,7 +132,7 @@ def load() -> tuple[str, bool]:
             with open(_path(), 'rb') as file:
                 blob = file.read(16385)
         except FileNotFoundError:
-            return default_endpoint(), AUTO_DEFAULT
+            return default_endpoint(), True
         except OSError:
             return _EMPTY
         try:

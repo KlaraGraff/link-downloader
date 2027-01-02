@@ -57,7 +57,7 @@ class StagedPublishTest(unittest.TestCase):
         path = Path(files.temp(str(target)))
         path.write_bytes(content)
         files.remember(str(path))
-        task = SimpleNamespace(filepath=str(path), attachments={}, burned_path='', danmaku_xml='')
+        task = SimpleNamespace(filepath=str(path), naming=None, attachments={}, burned_path='', danmaku_xml='')
         return task, lambda: files.publish(task, str(path)) or task.filepath
 
     def test_interrupted_copy(self):
@@ -95,7 +95,7 @@ class StagedPublishTest(unittest.TestCase):
         for path in (video, sub):
             path.write_bytes(path.suffix.encode())
             files.remember(str(path))
-        task = SimpleNamespace(filepath=str(video), attachments={str(sub): 'sub'}, burned_path='', danmaku_xml='')
+        task = SimpleNamespace(filepath=str(video), naming=None, attachments={str(sub): 'sub'}, burned_path='', danmaku_xml='')
         move = task_files._move_new
         foreign = self.root / sub.name
 
@@ -139,7 +139,7 @@ class StagedPublishTest(unittest.TestCase):
         for path in (video, sub):
             path.write_bytes(b'data')
             files.remember(str(path))
-        task = SimpleNamespace(filepath=str(video), attachments={str(sub): 'sub'}, burned_path='', danmaku_xml='')
+        task = SimpleNamespace(filepath=str(video), naming=None, attachments={str(sub): 'sub'}, burned_path='', danmaku_xml='')
 
         def race(src, dst):
             if Path(dst) == self.root / sub.name:

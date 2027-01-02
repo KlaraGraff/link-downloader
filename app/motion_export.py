@@ -19,7 +19,13 @@ def _save(source, folder):
         with tempfile.NamedTemporaryFile('wb', dir=folder, prefix='.vd-motion-', suffix='.part', delete=False) as out:
             stat = os.fstat(out.fileno())
             tmp, identity = out.name, [stat.st_dev, stat.st_ino]
-            ext = motion_video.extract(source, out)
+            try:
+                ext = motion_video.extract(source, out)
+            finally:        # exFAT 上第一次写入以后编号会变，空文件时记下的不算
+                with contextlib.suppress(OSError):      # 盘满了：关闭文件时会再报一次
+                    out.flush()
+                stat = os.fstat(out.fileno())
+                identity = [stat.st_dev, stat.st_ino]
         stamp = task_files.signature(tmp)
         if not stamp or stamp[:2] != identity or not stamp[2] or ext not in ('mp4', 'mov'):
             raise ValueError('没有生成有效的实况视频')

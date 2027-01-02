@@ -439,7 +439,13 @@ def save_cover_bytes(data, out_dir, title, groups=()):
         with tempfile.NamedTemporaryFile('wb', dir=folder, prefix='.vd-cover-', suffix='.part', delete=False) as out:
             stat = os.fstat(out.fileno())
             tmp, identity = out.name, [stat.st_dev, stat.st_ino]
-            out.write(data)
+            try:
+                out.write(data)
+            finally:        # exFAT 上第一次写入以后编号会变，空文件时记下的不算
+                with contextlib.suppress(OSError):      # 盘满了：关闭文件时会再报一次
+                    out.flush()
+                stat = os.fstat(out.fileno())
+                identity = [stat.st_dev, stat.st_ino]
         stamp = task_files.signature(tmp)
         if not stamp or stamp[:2] != identity or stamp[2] != len(data):
             raise OSError('封面没有完整写入，请检查保存位置')
