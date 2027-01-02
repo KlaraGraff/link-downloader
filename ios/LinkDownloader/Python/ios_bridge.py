@@ -1294,6 +1294,13 @@ def _fn_set_connections(args: dict[str, Any]) -> Any:
 _PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy")
 
 
+def _fn_naming_facts(args: dict[str, Any]) -> Any:
+    import ios_naming
+
+    _ensure_bridge()
+    return ios_naming.naming_facts(args)
+
+
 def _install_proxy_settings_patch() -> None:
     global _proxy_settings_patched
     if _proxy_settings_patched:
@@ -1947,6 +1954,7 @@ DISPATCH: dict[str, Callable[[dict[str, Any]], Any]] = {
     "extract_urls": _fn_extract_urls,
     "no_link_reason": _fn_no_link_reason,
     "needs_queue": _fn_needs_queue,
+    "naming_facts": _fn_naming_facts,
     "parse": _fn_parse,
     "cancel_parse": _fn_cancel_parse,
     "release_result": _fn_release_result,

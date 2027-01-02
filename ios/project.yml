@@ -54,6 +54,8 @@ targets:
           - "Python/ios_bridge.py"
           - "Python/ios_help.py"
           - "Python/test_ios_bridge.py"
+          - "Python/ios_naming.py"
+          - "Python/test_ios_naming.py"
           - "Resources/Info.plist"
           - "Resources/LinkDownloader.entitlements"
           - "Resources/ShareExtension.entitlements"

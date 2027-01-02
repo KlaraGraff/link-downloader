@@ -85,6 +85,7 @@ public enum PythonBridgeFunction {
     public static let extractURLs = "extract_urls"
     public static let noLinkReason = "no_link_reason"
     public static let needsQueue = "needs_queue"
+    public static let namingFacts = "naming_facts"
     public static let parse = "parse"
     public static let disposeTask = "dispose_task"
     public static let releaseResult = "release_result"
@@ -274,6 +275,8 @@ public struct EpisodeEntry: Identifiable, Sendable, Equatable, Codable {
     public let groupTitle: String
     public let episodeNumber: Int
     public let partNumber: Int
+    /// The number for file names, as `collection.py` writes it; nil when the list has none.
+    public var episode: String?
 
     public var id: String { "\(index)-\(url)" }
 
@@ -411,13 +414,15 @@ public struct ParsedMedia: Identifiable, Sendable, Equatable, Codable {
     public let collection: CollectionSummary?
     public let gallerySummary: String
     public let galleryImages: [GalleryImageItem]
+    /// `第03集`, `第03集 P02` or `P02`. Set it from the picked `EpisodeEntry` when the card came from a list.
+    public var episode: String?
 
     var parseOwner = ParseResultOwner.empty
 
     private enum CodingKeys: String, CodingKey {
         case id, key, videoKey, title, platform, uploader
         case sourceURL, durationSeconds, coverURL, options, lockedFormatsNote, subtitles
-        case hasDanmaku, commentCount, historyHits, collection, gallerySummary, galleryImages
+        case hasDanmaku, commentCount, historyHits, collection, gallerySummary, galleryImages, episode
     }
 
     public init(
@@ -762,6 +767,8 @@ public struct DownloadFlags: Sendable, Equatable, Codable {
     var hasDanmakuSource: Bool?
     /// The user's own pause also counts after a restart, where every interrupted task is paused.
     var pausedByUser: Bool?
+    /// Nil: the old `标题 [清晰度]` names.
+    var naming: TaskNaming?
     public var danmakuFPS: Int
     public var danmakuAreaPercent: Int
 
@@ -1246,6 +1253,8 @@ public struct AppPreferences: Sendable, Equatable, Codable {
     public var defaultDownloadFlags: DownloadFlags
     public var avatarFilename: String?
     public var proxyURL: String
+    /// `FileNaming.encoded`; nil keeps the old names.
+    public var fileNaming: String?
 
     private enum CodingKeys: String, CodingKey {
         case nickname
@@ -1260,6 +1269,7 @@ public struct AppPreferences: Sendable, Equatable, Codable {
         case defaultDownloadFlags
         case avatarFilename
         case proxyURL
+        case fileNaming
     }
 
     public init(
@@ -1306,6 +1316,7 @@ public struct AppPreferences: Sendable, Equatable, Codable {
             avatarFilename: try container.decodeIfPresent(String.self, forKey: .avatarFilename),
             proxyURL: try container.decodeIfPresent(String.self, forKey: .proxyURL) ?? ""
         )
+        fileNaming = try container.decodeIfPresent(String.self, forKey: .fileNaming)
     }
 }
 
