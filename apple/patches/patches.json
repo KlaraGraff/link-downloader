@@ -267,8 +267,8 @@
         "pan/internal/fsutil/rename_darwin.go",
         "pan/internal/fsutil/rename_darwin_test.go"
       ],
-      "max_changed_lines": 640,
-      "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Mirrors rename_linux.go with renamex_np(RENAME_EXCL).",
+      "max_changed_lines": 1020,
+      "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Mirrors rename_linux.go with renamex_np(RENAME_EXCL). Volumes without that flag (ExFAT, FAT32) get an exclusively created empty placeholder that is replaced by a rename, and a verified copy when that is not possible.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Same shape as rename_linux.go; fixes pan finishing on macOS/iOS and the darwin test run."
@@ -489,8 +489,8 @@
         "app/clip.py",
         "android/app/src/main/python/bridge_clip.py"
       ],
-      "max_changed_lines": 80,
-      "reason": "The shared downloader and clip reader know the requested end offset. The iOS adapter cannot check it after bytes have been written. Budget 65 covers bounded staging until EOF, exact-size checks and clip reads. The yt-dlp fallback hook and exact-size argument count under P17. One line outside strict mode: connections renewed within two check periods before the periodic renewal round starts count as already renewed (one period was slightly too short), otherwise they were renewed a third time (offline.stall test_whole_network_becomes_slow failed 20 of 80 runs on unchanged v2.9.8). Remove that line when upstream fixes it.",
+      "max_changed_lines": 110,
+      "reason": "The shared downloader and clip reader know the requested end offset. The iOS adapter cannot check it after bytes have been written. Budget 65 covers bounded staging until EOF, exact-size checks and clip reads. The yt-dlp fallback hook and exact-size argument count under P17. A clip from HLS or DASH pieces whose media clock does not start at zero is cut at the chosen time: when file and playlist disagree, the first piece of the video tells where the clock starts. One line outside strict mode: connections renewed within two check periods before the periodic renewal round starts count as already renewed (one period was slightly too short), otherwise they were renewed a third time (offline.stall test_whole_network_becomes_slow failed 20 of 80 runs on unchanged v2.9.8). Remove that line when upstream fixes it.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Support strict Content-Range checks on clients that require exact chunks."
@@ -1129,6 +1129,28 @@
     },
     {
       "id": "P48",
+      "title": "Wait for Windows to let go of a stopped process's database in the AI assistant tests",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "windows"
+      ],
+      "files": [
+        "tools/agent_tests/test_mcp.py"
+      ],
+      "max_changed_lines": 25,
+      "reason": "When a process is killed, Windows frees its file locks a moment before it unmaps agent.db-shm. SQLite then finds no lock, tries to truncate the file and reports SQLITE_IOERR_TRUNCATE. The test helper that opens the database directly hit this right after an AI tool was closed (GitHub Windows runners, PRs 202 and 213). It now tries again for up to five seconds, for this error code only.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Removes a random Windows failure of test_leftovers_are_settled_when_the_app_starts without loosening it."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python -X utf8 tools/release_check.py \"AI 助手测试\" (Windows)"
+      ],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P49",
       "title": "New picture outputs on ExFAT and beside other files",
       "category": "b_upstream_pr",
       "platforms": [

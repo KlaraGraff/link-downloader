@@ -17,7 +17,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P08** | `c_local_only` | `app/titlebar.py` | 42 | low | none (PySide6 macOS UI) | Stage 2 native SwiftUI macOS |
 | **P09** | `c_local_only` | `app/settings_dialog.py`, `app/ai_assistant.py` | 50 | medium | none (PySide6 macOS UI); note beside the kernel switch | Stage 2 native SwiftUI macOS |
 | **P11** | `c_local_only` | `tools/test_app_update.py`, `tools/test_consistency.py`, `tools/offline/__init__.py`, `tools/agent_tests/gui_fixture.py` | 40 | low | none (test isolation guard) | Upstream adopts equivalent isolation |
-| **P12** | `b_upstream_pr` | `pan/internal/fsutil/rename_other.go`, new `rename_darwin.go` + `rename_darwin_test.go` | 640 | low | not prepared yet | Merged upstream |
+| **P12** | `b_upstream_pr` | `pan/internal/fsutil/rename_other.go`, new `rename_darwin.go` + `rename_darwin_test.go` | 1020 | low | not prepared yet | Merged upstream |
 | **P13** | `b_upstream_pr` | `app/page_sniff.py`, `app/sniffer.py`, `tools/offline/login.py` | 200 | medium | not prepared yet (upstream PR candidate: platform-neutral sniff fixes) | Merged upstream |
 | **P14** | `b_upstream_pr` | new `app/danmaku_seg.py`, `android/app/src/main/python/bridge_extras.py`, `android/app/build.gradle.kts`, `tools/offline/render.py`, new `tools/offline/fixtures/bili_dm_seg.b64` | 530 | low | not prepared yet (upstream PR candidate: full Bilibili danmaku via seg.so) | Merged upstream |
 | **P15** | `b_upstream_pr` | `app/config.py`, `app/legacy_data.py`, `tools/test_gui_smoke.py` | 150 | low | upstream PR candidate (new numbers for an imported history, refuse an unreadable one) | Merged upstream |
@@ -26,7 +26,7 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 330 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
 | **P19** | `b_upstream_pr` | `app/task_store.py`, `tools/offline/boundaries.py` | 180 | low | desktop task snapshot batching, estimated sizes in saved lists; test for P38 | Merged upstream |
 | **P20** | `c_local_only` | `.github/workflows/ci.yml` | 4 | low | none (P25 offscreen test) | Equivalent Apple-owned workflow |
-| **P22** | `b_upstream_pr` | `app/fastdl.py`, `app/clip.py`, `android/app/src/main/python/bridge_clip.py` | 80 | low | upstream PR candidate for strict iOS range validation | Merged upstream |
+| **P22** | `b_upstream_pr` | `app/fastdl.py`, `app/clip.py`, `android/app/src/main/python/bridge_clip.py` | 110 | low | upstream PR candidate for strict iOS range validation and clips whose clock does not start at zero | Merged upstream |
 | **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 385 | low | system-owned mobile pauses (A14, plus A18 publication retries) | Merged upstream |
 | **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py`, `app/results_page.py` | 260 | medium | on by default on macOS, `LD_DEFER_TASK_CARDS=0` restores the old list (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
 | **P25** | `c_local_only` | new `app/task_viewport.py` | 280 | medium | macOS viewport, on by default with P24 (integration in P07 and P24) | Native macOS list or upstream equivalent |
@@ -51,7 +51,8 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P45** | `b_upstream_pr` | `app/comments.py` | 34 | low | not prepared yet (comments read before an error are kept, half emoji dropped, expired Bilibili login reported) | Merged upstream |
 | **P46** | `b_upstream_pr` | `app/gdrive.py` | 15 | low | not prepared yet (queued Drive uploads and uploaded marks follow a renumbered volume) | Merged upstream |
 | **P47** | `b_upstream_pr` | new `pan/internal/queue/journal.go`, new `pan/internal/queue/journal_test.go` | 570 | low | not prepared yet (changed Pan tasks are appended to a journal instead of rewriting a long list; calls in P23 and P44) | Merged upstream |
-| **P48** | `b_upstream_pr` | `app/gallery_compress.py`, `app/motion_export.py` | 16 | low | not prepared yet (extracted clips on ExFAT, compressed pictures never overwrite) | Merged upstream |
+| **P48** | `b_upstream_pr` | `tools/agent_tests/test_mcp.py` | 25 | low | not prepared yet (AI assistant tests wait for Windows to let go of a stopped process's database) | Merged upstream |
+| **P49** | `b_upstream_pr` | `app/gallery_compress.py`, `app/motion_export.py` | 16 | low | not prepared yet (extracted clips on ExFAT, compressed pictures never overwrite) | Merged upstream |
 
 ### P30 notes
 
