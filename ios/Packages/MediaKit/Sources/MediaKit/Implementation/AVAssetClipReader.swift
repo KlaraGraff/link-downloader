@@ -42,7 +42,7 @@ public struct AVAssetClipReader: ClipReader, Sendable {
             var delegates: [ClipResourceLoaderDelegate] = []
             func cleanupSources() async {
                 for delegate in delegates {
-                    delegate.cancelAll()
+                    await delegate.cancelAll()
                 }
                 await videoSource.close()
                 if let audioSource {
@@ -514,19 +514,19 @@ public struct AVAssetClipReader: ClipReader, Sendable {
 // MARK: - AVAssetResourceLoaderDelegate for ldclip://
 
 final class ClipResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
-    private static let chunkSize: Int64 = 256 * 1024
-
     private let source: any ClipByteSource
+    private let readAhead: ClipReadAhead
     private let queue: DispatchQueue
     private let tasksLock = OSAllocatedUnfairLock(initialState: [ObjectIdentifier: Task<Void, Never>]())
 
     init(source: any ClipByteSource, queue: DispatchQueue) {
         self.source = source
+        self.readAhead = ClipReadAhead(source: source)
         self.queue = queue
         super.init()
     }
 
-    func cancelAll() {
+    func cancelAll() async {
         let active = tasksLock.withLock { dict -> [Task<Void, Never>] in
             let values = Array(dict.values)
             dict.removeAll()
@@ -535,6 +535,7 @@ final class ClipResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelegate,
         for task in active {
             task.cancel()
         }
+        await readAhead.close()
     }
 
     func resourceLoader(
@@ -568,7 +569,7 @@ final class ClipResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelegate,
         }
 
         let key = ObjectIdentifier(loadingRequest)
-        let sourceRef = self.source
+        let readAhead = self.readAhead
         let delegateQueue = self.queue
 
         let task = Task.detached(priority: .utility) { [weak self] in
@@ -578,8 +579,7 @@ final class ClipResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelegate,
                     if Task.isCancelled || loadingRequest.isCancelled {
                         return
                     }
-                    let chunkEnd = min(endOffset, cursor + Self.chunkSize)
-                    let data = try await sourceRef.readRange(start: cursor, end: chunkEnd)
+                    let data = try await readAhead.read(from: cursor, upTo: endOffset)
                     if Task.isCancelled || loadingRequest.isCancelled {
                         return
                     }

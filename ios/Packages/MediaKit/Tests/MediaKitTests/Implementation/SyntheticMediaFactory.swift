@@ -17,7 +17,8 @@ enum SyntheticMediaFactory {
         height: Int = 180,
         fps: Int32 = 24,
         durationSeconds: Double = 2.0,
-        fragmentInterval: CMTime? = nil
+        fragmentInterval: CMTime? = nil,
+        bitRate: Int = 800_000
     ) async throws {
         try? FileManager.default.removeItem(at: url)
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
@@ -30,7 +31,7 @@ enum SyntheticMediaFactory {
             AVVideoWidthKey: width,
             AVVideoHeightKey: height,
             AVVideoCompressionPropertiesKey: [
-                AVVideoAverageBitRateKey: 800_000,
+                AVVideoAverageBitRateKey: bitRate,
                 AVVideoMaxKeyFrameIntervalKey: Int(fps)
             ]
         ]
