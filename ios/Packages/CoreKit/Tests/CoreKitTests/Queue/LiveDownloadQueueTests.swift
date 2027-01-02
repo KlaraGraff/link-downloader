@@ -95,7 +95,7 @@ final class LiveDownloadQueueTests: XCTestCase {
         struct Interrupted: Error {}
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
-        for pausesMeanwhile in [false, true] {
+        for userPauses in [false, true] {
             let phone = Phone()
             let processor = MediaPostProcessor(merge: { _, _, output, _ in
                 try Data("merged".utf8).write(to: output)
@@ -125,12 +125,15 @@ final class LiveDownloadQueueTests: XCTestCase {
             let attempts = await phone.attempts
             XCTAssertEqual(attempts, 1, "no work while the app is away")
 
-            if pausesMeanwhile {
-                await queue.pause(taskID: task.id, reason: .backgroundSuspended)
+            // The background time runs out. Coming back must be enough to go on.
+            await queue.pause(taskID: task.id, reason: .backgroundSuspended)
+            if userPauses {
+                await queue.pause(taskID: task.id, reason: .user)
                 try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .paused }
                 await phone.comeBack()
                 await queue.resume(taskID: task.id)
             } else {
+                try await Task.sleep(for: .milliseconds(50))
                 await phone.comeBack()
             }
             try await waitUntil(timeout: 5) { await queue.tasks().first?.status == .done }

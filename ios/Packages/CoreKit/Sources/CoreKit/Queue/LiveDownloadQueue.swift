@@ -230,6 +230,8 @@ public actor LiveDownloadQueue: DownloadQueue {
     /// a new action by the user clears it. `pausingIDs` and `cancellingIDs` only track the worker's progress.
     private enum UserStop { case pause, cancel }
     private var userStops: [String: UserStop] = [:]
+    /// Photo videos being made. `ForegroundRetry` holds them while the app is away and goes on when it is back.
+    private var waitsForForeground: Set<String> = []
     private var didWireBackgroundTransfer = false
     private var didRequestNotificationAuthorization = false
     private var lastContinuedProgressReportAt: [String: CFAbsoluteTime] = [:]
@@ -390,6 +392,8 @@ public actor LiveDownloadQueue: DownloadQueue {
         if reason == .meteredNetwork && current.exemptFromNetworkGuard {
             return
         }
+        // Would stay paused after the return. Nothing is written meanwhile, so the system may suspend the app.
+        if reason == .backgroundSuspended, waitsForForeground.contains(taskID) { return }
         // A pause never replaces a cancel, and an automatic pause never replaces the user's.
         guard userStops[taskID] != .cancel, reason == .user || userStops[taskID] == nil else { return }
         // Only pause queued or active cancellable stages (never `.finishing`).
@@ -1325,6 +1329,8 @@ public actor LiveDownloadQueue: DownloadQueue {
                         guard files.count == 2, let make = postProcessor.photoMovie else {
                             throw QueueControlError.downloadFailed("没有拿到完整的照片和配乐，请重新解析")
                         }
+                        waitsForForeground.insert(taskID)
+                        defer { waitsForForeground.remove(taskID) }
                         video = try await make(files[0], files[1], silentURL, report)
                         if isStopping(taskID: taskID) { throw QueueControlError.interrupted }
                     }

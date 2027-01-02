@@ -5,7 +5,7 @@ import Foundation
 public struct ForegroundRetry: Sendable {
     private let isInBackground: @Sendable () async -> Bool
     private let pollInterval: Duration
-    private static let maxAttempts = 5
+    private static let maxFailuresInForeground = 5
 
     public init(pollInterval: Duration = .milliseconds(500), isInBackground: @escaping @Sendable () async -> Bool) {
         self.pollInterval = pollInterval
@@ -18,16 +18,18 @@ public struct ForegroundRetry: Sendable {
         isInterruption: @Sendable (Error) -> Bool,
         _ work: @Sendable () async throws -> T
     ) async throws -> T {
-        for attempt in 1... {
+        var failures = 0
+        while true {
             do {
                 return try await work()
             } catch {
                 try Task.checkCancellation()
                 let isAway = await isInBackground()
-                guard !(error is CancellationError), isAway || isInterruption(error), attempt < Self.maxAttempts else { throw error }
+                if !isAway { failures += 1 }
+                guard !(error is CancellationError), isAway || isInterruption(error),
+                      failures < Self.maxFailuresInForeground else { throw error }
                 while await isInBackground() { try await Task.sleep(for: pollInterval) }
             }
         }
-        throw CancellationError()
     }
 }
