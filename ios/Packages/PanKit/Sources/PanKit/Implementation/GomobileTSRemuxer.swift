@@ -98,17 +98,6 @@ public struct GomobileTSRemuxer: Sendable {
         return size * 2 + size / 10
     }
 
-    /// When the app is ended during a conversion, its temporary files stay and take the space that the retry
-    /// needs. Each download has its own folder and converts one file at a time.
-    private static func removeLeftovers(in directory: URL) {
-        let fm = FileManager.default
-        for name in (try? fm.contentsOfDirectory(atPath: directory.path)) ?? []
-        where name.hasPrefix(".remux-payload-") || name.hasPrefix(".remux-out-")
-            || (name.hasPrefix(".") && name.hasSuffix("-fmp4.mp4")) {
-            try? fm.removeItem(at: directory.appendingPathComponent(name))
-        }
-    }
-
     private func run(
         _ inputs: [URL], _ outputURL: URL, _ remux: @escaping @Sendable () throws -> Void
     ) async throws -> URL {
@@ -121,7 +110,6 @@ public struct GomobileTSRemuxer: Sendable {
             DispatchQueue.global(qos: .utility).async {
                 do {
                     let directory = outputURL.deletingLastPathComponent()
-                    Self.removeLeftovers(in: directory)
                     let required = Self.requiredBytes(for: inputs)
                     if let available = freeSpace(directory), available < required {
                         throw TSRemuxSpaceError(requiredBytes: required, availableBytes: available)

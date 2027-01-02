@@ -834,19 +834,13 @@ final class LivePanEngineTests: XCTestCase {
         let output = tempDir.appendingPathComponent("out.mp4")
         try Data(count: 1000).write(to: video)
         try Data(count: 200).write(to: audio)
-        // Left behind when the app was ended during an earlier conversion.
-        for name in [".remux-payload-1.bin", ".remux-out-1.mp4", ".1-fmp4.mp4"] {
-            try Data(count: 10).write(to: tempDir.appendingPathComponent(name))
-        }
 
         func remuxer(free: Int64?) -> GomobileTSRemuxer {
             GomobileTSRemuxer(
                 remux: { _, path in try Data("one".utf8).write(to: URL(fileURLWithPath: path)) },
                 remuxPair: { _, _, path in try Data("two".utf8).write(to: URL(fileURLWithPath: path)) },
                 freeSpace: { directory in
-                    XCTAssertEqual(
-                        try? FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix(".") }, []
-                    )
+                    XCTAssertEqual(directory.path, tempDir.path)
                     return free
                 }
             )
