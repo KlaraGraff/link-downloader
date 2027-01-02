@@ -13,21 +13,19 @@ public actor PythonLibraryService: Library {
 
     // MARK: - Download History
 
-    public func recentDownloads(limit: Int) async -> [HistoryItem] {
-        let all = await searchHistory(query: "", sectionID: nil)
+    public func recentDownloads(limit: Int) async throws -> [HistoryItem] {
+        let all = try await searchHistory(query: "", sectionID: nil)
         guard limit >= 0 else { return [] }
         return Array(all.prefix(limit))
     }
 
-    public func searchHistory(query: String, sectionID: Int64?) async -> [HistoryItem] {
+    public func searchHistory(query: String, sectionID: Int64?) async throws -> [HistoryItem] {
         let args: [String: Any] = [
             "search": query,
             "section": sectionID ?? -1
         ]
-        guard let raw = try? await callBridge(PythonBridgeFunction.historyList, args: args),
-              let list = try? BridgeJSONCodec.decodePayload([RawHistoryItem].self, from: raw) else {
-            return []
-        }
+        let raw = try await callBridge(PythonBridgeFunction.historyList, args: args)
+        let list = try BridgeJSONCodec.decodePayload([RawHistoryItem].self, from: raw)
         return list.map { $0.toDomain(paths: paths) }
     }
 
@@ -145,25 +143,21 @@ public actor PythonLibraryService: Library {
         kind: SectionKind?,
         sectionID: Int64?,
         limit: Int
-    ) async -> [ParseRecord] {
+    ) async throws -> [ParseRecord] {
         let args: [String: Any] = [
             "search": query,
             "kind": kind?.rawValue ?? "",
             "section": sectionID ?? -1,
             "limit": limit
         ]
-        guard let raw = try? await callBridge(PythonBridgeFunction.parseList, args: args),
-              let list = try? BridgeJSONCodec.decodePayload([RawParseRecord].self, from: raw) else {
-            return []
-        }
+        let raw = try await callBridge(PythonBridgeFunction.parseList, args: args)
+        let list = try BridgeJSONCodec.decodePayload([RawParseRecord].self, from: raw)
         return list.map { $0.toDomain() }
     }
 
-    public func parseCounts() async -> ParseRecordCounts {
-        guard let raw = try? await callBridge(PythonBridgeFunction.parseCounts, args: [:]),
-              let counts = try? BridgeJSONCodec.decodePayload(RawParseCounts.self, from: raw) else {
-            return ParseRecordCounts()
-        }
+    public func parseCounts() async throws -> ParseRecordCounts {
+        let raw = try await callBridge(PythonBridgeFunction.parseCounts, args: [:])
+        let counts = try BridgeJSONCodec.decodePayload(RawParseCounts.self, from: raw)
         return ParseRecordCounts(
             all: counts.all ?? 0,
             video: counts.video ?? 0,
@@ -204,11 +198,9 @@ public actor PythonLibraryService: Library {
 
     // MARK: - Sections
 
-    public func sections() async -> [LibrarySection] {
-        guard let raw = try? await callBridge(PythonBridgeFunction.historySections, args: [:]),
-              let list = try? BridgeJSONCodec.decodePayload([RawSection].self, from: raw) else {
-            return []
-        }
+    public func sections() async throws -> [LibrarySection] {
+        let raw = try await callBridge(PythonBridgeFunction.historySections, args: [:])
+        let list = try BridgeJSONCodec.decodePayload([RawSection].self, from: raw)
         return list.map { $0.toDomain() }
     }
 

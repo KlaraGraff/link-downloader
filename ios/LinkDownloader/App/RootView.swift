@@ -476,8 +476,12 @@ private struct SettingsSheetContainer: View {
         .overlay {
             ToastOverlay(message: router.toastMessage, bottomPadding: 28)
         }
-        .task {
-            if viewModel == nil {
+        .task(id: env.isEngineReady) {
+            if let viewModel {
+                // Opened before the engine ran, so its versions were still unknown.
+                await viewModel.loadEngineInfo()
+                if let diag = viewModel.diagnostics { env.runtimeDiagnostics = diag }
+            } else {
                 let vm = SettingsViewModel(
                     pythonRuntime: env.core.pythonRuntime,
                     coreUpdateService: env.core.coreUpdateService,
@@ -728,12 +732,13 @@ private struct SidebarMenuView: View {
         sectionGroup(title: "网盘分区", kind: .pan)
 
         Section("最近下载") {
-            if env.recentDownloads.isEmpty {
-                Text("下载好的视频会出现在这里")
+            let recentDownloads = env.recentDownloads ?? []
+            if recentDownloads.isEmpty {
+                Text(recentDownloadsNote)
                     .font(.footnote)
                     .foregroundStyle(palette.textQuaternary)
             } else {
-                ForEach(env.recentDownloads) { item in
+                ForEach(recentDownloads) { item in
                     Button {
                         openRecentDownload(item)
                     } label: {
@@ -761,6 +766,11 @@ private struct SidebarMenuView: View {
                 }
             }
         }
+    }
+
+    private var recentDownloadsNote: String {
+        if env.recentDownloads != nil { return "下载好的视频会出现在这里" }
+        return env.isEngineReady ? "读取下载记录失败" : "正在读取下载记录…"
     }
 
     private var settingsSidebarRow: some View {

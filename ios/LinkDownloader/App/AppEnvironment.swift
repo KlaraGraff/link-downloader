@@ -47,7 +47,8 @@ final class AppEnvironment {
         isLaunchProblemPending && !isOnboardingOnScreen && !historyRemoval.isAlertOnScreen
     }
     var activeTaskCount: Int = 0
-    var recentDownloads: [HistoryItem] = []
+    /// Nil until the history was read.
+    var recentDownloads: [HistoryItem]?
     var historyRemoval = HistoryRemovalState()
     var sections: [LibrarySection] = []
     var runtimeDiagnostics: RuntimeDiagnostics?
@@ -496,8 +497,8 @@ final class AppEnvironment {
                 let diag = await coreServices.pythonRuntime.diagnostics()
                 let tasks = await coreServices.downloadQueue.tasks()
                 let panTasks = (try? await pan.listTasks()) ?? []
-                let recent = await coreServices.library.recentDownloads(limit: 12)
-                let secs = await coreServices.library.sections().filter { !$0.isHidden }
+                let recent = try? await coreServices.library.recentDownloads(limit: 12)
+                let secs = ((try? await coreServices.library.sections()) ?? []).filter { !$0.isHidden }
                 let active = tasks.filter(\.status.isActive).count + panTasks.filter(\.isActive).count
                 return (diag, active, recent, secs, startError, tasks, panTasks, launchProblem)
             }.value
@@ -563,9 +564,10 @@ final class AppEnvironment {
                 let panTasks = (try? await pan.listTasks()) ?? []
                 let active = tasks.filter(\.status.isActive).count + panTasks.filter(\.isActive).count
                 if shouldRefreshLibrary {
-                    let recent = await coreServices.library.recentDownloads(limit: 12)
-                    let secs = await coreServices.library.sections().filter { !$0.isHidden }
-                    return (active, Optional(recent), Optional(secs))
+                    // What can't be read keeps its last state.
+                    let recent = try? await coreServices.library.recentDownloads(limit: 12)
+                    let secs = try? await coreServices.library.sections().filter { !$0.isHidden }
+                    return (active, recent, secs)
                 }
                 return (active, Optional<[HistoryItem]>.none, Optional<[LibrarySection]>.none)
             }.value

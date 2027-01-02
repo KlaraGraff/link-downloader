@@ -23,7 +23,8 @@ struct TelegramView: View {
 
     var body: some View {
         Group {
-            if let vm = viewModel {
+            // Before the engine runs, a signed-in account would look signed out.
+            if let vm = viewModel, env.isEngineReady {
                 if vm.status.loggedIn {
                     loggedInContent(vm)
                 } else {
@@ -52,7 +53,7 @@ struct TelegramView: View {
                 }
             }
 
-            if let vm = viewModel {
+            if let vm = viewModel, env.isEngineReady {
                 ToolbarItem(placement: .topBarTrailing) {
                     if vm.status.loggedIn {
                         Menu {
@@ -119,7 +120,7 @@ struct TelegramView: View {
             Button("取消", role: .cancel) {}
         }
         .sensoryFeedback(Motion.Feedback.buttonTap, trigger: feedbackTrigger)
-        .task {
+        .task(id: env.isEngineReady) {
             let vm: TelegramViewModel
             if let existing = viewModel {
                 vm = existing
@@ -129,6 +130,7 @@ struct TelegramView: View {
                 vm = created
             }
             vm.startEventListener()
+            guard env.isEngineReady else { return }
             await vm.refreshStatus()
             if vm.status.loggedIn && vm.dialogs.isEmpty {
                 _ = try? await vm.loadDialogs()
@@ -432,7 +434,7 @@ struct TelegramView: View {
     }
 
     private func consumePendingLinkIfNeeded() async {
-        guard let vm = viewModel else { return }
+        guard let vm = viewModel, env.isEngineReady else { return }
         let pending = router.pendingInputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pending.isEmpty else { return }
         let isTG: Bool

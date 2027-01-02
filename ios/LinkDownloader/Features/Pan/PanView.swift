@@ -65,7 +65,7 @@ struct PanView: View {
             }
         }
         .sensoryFeedback(Motion.Feedback.submitLink, trigger: feedbackTrigger)
-        .task {
+        .task(id: env.isEngineReady) {
             let vm: PanViewModel
             if let existing = viewModel {
                 vm = existing
@@ -75,6 +75,7 @@ struct PanView: View {
                 vm = created
             }
             vm.startEventListener()
+            guard env.isEngineReady else { return }
             if vm.accounts.isEmpty {
                 await vm.refreshAccounts()
             }
@@ -248,7 +249,7 @@ struct PanView: View {
     }
 
     private func consumePendingLinkIfNeeded() async {
-        guard let vm = viewModel else { return }
+        guard let vm = viewModel, env.isEngineReady else { return }
         let pending = router.pendingInputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !pending.isEmpty else { return }
         let detected = await env.panEngine.detectAll(text: pending).filter { $0.provider != .telegram }

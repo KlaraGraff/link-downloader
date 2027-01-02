@@ -380,6 +380,38 @@ final class LibraryPanTelegramTests: XCTestCase {
         XCTAssertEqual(vm.selectedDetailRows?.count, 1)
     }
 
+    /// The app can open on the history page before the engine that reads the history runs.
+    func testHistoryIsNotCalledEmptyBeforeItWasRead() async throws {
+        let transport = FakePyHostTransport(customResponses: [
+            PythonBridgeFunction.historyList: #"{"ok":true,"data":[{"id":1,"title":"a","filepath":"photos://a"}]}"#,
+            PythonBridgeFunction.parseList: #"{"ok":true,"data":[]}"#,
+            PythonBridgeFunction.parseCounts: #"{"ok":true,"data":{"all":0,"downloads":1}}"#,
+            PythonBridgeFunction.historySections: #"{"ok":true,"data":[{"id":1,"name":"视频"}]}"#
+        ])
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let runtime = EmbeddedPythonRuntime(transport: transport, paths: .temporary(root: root), pythonHome: "/")
+        let vm = LibraryViewModel(library: PythonLibraryService(runtime: runtime))
+
+        await vm.loadIfNeeded(engineReady: false)
+        XCTAssertEqual(vm.emptyPage(engineReady: false), .loading)
+
+        // The engine could not start: a failure, not an empty history.
+        await vm.loadIfNeeded(engineReady: true)
+        XCTAssertFalse(vm.hasLoaded)
+        XCTAssertEqual(vm.emptyPage(engineReady: true), .failed(PythonBridgeError.notStarted.localizedDescription))
+
+        try await runtime.start()
+        await vm.loadIfNeeded(engineReady: true)
+        XCTAssertEqual(vm.historyItems.map(\.id), [1])
+        XCTAssertEqual(vm.counts.downloads, 1)
+        XCTAssertEqual(vm.sections.count, 1)
+        XCTAssertNil(vm.errorMessage)
+        XCTAssertNil(vm.emptyPage(engineReady: true))
+        vm.mode = .parses
+        XCTAssertEqual(vm.emptyPage(engineReady: true), .noRecords)
+    }
+
     func testLibrarySectionEditorCreateUpdateHideAndDeleteRules() async throws {
         let builtin = LibrarySection(id: 1, name: "内置视频", iconName: "film", kind: .video, itemCount: 2, isBuiltin: true, isHidden: false)
         let custom = LibrarySection(id: 2, name: "学习资料", iconName: "folder", kind: .video, itemCount: 0, isBuiltin: false, isHidden: false)

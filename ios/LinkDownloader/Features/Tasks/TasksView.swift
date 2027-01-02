@@ -172,7 +172,8 @@ struct TasksView: View {
             } message: { row in
                 Text("Check Photos for “\(row.title)” before saving again to avoid duplicates.")
             }
-            .task {
+            // Again when the cloud drive engine runs: its tasks can't be listed before.
+            .task(id: env.isEngineReady) {
                 viewModel.bindIfNeeded(core: env.core, panEngine: env.panEngine)
                 await viewModel.reload()
                 uncertainPhotoCommitRow = viewModel.uncertainPhotoCommitRow

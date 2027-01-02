@@ -52,7 +52,11 @@ final class LibraryViewModel {
     var resolvedAsset: ResolvedMediaAsset?
     var isLoading: Bool = false
     var isPreparingExport: Bool = false
+    /// Why the last load failed. The lists are empty then, but that says nothing about the history.
     var errorMessage: String?
+    /// False until the history was read once; until then empty lists and zero counts mean nothing.
+    private(set) var hasLoaded = false
+    private var loadNumber = 0
 
     private(set) var isSelecting = false
     /// Only ever holds records the user can see in the list.
@@ -113,9 +117,28 @@ final class LibraryViewModel {
         return sections.first { $0.id == sectionID }?.name
     }
 
+    enum EmptyPage: Equatable { case loading, failed(String), noRecords }
+
+    /// What the page shows while the chosen list has no rows.
+    func emptyPage(engineReady: Bool) -> EmptyPage? {
+        guard mode == .downloads ? historyItems.isEmpty : parseRecords.isEmpty else { return nil }
+        guard engineReady else { return .loading }
+        if let errorMessage { return .failed(errorMessage) }
+        guard hasLoaded else { return .loading }
+        return isLoading ? nil : .noRecords
+    }
+
+    /// The app can open on this page before the engine that reads the history runs.
+    func loadIfNeeded(engineReady: Bool) async {
+        guard engineReady, !hasLoaded else { return }
+        await reload()
+    }
+
     func reload() async {
+        loadNumber += 1
+        let number = loadNumber
         isLoading = true
-        defer { isLoading = false }
+        defer { if number == loadNumber { isLoading = false } }
         let query = searchQuery
         let sectionID = selectedSectionID
         let parseKind = selectedParseKind
@@ -130,14 +153,23 @@ final class LibraryViewModel {
             limit: 500
         )
 
-        sections = await fetchedSections
-        applySectionModeIfNeeded()
-        counts = await fetchedCounts
-        historyItems = await fetchedHistory
-        parseRecords = await fetchedParses
+        do {
+            let loaded = try await (fetchedSections, fetchedCounts, fetchedHistory, fetchedParses)
+            // A newer load has the newer answer, also when this one is slower.
+            guard number == loadNumber else { return }
+            (sections, counts, historyItems, parseRecords) = loaded
+            applySectionModeIfNeeded()
+            hasLoaded = true
+            errorMessage = nil
+        } catch {
+            guard number == loadNumber else { return }
+            // Rows of another search or section must not stay under the new one.
+            historyItems = []
+            parseRecords = []
+            errorMessage = error.localizedDescription
+        }
         selectedIDs.formIntersection(historyItems.map(\.id))
         if mode != .downloads { endSelecting() }
-        errorMessage = nil
     }
 
     func loadDetails(for item: HistoryItem) async throws {

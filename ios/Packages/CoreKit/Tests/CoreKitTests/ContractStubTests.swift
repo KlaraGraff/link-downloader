@@ -96,7 +96,7 @@ final class ContractStubTests: XCTestCase {
         XCTAssertFalse(loggedOut.loggedIn)
 
         let sectionID = try await services.library.createSection(name: "测试分区", iconName: "folder", kind: .video)
-        let sections = await services.library.sections()
+        let sections = try await services.library.sections()
         XCTAssertTrue(sections.contains { $0.id == sectionID })
 
         let guide = try await services.helpService.loadHelpGuide()
