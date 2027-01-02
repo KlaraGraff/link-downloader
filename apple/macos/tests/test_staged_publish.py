@@ -52,6 +52,69 @@ class StagedPublishTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.enterContext(patch.object(task_files, '_rename_exclusive', side_effect=OSError(errno.ENOTSUP, 'flag')))
 
+    def copy_only(self):
+        return patch.object(task_files, '_move_reserved', return_value=None)
+
+    def no_links(self):
+        return patch('os.link', side_effect=OSError(errno.ENOTSUP, 'no links'))
+
+    def test_moves_without_a_copy(self):
+        dest = self.root / 'clip.m4a'
+        task, publish = self.publish_audio(b'audio', dest)
+        before, reads = os.stat(task.filepath), []
+        real = task_files._content_hash
+        with self.no_links(), patch('shutil.copyfileobj', side_effect=AssertionError('copied')), patch.object(
+                task_files, '_content_hash', lambda p: reads.append(p) or real(p)):
+            self.assertEqual(publish(), str(dest))
+        self.assertTrue(os.path.samestat(before, os.stat(dest)))
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(dest.read_bytes(), b'audio')
+        self.assertEqual(list(self.root.iterdir()), [dest])
+
+    def test_move_keeps_late_and_apple_double_files(self):
+        source, dest = self.root / 'stage', self.root / 'movie.mp4'
+        source.write_bytes(b'data')
+
+        def late(*_):
+            dest.write_bytes(b'personal')
+            raise OSError(errno.ENOTSUP, 'no links')
+        with patch('os.link', late), self.assertRaises(FileExistsError):
+            task_files._move_new(str(source), str(dest))
+        self.assertEqual((source.read_bytes(), dest.read_bytes()), (b'data', b'personal'))
+        other, dest = self.root / '._new.mp4', self.root / 'new.mp4'
+        other.write_bytes(b'personal')
+        before = os.stat(source)
+        with self.no_links():
+            task_files._move_new(str(source), str(dest))
+        self.assertEqual((other.read_bytes(), dest.read_bytes()), (b'personal', b'data'))
+        self.assertFalse(os.path.samestat(before, os.stat(dest)))
+
+    def test_failed_move_is_copied(self):
+        source, dest, rename = self.root / 'stage', self.root / 'movie.mp4', os.rename
+        source.write_bytes(b'data')
+
+        def first(a, b):
+            if str(a) == str(source):
+                raise OSError(errno.EINVAL, 'rename')
+            rename(a, b)
+        with self.no_links(), patch('os.rename', first):
+            task_files._move_new(str(source), str(dest))
+        self.assertEqual(dest.read_bytes(), b'data')
+        self.assertEqual(list(self.root.iterdir()), [dest])
+
+    def test_disk_lost_right_after_the_move_is_undone_on_retry(self):
+        dest = self.root / 'clip.m4a'
+        task, publish = self.publish_audio(b'audio', dest)
+        source, real = task.filepath, os.path.samestat
+        with self.no_links():
+            with patch('os.path.samestat', side_effect=OSError(errno.EIO, 'gone')), self.assertRaises(OSError):
+                publish()
+            self.assertEqual(Path(source).read_bytes(), b'audio')
+            self.assertFalse(dest.exists())
+            self.assertIs(os.path.samestat, real)
+            self.assertEqual(publish(), str(dest))
+        self.assertEqual(dest.read_bytes(), b'audio')
+
     def publish_audio(self, content, target):
         files = task_files.TaskFiles(str(self.root))
         path = Path(files.temp(str(target)))
@@ -63,7 +126,7 @@ class StagedPublishTest(unittest.TestCase):
     def test_interrupted_copy(self):
         source, dest = self.root / 'temp', self.root / 'clip.mp4'
         source.write_bytes(b'video')
-        with patch('os.link', side_effect=OSError(errno.EPERM, 'no links')), patch(
+        with patch('os.link', side_effect=OSError(errno.EPERM, 'no links')), self.copy_only(), patch(
                 'os.fsync', side_effect=OSError(errno.EIO, 'interrupted')), self.assertRaises(OSError):
             task_files._move_new(source, dest)
         self.assertEqual(source.read_bytes(), b'video')
@@ -121,7 +184,7 @@ class StagedPublishTest(unittest.TestCase):
             writer.write(reader.read(2))
             raise OSError(errno.ENOSPC, 'full')
 
-        with patch('os.link', side_effect=OSError(errno.ENOTSUP, 'unsupported')):
+        with patch('os.link', side_effect=OSError(errno.ENOTSUP, 'unsupported')), self.copy_only():
             for _ in range(2):
                 with patch('shutil.copyfileobj', short_copy), self.assertRaises(OSError):
                     publish()

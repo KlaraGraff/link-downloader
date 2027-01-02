@@ -20,21 +20,21 @@ assert_runtime_isolated()
 WBI = {'img_url': f'https://i0.hdslb.com/{"a" * 32}.png', 'sub_url': f'https://i0.hdslb.com/{"b" * 32}.png'}
 
 
-def bili_site(title='t', text='x'):
-    """Three pages of 20 comments."""
+def bili_site(title='t', text='x', login=True, total=5000):
+    """Three pages of 20 comments. login: what the site says about the saved login."""
     turn = []
 
     def get(url, **_):
         if url.endswith('/nav'):
-            data = {'isLogin': True, 'wbi_img': WBI}
+            data = {'isLogin': login, 'wbi_img': WBI}
         elif url.endswith('/view'):
-            data = {'aid': 1, 'bvid': 'BV1xx411c7mD', 'title': title, 'owner': {'mid': 9, 'name': 'u'}, 'stat': {'reply': 5000}}
+            data = {'aid': 1, 'bvid': 'BV1xx411c7mD', 'title': title, 'owner': {'mid': 9, 'name': 'u'}, 'stat': {'reply': total}}
         else:
             turn.append(1)
-            data = {'cursor': {'is_end': len(turn) == 3, 'all_count': 5000, 'pagination_reply': {'next_offset': str(len(turn))}},
+            data = {'cursor': {'is_end': len(turn) == 3, 'all_count': total, 'pagination_reply': {'next_offset': str(len(turn))}},
                     'replies': [{'rpid': len(turn) * 100 + i, 'mid': 1, 'member': {'uname': 'n'}, 'content': {'message': text}, 'ctime': 1}
                                 for i in range(20)]}
-        body = json.dumps({'code': 0, 'data': data})
+        body = json.dumps({'code': 0 if login or not url.endswith('/nav') else -101, 'data': data})
         return SimpleNamespace(status_code=200, json=lambda: json.loads(body))
     return SimpleNamespace(get=get, cookies=[SimpleNamespace(name='buvid3')], headers={})
 
@@ -75,16 +75,27 @@ class KeptCommentsTest(unittest.TestCase):
         self.assertEqual(self.youtube(5, KeyboardInterrupt()).stopped, '已停止')
         self.assertEqual(self.youtube(5, None).stopped, '')
 
-    def bili(self, site, *formats):
+    def bili(self, site, *formats, **options):
         with patch.object(bilibili, '_session_with_cookies', lambda: site), patch.object(bilibili, 'is_logged_in', lambda: True), \
                 patch.object(comments.fastdl, 'use_proxy'), patch.object(comments.Fetcher, '_pause'):
-            return comments.Fetcher(self.options(*formats)).fetch('https://www.bilibili.com/video/BV1xx411c7mD')
+            opts = self.options(*formats)
+            vars(opts).update(options)
+            return comments.Fetcher(opts).fetch('https://www.bilibili.com/video/BV1xx411c7mD')
 
     def test_half_emoji_does_not_lose_the_comments(self):
         result = self.bili(bili_site('猫\ud83d', '好\ud83d 😀'), 'html', 'xlsx', 'csv')
         self.assertEqual(result.n_main, 60)
         self.assertTrue(all(os.path.getsize(p) for p in result.files.values()))
         self.assertEqual(result.comments[0]['text'], '好 😀')
+
+    def test_expired_bilibili_login_is_not_complete(self):
+        expired = self.bili(bili_site(login=False), 'csv')
+        self.assertEqual((expired.n_main, expired.need_login), (60, True))
+        self.assertIn('过期', expired.stopped)
+        self.assertTrue(os.path.getsize(expired.files['csv']))
+        for got in (self.bili(bili_site(), 'csv'), self.bili(bili_site(login=False, total=60), 'csv'),
+                    self.bili(bili_site(login=False), 'csv', max_main=30)):       # logged in; all there is; all that was asked for
+            self.assertEqual((got.stopped, got.need_login), ('', False))
 
 
 if __name__ == '__main__':

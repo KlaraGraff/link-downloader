@@ -740,6 +740,8 @@ public actor LiveDownloadQueue: DownloadQueue {
             mergedIDs.append(id)
         }
         for id in orderedIDs.reversed() {
+            // The transfer gives a task back itself once the parts under way are done.
+            if (backgroundTransfer as? LiveBackgroundTransfer)?.isFinishingStartedParts(id) == true { continue }
             if tasksByID[id]?.status == .backgroundDownloading, seen.insert(id).inserted {
                 mergedIDs.append(id)
             }

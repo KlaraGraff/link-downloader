@@ -56,25 +56,54 @@ def _publish_hidden(hidden, dest, stamp, digest, made):
         except OSError as link_error:
             if link_error.errno not in _NO_LINK:
                 raise
-            # Reserve an empty inode, then replace only that inode with the
-            # verified hidden file. A killed copy never exposes final bytes.
-            with open(dest, 'xb') as placeholder:
-                reserved = _stamp(os.fstat(placeholder.fileno()))
-            made(reserved, _EMPTY)
-            try:
-                if signature(dest) != reserved or reserved[2] != 0:
-                    raise FileExistsError(dest)
-                os.rename(hidden, dest)
-                made(stamp, digest)
-            except OSError:
-                if signature(dest) == reserved:
-                    with contextlib.suppress(OSError):
-                        os.unlink(dest)
-                raise
+            _replace_reserved(hidden, dest, stamp, digest, made)
             stamp = _stamp(os.stat(dest))
     made(stamp, digest)
     _require(dest, (stamp, digest))
     return stamp
+
+
+def _replace_reserved(source, dest, stamp, digest, made):
+    # Reserve an empty inode, then replace only that inode with the
+    # verified source. A kill never exposes partial final bytes.
+    with open(dest, 'xb') as placeholder:
+        reserved = _stamp(os.fstat(placeholder.fileno()))
+    made(reserved, _EMPTY)
+    try:
+        if signature(dest) != reserved or reserved[2] != 0:
+            raise FileExistsError(dest)
+        os.rename(source, dest)
+        made(stamp, digest)
+    except OSError:
+        if signature(dest) == reserved:
+            with contextlib.suppress(OSError):
+                os.unlink(dest)
+        raise
+
+
+def _move_reserved(source, dest, expected, made):
+    """ExFAT、FAT 没有独占改名，也没有硬链接：先占住名字再改名，不用复制。返回新的 (签名, 内容)。
+    返回 None 是什么都没动，要复制。调用前刚核对过 source 的内容。"""
+    stamp, digest = expected
+    # 系统改名时会带上「._原名」，那个名字已经有文件的话会被盖掉。空文件没有固定编号，认不出来
+    if not stamp[2] or os.path.lexists(os.path.join(os.path.dirname(dest), '._' + os.path.basename(dest))):
+        return None
+    with open(source, 'rb') as f:
+        flush(source)
+        if _stamp(os.fstat(f.fileno())) != stamp or signature(source) != stamp:
+            raise OSError('下载文件已变化，请重新下载')
+        try:
+            _replace_reserved(source, dest, stamp, digest, made)
+        except OSError as exc:
+            if exc.errno not in (*_NO_LINK, errno.EINVAL) or signature(source) != stamp:
+                raise           # 硬盘出错时不再整份复制
+            return None
+        now = os.lstat(dest)        # 按打开着的句柄核对：改名后编号即使变了，也认得出是不是同一个
+        if not os.path.samestat(now, os.fstat(f.fileno())) or now.st_size != stamp[2]:
+            raise OSError('下载文件已变化，请重新下载')
+    made(_stamp(now), digest)
+    flush(os.path.dirname(dest))        # 名字也写到盘上才算完成，不然马上拔掉可能只剩空的占位文件
+    return _stamp(now), digest
 
 
 def _ignore(*_):
@@ -151,12 +180,13 @@ def _move_new(source, dest, expected=None, made=_ignore):
                 if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
                     raise
         try:
-            _require(source, before)
+            if signature(source) != before[0]:
+                raise OSError('下载文件已变化，请重新下载')
             os.link(source, dest)
         except OSError as exc:
             if exc.errno not in _NO_LINK:
                 raise
-            return _copy_new(source, dest, before, made)
+            return _move_reserved(source, dest, before, made) or _copy_new(source, dest, before, made)
         made(*before)
         _require(dest, before)
         _require(source, before)
@@ -804,6 +834,8 @@ class TaskFiles:
                     if here and not here[2]:        # 上次放回时只占了名字
                         os.unlink(p)
                     _move_new(target, p, (now, digest), lambda s, _, p=p: self._files.__setitem__(p, s))
+            elif digest != _EMPTY and (here := signature(p)) and not here[2]:
+                os.unlink(p)        # 成品被换掉了，临时目录里只剩上次占名字的空文件：不能当成下好的
             if signature(p):        # 两边都看不到，可能是硬盘没接上
                 del self._placed[p]
 
@@ -845,8 +877,6 @@ class TaskFiles:
                     continue
                 try:
                     for p, target in targets.items():
-                        if signature(p) != parts[p][2] or _content_hash(p) != parts[p][3]:
-                            raise OSError('下载文件已变化，请重新下载')
                         _move_new(p, target, (parts[p][2], parts[p][3]), lambda s, digest, p=p, target=target:
                                   self._placed.__setitem__(p, [target, s, digest.hex()]))
                     for parent in {os.path.dirname(t) for t in targets.values()}:

@@ -267,8 +267,8 @@
         "pan/internal/fsutil/rename_darwin.go",
         "pan/internal/fsutil/rename_darwin_test.go"
       ],
-      "max_changed_lines": 640,
-      "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Mirrors rename_linux.go with renamex_np(RENAME_EXCL).",
+      "max_changed_lines": 1020,
+      "reason": "Upstream 2.9.1 (d4dbd8e) added fsutil.RenameNew with Windows and Linux implementations only; on darwin/ios the stub always fails, so every pan task fails at the final .part rename. Mirrors rename_linux.go with renamex_np(RENAME_EXCL). Volumes without that flag (ExFAT, FAT32) get an exclusively created empty placeholder that is replaced by a rename, and a verified copy when that is not possible.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Same shape as rename_linux.go; fixes pan finishing on macOS/iOS and the darwin test run."
@@ -488,8 +488,8 @@
         "app/clip.py",
         "android/app/src/main/python/bridge_clip.py"
       ],
-      "max_changed_lines": 135,
-      "reason": "The shared downloader and clip reader know the requested end offset. The iOS adapter cannot check it after bytes have been written. Budget 65 covers bounded staging until EOF, exact-size checks and clip reads. The yt-dlp fallback hook and exact-size argument count under P17. One line outside strict mode: connections renewed within two check periods before the periodic renewal round starts count as already renewed (one period was slightly too short), otherwise they were renewed a third time (offline.stall test_whole_network_becomes_slow failed 20 of 80 runs on unchanged v2.9.8). Remove that line when upstream fixes it. Resuming on the Mac without a strong ETag (55 lines): a clean stop saves Last-Modified and any weak ETag after the data was flushed, if every piece named that version and it is at least a minute older than the server's Date (RFC 9110 8.8.2.2). If the server still names it, three 64 KB samples per finished range are compared; every other case, and the phones, compare as before.",
+      "max_changed_lines": 165,
+      "reason": "The shared downloader and clip reader know the requested end offset. The iOS adapter cannot check it after bytes have been written. Budget 65 covers bounded staging until EOF, exact-size checks and clip reads. The yt-dlp fallback hook and exact-size argument count under P17. A clip from HLS or DASH pieces whose media clock does not start at zero is cut at the chosen time: when file and playlist disagree, the first piece of the video tells where the clock starts. One line outside strict mode: connections renewed within two check periods before the periodic renewal round starts count as already renewed (one period was slightly too short), otherwise they were renewed a third time (offline.stall test_whole_network_becomes_slow failed 20 of 80 runs on unchanged v2.9.8). Remove that line when upstream fixes it. Resuming on the Mac without a strong ETag (55 lines): a clean stop saves Last-Modified and any weak ETag after the data was flushed, if every piece named that version and it is at least a minute older than the server's Date (RFC 9110 8.8.2.2). If the server still names it, three 64 KB samples per finished range are compared; every other case, and the phones, compare as before.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Support strict Content-Range checks on clients that require exact chunks."
@@ -590,8 +590,8 @@
         "app/fragfix.py",
         "pan/internal/fsutil/publish_other.go"
       ],
-      "max_changed_lines": 770,
-      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive. Partial files are reused under a new number only if they were flushed to the disk when the task stopped. Finished files are flushed before they get their final name (call sites in P01 and P16). A move that a disk error stopped halfway is recorded and undone on the retry, also after a restart, so no finished file stays hidden or is saved twice. A finished video is kept when only a companion file was not written completely. Extracted audio is recorded before ffmpeg writes it, so it is found again after the app was killed. The downloaders record every new temporary file of a video in a list inside the hidden folder (one call each in fragfix, ffdl, ffprog and fastfd), so files newer than the saved task list are found again too. A piece that was paused with all its data but without its final name is fetched again from the start when the server has nothing to add, instead of being skipped. v2.9.8: a moved task looks at its new place first, and MP3 conversion checks for a half-made file before it reserves the names. ffdl.py also tells a broken network read from a disk error: on macOS and Linux ffmpeg uses the same words for both, so a dropped connection while saving a section failed as a disk error and was not retried.",
+      "max_changed_lines": 810,
+      "reason": "A18 needs exclusive publication and verified copy fallback when no-replace rename and hard links are unavailable. Queue publication accounting is included in P23. Saved identities follow a volume that gets a new device number after a restart or reconnect, and survive a start without the drive. Partial files are reused under a new number only if they were flushed to the disk when the task stopped. Finished files are flushed before they get their final name (call sites in P01 and P16). A move that a disk error stopped halfway is recorded and undone on the retry, also after a restart, so no finished file stays hidden or is saved twice. A finished video is kept when only a companion file was not written completely. Extracted audio is recorded before ffmpeg writes it, so it is found again after the app was killed. The downloaders record every new temporary file of a video in a list inside the hidden folder (one call each in fragfix, ffdl, ffprog and fastfd), so files newer than the saved task list are found again too. A piece that was paused with all its data but without its final name is fetched again from the start when the server has nothing to add, instead of being skipped. v2.9.8: a moved task looks at its new place first, and MP3 conversion checks for a half-made file before it reserves the names. ffdl.py also tells a broken network read from a disk error: on macOS and Linux ffmpeg uses the same words for both, so a dropped connection while saving a section failed as a disk error and was not retried. On volumes with neither an exclusive rename nor hard links (ExFAT, FAT32) a finished file is renamed over its own empty placeholder; the verified copy stays as the fallback.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Preserve user files during staged publication on removable volumes."
@@ -1066,8 +1066,8 @@
       "files": [
         "app/comments.py"
       ],
-      "max_changed_lines": 26,
-      "reason": "yt-dlp throws away every YouTube comment already read when a later page fails, and half an emoji in a title or comment stopped the whole export. What was read is now exported with the reason, and half emoji are dropped. One more line in tools/offline/errors.py is counted under P04.",
+      "max_changed_lines": 34,
+      "reason": "yt-dlp throws away every YouTube comment already read when a later page fails, and half an emoji in a title or comment stopped the whole export. What was read is now exported with the reason, and half emoji are dropped. A Bilibili export that ends early because the saved login has expired says so. One more line in tools/offline/errors.py is counted under P04.",
       "upstream_pr": {
         "status": "none",
         "pitch": "Keep the comments already read after an error, and survive half an emoji."
@@ -1122,6 +1122,28 @@
       "conflict_risk": "low",
       "verified_by": [
         "python tools/release_check.py go"
+      ],
+      "removal_condition": "Merged upstream"
+    },
+    {
+      "id": "P48",
+      "title": "Wait for Windows to let go of a stopped process's database in the AI assistant tests",
+      "category": "b_upstream_pr",
+      "platforms": [
+        "windows"
+      ],
+      "files": [
+        "tools/agent_tests/test_mcp.py"
+      ],
+      "max_changed_lines": 25,
+      "reason": "When a process is killed, Windows frees its file locks a moment before it unmaps agent.db-shm. SQLite then finds no lock, tries to truncate the file and reports SQLITE_IOERR_TRUNCATE. The test helper that opens the database directly hit this right after an AI tool was closed (GitHub Windows runners, PRs 202 and 213). It now tries again for up to five seconds, for this error code only.",
+      "upstream_pr": {
+        "status": "none",
+        "pitch": "Removes a random Windows failure of test_leftovers_are_settled_when_the_app_starts without loosening it."
+      },
+      "conflict_risk": "low",
+      "verified_by": [
+        "python -X utf8 tools/release_check.py \"AI 助手测试\" (Windows)"
       ],
       "removal_condition": "Merged upstream"
     }
