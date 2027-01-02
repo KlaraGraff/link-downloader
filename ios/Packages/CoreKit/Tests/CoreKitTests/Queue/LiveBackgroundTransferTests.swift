@@ -643,6 +643,8 @@ final class LiveBackgroundTransferTests: XCTestCase {
         let store = try GRDBDownloadStore(paths: paths)
         let progress = LiveProgressStore()
         let guardOpen = LiveNetGuard(policy: .allow, initialState: .wifi, startMonitor: false)
+        relaunchGuard = guardOpen
+        defer { relaunchGuard = nil }
         let payload = Data((0..<32_000).map { UInt8(($0 * 17 + 3) & 0xFF) })
         let url = try XCTUnwrap(URL(string: "https://cdn.example.test/rest-\(trickleMs)-trickle-\(UUID().uuidString).mp4"))
         RangeMockURLProtocol.register(url: url, data: payload, delayMs: trickleMs, holdFromRequestIndex: 1, sendsHalfFirst: true)
@@ -713,13 +715,28 @@ final class LiveBackgroundTransferTests: XCTestCase {
         }
     }
 
+    func testLeavingAgainFollowsTheNewMobileDataSetting() async throws {
+        try await exerciseOpeningTheAppDuringAPart(trickleMs: 3_000) { queue, transfer, _, _, _ in
+            try await Task.sleep(for: .milliseconds(300))
+            await relaunchGuard?.setPolicy(.wifiOnly)
+            await queue.handOver(to: transfer) { false }
+            try await Task.sleep(for: .milliseconds(200)) // the replaced requests are gone
+            let allowed = await transfer.sessionTasks().filter { $0.state == .running }.map { $0.originalRequest?.allowsCellularAccess }
+            XCTAssertEqual(allowed, Array(repeating: false, count: 4))
+            let id = await queue.tasks().first?.id
+            await queue.cancel(taskID: try XCTUnwrap(id))
+        }
+    }
+
     func testPausingWhileAStartedPartIsFinishedWins() async throws {
         try await exerciseOpeningTheAppDuringAPart(trickleMs: 1_000) { queue, transfer, _, _, _ in
+            try await Task.sleep(for: .milliseconds(300))
             let id = await queue.tasks().first?.id
             await queue.pause(taskID: try XCTUnwrap(id), reason: .user)
             try await Task.sleep(for: .milliseconds(1_200))
-            let status = await queue.tasks().first?.status
-            XCTAssertEqual(status, .paused)
+            let paused = await queue.tasks().first
+            XCTAssertEqual(paused?.status, .paused)
+            XCTAssertEqual(paused?.downloadedBytes, 8_000, "The stopped part does not count")
             let left = await transfer.sessionTasks().filter { $0.state == .running }.count
             XCTAssertEqual(left, 0)
         }

@@ -771,14 +771,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
             guard let meta = Self.metadata(of: task), meta.taskID == taskID else { continue }
             live.insert(meta.chunkID)
             guard task.state == .suspended, !isHeld(taskID) else { continue }
-            // Held earlier, maybe before a restart. The setting for mobile data may have changed since, and a
-            // request cannot be changed: ask for this part again.
-            if let old = task.originalRequest?.allowsCellularAccess, old != allowsCellular,
-               await requestPart(meta, urlIndex: meta.urlIndex) {
-                task.cancel()
-            } else {
-                task.resume()
-            }
+            await goOn(task, meta, allowsCellular: allowsCellular)
         }
         guard let rows = try? await store.fetchChunks(taskID: taskID, states: nil) else { return nil }
         guard !rows.contains(where: { $0.state == .failed }) else { return false }
@@ -787,6 +780,17 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         guard rows.contains(where: { $0.state == .pending }) else { return !missing.isEmpty }
         let started = (try? await pumpPendingChunksLocked(forTaskID: taskID, initialPendingChunks: nil, fallbackMeta: nil)) ?? 0
         return started > 0 || !missing.isEmpty
+    }
+
+    /// The setting for mobile data may have changed since the part was asked for, maybe before a restart, and a request
+    /// cannot be changed: ask for the part again.
+    private func goOn(_ task: URLSessionTask, _ meta: ChunkTaskMetadata, allowsCellular: Bool) async {
+        if let old = task.originalRequest?.allowsCellularAccess, old != allowsCellular,
+           await requestPart(meta, urlIndex: meta.urlIndex) {
+            task.cancel()
+        } else if task.state == .suspended {
+            task.resume()
+        }
     }
 
     /// After each part of a followed download: tells the queue when the system has nothing left to do for it.
@@ -803,12 +807,12 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
     }
 
     public func cancelAndReclaim(taskID: String, flushCompleted: Bool) async -> Bool {
-        stateLock.withLock {
+        let wasFinishing = stateLock.withLock {
             followedTaskIDs.remove(taskID)
             heldTaskIDs.remove(taskID)
-            finishingParts.removeValue(forKey: taskID)
             reclaimingTaskIDs.insert(taskID)
             if !flushCompleted { discardingTaskIDs.insert(taskID) }
+            return finishingParts.removeValue(forKey: taskID) != nil
         }
         defer {
             stateLock.withLock {
@@ -842,6 +846,7 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
 
         if flushCompleted {
             _ = try? await reconcilePendingChunks(forTaskID: taskID)
+            if wasFinishing { await reportCumulativeProgress(forTaskID: taskID) } // without the stopped parts
         }
 
         try? await store.deleteChunks(taskID: taskID)
@@ -947,8 +952,11 @@ public final class LiveBackgroundTransfer: BackgroundTransfer, @unchecked Sendab
         for taskID in taskIDs {
             await pumpGate.withLock(for: taskID) {
                 guard !isReclaiming(taskID), !isHeld(taskID), !isFinishingStartedParts(taskID) else { return }
-                for task in await getOrCreateURLSession().allTasks
-                where task.state == .suspended && Self.taskID(from: task) == taskID { task.resume() }
+                let allowsCellular = await netGuard.allowsCellularAccess
+                for task in await getOrCreateURLSession().allTasks where task.state == .running || task.state == .suspended {
+                    guard let meta = Self.metadata(of: task), meta.taskID == taskID else { continue }
+                    await goOn(task, meta, allowsCellular: allowsCellular)
+                }
                 _ = try? await pumpPendingChunksLocked(forTaskID: taskID, initialPendingChunks: nil, fallbackMeta: nil)
             }
         }
