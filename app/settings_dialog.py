@@ -6,8 +6,8 @@ import threading
 import weakref
 
 import shiboken6
-from PySide6.QtCore import QObject, QProcess, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon
+from PySide6.QtCore import QEvent, QObject, QProcess, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QPainter
 from PySide6.QtWidgets import (
     QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QSpinBox, QStackedWidget, QVBoxLayout,
     QWidget,
@@ -16,10 +16,12 @@ from PySide6.QtWidgets import (
 from .ui_kit import label as _label
 from . import APP_NAME, APP_VERSION, avatar, bilibili, core_update, hotkey, pan, theme, ui
 from .config import (
-    BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DANMAKU_AREAS, DATA, FILENAME_TEMPLATES, PENDING, ROOT, SUB_LANG_MODES,
-    SUBFOLDER_MODES, has_legacy_data, import_legacy,
+    BROWSERS, CODEC_PREFERENCES, COOKIE_MODES, DANMAKU_AREAS, DATA, KEEP_PARSED, MAX_PARSE_GAP, ROOT, SUB_LANG_MODES,
+    QUALITY_PREFERENCES, SUBFOLDER_MODES,
 )
 from .ai_assistant import AVAILABLE as AI_AVAILABLE, Problem
+from .filename_dialog import FilenameDialog, filename_example
+from .legacy_data import has_legacy_data, stage_import
 from .ui import Combo, HLine, IconButton, NavItem, Segmented, Toggle
 
 PAGES = [('general', '常规', 'settings'), ('fonts', '字体', 'type'), ('download', '下载', 'download'), ('danmaku', '字幕与弹幕', 'subtitles'),
@@ -113,20 +115,33 @@ class _Desc(QLabel):
 class SettingsPanel(ui.Overlay):
     def __init__(self, host, win):
         super().__init__(host, 960, 680)
+        self.setProperty('staticIcons', True)
         self.win = win
         self.s = win.settings
         self._proc = None
+        self._grab = None
+        self._moved = False
         v = QVBoxLayout(self.panel)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
-        head = QHBoxLayout()
+        self._header = _clear()
+        self._header.setCursor(Qt.OpenHandCursor)
+        self._header.installEventFilter(self)
+        head = QHBoxLayout(self._header)
         head.setContentsMargins(26, 18, 16, 10)
-        head.addWidget(_label('设置', 'panelTitle'))
+        title = _label('设置', 'panelTitle')
+        title.setAttribute(Qt.WA_TransparentForMouseEvents)
+        head.addWidget(title)
+        head.addStretch(1)
+        handle = ui.Card(radius=2, fill='border_strong', border=None)
+        handle.setFixedSize(36, 4)
+        handle.setAttribute(Qt.WA_TransparentForMouseEvents)
+        head.addWidget(handle)
         head.addStretch(1)
         x = IconButton('x', '关闭（Esc）', size=34, icon_size=18)
         x.clicked.connect(self.close_panel)
         head.addWidget(x)
-        v.addLayout(head)
+        v.addWidget(self._header)
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
@@ -143,6 +158,9 @@ class SettingsPanel(ui.Overlay):
             nav.addWidget(n)
             self.navs[key] = n
         nav.addStretch(1)
+        ver = _label(f'版本 {APP_VERSION}', 'meta')         # 哪一页都看得到，反馈问题时不用再去「关于」里找
+        ver.setContentsMargins(12, 0, 0, 0)
+        nav.addWidget(ver)
         navw = _clear()
         navw.setLayout(nav)
         navw.setFixedWidth(210)
@@ -175,7 +193,49 @@ class SettingsPanel(ui.Overlay):
         self.show_page('general')
 
     # ------------------------------------------------------------ 框架
+    def _place_panel(self, pos):
+        # 面板可以移出窗口，标题和关闭键留在可见的部分，仍能把它拖回来。
+        width = self.panel.width()
+        x = max(210 - width, min(pos.x(), self.width() - 210))
+        y = max(ui.TITLE_H + 8, min(pos.y(), self.height() - self._header.height() - 8))
+        self.panel.move(x, y)
+        self._header.layout().setContentsMargins(26 + max(0, -x), 18, 16 + max(0, x + width - self.width()), 10)
+
+    def _layout(self):
+        pos = self.panel.pos()
+        self._header.layout().setContentsMargins(26, 18, 16, 10)
+        super()._layout()
+        if self._moved:
+            self._place_panel(pos)
+
+    def eventFilter(self, obj, ev):
+        if obj is getattr(self, '_header', None):
+            if ev.type() == QEvent.MouseButtonPress and ev.button() == Qt.LeftButton:
+                self._grab = self.panel.mapFromGlobal(ev.globalPosition().toPoint())
+                self._header.setCursor(Qt.ClosedHandCursor)
+                return True
+            if self._grab is not None:
+                if ev.type() == QEvent.MouseMove and ev.buttons() & Qt.LeftButton:
+                    self._place_panel(self.mapFromGlobal(ev.globalPosition().toPoint()) - self._grab)
+                    if not self._moved:
+                        self._moved = True
+                        self.update()
+                    return True
+                if (ev.type() in (QEvent.UngrabMouse, QEvent.Hide, QEvent.WindowDeactivate, QEvent.MouseMove)
+                        or ev.type() == QEvent.MouseButtonRelease and ev.button() == Qt.LeftButton):
+                    self._grab = None
+                    self._header.setCursor(Qt.OpenHandCursor)
+        return super().eventFilter(obj, ev)
+
+    def paintEvent(self, ev):
+        if not self._moved:
+            return super().paintEvent(ev)
+        # 移开设置看解析结果时，浅遮罩下仍能读清卡片。
+        QPainter(self).fillRect(self.rect(), theme.c('scrim', .12))
+
     def open_at(self, page=None):
+        if not self.isVisible():
+            self._moved = False
         # 有的设置在别处也能改（输入框下面的「弹幕」「字幕」开关、保存位置，下载卡片上的提示）：换成现在的
         for key, t in self._toggles.items():
             if t.isChecked() != bool(getattr(self.s, key)):
@@ -198,11 +258,14 @@ class SettingsPanel(ui.Overlay):
             n.setChecked(k == key)
         self.stack.setCurrentWidget(self.pages[key])
         if key == 'network':
+            self._sync_ks_status()
             self._check_sites()
             self._check_pans()
         elif key == 'ai':
             self.refresh_ai()
             self._ai_timer.start()
+        elif key == 'download':
+            self.name_example.set_status(filename_example(self.s.filename_template))
 
     def _section(self, lay, title, first=False):
         if not first:
@@ -284,6 +347,35 @@ class SettingsPanel(ui.Overlay):
         sp.valueChanged.connect(changed)
         return sp
 
+    def _clear_parsed(self):
+        self.win._parsed.clear(False)
+        self.win._clean_parsed()
+        self.win.notify('已清空普通解析缓存。收藏夹缓存和首页卡片保留', 'ok')
+
+    def _gap_slider(self):
+        """「批量解析间隔」：最左边是自动，往右 1～30 秒，每一秒都能选"""
+        slider = self.gap_slider = ui.StepSlider(0, MAX_PARSE_GAP, self.s.parse_gap)
+        slider.setAccessibleName('批量解析间隔')
+        auto = '自动（默认）'
+        said = self.gap_said = _label(auto, 'metaStrong')
+        said.setFixedWidth(said.sizeHint().width())  # 按字号留足最宽一档，拖动时滑块不会跟着文字变宽、变窄
+        said.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+
+        def show(v):
+            said.setText(f'{v} 秒' if v else auto)
+
+        def changed(v):
+            show(v)
+            self.s.parse_gap = v
+            self.win.setting_changed('parse_gap')
+        show(slider.value)
+        slider.changed.connect(changed)
+        box = QHBoxLayout()
+        box.setSpacing(8)
+        box.addWidget(slider)
+        box.addWidget(said)
+        return box
+
     # ------------------------------------------------------------ 常规
     def _page_general(self, lay):
         self._section(lay, '外观', first=True)
@@ -291,11 +383,9 @@ class SettingsPanel(ui.Overlay):
                         self.s.theme)
         seg.changed.connect(self.win.apply_theme)
         self._row(lay, '主题', '跟随 Windows 的浅色 / 深色设置，或固定一种', seg)
-        self._row(lay, '深色时用纯黑（OLED）', '背景变成纯黑，OLED 屏上黑色部分不发光、更省电。已针对纯黑做了护眼处理：'
-                  '文字不用纯白、滚动的内容放在深灰卡片上减少拖影、用细边框分层。看久了累眼可以关掉，用官方的深灰色',
+        self._row(lay, '深色时用纯黑（OLED）', '只改变深色主题的背景。关闭后恢复深灰色',
                   self._toggle('dark_oled', on_change=self.win.apply_oled))
-        self._row(lay, '显示功能说明', '关掉后，每个选项下面解释它是做什么的小字不再显示，界面更干净；'
-                  '状态（已登录、当前版本、保存位置）、错误和警告不受影响', self._toggle('show_tips'))
+        self._row(lay, '显示功能说明', '关闭后隐藏设置项下方的说明，保留状态、错误和警告', self._toggle('show_tips'))
         self._section(lay, '个人')
         box = QHBoxLayout()
         box.setSpacing(6)
@@ -433,23 +523,48 @@ class SettingsPanel(ui.Overlay):
 
     # ------------------------------------------------------------ 下载
     def _page_download(self, lay):
+        def edit_name():
+            dlg = FilenameDialog(self, self.s.filename_template)
+            if dlg.exec() == 'save' and dlg.template != self.s.filename_template:
+                self.s.filename_template = dlg.template
+                self.name_example.set_status(filename_example(dlg.template))
+                self.win.setting_changed('filename_template')
+
         self._section(lay, '保存', first=True)
         box = QHBoxLayout()
         box.setSpacing(6)
         box.addWidget(_btn('打开', self.win._open_dir))
         box.addWidget(_btn('更改…', self._change_dir))
         self.dir_desc = self._row(lay, '保存位置', self.s.download_dir, box, tip=False)
-        self._row(lay, '自动分文件夹', '', self._combo('subfolder', SUBFOLDER_MODES.items()))
-        self._row(lay, '文件名格式', '', self._combo('filename_template',
-                                                     [(k, v[0]) for k, v in FILENAME_TEMPLATES.items()]))
-        self._section(lay, '速度')
-        self._row(lay, '同时下载的任务数', '多个视频同时下载；网速一般时 2～3 个最合适', self._spin('max_concurrent', 1, 10))
-        self._row(lay, '每个文件的连接数', '直链格式（B站、抖音、YouTube、快手等大部分视频）一个文件同时用几条连接下载：'
-                  '空闲的连接会分走别的连接剩下的部分、慢的连接自动被换下，能跑满带宽。1 = 只用一条连接',
+        folders = self._combo('subfolder', SUBFOLDER_MODES.items(), 210)
+        example = self._row(lay, '自动分文件夹', '', folders)
+
+        def show_folder():
+            example.set_tip({'none': '直接保存到下载目录', 'platform': '示例　下载目录 / B站',
+                             'platform_uploader': '示例　下载目录 / B站 / 作者名'}[folders.currentData()])
+
+        folders.currentIndexChanged.connect(show_folder)
+        show_folder()
+        self.name_example = self._row(lay, '文件名格式', '', _btn('组合与排序…', edit_name),
+                                      status=filename_example(self.s.filename_template))
+        self._section(lay, '下载速度')
+        self._row(lay, '同时下载的任务数', '网速一般时，建议同时下 2～3 个', self._spin('max_concurrent', 1, 10))
+        self._row(lay, '每个文件的连接数', '多条连接可以分段下载。网络不稳或经常失败时调小',
                   self._spin('connections', 1, 32))
-        self._row(lay, '分片下载线程', '分片格式（HLS / DASH：很多小网站、网页里嗅探到的视频）每个任务同时下几片',
+        self._row(lay, '分片下载线程', 'HLS / DASH 视频每个任务同时下载的分片数',
                   self._spin('fragment_threads', 1, 16))
+        self._section(lay, '解析与缓存')
+        self._row(lay, '批量解析间隔', '自动时，抖音超过 5 条逐步放慢。手动可设置同站链接、番茄和 Pixiv 小说章节的平均间隔（1～30 秒）。'
+                  '命中缓存不用等。间隔太短容易触发验证', self._gap_slider())
+        box = QHBoxLayout()
+        box.setSpacing(6)
+        box.addWidget(self._combo('keep_parsed', KEEP_PARSED.items(), 150))
+        box.addWidget(_btn('清空', self._clear_parsed))
+        self._row(lay, '解析结果留多久', '有效期内，同一链接直接用上次的结果。想看最新内容，点卡片上的「重新解析」。'
+                  '清空缓存会保留首页卡片和收藏夹缓存', box)
         self._section(lay, '格式与封面')
+        self._row(lay, '画质偏好', '同一分辨率有两版时，省流优先选普通版。只有原画就保留原画，不降档。对当前和以后解析的视频生效。',
+                  self._combo('save_data', QUALITY_PREFERENCES.items(), 150))
         self._row(lay, '编码偏好', '同一清晰度有多种编码时优先选哪种（YouTube、B站常见）。编码、码率、大小都写在清晰度选项里。\n'
                   '· 画质优先：只比码率，选最高的，不管是什么编码\n'
                   '· 指定某种编码：这个清晰度有它就选它，没有的按「兼容优先」选',
@@ -463,6 +578,8 @@ class SettingsPanel(ui.Overlay):
         self._row(lay, '同时保存封面', '下载视频时另存一张与视频同名的 JPG（也可以在输入框下方的「封面」开关切换）',
                   self._toggle('save_cover'))
         self._row(lay, '把封面写进视频文件', '资源管理器缩略图、播放器里直接显示封面', self._toggle('embed_cover'))
+        self._row(lay, '小说默认存成 EPUB', '番茄小说和 Pixiv 小说默认选 EPUB，包含封面、目录和简介，保留文中插图。'
+                  '关闭后默认选 TXT。每本书都可以在卡片上单独改格式', self._toggle('novel_epub'))
         self._section(lay, '网盘下载')
         self.pan_spins = {}
         self._row(lay, '同时下载的文件数', '网盘分享里的文件同时下载几个', self._pan_spin('maxConcurrent', 1, 20))
@@ -548,6 +665,17 @@ class SettingsPanel(ui.Overlay):
         self._row(lay, '自动打开下载文件夹', '一批任务全部完成时打开', self._toggle('open_dir_when_done'))
 
     # ------------------------------------------------------------ 网络与登录
+    def _sync_ks_status(self):
+        from . import ks_service
+        saved, auto = ks_service.load()
+        source = '内置 BugPk' if saved == ks_service.default_endpoint() else '自选接口'
+        self.ks_status.set_status(source + (' · 自动补全已开启' if auto else ' · 仅手动使用') if saved else '自动补全已关闭，未设置接口')
+
+    def _manage_ks(self):
+        from . import ks_live_ui
+        if ks_live_ui.manage(self.win):
+            self._sync_ks_status()
+
     def _page_network(self, lay):
         self._section(lay, '网络', first=True)
         proxy = QLineEdit(self.s.proxy)
@@ -561,6 +689,8 @@ class SettingsPanel(ui.Overlay):
         proxy.editingFinished.connect(set_proxy)
         proxy.setToolTip('例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080')
         self._row(lay, '代理', '百度、夸克、123 云盘不跟随系统代理，只走这里填的（重启软件后生效）；其它的马上生效', proxy, tip=False)
+        self.ks_status = self._row(lay, '快手实况补全', '开启后，在首页主动解析快手图片时，会把缺少实况的作品链接（含普通静图）发给第三方。可随时关闭。',
+                                   _btn('管理接口…', self._manage_ks))
         self._section(lay, '网站登录')
         from . import browser
         have = [n for n, _ in browser.installed()]
@@ -1394,11 +1524,11 @@ class SettingsPanel(ui.Overlay):
                           '旧文件夹里的文件不会动。导入后需要重新打开软件。', ok='导入', danger=True):
             return
         try:
-            got = import_legacy(src, dest=PENDING)
+            got = stage_import(src)
         except OSError as e:
             ui.alert(self.win, '导入失败', str(e))
             return
-        if ui.confirm(self.win, '已准备好，现在退出软件吗？', f'导入了 {len(got)} 项，重新打开软件后生效。', ok='退出软件', cancel='稍后'):
+        if ui.confirm(self.win, '已准备好，现在退出软件吗？', f'已准备好 {len(got)} 项。完全退出后再打开软件，旧版数据才会生效。', ok='退出软件', cancel='稍后'):
             self.win._quit()
 
 

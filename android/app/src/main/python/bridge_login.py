@@ -88,7 +88,7 @@ _YT_LOGIN_NAMES = {'SID', 'SAPISID', 'LOGIN_INFO', '__Secure-1PSID', '__Secure-3
 # 这些域名只是登录的「附属」（YouTube 的登录 cookie 在 google.com 上），不单独算一个网站
 _AUX_DOMAINS = {'google.com', 'gstatic.com', 'googleusercontent.com'}
 _SITE_NAMES = {key: site[0] for key, site in _sites.SITES.items()}
-_SITE_NAMES.update({'twitter.com': 'X', 'kuaishou.com': '快手'})
+_SITE_NAMES['twitter.com'] = 'X'
 
 
 def _site_of(domain):
@@ -152,6 +152,8 @@ def _changing_login(site):
     if not site or site == 'pixiv.net':
         _pixiv_revision += 1
         _private_access = None
+    if bridge._parsed is not None:
+        bridge.forget_parsed(site)
 
 
 def private_ticket(uid, *, verified=False):
@@ -313,7 +315,8 @@ def _commit_import(by_site):
         for site, items in by_site.items():
             _save_site(site, items)
         res = json.loads(cookies_status())
-        res['imported'] = [_site_label(s) for s in sorted(by_site, key=lambda x: -len(by_site[x]))]
+        res['added'] = sorted(by_site, key=lambda x: -len(by_site[x]))
+        res['imported'] = [_site_label(s) for s in res['added']]
         result = json.dumps(res, ensure_ascii=False)
         marker.unlink()
     except BaseException:
@@ -352,7 +355,7 @@ def cookies_import(src_path):
         return _commit_import(by_site)
 
 
-def _verify_pixiv(cookies):
+def _verify_site(site, cookies):
     """只用这一次提交的登录，避免上次保存的会话让未登录的网页通过验证。"""
     from app import pixiv
     opts = {'quiet': True, 'logger': bridge._core._Logger(), 'socket_timeout': 12}
@@ -363,20 +366,45 @@ def _verify_pixiv(cookies):
         with bridge._core.yt().YoutubeDL(opts, auto_init=False) as ydl:
             for cookie in cookies:
                 ydl.cookiejar.set_cookie(cookie)
+            if site == 'fanqienovel.com':
+                checked = _sites.check(site, bridge._settings(), saved=True, force=True, net=_sites._Net(ydl=ydl))
+                return '' if checked.state == _sites.OK else '未能确认番茄小说登录，请完成网页登录后重试'
             uid = pixiv.verify_login(ydl)
             if not isinstance(uid, str) or not re.fullmatch('[1-9][0-9]*', uid):
                 return '还没有登录 Pixiv，请完成验证后重试'
     except pixiv.PixivLoginRequired:
         return '还没有登录 Pixiv，请完成验证后重试'
     except Exception:  # noqa: BLE001 - 异常可能含登录信息
-        return '暂时无法确认 Pixiv 登录，请检查网络后重试'
+        return f'暂时无法确认 {_sites.name_of(site)} 登录，请检查网络后重试'
     return ''
 
 
-def site_cookies_save(site, cookies_json):
-    """App 里网页登录后保存这个网站的 Cookie。site：主域名（如 tiktok.com）；
-    cookies_json：{域名: {名字: 值}}（WebView 的 CookieManager 只给名字和值）。返回 cookies_status() 或 {error}。"""
+def _from_page(by_domain):
+    """{域名: {名字: 值}}（WebView 的 CookieManager 只给名字和值）→ Cookie"""
     import http.cookiejar
+    expires = int(time.time()) + 180 * 86400        # 不知道真正的过期时间：按半年记，失效时解析会提示重新登录
+    return [http.cookiejar.Cookie(0, name, value, None, False, '.' + domain.lstrip('.'), True, True, '/', True, True, expires, False, None, None, {})
+            for domain, pairs in (by_domain or {}).items() for name, value in (pairs or {}).items()]
+
+
+def verify_start(site, url, page=''):
+    """「去验证」：解析 url 时，拦人的是哪个网页（卡片上记着 page 的就是它：重开以后，这里没有了）；在网页里跑什么，看得出还停在验证上（look）"""
+    from app import explain, human_check
+    return json.dumps({'page': page or human_check.page(site, url), 'look': explain.gate_script()}, ensure_ascii=False)
+
+
+def verified(site, cookies_json, page):
+    """在 App 打开的网页（page）里自己做完了人机验证：那个网页的 Cookie（格式同 site_cookies_save）只放在内存里，不存成登录（human_check.py）。
+    返回 {}，什么都没有接到的是 {error}"""
+    from app import login_check
+    by_domain = json.loads(cookies_json) or {}
+    login = login_check.SITES[site][2] if site in login_check.SITES else ()
+    got = bridge._core.verified(site, _from_page(by_domain), any((pairs or {}).get(n) for pairs in by_domain.values() for n in login), page)
+    return json.dumps({} if got else {'error': '没有读到验证的结果，网页可能没有打开：检查网络，重新加载再试'}, ensure_ascii=False)
+
+
+def site_cookies_save(site, cookies_json):
+    """App 里网页登录后保存这个网站的 Cookie。site：主域名（如 tiktok.com）；cookies_json：见 _from_page。返回 cookies_status() 或 {error}。"""
     try:
         by_domain = json.loads(cookies_json)
     except ValueError:
@@ -387,27 +415,27 @@ def site_cookies_save(site, cookies_json):
         if not isinstance(session, str) or not re.fullmatch(r'[^;\s\x00-\x1f\x7f]{1,4096}', session):
             return json.dumps({'error': '请先在下方登录 Pixiv'}, ensure_ascii=False)
         by_domain = {site: {'PHPSESSID': session}}
-    expires = int(time.time()) + 180 * 86400        # 不知道真正的过期时间：按半年记，失效时解析会提示重新登录
-    cookies = []
-    for domain, pairs in by_domain.items():
-        d = '.' + domain.lstrip('.')
-        for name, value in (pairs or {}).items():
-            cookies.append(http.cookiejar.Cookie(0, name, value, None, False, d, True, True, '/', True, True, expires,
-                                                 False, None, None, {}))
+    if site == 'fanqienovel.com':
+        pairs = by_domain.get(site) if isinstance(by_domain, dict) else None
+        if not isinstance(pairs, dict) or not any(pairs.get(k) for k in ('sessionid', 'sessionid_ss')):
+            return json.dumps({'error': '请先在下方登录番茄小说'}, ensure_ascii=False)
+        by_domain = {site: pairs}
+    cookies = _from_page(by_domain)
     if not cookies:
         return json.dumps({'error': '没有拿到登录信息，请确认已经登录成功'}, ensure_ascii=False)
     site = re.sub(r'[^\w.-]+', '_', site)[:80] or 'site'
-    if site == 'pixiv.net':
+    verify = site in ('pixiv.net', 'fanqienovel.com')
+    if verify:
         with _store_lock:
             revision = _store_revision
-        error = _verify_pixiv(cookies)
+        error = _verify_site(site, cookies)
         if error:
             return json.dumps({'error': error}, ensure_ascii=False)
     with _store_lock:
-        if site == 'pixiv.net' and revision != _store_revision:
+        if verify and revision != _store_revision:
             return json.dumps({'error': '登录信息已变化，请重新确认'}, ensure_ascii=False)
         _save_site(site, cookies)
-        if site == 'pixiv.net':
+        if verify:
             _sites.forget(site)
             return json.dumps(dict(json.loads(cookies_status()), verified=True), ensure_ascii=False)
         return cookies_status()
@@ -452,7 +480,8 @@ def cookies_clear(site=''):
 
 def _clear(site):
     """清除某个网站的登录信息（site 为空：全部清除）"""
-    from app import secure_store
+    from app import human_check, secure_store
+    human_check.drop(site)
     for name in _cookie_files():
         if site and name != site:
             continue

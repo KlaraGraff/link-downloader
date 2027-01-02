@@ -465,11 +465,15 @@ def _register_ios_jsc_provider(js_engine: _Js) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _ios_join_motion(jobs, files, numbers=None):
+def _ios_join_motion(jobs, files, numbers=None, _compact=None, stopped=None, **_kinds):
     """Records (photo, video) pairs for iOS Live Photos instead of synthesizing Google Motion Photo.
 
     Same contract as upstream `bridge_download._join_motion`: returns the kept files and, when `numbers`
-    is a list, appends each kept file's gallery item number to it."""
+    is a list, appends each kept file's gallery item number to it. A Live Photo always keeps both parts."""
+    if stopped and stopped():
+        import bridge_download  # type: ignore[import-not-found]
+
+        raise bridge_download._Cancelled()
     photo_by_idx: dict[Any, str] = {}
     paired_photo_paths: set[str] = set()
     paired_video_paths: set[str] = set()
@@ -557,7 +561,8 @@ _DOUYIN_COMMENTS_NOTE = "iPhone/iPad 版还不支持导出抖音评论"
 
 
 def _install_unsupported_patch() -> None:
-    """Features that need a phone web page this app does not have yet say so, instead of failing half-way."""
+    """Features that need a phone web page or a converter this app does not have yet say so, instead of failing half-way."""
+    import bridge_formats  # type: ignore[import-not-found]
     import bridge_parse  # type: ignore[import-not-found]
     from app import comments, douyin_comments, douyin_detail, douyin_posts  # type: ignore[import-not-found]
 
@@ -567,13 +572,24 @@ def _install_unsupported_patch() -> None:
     def no_comments(*_args: Any, **_kwargs: Any) -> Any:
         raise comments.CommentError(_DOUYIN_COMMENTS_NOTE, fatal=True)
 
-    def no_pixiv(url: str, _private_pick: str = "") -> Any:
+    def no_pixiv(url: str, *_args: Any, **_kwargs: Any) -> Any:
         return _unsupported_link(url)
 
     douyin_posts.first = no_user_page
     douyin_comments.fetch = no_comments
-    douyin_detail.higher = lambda *_args, **_kwargs: []  # the share page's own qualities stay
+    douyin_detail.higher = lambda *_args, **_kwargs: ([], "")  # the share page's own qualities stay
     bridge_parse._pixiv_result = no_pixiv
+    if not hasattr(bridge_formats._usable, "shared"):
+        shared = bridge_formats._usable
+
+        def usable(info: Any, opt: Any) -> bool:
+            # The download queue cannot make MP3 files or photo videos, and nothing here shrinks a picture.
+            if opt.convert in ("mp3", "photo_movie") or opt.kind == "gallery" and opt.format.endswith("+compressed"):
+                return False
+            return shared(info, opt)
+
+        usable.shared = shared  # type: ignore[attr-defined]
+        bridge_formats._usable = _ensure_bridge()._usable = usable
 
 
 _UNSUPPORTED_HOSTS = {"pixiv.net": "Pixiv", "drive.uc.cn": "UC网盘", "pan.xunlei.com": "迅雷云盘"}
@@ -1442,6 +1458,8 @@ def _fn_download(args: dict[str, Any]) -> Any:
             res["live_pairs"] = _tls.live_pairs
             res["files"] = list(_tls.standalone_files or [])
             res["numbers"] = list(_tls.standalone_numbers or [])
+            # Upstream counts every pair kept as two files as a failed merge. Here the pair becomes a Live Photo.
+            res["note"] = "。".join(s for s in str(res.get("note") or "").split("。") if "组实况无法安全合成" not in s)
         if (
             task_id
             and not cancel_ev.is_set()

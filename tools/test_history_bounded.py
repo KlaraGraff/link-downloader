@@ -164,7 +164,7 @@ class HistoryHarness(QMainWindow, HistoryPage, CloudMixin):
     def notify(self, *args): self.notifications.append(args)
     def _submit_text(self, text, callback, preserve=False): self.submitted = text
     def _reparse_record(self, row): self.context_row = row
-    def _reparse_url(self, url): self.context_url = url
+    def _reparse_url(self, url, renew=False): self.context_url = url
     def _parse_menu(self, row, pos): self.context_row = row
     def _open_recent(self, row): os.startfile(row['filepath'])
     def reveal(self, path, inside=False): pass
@@ -262,10 +262,10 @@ class BoundedHistoryTest(unittest.TestCase):
 
         parses = compare('parses')
         self.assertEqual(parses[0], RowSnapshot('PAN', 'New <name>', '网盘分享  ·  3 项  ·  「收藏」分区  ·  2 分钟前',
-                         f'<qt>New &lt;name&gt;<br>{url}/share<br>点击重新解析</qt>', 'New <name>',
+                         f'<qt>New &lt;name&gt;<br>{url}/share<br>点击解析</qt>', 'New <name>',
                          '网盘分享  ·  3 项  ·  「收藏」分区  ·  2 分钟前', '网盘分享  ·  3 项  ·  「收藏」分区  ·  2 分钟前'))
         self.assertEqual(parses[1], RowSnapshot('未知', url, '视频  ·  01:13  ·  2 分钟前',
-                         f'\n{url}\n点击重新解析', url, '视频  ·  01:13  ·  2 分钟前', '视频  ·  01:13  ·  2 分钟前'))
+                         f'\n{url}\n点击解析', url, '视频  ·  01:13  ·  2 分钟前', '视频  ·  01:13  ·  2 分钟前'))
         downloads = compare('downloads')
         base = 'HD · 60  ·  2 KB  ·  2 分钟前  ·  '
         for blank in (parses[-1], downloads[-1]):
@@ -860,7 +860,7 @@ class BoundedHistoryTest(unittest.TestCase):
                 self.assertFalse({ids[3], ids[200]} & {row['id'] for row in model.rows})
                 if mode == 'parses':
                     self.assertEqual(page.hist_selected, {ids[4], ids[201]})
-                    self.assertEqual(page.hist_send.text(), '重新解析（2）')
+                    self.assertEqual(page.hist_send.text(), '解析（2）')
                     # The next page read drops them too.
                     move([ids[201]], there)
                     self._load_next_page(page)
@@ -1257,8 +1257,8 @@ class BoundedHistoryTest(unittest.TestCase):
         page._delete_parse = lambda row: calls.append(('delete parse', row['id']))
         page._item_menu = lambda row, pos: calls.append(('download menu', row['id']))
         page._parse_menu = lambda row, pos: calls.append(('parse menu', row['id']))
-        page._reparse_record = lambda row: calls.append(('parse', row['id']))
-        page._reparse_url = lambda url: calls.append(('url', url))
+        page._reparse_record = lambda row, renew=False: calls.append(('parse', row['id']))
+        page._reparse_url = lambda url, renew=False: calls.append(('url', url))
         self.enterContext(patch('app.history_rows.os.startfile', create=True,
                                 side_effect=lambda path: calls.append(('open', path))))
         self.enterContext(patch.object(HistoryHarness, 'reveal',
@@ -1466,7 +1466,7 @@ class BoundedHistoryTest(unittest.TestCase):
         selection.select(page.hist_bounded_model.index(0, 0), selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
         selection.select(page.hist_bounded_model.index(1, 0), selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
         page._pick_count()
-        self.assertEqual(page.hist_send.text(), '重新解析（2）')
+        self.assertEqual(page.hist_send.text(), '解析（2）')
         page._send_history()
         self.assertIn('https://example.test/', page.submitted)
 
@@ -1969,7 +1969,7 @@ class BoundedHistoryTest(unittest.TestCase):
         self._load_next_page(page)
         selection.select(page.hist_bounded_model.index(152, 0), selection.SelectionFlag.Select | selection.SelectionFlag.Rows)
         page._pick_count()
-        self.assertEqual(page.hist_send.text(), '重新解析（2）')
+        self.assertEqual(page.hist_send.text(), '解析（2）')
         page._send_history()
         self.assertEqual(len(page.submitted.splitlines()), 2)
 

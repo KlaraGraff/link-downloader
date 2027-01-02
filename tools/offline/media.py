@@ -1,12 +1,16 @@
 """清晰度、分段、字幕和片段。"""
+import io
 import json
 import os
+import random
 import re
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 from testkit import PROGRAMS, needs, needs_program, net_drive, unplugged, BRIDGE
 from app import core, fastdl
@@ -23,7 +27,7 @@ class IwaraQualityTest(unittest.TestCase):
         self.enterContext(mock.patch.object(sys, 'path', [BRIDGE, *sys.path]))
         import android_bridge as b
         self.b = b
-        self.enterContext(mock.patch.multiple(b, _core=core, _codec_pref='compat', _show_hdr=True, _history=mock.Mock(lookup=lambda _: [])))
+        self.enterContext(mock.patch.multiple(b, _core=core, _codec_pref='compat', _show_hdr=True, _history=mock.Mock(lookup=lambda *_: [])))
 
     @staticmethod
     def info(*ids):
@@ -48,6 +52,14 @@ class IwaraQualityTest(unittest.TestCase):
                 if videos != want or summary != '最高 原画':
                     failures.append((platform, order, videos, summary))
         self.assertFalse(failures, f'{len(failures)}/48 选项或摘要有误：{failures[:1]}')
+
+    def test_not_the_original_after_all(self):
+        """原画那一档列着的是 1080p，后来才知道作者传的是 4K：卡片上那句「最高」和菜单里一样，不说它是原画。存下来的叫法照旧"""
+        f = dict(format_id='default', width=1920, height=1080, format_note='原画', ext='mp4', vcodec='h264', acodec='aac', url='https://media.example.invalid/1')
+        for why, said in ((None, '最高 原画1080p'), ('timeout', '最高 1080p')):
+            info = dict(id='1', title='t', extractor_key='DouyinShare', formats=[dict(f, vd_unconfirmed=why)])
+            for opts in self.both(info):
+                self.assertEqual((core.short_summary(info, opts), opts[0].tag), (said, '原画1080p'))
 
     def test_without_source(self):
         for info in (self.info('preview', '540', '360'), self.info('360', '540', 'preview')):
@@ -90,18 +102,44 @@ class IwaraQualityTest(unittest.TestCase):
         self.b._show_hdr = False
         for opts in (core.build_options(info, hdr=False), self.b._phone_options(info)[1]):
             self.assertEqual([o.format for o in opts if o.kind == 'video'], ['540', '360', 'preview'])
+        info['formats'] = info['formats'][-1:]          # 只有 HDR 的：一行也不列，照实说只有 HDR。原来写成「默认」，悄悄下成 HDR
+        alone = {**info, **info['formats'][0], 'formats': None}         # 只有一个地址、没有分档的也一样
+        for info in (info, alone):
+            for opts in (core.build_options(info, hdr=False), self.b._phone_options(info)[1]):
+                self.assertEqual((opts, core.needs_hdr(info, opts, False)), ([], True))
+        self.assertEqual([o.kind for o in core.build_options(alone)][:1], ['video'])
+        sound = {'format_id': 'a', 'url': 'https://example.invalid/a', 'ext': 'm4a', 'vcodec': 'none', 'acodec': 'mp4a.40.2', 'abr': 128}
+        for info in (alone, {**alone, 'formats': [{**alone, 'acodec': 'none'}, sound]}):          # 列着的时候才关掉的，照旧列着：声音单独放的，原来只剩下声音
+            video = types.SimpleNamespace(info=info, options=core.build_options(info))
+            was = video.options
+            core.relist(video, types.SimpleNamespace(codec_preference='compat', show_hdr=False))
+            self.assertIs(video.options, was)
 
     @needs('PySide6')
     def test_presets(self):
         from app.results_page import ResultsPage
+        settings = types.SimpleNamespace(save_data=False)
         for info, preset, want in [(self.info(), 'best', 'Source'), (self.info(), 540, '540'), (self.info(), 480, '360'),
                                    (self.info('Source', '540', 'preview'), 360, '540'),
                                    (self.info('Source', 'preview'), 720, 'Source')]:
             opts = core.build_options(info)
             picked = []
             combo = types.SimpleNamespace(count=lambda: len(opts), itemData=opts.__getitem__, setCurrentIndex=picked.append)
-            ResultsPage._apply_preset(types.SimpleNamespace(_preset_value=lambda: preset), types.SimpleNamespace(combo=combo))
+            ResultsPage._apply_preset(types.SimpleNamespace(_preset_value=lambda: preset, settings=settings), types.SimpleNamespace(combo=combo))
             self.assertEqual(opts[picked[0]].format, want, preset)
+        # 都比要的高：最低那一档里最普通的那一行（菜单里的最后一行），不是最大的原画、60 帧、HDR
+        one = {'url': 'https://example.invalid/v', 'ext': 'mp4', 'vcodec': 'h264', 'acodec': 'aac', 'width': 1920, 'height': 1080, 'filesize': 300}
+        opts = core.build_options({'extractor_key': 'DouyinShare', 'formats': [{**one, 'format_id': 'original', 'format_note': '原画', 'fps': 30}, {**one, 'format_id': '1080p60-h264', 'fps': 60},
+                                                                              {**one, 'format_id': '2160p-h265', 'width': 3840, 'height': 2160, 'vcodec': 'h265'}]})
+        self.assertEqual([o.format for o in opts if o.kind == 'video'], ['2160p-h265', 'original', '1080p60-h264'])
+        combo = types.SimpleNamespace(count=lambda: len(opts), itemData=opts.__getitem__, setCurrentIndex=picked.append)
+        ResultsPage._apply_preset(types.SimpleNamespace(_preset_value=lambda: 720, settings=settings), types.SimpleNamespace(combo=combo))
+        self.assertEqual(opts[picked[-1]].format, '1080p60-h264')
+        opts = core.build_options({'extractor_key': 'Youtube', 'formats': [{**one, 'format_id': 'plain', 'fps': 30}, {**one, 'format_id': 'fast', 'fps': 60},
+                                                                          {**one, 'format_id': 'hdr', 'fps': 60, 'dynamic_range': 'HDR10'}]})
+        self.assertEqual([o.format for o in opts if o.kind == 'video'], ['hdr', 'fast', 'plain'])
+        ResultsPage._apply_preset(types.SimpleNamespace(_preset_value=lambda: 480, settings=settings), types.SimpleNamespace(combo=combo))
+        self.assertEqual(opts[picked[-1]].format, 'plain')
 
     def test_audio(self):
         info = self.info()
@@ -202,6 +240,84 @@ class IwaraQualityTest(unittest.TestCase):
             self.assertEqual([o.format for o in opts if o.kind == 'video'], ['hd', 'Source'])
 
 
+class QualityPreferenceTest(unittest.TestCase):
+    """默认和批量都用实际信息，不能从显示文字或列表顺序猜码率。"""
+
+    @staticmethod
+    def info(res=1080):
+        one = dict(url='https://example.invalid/test', ext='mp4', vcodec='h264', acodec='aac', width=res, height=res * 16 // 9)
+        return {'extractor_key': 'DouyinShare', 'formats': [
+            dict(one, format_id='normal', tbr=2900, filesize=40_000_000),
+            dict(one, format_id='original', format_note='原画', tbr=17600, filesize=243_000_000)]}
+
+    @staticmethod
+    def v(res, size, original=False, **kw):
+        return core.QualityOption('不靠字样辨别', '原画', str(size), 'video', res=res, size=size, original=original, **kw)
+
+    def test_high_and_normal_are_separate_on_both_platforms(self):
+        self.enterContext(mock.patch.object(sys, 'path', [BRIDGE, *sys.path]))
+        import bridge_formats as phone
+        self.enterContext(mock.patch.multiple(phone.bridge, _core=core, _show_hdr=True))
+        for res in (2160, 1440, 1080, 720):
+            info = self.info(res)
+            for codec in ('compat', 'quality', 'best', 'h265'):
+                data, mobile = phone._phone_options(info, codec=codec)
+                for opts in (core.build_options(info, codec), mobile):
+                    videos = [o for o in opts if o.kind == 'video']
+                    self.assertEqual([(res, True), (res, False)], [(o.res, o.original) for o in videos])
+                    for save, fid in ((False, 'original'), (True, 'normal')):
+                        for cap in (0, res, res * 2):
+                            self.assertEqual(fid, opts[core.pick_by_preference(opts, cap, save)].format)
+                rows = [r for r in phone._option_rows(data, mobile) if r['kind'] == 'video']
+                self.assertEqual([True, False], [r['original'] for r in rows])
+                self.assertNotEqual(rows[0]['choice'], rows[1]['choice'])
+
+    def test_save_data_never_reduces_resolution_or_changes_unmarked_order(self):
+        v, pick = self.v, core.pick_by_preference
+        mixed = [v(2160, 800, True), v(1080, 90, True), v(1080, 220, True),
+                 v(720, 48), v(720, 21), v(360, 4), v(1080, 2, variant='preview')]
+        for save in (True, False):
+            for cap, wanted in ((0, 0), (2160, 0), (1440, 1), (1080, 1), (720, 3), (480, 5), (240, 5)):
+                self.assertEqual(wanted, pick(mixed, cap, save), (cap, save))
+            self.assertEqual(0, pick([v(1080, 70, True), v(720, 14)], 0, save))
+            self.assertEqual(0, pick([v(1080, 0), v(1080, 22)], 1080, save))
+            self.assertEqual(0, pick([v(1080, 70, True), v(720, 14, True)], 1080, save))
+            self.assertEqual(0, pick([v(0, 200, True, variant='source'), v(720, 20)], 0, save))
+        group = [v(1080, 20), v(1080, 12, True), v(1080, 80, True), v(1080, 5)]
+        self.assertEqual(1, pick(group, 1080, False))
+        self.assertEqual(0, pick(group, 1080, True))
+
+    def test_structured_high_bitrate_and_unconfirmed(self):
+        info = self.info()
+        info['formats'][1]['vd_unconfirmed'] = 'timeout'
+        self.assertFalse(any(o.original for o in core.build_options(info)))
+        info = self.info()
+        info['extractor_key'] = 'BiliBili'
+        for f, qn in zip(info['formats'], (80, 112)):
+            f.update(quality=qn, format='1080P', format_note=None)
+        opts = [o for o in core.build_options(info) if o.kind == 'video']
+        self.assertEqual([(False, True), (False, False)], [(o.original, o.premium) for o in opts])
+        self.assertEqual(1, core.pick_by_preference(opts, 1080, True))
+        self.assertEqual(0, core.pick_by_preference(opts, 1080, False))
+        info = self.info()
+        info['extractor_key'] = 'Youtube'
+        info['formats'][1].update(format_note='1080p Premium', source_preference=99)
+        opts = [o for o in core.build_options(info) if o.kind == 'video']
+        self.assertEqual([True, False], [o.premium for o in opts])
+        self.assertEqual(1, core.pick_by_preference(opts, 1080, True))
+
+    def test_preference_with_estimated_rates(self):
+        info = self.info()
+        info['duration'] = 179.6
+        for f, mb in zip(info['formats'], (44.7, 377.2)):
+            f.update(filesize=int(mb * 1048576), tbr=None)
+        opts = core.build_options(info)
+        self.assertIn('2.1 Mbps', opts[1].label)
+        self.assertIn('17.6 Mbps', opts[0].label)
+        for cap in (0, 1080, 2160):
+            self.assertEqual([1, 0], [core.pick_by_preference(opts, cap, save) for save in (True, False)], cap)
+
+
 class CodecPreferenceTest(unittest.TestCase):
     """同一清晰度有几种编码时选哪个：兼容 / 体积 / 画质 / 指定编码，电脑版和手机版一致（2-8）"""
 
@@ -265,8 +381,14 @@ class CodecPreferenceTest(unittest.TestCase):
                                'vp9': ['v2160', 'a2160', 'v1080', 'h1080', 'v720', 'h720'],
                                '不认识的': ['a2160', 'v2160', 'h1080', 'h720']}.items():
                 b.set_codec_pref(pref)
-                options = b._phone_options(self.info())[1]
+                info, options = b._phone_options(self.info())
                 self.assertEqual(self.picks(options), want, pref)
+                from bridge_formats import _option_rows
+                rows = _option_rows(info, options)
+                for res in (2160, 1080, 720):
+                    choices = [r for r in rows if r['kind'] == 'video' and r['res'] == res]
+                    for save in (False, True):
+                        self.assertEqual(choices[0]['label'], options[core.pick_by_preference(options, res, save)].label)
                 for o in options:                   # VP9 配 Opus 存成 WebM，其余配 AAC
                     if o.kind == 'video':
                         self.assertEqual(o.streams[1][0], 'opus' if 'VP9' in o.label else 'm4a', o.label)
@@ -292,7 +414,12 @@ class SeparateHlsAudioTest(unittest.TestCase):
         import android_bridge as b
         saved, b._core = b._core, core
         try:
-            self.assertEqual([len(x.streams) for x in b._phone_options(self.INFO)[1]], [2, 1])
+            phone = b._phone_options(self.INFO)[1]
+            self.assertEqual([(x.kind, x.convert, [fid for fid, _ in x.streams]) for x in phone], [
+                ('video', '', ['v720', 'aud2']),
+                ('audio', '', ['aud2']),
+                ('audio', 'mp3', ['aud2']),
+            ])
         finally:
             b._core = saved
 
@@ -529,8 +656,10 @@ class ClipTest(unittest.TestCase):
         def urlopen(url, headers):
             asked.append(url)
             a = answers.pop(0) if answers else 'ok'
-            if a == 'ok':
-                return Resp(*(int(x) for x in re.match(r'bytes=(\d+)-(\d+)', headers['Range']).groups()))
+            if a == 'ok' or isinstance(a, dict):
+                r = Resp(*(int(x) for x in re.match(r'bytes=(\d+)-(\d+)', headers['Range']).groups()))
+                vars(r).update(a if a != 'ok' else {})
+                return r
             if isinstance(a, int):
                 e = OSError(f'HTTP Error {a}')
                 e.status = a
@@ -541,9 +670,19 @@ class ClipTest(unittest.TestCase):
         r._wait = lambda sec: r._check()                            # 测试不真的等
         return r, asked, said
 
+    @staticmethod
+    def tried(r, *at):
+        """从这几处各读 100 个字节 → 各读到多少；不行的写错在哪"""
+        def one(a):
+            try:
+                return len(r.read(a, a + 100))
+            except Exception as e:  # noqa: BLE001
+                return str(e)
+        return [one(a) for a in at]
+
     def test_range_reader_retries(self):
         r, asked, said = self.reader([OSError('断开')] * 9)
-        self.assertEqual(len(r.read(0, 100)), 100)                  # 断网一阵子：第 10 次连上了
+        self.assertEqual(self.tried(r, 0), [100])                   # 断网一阵子：第 10 次连上了
         self.assertEqual((len(asked), said[0], said[-1]), (10, ('断开', 2, 10), ('断开', 10, 10)))
         self.assertIsNone(r.error)
         r, asked, said = self.reader([OSError('断开')] * 20)
@@ -554,6 +693,220 @@ class ClipTest(unittest.TestCase):
         with self.assertRaises(OSError):
             r.open()
         self.assertEqual(len(asked), 3)
+
+    def test_range_reader_remembers_where_it_landed(self):
+        """抖音的播放入口每次都转去下载服务器。以前剪一段，每一块都重新问一次入口，一秒几十次，很快就要人机验证"""
+        r, asked, _said = self.reader([403, {'url': 'cdn1'}], urls=['old', 'entry'])
+        self.assertEqual(r.open(), 5000)
+        for a in (0, 1000, 2000):
+            self.assertEqual(len(r.read(a, a + 1000)), 1000)
+        self.assertEqual(asked, ['old', 'entry', 'cdn1', 'cdn1', 'cdn1'])
+        # 转去的也过期了：再问一次入口，后面的直接去新转去的那里，不用重新解析。过期几次都一样
+        r, asked, _said = self.reader([{'url': 'cdn1'}, 'ok', 403, {'url': 'cdn2'}, 'ok', 'ok', 403, {'url': 'cdn3'}], urls=['entry'])
+        self.assertEqual((r.open(), [len(r.read(a, a + 100)) for a in range(0, 700, 100)]), (5000, [100] * 7))
+        self.assertEqual((asked, r._order(r.urls)), (['entry', 'cdn1', 'cdn1', 'entry', 'cdn2', 'cdn2', 'cdn2', 'entry', 'cdn3', 'cdn3'], ['cdn3', 'entry']))
+        # 转去的地址只让用一次的网站：每一块都要重新问，不在它那里每次多碰一回钉子。只碰一回看不出来，也许正好那一次没给，换一台再看
+        r, asked, _said = self.reader([{'url': 'one1'}, 403, {'url': 'one2'}, 403, {'url': 'one3'}, {'url': 'one4'}, {'url': 'one5'}], urls=['entry'])
+        self.assertEqual((r.open(), [len(r.read(a, a + 100)) for a in (0, 100, 200, 300)], asked), (5000, [100] * 4, ['entry', 'one1', 'entry', 'one2', 'entry', 'entry', 'entry']))
+        # 没有转的，地址还是那几个
+        r, asked, _said = self.reader([{'url': 'u1'}], urls=['u1', 'u2'])
+        r.open(), r.read(0, 100)
+        self.assertEqual((asked, r._order(r.urls)), (['u1', 'u1'], ['u1', 'u2']))
+        # 直接去要的断了网，两次也不是人家不给：换了入口问到的那个照样记着
+        r, asked, _said = self.reader([{'url': 'cdn1'}, OSError('断开'), {'url': 'cdn2'}, OSError('断开'), {'url': 'cdn3'}], urls=['entry'])
+        self.assertEqual((r.open(), [len(r.read(a, a + 100)) for a in (0, 100, 200, 300)], asked), (5000, [100] * 4, ['entry', 'cdn1', 'entry', 'cdn2', 'entry', 'cdn3', 'cdn3']))
+        # 直接去要给过的，换到的下一台头一回就不给：再换一台，不能从此每一块都问入口
+        r, asked, _said = self.reader([{'url': 'cdn1'}, 'ok', 403, {'url': 'cdn2'}, 403, {'url': 'cdn3'}], urls=['entry'])
+        self.assertEqual((r.open(), [len(r.read(a, a + 100)) for a in range(0, 500, 100)]), (5000, [100] * 5))
+        self.assertEqual(asked, ['entry', 'cdn1', 'cdn1', 'entry', 'cdn2', 'entry', 'cdn3', 'cdn3'])
+        # 转去的那台自己每次又转到别处：还问它，别处的说不定只让用一次。它和入口都不给了，重新解析
+        r, asked, _said = self.reader([{'url': 'cdn'}, {'url': 'once1'}, {'url': 'once2'}, 403, 403], urls=['entry'], renew=lambda: ['new'])
+        self.assertEqual((r.open(), [len(r.read(a, a + 100)) for a in range(0, 400, 100)], asked), (5000, [100] * 4, ['entry', 'cdn', 'cdn', 'cdn', 'entry', 'new', 'new']))
+        # 换过一台以后，原来那台一直没有反应：不去等它，现在这台和入口都不给了就重新解析。原来等够十次，说剪不了
+        r, asked, _said = self.reader([{'url': 'cdn1'}, OSError('没有反应'), {'url': 'cdn2'}, 'ok', 403, 403], urls=['entry'], renew=lambda: ['new'])
+        self.assertEqual((r.open(), [len(r.read(a, a + 100)) for a in range(0, 300, 100)], asked), (5000, [100] * 3, ['entry', 'cdn1', 'entry', 'cdn2', 'cdn2', 'entry', 'new']))
+        # 直接向转去的那台要，回的是一整个文件、一个网页：也算不给，还有入口可以问。原来当成不能只读一段，先下整个视频
+        whole = {'status': 200, 'headers': {'Content-Length': '5000'}}
+        for urls in (['entry'], ['entry', 'cdn1']):
+            r, asked, _said = self.reader([{'url': 'cdn1'}, whole, {'url': 'cdn1'}, whole, {'url': 'cdn1'}], urls=urls)
+            self.assertEqual((r.open(), self.tried(r, 0, 100, 200, 300), asked), (5000, [100] * 4, ['entry', 'cdn1', 'entry', 'cdn1', 'entry', 'entry', 'entry']))
+        r, asked, _said = self.reader([whole], urls=['cdn1', 'entry'])         # 给的地址就这样的，还是先下整个
+        self.assertRaises(fastdl.RangeUnsupported, r.open)
+        # 给的头一个就是转去的那台，可是它只认从入口转来的：再碰两回就知道了，不能每一块都先去碰它
+        r, asked, _said = self.reader([403, {'url': 'cdn1'}, 403, {'url': 'cdn1'}, 403, *({'url': 'cdn1'} for _ in range(9))], urls=['cdn1', 'entry'])
+        self.assertEqual((r.open(), [len(r.read(a, a + 100)) for a in range(0, 400, 100)], asked), (5000, [100] * 4, ['cdn1', 'entry', 'cdn1', 'entry', 'cdn1', 'entry', 'entry', 'entry']))
+        # 先前的直接给，后来换到的都不给：接连几台都这样，也不再去碰
+        r, asked, _said = self.reader([{'url': 'a'}, 'ok', 403, {'url': 'b'}, 403, {'url': 'c'}, 403, *({'url': 'd'} for _ in range(9))], urls=['entry'])
+        self.assertEqual((r.open(), [len(r.read(a, a + 100)) for a in range(0, 600, 100)], asked), (5000, [100] * 6, ['entry', 'a', 'a', 'entry', 'b', 'entry', 'c', 'entry', 'entry', 'entry']))
+        # 原来给的地址过期了，不算转去的那台不给
+        r, asked, _said = self.reader(['ok', 403, {'url': 'cdn1'}, 403, {'url': 'cdn2'}], urls=['u1', 'entry'])
+        self.assertEqual((r.open(), [len(r.read(a, a + 100)) for a in range(0, 300, 100)], asked), (5000, [100] * 3, ['u1', 'u1', 'entry', 'cdn1', 'entry', 'cdn2']))
+        self.assertEqual((len(r.read(300, 400)), asked[-1]), (100, 'cdn2'))
+        # 转去的那台没有反应，入口又过期了：再试它一次，还是没有反应就重新解析。原来等上四十几秒，说剪不了
+        r, asked, _said = self.reader([{'url': 'cdn1'}, OSError('没有反应'), 403, OSError('没有反应')], urls=['entry'], renew=lambda: ['new'])
+        self.assertEqual((r.open(), len(r.read(0, 100)), asked), (5000, 100, ['entry', 'cdn1', 'entry', 'cdn1', 'new']))
+        # 转去的那台说太忙：和没有反应不一样，等一会儿再来，不马上又去问一次入口
+        for code in (429, 503, 408):
+            r, asked, said = self.reader([{'url': 'cdn1'}, code, code, code, {'url': 'cdn2'}], urls=['entry'], renew=lambda: ['new'])
+            self.assertEqual((r.open(), len(r.read(0, 100)), asked, len(said)), (5000, 100, ['entry', 'cdn1', 'entry', 'cdn1', 'entry'], 3))
+        # 说的是别的（401、400）：不是忙，等也没用。它和入口都不给了就重新解析
+        r, asked, said = self.reader([{'url': 'cdn1'}, 401, 403, 401], urls=['entry'], renew=lambda: ['new'])
+        self.assertEqual((r.open(), len(r.read(0, 100)), asked, len(said)), (5000, 100, ['entry', 'cdn1', 'entry', 'cdn1', 'new'], 1))
+        # 只是断了一下的，不用重新解析
+        r, asked, _said = self.reader([{'url': 'cdn1'}, OSError('断开'), 403], urls=['entry'], renew=lambda: ['new'])
+        self.assertEqual((r.open(), [len(r.read(a, a + 100)) for a in (0, 100)], asked), (5000, [100] * 2, ['entry', 'cdn1', 'entry', 'cdn1', 'cdn1']))
+        # 转去的正好也在给的那几个地址里：一样直接去
+        r, asked, _said = self.reader([{'url': 'cdn1'}], urls=['entry', 'cdn1'])
+        self.assertEqual((r.open(), [len(r.read(a, a + 100)) for a in (0, 100)], asked), (5000, [100] * 2, ['entry', 'cdn1', 'cdn1']))
+
+    def test_range_reader_one_fails_while_others_read(self):
+        """几条一起读，转去的那台不给其中一条（断了网也是），别的照给，谁先回来都有可能：是能直接去要的，后面照样直接去。原来不给的先回来，就当成不让直接要，剩下的每一块都去问一次播放入口"""
+        from app import clip
+        for refused_first, code in ((True, 403), (False, 403), (True, None), (False, None)):
+            asked, back = [], {100: threading.Event(), 200: threading.Event()}
+
+            def urlopen(url, headers, refused_first=refused_first, code=code):
+                a, b = map(int, re.match(r'bytes=(\d+)-(\d+)', headers['Range']).groups())
+                asked.append(url)
+                if url == 'cdn1' and a == (200 if refused_first else 100):
+                    self.assertTrue(back[100 if refused_first else 200].wait(10))        # 等另一条读完
+                if url == 'cdn1' and a == 100:
+                    e = OSError('没给')
+                    e.status = code
+                    raise e
+                body = io.BytesIO(b'x' * (b - a + 1))
+                return types.SimpleNamespace(status=206, url=url if url != 'entry' else 'cdn2' if a else 'cdn1', read=body.read, close=body.close, headers={'Content-Range': f'bytes {a}-{b}/5000'})
+
+            def read(a):
+                part = r.read(a, a + 100)
+                back[a].set()
+                return len(part)
+            r = clip.RangeReader(['entry'], {}, urlopen)
+            r._wait = lambda sec: None
+            with self.subTest(refused_first=refused_first, code=code), ThreadPoolExecutor(2) as pool:
+                self.assertEqual((r.open(), r._order(r.urls)), (5000, ['cdn1', 'entry']))
+                self.assertEqual(list(pool.map(read, (100, 200))), [100, 100])
+                self.assertEqual([len(r.read(a, a + 100)) for a in range(300, 800, 100)], [100] * 5)
+                self.assertEqual(asked.count('entry'), 2, asked)
+
+    def test_range_reader_refused_together(self):
+        """转去的那台过期了，几条一起读的同时碰钉子：只算一回。算成好几回，就当成它不让直接要，后面每一块都去问播放入口"""
+        from app import clip
+        asked, dead, gate = [], set(), []
+
+        def urlopen(url, headers):
+            asked.append(url)
+            if gate:
+                gate[0].wait(10)            # 四条都问到了，再一起回：转去的那台都说不给，入口都给
+            if url in dead:
+                e = OSError('HTTP Error 403')
+                e.status = 403
+                raise e
+            a, b = map(int, re.match(r'bytes=(\d+)-(\d+)', headers['Range']).groups())
+            body = io.BytesIO(b'x' * (b - a + 1))
+            return types.SimpleNamespace(status=206, url=f'cdn{len(dead)}' if url == 'entry' else url, read=body.read, close=body.close, headers={'Content-Range': f'bytes {a}-{b}/5000'})
+        r = clip.RangeReader(['entry'], {}, urlopen)
+        self.assertEqual(r.open(), 5000)
+        with ThreadPoolExecutor(4) as pool:
+            for n in range(3):
+                with self.subTest(n):
+                    asked.clear()
+                    self.assertEqual((len(r.read(0, 100)), asked), (100, [f'cdn{n}']))
+                    dead.add(f'cdn{n}')
+                    asked.clear()
+                    gate[:] = [threading.Barrier(4)]
+                    self.assertEqual([len(x) for x in pool.map(lambda a: r.read(a, a + 100), (0, 100, 200, 300))], [100] * 4)
+                    gate.clear()
+                    self.assertEqual(asked, [f'cdn{n}'] * 4 + ['entry'] * 4)
+
+    def test_range_reader_any_server(self):
+        """入口转去的服务器有各种脾气，地址什么时候过期也说不准，随机走几千遍：读到的内容总是对的，入口、现在转去的那台有一个给得出来就不报错。一起读过两批以后，
+        入口不再反复问（直接要得到的）、不给的地方不再反复去碰（只认从入口转来的）"""
+        from app import clip
+        data = bytes(range(251)) * 200
+
+        class Site:
+            """kind：same 每次转到同一台；rotate 每次换一台；once 转去的只让用一次；gate 只认从入口转来的，whole 也是，直接去要回的是一整个文件；moody 每次换一台，隔一台才让直接要；
+            resign 转去的那台自己还要再转一次，转到的只让用一次；plain 不转。live：{直接问得到的: 最后是哪里给的}。stuck：没有反应的"""
+            def __init__(self, kind, n):
+                self.kind, self.n, self.alive, self.live, self.count, self.sulks, self.drops, self.stuck = kind, n, True, {}, 0, 0, 0, set()
+
+            def get(self, url):
+                """→ 最后是哪个地址给的；不给的是空的"""
+                name = url.partition('-')[2]
+                if self.drops or name in self.stuck:
+                    self.drops -= bool(self.drops)
+                    raise OSError('断开')
+                if name == 'entry':
+                    if not self.alive:
+                        return ''
+                    self.count += 1
+                    at = 'entry' if self.kind == 'plain' else f'cdn{self.count}' if self.kind in ('rotate', 'once', 'moody') else 'cdn'
+                    return f"{self.n}-{self.live.setdefault(at, at) if self.kind in ('same', 'rotate', 'resign') or self.kind == 'moody' and self.count % 2 else at}"
+                if name not in self.live:
+                    return '整个' * (self.kind == 'whole')
+                if self.sulks:          # 好好的，偏偏不给这一条
+                    self.sulks -= 1
+                    return ''
+                return f'{self.n}-{self.live[name]}' + '?once' * (self.kind == 'resign')
+
+        for seed in range(2000):
+            pick = random.Random(seed)
+            lock, mine, kinds = threading.Lock(), threading.local(), [pick.choice(('same', 'rotate', 'once', 'gate', 'whole', 'moody', 'resign', 'plain')) for _ in range(2)]
+            sites, hits = [Site(k, n) for n, k in enumerate(kinds)], []
+
+            def urlopen(url, headers):
+                if vars(mine).pop('first', None):
+                    gate.wait(10)
+                with lock:
+                    at = sites[int(url[0])].get(url)
+                    hits.append((url, at not in ('', '整个')))
+                if not at:
+                    e = OSError('HTTP Error 403')
+                    e.status = 403
+                    raise e
+                if at == '整个':
+                    return types.SimpleNamespace(status=200, url=url, close=lambda: None, headers={'Content-Length': str(len(data))})
+                a, b = map(int, re.match(r'bytes=(\d+)-(\d+)', headers['Range']).groups())
+                body = io.BytesIO(data[a:b + 1])
+                return types.SimpleNamespace(status=206, url=at, read=body.read, close=body.close, headers={'Content-Range': f'bytes {a}-{b}/{len(data)}'})
+            front = ['cdn'] * (pick.random() < .3 and 'whole' not in kinds)         # 给的头一个就是转去的那台
+            r = clip.RangeReader([f'0-{x}' for x in (*front, 'entry')], {}, urlopen, lambda front=front: [f'1-{x}' for x in (*front, 'entry')])
+            r._wait = lambda sec: None
+            gate = threading.Barrier(6) if pick.random() < .2 else None         # 六条同时去问：转去的那台不给，就一起碰钉子
+
+            def read(a, r=r, mine=mine, gate=gate):
+                mine.first = bool(gate)
+                return r.read(a, a + 100)
+            with self.subTest(seed, kinds=kinds, front=front, together=bool(gate)), ThreadPoolExecutor(6) as pool:
+                self.assertEqual(r.open(), len(data))
+                now = 0
+                for step in range(8):
+                    site = sites[now]
+                    what = pick.choice(('', '', '转去的过期', '入口过期', '都过期', '有一条不给', '有一条断了网', '转去的搬了家', '搬走的，原处过期', '转去的没有反应')) if step else pick.choice(('', '有一条不给', '有一条断了网'))
+                    site.sulks, site.drops = int(what == '有一条不给' and site.alive), int(what == '有一条断了网')
+                    if what == '转去的搬了家':
+                        site.live = {**{k: v + 'x' for k, v in site.live.items()}, **{v + 'x': v + 'x' for v in site.live.values()}}
+                    if what == '搬走的，原处过期':
+                        site.live = {k: v for k, v in site.live.items() if k == v}
+                    if what == '转去的没有反应' and site.kind in ('rotate', 'moody'):
+                        site.stuck |= site.live.keys()
+                    if what in ('转去的过期', '都过期'):
+                        site.live.clear()
+                    if what in ('入口过期', '都过期'):
+                        site.alive = False
+                    direct = site.kind in ('same', 'rotate', 'resign')
+                    if not site.alive and not (site.live.keys() - site.stuck) & {u.partition('-')[2] for u in r._order(r.urls)}:
+                        if now:
+                            break           # 新解析的也全过期了
+                        now, direct = 1, sites[1].kind in ('same', 'rotate', 'resign')
+                    for again in range(5 if gate else 3):           # 前几批看得出它的脾气
+                        hits.clear()
+                        at = [pick.randrange(len(data) - 100) for _ in range(6)]
+                        self.assertEqual(list(pool.map(read, at)), [data[a:a + 100] for a in at], what)
+                    if sites[now].kind != 'moody':
+                        self.assertFalse([u for u, ok in hits if not ok], f'{what}：又去碰不给的')
+                        self.assertEqual(sum(u.endswith('entry') for u, _ in hits), 0 if direct else 6, f'{what}：反复问入口')
 
     def test_range_reader_expired(self):
         new = []
@@ -574,6 +927,52 @@ class ClipTest(unittest.TestCase):
         with self.assertRaises(OSError):
             r.read(0, 100)
         self.assertEqual(asked, ['u1'])
+
+    def test_range_reader_many_addresses(self):
+        """B站 一条流有四五个地址，放久了全过期：马上一个个换过去，不等也不算次数，都不行就重新解析。原来试满三个就不试了，改成先下整个视频"""
+        urls, new = ['u1', 'u2', 'u3', 'u4', 'u5'], mock.Mock(return_value=['v1', 'v2'])
+        r, asked, said = self.reader([403] * 5, urls=urls, renew=new)
+        r._wait = mock.Mock()
+        self.assertEqual((r.open(), asked, new.call_count), (5000, [*urls, 'v1'], 1))
+        self.assertEqual((said, r._wait.call_count), ([], 0))
+        r, asked, said = self.reader([403, 403], urls=urls)         # 后面的还能用：接着先用读成的那个，不用每一块都先碰一次过期的
+        self.assertEqual((r.open(), len(r.read(100, 200)), asked), (5000, 100, ['u1', 'u2', 'u3', 'u3']))
+        r, asked, said = self.reader([OSError('断开'), 403, OSError('断开')], urls=urls[:2])        # 断网和过期混着来：两种各算各的
+        self.assertEqual((r.open(), asked, [n for _, n, _ in said]), (5000, ['u1', 'u2', 'u1', 'u1'], [2, 3]))
+
+    def test_range_reader_wants_the_same_file(self):
+        """核实过大小的：读到一半换了地址，那边给的是另一份、没说有多大、回的是一整个网页，都不能接着用，不然剪出来的是坏的。
+        别的地址还能用就用别的，都不行才重新解析"""
+        other = {'headers': {'Content-Range': 'bytes 100-199/6000'}}, {'headers': {'Content-Range': 'bytes 100-199/*'}}, {'headers': {}}, {'status': 200, 'headers': {}}, \
+            {'status': 200, 'headers': {'Content-Length': '6000'}}
+        for bad in other:
+            with self.subTest(bad):
+                r, asked, said = self.reader(['ok', OSError('断开'), bad], urls=['good', 'entry'], size=5000)
+                self.assertEqual((r.open(), len(r.read(100, 200)), asked), (5000, 100, ['good', 'good', 'entry', 'good']))
+                r, asked, said = self.reader(['ok', 403, bad], urls=['good', 'entry'], size=5000, renew=lambda: ['new'])
+                self.assertEqual((r.open(), len(r.read(100, 200)), asked), (5000, 100, ['good', 'good', 'entry', 'new']))
+                r, asked, said = self.reader([403, bad], urls=['good', 'entry'], size=5000)
+                with self.assertRaises(fastdl.ChangedStream):
+                    r.open()
+                self.assertEqual((type(r.error), len(asked)), (fastdl.ChangedStream, 2))
+        r, asked, said = self.reader([{'status': 200, 'headers': {'Content-Length': '5000'}}], size=5000)          # 是这个文件，只是不让只读一段
+        with self.assertRaises(fastdl.RangeUnsupported):
+            r.open()
+        r, asked, said = self.reader(['ok', {'headers': {'Content-Range': 'bytes 100-199/*'}}])        # 本来就不知道大小的：照旧
+        self.assertEqual((r.open(), len(r.read(100, 200))), (5000, 100))
+
+    def test_range_reader_says_why(self):
+        """地址过期了，重新解析又没成：说的是没解析成的原因。原来说的是「403」，网站要人机验证的看不出来"""
+        def renew():
+            raise OSError('要人机验证')
+        r, asked, said = self.reader([403], renew=renew)
+        with self.assertRaisesRegex(OSError, '要人机验证'):
+            r.read(0, 100)
+        self.assertEqual((str(r.error), asked), ('要人机验证', ['u1']))
+        r, asked, said = self.reader([403], renew=mock.Mock(side_effect=fastdl.Cancelled('已取消')))
+        with self.assertRaises(fastdl.Cancelled):
+            r.read(0, 100)
+        self.assertIsNone(r.error)
 
     def test_range_reader_stops(self):
         r, asked, said = self.reader([OSError('断开')] * 20)
@@ -843,7 +1242,8 @@ class OriginalAudioTest(unittest.TestCase):
             self.assertIn('无音轨', opts[0].label)
         for opts in self.variants('opus'):
             self.assertFalse(any(o.convert == 'm4a' for o in opts))
-            self.assertIn('不支持', opts[0].label)
+            self.assertIn('不支持直接提取 M4A', opts[0].label)
+            self.assertTrue(any(o.convert == 'mp3' for o in opts))
         for opts in self.variants(None):
             self.assertIn('确认', next(o for o in opts if o.convert == 'm4a').label)
 
@@ -997,6 +1397,167 @@ class OriginalAudioTest(unittest.TestCase):
         self.assertEqual(output_paths(task.outputs, str(neighbor)), [])
 
 
+class FilenameTest(unittest.TestCase):
+    def task(self, kind='video', **info):
+        opt = core.QualityOption('1080p', '1080p', 'v', kind)
+        info.setdefault('title', '旅行')
+        return core.DownloadTask(core.ParsedVideo('u', info, info['title'], 'B站', 3, '', [opt]), opt, _TMP)
+
+    def test_settings_and_upgrade(self):
+        from app import config
+        with tempfile.TemporaryDirectory(dir=_TMP) as home, mock.patch.object(config, 'CONFIG_PATH', os.path.join(home, 's.json')):
+            settings = config.Settings.load()
+            self.assertEqual(settings.filename_template, 'title')
+            config.write_json(config.CONFIG_PATH, {'save_cover': True})
+            self.assertEqual(config.Settings.load().filename_template, 'title_quality')
+            for template in (*config.FILENAME_TEMPLATES, 'custom:published,id,author,title,saved,quality'):
+                settings.filename_template = template
+                settings.save()
+                self.assertEqual(config.Settings.load().filename_template, template)
+            for bad in ('custom:', 'custom:../x', 'custom:author,author', 'custom:title,', 'custom:%(url)s', ['title']):
+                self.assertFalse(config.filename_parts(bad))
+
+    def test_publication_date(self):
+        from datetime import datetime
+        from app.details import publication_date
+        stamp = datetime(2026, 3, 1, 0, 1).timestamp()
+        self.assertEqual(publication_date(dict(timestamp=stamp, upload_date='20260228')), '20260301')
+        self.assertEqual(publication_date(dict(upload_date='20240229')), '20240229')
+        for bad in ('', '20260229', 'abcdefgh', '../files', None, '20260431'):
+            self.assertEqual(publication_date(dict(upload_date=bad, timestamp=10 ** 200)), '')
+
+    def name(self, task, template, mode='none'):
+        from app.config import Settings
+        s = Settings(filename_template=template, subfolder=mode)
+        with core.new_ydl(core.base_options(s, core._Logger())) as ydl:
+            path = ydl.prepare_filename({**task.video.info, 'ext': 'mp4'}, outtmpl=core.DownloadManager._outtmpl(task, s))
+        return os.path.relpath(path, _TMP).replace('\\', '/')
+
+    @needs('yt_dlp')
+    def test_names(self):
+        for template, expected in [('title', '旅行'), ('title_quality', '旅行 [1080p]'), ('title_id', '旅行 [123]'),
+                                   ('uploader_title', '小林 - 旅行'), ('custom:author,id,title,quality', '小林_123_旅行_1080p')]:
+            self.assertEqual(self.name(self.task(id=123, uploader='小林'), template), expected + '.mp4')
+        self.assertEqual(self.name(self.task(), 'custom:published,title,author,id,quality'), '旅行_1080p.mp4')
+        self.assertEqual(self.name(self.task(), 'custom:author,id,quality', 'platform_uploader'), 'B站/未知作者/1080p.mp4')
+        self.assertEqual(self.name(self.task(channel='小林'), 'custom:author,title', 'platform_uploader'), 'B站/小林/小林_旅行.mp4')
+        for kind in ('audio', 'text', 'gallery', 'image'):
+            self.assertEqual(self.name(self.task(kind), 'custom:author,id,quality'), '旅行.mp4')
+        task = self.task(id='AB12')
+        task.section, task.precise = (1, 63), True
+        self.assertEqual(self.name(task, 'custom:id'), 'AB12 [片段 0m01s-1m03s 精确].mp4')
+        task = self.task(id='AB12', is_live=True)
+        task.began = '2026-08-15 14_11_12'
+        self.assertEqual(self.name(task, 'custom:id'), 'AB12 2026-08-15 14_11_12.mp4')
+
+    @needs('yt_dlp')
+    def test_episode_field(self):
+        from app import collection
+        item = self.task()
+        item.video.collection = {'kind': '合集', 'current': 1, 'episodes': 117, 'entries': [
+            {'no': 1}, {'no': 8, 'p': 2}, {'no': 9}]}
+        self.assertEqual(self.name(item, 'custom:episode,title,quality'), '第008集 P02_旅行_1080p.mp4')
+        item = self.task(episode_number=7, title='第7集 旅行')
+        self.assertEqual(self.name(item, 'custom:title,episode'), '旅行_第07集.mp4')
+        self.assertEqual(self.name(self.task(episode_number=7), 'custom:episode'), '第07集.mp4')
+        self.assertEqual(self.name(self.task(episode_number=7), 'title'), '旅行.mp4')
+        self.assertEqual(self.name(self.task(episode_number=7, title='第07集'), 'custom:episode,title'), '第07集.mp4')
+        self.assertEqual(self.name(self.task(episode_number=7, title='第07集 旅行'), 'title'), '第07集 旅行.mp4')
+        self.assertEqual(self.name(self.task(episode_number=7, title='-旅行-'), 'custom:episode,title'), '第07集_-旅行-.mp4')
+        for selected in ('', '第02集'):
+            playlet = self.task(episode_number=7, episode_count=120, title='第007集 旅行', extractor_key='DouyinShare')
+            playlet.video.collection = {'kind': '合集', 'no': 2, 'episodes': 21}
+            playlet.video.episode = selected
+            self.assertEqual(self.name(playlet, 'custom:title,episode'), '旅行_第007集.mp4')
+        self.assertEqual(self.name(self.task(), 'custom:author,episode,title'), '旅行.mp4')
+        self.assertEqual(self.name(self.task(), 'custom:episode'), '旅行.mp4')
+        gallery = self.task('gallery', uploader='阿文')
+        gallery.video.collection = collection._douyin({'id': '5', 'douyin_mix': {'id': '42', 'no': 3, 'total': 9}})
+        self.assertEqual(self.name(gallery, 'custom:episode,title,quality', 'platform_uploader'), 'B站/阿文/第03集_旅行.mp4')
+
+    @needs('yt_dlp', 'PySide6')
+    def test_independent_cover_keeps_old_limit_but_retains_custom_tail(self):
+        from app import config, task_files
+        from app.widgets import save_cover_bytes
+        from tempfile import TemporaryDirectory
+        video = self.task(episode_number=2, title='旅' * 110).video
+        video.title = video.info['title']
+        with TemporaryDirectory(dir=_TMP) as folder:
+            for mode, expected in [('title', '旅' * 80), ('title_quality', '旅' * 80), ('custom:title,episode', '旅' * 80 + '_第02集')]:
+                s = config.Settings(filename_template=mode, download_dir=folder)
+                title, out, groups = task_files.cover_target(video, s)
+                saved = save_cover_bytes(b'\xff\xd8\xff', out, title, groups)
+                self.assertEqual(os.path.basename(saved), expected + ' [封面].jpg')
+                os.unlink(saved)
+
+    @needs('yt_dlp')
+    def test_episode_stays_with_queued_task(self):
+        from app import config, task_store
+        s = config.Settings(filename_template='custom:episode,title', subfolder='platform', max_concurrent=0)
+        task = self.task()
+        task.video.collection = {'kind': '播放列表', 'current': 1, 'entries': [{}, {}, {}]}
+        manager = core.DownloadManager(lambda: s, lambda t: None, lambda *_: None)
+        manager.add(task)
+        task.video.collection['current'] = 0
+        s.filename_template = 'title'
+        snapshot = json.loads(json.dumps(task_store._snapshot([task])))
+        with mock.patch.object(task_store.config, 'read_json', return_value=snapshot):
+            again, = task_store.load()
+        manager.restore(again)
+        self.assertEqual(self.name(again, 'title'), 'B站/第02集_旅行.mp4')
+
+    @needs('yt_dlp')
+    def test_path_safety_and_length(self):
+        task = self.task(title='%(id)s $PATH %PATH%', uploader='..', id='AB12')
+        task.video.platform = '..'
+        self.assertEqual(self.name(task, 'custom:title', 'platform_uploader'), '其它/未知作者/%(id)s $PATH %PATH%.mp4')
+        task = self.task(title='CON', uploader='NUL')
+        self.assertEqual(self.name(task, 'title', 'platform_uploader'), 'B站/_NUL/_CON.mp4')
+        task = self.task(title='🌸' * 300, uploader='🪷' * 100, id='5' * 100, upload_date='20260203')
+        task.section, task.option.tag = (21, 135), '../..\\<bad>|?*:'
+        name = self.name(task, 'custom:title,author,id,published,saved,quality')
+        self.assertLess(len(name.encode('utf-16-le')) // 2, 188)
+        self.assertIn('_20260203_', name)
+        self.assertNotRegex(name, r'[/\\<>|?*:]')
+        self.assertTrue(name.endswith(' [片段 0m21s-2m15s].mp4'))
+
+    @needs('yt_dlp')
+    def test_author_junction(self):
+        from pathlib import Path
+        with tempfile.TemporaryDirectory(dir=_TMP) as home:
+            dest, other = Path(home, '下载'), Path(home, '别处')
+            (dest / 'B站').mkdir(parents=True)
+            jump = dest / 'B站' / '小林'
+            net_drive(jump, other)
+            old = self.task(uploader='小林')
+            task = core.DownloadTask(old.video, old.option, str(dest))
+            with self.assertRaisesRegex(OSError, '保存目录以外'):
+                self.name(task, 'custom:title', 'platform_uploader')
+            with self.assertRaisesRegex(OSError, '保存位置'):
+                task.files.temp(str(jump / '样例.mp4'))
+            self.assertEqual(list(other.iterdir()), [])
+
+    @needs('yt_dlp')
+    def test_pending_restart(self):
+        from dataclasses import replace
+        from app import config, task_store
+        s = config.Settings(filename_template='custom:published,id,title,saved', subfolder='platform', max_concurrent=0)
+        task = self.task(upload_date='20260203', id='AB')
+        manager = core.DownloadManager(lambda: s, lambda t: None, lambda *_: None)
+        manager.add(task)
+        self.assertEqual(task.naming.saved, '')  # 排队时还不算保存日期
+        s.filename_template, s.subfolder = 'title', 'none'
+        task.video.info.pop('upload_date')
+        name = self.name(task, 'title')
+        self.assertEqual(name, f'B站/20260203_AB_旅行_{task.naming.saved}.mp4')
+        task.naming = replace(task.naming, saved='20261001')
+        snapshot = json.loads(json.dumps(task_store._snapshot([task])))
+        with mock.patch.object(task_store.config, 'read_json', return_value=snapshot):
+            again, = task_store.load()
+        manager.restore(again)
+        self.assertEqual(self.name(again, 'title'), 'B站/20260203_AB_旅行_20261001.mp4')
+
+
 @needs('yt_dlp')
 @needs_program('ffmpeg')
 class SameNameTest(unittest.TestCase):
@@ -1128,6 +1689,64 @@ class SameNameTest(unittest.TestCase):
             self.assertEqual(Path(t.filepath).read_bytes(), self.data[f'/{i}.mp4'])
             self.assertEqual(output_paths(t.outputs, ''), [(t.filepath, t.outputs[0]['stamp'])])
 
+    def test_title_only_video_original_audio_and_mp3(self):
+        """新装只用标题。MP4、提取的 M4A、原始 WebM 和 MP3 同名时，相互不覆盖。"""
+        from pathlib import Path
+        from app.config import Settings
+        self.settings = Settings()
+        self.data['/1.webm'] = subprocess.check_output([PROGRAMS['ffmpeg'], '-v', 'error', '-i', self.root / '1.mp4',
+                                                        '-vn', '-c:a', 'libopus', '-f', 'webm', '-'])
+        for ext, codec in [('mp4', 'h264'), ('m4a', 'aac'), ('mp3', 'mp3'), ('webm', 'opus')]:
+            for number in (1, 2):
+                task = self.task(1)
+                info = task.video.info
+                if ext == 'webm':
+                    info['formats'][0].update(url=task.video.url[:-3] + 'webm', ext='webm', vcodec='none', acodec='opus')
+                if ext != 'mp4':
+                    task.option = next(o for o in core.build_options(info) if o.kind == 'audio' and o.convert == ('' if ext == 'webm' else ext))
+                self.manager._download(task)
+                self.assertEqual(task.status, core.DONE, task.error)
+                path = Path(task.filepath)
+                self.assertEqual(path.name, ('同名' if number == 1 else '同名 (2)') + '.' + ext)
+                probe = os.path.join(os.path.dirname(PROGRAMS['ffmpeg']), exe_name('ffprobe'))
+                streams = json.loads(subprocess.check_output([probe, '-v', 'error', '-show_streams', '-of', 'json', path]))['streams']
+                self.assertEqual([s['codec_name'] for s in streams], [codec, 'aac'] if ext == 'mp4' else [codec])
+                self.assertEqual((self.dest / '同名.mp4').read_bytes(), self.data['/1.mp4'])
+        self.assertEqual((self.dest / '同名.webm').read_bytes(), self.data['/1.webm'])
+        self.assertEqual(len(list(self.dest.iterdir())), 8)
+
+    def test_overnight_custom_names(self):
+        from datetime import date
+        from pathlib import Path
+        from app.task_files import TaskNaming
+        self.settings.embed_cover = False
+        self.data['/1.srt'] = b'1\n00:00:00,000 --> 00:00:00,500\nTest\n'
+        self.data['/1.jpg'] = subprocess.check_output([PROGRAMS['ffmpeg'], '-v', 'error', '-i', self.root / '1.mp4',
+                                                       '-frames:v', '1', '-f', 'mjpeg', '-'])
+        root = self.dest / '网页' / '小林'
+        root.mkdir(parents=True)
+        today = date.today().strftime('%Y%m%d')
+        base = f'20240102_{today}_%(id)s $PATH %PATH%'
+        old = root / (base + '.zh.srt')
+        old.write_bytes(b'user')
+        for kind in ('video', 'm4a'):
+            task = self.task(1, title='%(id)s $PATH %PATH%')
+            task.naming = TaskNaming('custom:published,saved,title', 'platform_uploader', '20240102', '20240102')
+            url = task.video.url.rsplit('/', 1)[0]
+            task.video.info.update(uploader='小林', thumbnail=url + '/1.jpg', subtitles={'zh': [{'url': url + '/1.srt', 'ext': 'srt'}]})
+            if kind == 'm4a':
+                task.option = next(o for o in core.build_options(task.video.info) if o.convert == 'm4a')
+            else:
+                task.save_cover = True
+            self.manager._download(task)
+            self.assertEqual(task.status, core.DONE, task.error_raw)
+            if kind == 'm4a':
+                self.assertEqual(Path(task.filepath), root / (base + '.m4a'))
+            else:
+                for suffix, src in [('.mp4', '.mp4'), ('.jpg', '.jpg'), ('.zh.srt', '.srt')]:
+                    self.assertEqual((root / (base + ' (2)' + suffix)).read_bytes(), self.data['/1' + src])
+            self.assertEqual(old.read_bytes(), b'user')
+
     def test_paused_first_finishes_last(self):
         from unittest import mock
         from app import task_store
@@ -1166,6 +1785,29 @@ class SameNameTest(unittest.TestCase):
             tasks.append(task)
         self.verify(tasks)
 
+    def test_episode_outputs_keep_sidecars_and_group_together(self):
+        from pathlib import Path
+        self.settings.embed_cover = False
+        self.settings.filename_template, self.settings.subfolder = 'custom:episode,title', 'platform_uploader'
+        self.data['/1.srt'] = b'1\n00:00:00,000 --> 00:00:00,500\nTest\n'
+        self.data['/1.jpg'] = subprocess.check_output([PROGRAMS['ffmpeg'], '-v', 'error', '-i', self.root / '1.mp4',
+                                                       '-frames:v', '1', '-f', 'mjpeg', '-'])
+        root = self.dest / '网页' / '小林'
+        root.mkdir(parents=True)
+        old = root / '第08集_旅行.zh.srt'
+        old.write_bytes(b'user')
+        task = self.task(1, title='第8集 旅行')
+        task.save_cover = True
+        task.video.episode = '第08集'
+        url = task.video.url.rsplit('/', 1)[0]
+        task.video.info.update(uploader='小林', thumbnail=url + '/1.jpg', subtitles={'zh': [{'url': url + '/1.srt', 'ext': 'srt'}]})
+        self.manager._download(task)
+        self.assertEqual(task.status, core.DONE, task.error_raw)
+        self.assertEqual(Path(task.filepath), root / '第08集_旅行 (2).mp4')
+        for suffix, src in [('.mp4', '.mp4'), ('.jpg', '.jpg'), ('.zh.srt', '.srt')]:
+            self.assertEqual((root / ('第08集_旅行 (2)' + suffix)).read_bytes(), self.data['/1' + src])
+        self.assertEqual(old.read_bytes(), b'user')
+
     def restart(self, *tasks):
         from app import task_store
         from unittest.mock import patch
@@ -1201,6 +1843,28 @@ class SameNameTest(unittest.TestCase):
                     self.assertEqual(Path(task.filepath).parent, self.dest)
                     self.assertEqual(Path(task.filepath).suffix, '.gif' if step == 'gif' else '.mp4')
 
+    def test_retry_after_another_was_renewed(self):
+        """同一张卡片下了两种：一种下完了、最后放进文件夹时盘满了，另一种地址过期、重新解析过。腾出空间点重试，不用再下。
+        原来说「来源或选择已变化」，点多少次都一样，下好的一直放在临时文件夹里。2.9.8 存下来的也认；真的换成了别的作品的还是不认"""
+        for renewed, saved, again in ((None, '现在', True), ('1', '现在', True), ('1', '2.9.8', True), ('2', '现在', False)):
+            with self.subTest(renewed=renewed, saved=saved):
+                task = self.task(1, f'盘满 {renewed} {saved}')
+                info = task.video.info
+                if saved == '2.9.8':
+                    info['vd_source_id'] = renewed          # 重新解析过才下完的，那时候的算法把这一项也算进去
+                with mock.patch('app.task_files._move_new', side_effect=OSError(28, 'No space left on device')):
+                    self.manager._download(task)
+                self.assertEqual(task.status, core.FAILED)
+                if saved == '2.9.8':
+                    task.recovery['source'] = self.manager._source(task, old=True)
+                    self.assertNotEqual(task.recovery['source'], self.manager._source(task))
+                    task, = self.restart(task)
+                elif renewed:
+                    task.video.info = {**info, 'vd_source_id': renewed}
+                hits = self.srv.count
+                self.manager._download(task)
+                self.assertEqual((task.status, self.srv.count - hits), (core.DONE if again else core.FAILED, 0), task.error)
+
     def test_retry_does_not_claim_neighbors(self):
         from pathlib import Path
         from unittest.mock import patch
@@ -1235,7 +1899,7 @@ class SameNameTest(unittest.TestCase):
         with patch.object(core, 'extract', return_value=info) as again:
             self.manager._reparse(task, task.video.info, core._Logger())
         self.assertEqual(task.video.info['formats'][0]['height'], 2160)
-        self.assertEqual(again.call_args.args[0]['vd_want'], ['v'])         # 抖音只在作品网页里给的那几档，说了要它才会再去拿
+        self.assertEqual(again.call_args.args[0]['vd_want'], {'v': (520, 3840, 2160, 'avc1')})         # 抖音只在作品网页里给的那几档，说了要它、是哪一份，才会再去拿
 
     def test_original_restart_from_older_version(self):
         """2.9.0 存下的失败抖音任务只有身份字段，没有画质记录。升级后重试不能永远报「没拿到原来的画质」。"""
@@ -1281,6 +1945,22 @@ class SameNameTest(unittest.TestCase):
                 self.manager._reparse(task, old, core._Logger())
             self.assertIs(task.video.info, old)
 
+    def test_original_needs_a_person(self):
+        """4K 下到一半地址过期，重新解析只给了 1080p，别的要人机验证：照实说，任务上才有「去验证」。原来只说「没拿到原来的画质」"""
+        from unittest.mock import patch
+        from app import human_check
+        task = self.task(1, 'gate')
+        info = task.video.info
+        fmt = dict(format_id=task.option.format, url=info['webpage_url'], width=3840, height=2160, filesize=520)
+        info.update(extractor_key='DouyinShare', formats=[fmt])
+        task.option.streams = [(task.option.format, 0)]
+        for shut, want in ((True, '抖音要求人机验证'), (False, '这次没拿到原来的抖音画质')):
+            less = dict(info, vd_source_side=2160, vd_shut=shut, formats=[dict(fmt, format_id='1080p', height=1080, vd_unconfirmed='timeout')])
+            with patch.object(core, 'extract', return_value=less), self.assertRaisesRegex(Exception, want) as e:
+                self.manager._reparse(task, info, core._Logger())
+            self.assertEqual(human_check.asked(core.friendly_error(e.exception)[0], 'https://v.douyin.com/a/'), 'douyin.com' if shut else '')
+        self.assertIs(task.video.info, info)
+
     def test_refresh_original(self):
         from unittest.mock import patch
         task = self.task(1, 'original')
@@ -1295,6 +1975,205 @@ class SameNameTest(unittest.TestCase):
                 self.manager._reparse(task, info, core._Logger())
         self.assertEqual(task.video.info['formats'][0]['height'], 2160)
 
+    def test_refresh_forgets_the_kept_one(self):
+        """下载时又去问了一次网站：拿到了新地址，或者作品没有了，早先留着的解析结果（parse_cache）都不能再用。断网、要人机验证、用户自己停下的不算，还留着。
+        手机上是 offline/parse_cache.py 的 test_work_is_gone"""
+        from unittest.mock import patch
+        task = self.task(1, 'kept')
+        info, told = task.video.info, []
+        self.manager.reparsed = told.append
+
+        def stop(*_a, **_k):
+            task._stop = 'pause'
+            raise ValueError('HTTP Error 404: Not Found')
+        for name, answer, gone in (('拿到了新地址', dict(return_value=info), True), ('没有了', dict(side_effect=ValueError('HTTP Error 404: Not Found')), True),
+                                   ('人机验证', dict(side_effect=ValueError('抖音要求人机验证（这个网络解析得太频繁了）：过一个小时左右，或者换一个网络再试')), False),
+                                   ('断网', dict(side_effect=ValueError('Unable to download webpage: <urlopen error [Errno 11001] getaddrinfo failed>')), False),
+                                   ('点了暂停', dict(side_effect=stop), False)):
+            told.clear()
+            with self.subTest(name), patch.object(core, 'extract', **answer):
+                try:
+                    self.manager._reparse(task, info, core._Logger())
+                except Exception as e:  # noqa: BLE001
+                    self.assertNotEqual(name, '拿到了新地址', e)
+                self.assertEqual(told, [info['webpage_url']] if gone else [])
+
+    def test_refresh_same_file_other_name(self):
+        """原来选的那一份，这次是从另一个播放入口拿到的，名字就不一样（1080p 和原画常常是同一份文件）：照文件认，接得上。名字被别的文件占着也一样；大小差一点的不是同一份。
+        手机上是 VideoRestoreTest 里同名的那条"""
+        from unittest.mock import patch
+        task = self.task(1, 'named')
+        info = task.video.info
+
+        def one(fid, height, size, note=None):
+            return dict(format_id=fid, url=f'{info["webpage_url"]}{fid}', width=height * 16 // 9, height=height, vcodec='h264', acodec='aac', filesize=size, format_note=note)
+        low = one('540p', 576, 50)
+        for was, now, where in (('1080p', [one('original', 1080, 300, '原画')], 'original'), ('original', [one('original', 720, 90), one('1080p', 1080, 300)], '1080p'),
+                                ('original', [one('1080p', 1080, 300)], '1080p'), ('1080p', [one('original', 1080, 301, '原画')], '')):
+            info.update(extractor_key='DouyinShare', formats=[low, one(was, 1080, 300)])
+            task.video.info, task.option.streams = info, [(was, 300)]
+            with self.subTest(was, where=where), patch.object(core, 'extract', return_value=dict(info, formats=[low, *now])):
+                if where:
+                    got = self.manager._reparse(task, info, core._Logger())['formats']
+                    self.assertEqual({f['format_id']: f['url'] for f in got}, {i: info['webpage_url'] + x for i, x in (('540p', '540p'), (was, where))})
+                else:
+                    self.assertRaisesRegex(core.yt().DownloadError, '没拿到原来的抖音画质', self.manager._reparse, task, info, core._Logger())
+
+    def test_refresh_changed_music(self):
+        """图文的配乐都叫 music，也不说有多大：原来选的是 M4A，这次给的是 MP3，不当成同一份。没关过软件的、失败以后重开的都一样。手机上是 VideoRestoreTest 里同名的那条"""
+        from unittest.mock import patch
+        m4a, mp3 = (dict(format_id='music', url=f'https://example.invalid/a.{ext}', ext=ext, vcodec='none', acodec=codec) for ext, codec in (('m4a', 'aac'), ('mp3', 'mp3')))
+        for again in (False, True):
+            for now in (m4a, mp3):
+                task = self.task(1, 'music')
+                task.video.info.update(extractor_key='DouyinShare', webpage_url='https://www.douyin.com/note/1', formats=[m4a])
+                task.option.streams = [('music', 0)]
+                if again:
+                    task.status = core.FAILED
+                    task, = self.restart(task)
+                info = task.video.info
+                with self.subTest(again=again, now=now['ext']), patch.object(core, 'extract', return_value=dict(info, formats=[dict(now, url=now['url'] + '?new')])):
+                    if now is m4a:
+                        self.assertEqual([f['url'] for f in self.manager._reparse(task, info, core._Logger())['formats']], [m4a['url'] + '?new'])
+                    else:
+                        self.assertRaisesRegex(core.yt().DownloadError, '没拿到原来的抖音画质', self.manager._reparse, task, info, core._Logger())
+
+    def test_refresh_one_of_several(self):
+        """一个网页、一条推文里有好几个视频，一个一张卡片：地址过期了重新解析，拿到的是一串，从里面找回原来那个。没关过软件的、失败以后重开的都一样。手机上是 VideoRestoreTest 里同名的那条"""
+        from unittest.mock import patch
+        for again in (False, True):
+            task = self.task(2, 'second')
+            task.video.info.update(extractor='twitter', extractor_key='Twitter')            # 编号是网站给的
+            if again:
+                task.status = core.FAILED
+                task, = self.restart(task)
+            info = task.video.info
+            one = lambda n: dict(id=n, title='t', extractor='twitter', extractor_key='Twitter', webpage_url=info['webpage_url'], formats=[dict(format_id='v', url=f'https://example.invalid/{n}', ext='mp4', vcodec='avc1', acodec='aac')])         # noqa: E731
+            for given, want in (('123', 'https://example.invalid/2'), ('13', ''), ('122', '')):          # 没有它了、有两个分不清是哪一个的，照实说
+                with self.subTest(given, again=again), patch.object(core, 'extract', return_value={'_type': 'playlist', 'id': 'page', 'entries': [one(n) for n in given]}):
+                    if want:
+                        self.assertEqual([f['url'] for f in self.manager._reparse(task, info, core._Logger())['formats']], [want])
+                    else:
+                        self.assertRaisesRegex(core.yt().DownloadError, '没有拿到下载地址', self.manager._reparse, task, info, core._Logger())
+
+    def test_named_by_its_place(self):
+        """网站没给编号，内核照第几个、照文件名起的（〈网页〉-2、main）：网页改过以后，同一个叫法就是另一个视频、另一种清晰度了，不能接到它上面。
+        和原来的地址、长宽都一样的才算，后面的签名每次都变，不管它。失败以后重开的没有原来的地址，也不算。手机上是 VideoRestoreTest 里同名的那条"""
+        from unittest.mock import patch
+        task = self.task('page-2', 'second')
+        page = task.video.info['webpage_url']
+        one = lambda name, where, h=1080, fid='v', key='Generic': dict(id=name, title='t', extractor=key.lower(), extractor_key=key, webpage_url=page, formats=[dict(format_id=fid, url=f'https://cdn.example.invalid/{where}', ext='mp4', vcodec='avc1', acodec='aac', width=h * 16 // 9, height=h)])         # noqa: E731
+        a, b = one('page-1', 's/a.mp4?t=2'), one('page-2', 's/b.mp4?t=2')
+        for name, mine, given, want in (('先后没变', one('page-2', 's/b.mp4?t=1'), (a, b), True), ('换了先后', one('page-2', 's/a.mp4?t=1'), (a, b), False), ('前面多了一个', one('page-2', 's/x.mp4'), (a, b), False),
+                                        ('变成了低的', one('page-2', 's/b.mp4?t=1', 1440), (a, b), False), ('文件名一样', one('main', '1/main.mp4?t=1'), (a, one('main', '1/main.mp4?t=2')), True),
+                                        ('文件名一样，换了一集', one('main', '1/main.mp4'), (a, one('main', '2/main.mp4')), False), ('没有同一档', one('page-2', 's/b.mp4', fid='w'), (a, b), False), ('别的解析器，换了先后', one('page-2', 's/a.mp4', key='HTML5MediaEmbed'), (a, one('page-2', 's/b.mp4', key='HTML5MediaEmbed')), False),
+                                        ('只差 ? 后面的编号，没变', one('page-2', 'play?id=b&Expires=1&sign=1'), (one('page-1', 'play?id=a&Expires=2&sign=2'), one('page-2', 'play?id=b&Expires=2&sign=2')), True),
+                                        ('只差 ? 后面的编号，换了先后', one('page-2', 'play?id=a&sign=1'), (one('page-1', 'play?id=b&sign=2'), one('page-2', 'play?id=c&sign=2')), False),
+                                        ('过期时间叫 exp，照样认得出', one('page-2', 'play?video_id=b&sig=0&exp=1798400000'), (one('page-1', 'play?video_id=a&sig=1&exp=1798403600'), one('page-2', 'play?video_id=b&sig=1&exp=1798403600')), True),
+                                        ('? 后面的换了先后，还是那几样', one('page-2', 'play?id=b&q=1080&sign=1'), (one('page-1', 'play?sign=2&q=1080&id=a'), one('page-2', 'play?sign=2&q=1080&id=b')), True),
+                                        ('照作者、从第几秒开始分得出', one('page-2', 'play?author_id=2&start_time=30&wsTime=1'), (one('page-1', 'play?author_id=1&start_time=30&wsTime=2'), one('page-2', 'play?author_id=2&start_time=30&wsTime=2')), True),
+                                        ('签名叫 authCode、auth_info', one('page-2', 'play?id=b&authCode=1&auth_info=1'), (one('page-1', 'play?id=a&authCode=2&auth_info=2'), one('page-2', 'play?id=b&authCode=2&auth_info=2')), True),
+                                        ('同一个名字写了两遍，换了先后', one('page-2', 'play?part=a&part=b'), (one('page-1', 'play?part=a&part=c'), one('page-2', 'play?part=b&part=a')), False),
+                                        ('作者换了', one('page-2', 'play?author_id=2&auth_key=1'), (one('page-1', 'play?author_id=3&auth_key=2'), one('page-2', 'play?author_id=4&auth_key=2')), False),
+                                        ('只有签名不一样，分不清', one('page-2', 'play?token=a'), (one('page-1', 'play?token=b'), one('page-2', 'play?token=c')), False),
+                                        ('没有原来的地址', dict(one('page-2', 's/b.mp4'), formats=[{**b['formats'][0], 'url': None}]), (a, b), False),
+                                        ('网站自己的编号正好这样结尾，换了服务器', one('777_121', 'old/b.mp4', key='VKWallPost'), (one('777_120', 'a.mp4', key='VKWallPost'), one('777_121', 'new/b.mp4', key='VKWallPost')), True),
+                                        ('前面不是网页的编号，也是照第几个起的', one('777_2', 'old/b.mp4', key='VKWallPost'), (one('777_1', 'a.mp4', key='VKWallPost'), one('777_2', 'new/b.mp4', key='VKWallPost')), False),
+                                        ('有几个没解析成，数字比个数大', one('page-7', 'old/b.mp4', key='Gab'), (one('page-5', 'a.mp4', key='Gab'), one('page-7', 'new/b.mp4', key='Gab')), False)):
+            task.video.info = info = mine
+            with self.subTest(name), patch.object(core, 'extract', return_value={'_type': 'playlist', 'id': 'page', 'entries': list(given)}):
+                if want:
+                    self.assertEqual([f['url'] for f in self.manager._reparse(task, info, core._Logger())['formats']], [given[1]['formats'][0]['url']])
+                else:
+                    self.assertRaisesRegex(core.yt().DownloadError, '没有拿到下载地址', self.manager._reparse, task, info, core._Logger())
+        # 有好几档的，看的是选的那一档：别的换过了不要紧，选的换了就不是它了
+        low = one('page-2', 's/b_low.mp4?t=1', 360, 'low')['formats'][0]
+        for name, other, mine, want in (('没选的那档换了', 's/b_new.mp4', 's/b.mp4', True), ('没选的那档没有了', '', 's/b.mp4', True), ('选的那档换了', 's/b_low.mp4', 's/c.mp4', False)):
+            task.video.info = info = one('page-2', 's/b.mp4?t=1')
+            info['formats'].append(low)
+            now = one('page-2', mine + '?t=2')
+            now['formats'] += [dict(low, url=f'https://cdn.example.invalid/{other}')] if other else []
+            with self.subTest(name), patch.object(task.option, 'streams', [('v', 0)]), patch.object(core, 'extract', return_value={'_type': 'playlist', 'id': 'page', 'entries': [a, now]}):
+                if want:
+                    # 换过了的那一档不能悄悄换成别的：留着原来的地址，也许还能用
+                    self.assertEqual([f['url'] for f in self.manager._reparse(task, info, core._Logger())['formats']], [now['formats'][0]['url'], *([low['url']] if other else [])])
+                else:
+                    self.assertRaisesRegex(core.yt().DownloadError, '没有拿到下载地址', self.manager._reparse, task, info, core._Logger())
+
+    def test_refresh_leaves_the_others(self):
+        """同一张卡片下两种清晰度，原画的地址过期、重新解析：另一种这次给的是别的文件（编号没变）的话，留着原来那一份。
+        不然轮到它的时候，悄悄下成了低的，写的还是原来选的那一种"""
+        from unittest.mock import patch
+        task = self.task(1, 'two')
+        info, fid = task.video.info, task.option.format
+        task.option.streams = [(fid, 520)]
+        big, low, same = (dict(format_id=i, url=info['webpage_url'] + i, width=w, height=h, filesize=n) for i, w, h, n in (
+            (fid, 3840, 2160, 520), ('720p', 1280, 720, 90), ('540p', 1024, 576, 50)))
+        info.update(extractor_key='DouyinShare', formats=[same, low, big])
+        new = lambda f, **kw: dict(f, url=f['url'] + '?new', **kw)         # noqa: E731
+        with patch.object(core, 'extract', return_value=dict(info, formats=[new(same), new(low, width=1024, height=576, filesize=50), new(big)])):
+            got = self.manager._reparse(task, info, core._Logger())
+        self.assertEqual(sorted((f['format_id'], f['height'], f['url'][-4:]) for f in got['formats']),
+                         sorted([('540p', 576, '?new'), ('720p', 720, low['url'][-4:]), (fid, 2160, '?new')]))
+        # 这次根本没给的也留着：原来丢了就没有记录可以核对，下一次给的是别的文件也当成对的
+        with patch.object(core, 'extract', return_value=dict(info, formats=[new(big)])):
+            got = self.manager._reparse(task, info, core._Logger())
+        self.assertEqual(sorted((f['format_id'], f['height']) for f in got['formats']), sorted([('540p', 576), ('720p', 720), (fid, 2160)]))
+        task.option.streams = [('720p', 90)]
+        with patch.object(core, 'extract', return_value=dict(info, formats=[new(low, width=1920, height=1080, filesize=200)])), \
+                self.assertRaisesRegex(core.yt().DownloadError, '没拿到原来的抖音画质'):
+            self.manager._reparse(task, got, core._Logger())
+
+    def test_not_given_this_time(self):
+        """重新解析成了，这次没给选的那一档（一个网页一个视频的、好几个的都一样）：卡片还照原来的，过一会儿点「重试」再问一次。
+        原来换成了没有那一档的，以后点多少次都说「所选清晰度已不可用」，一个请求也不发"""
+        from pathlib import Path
+        from unittest.mock import patch
+        for several in (False, True):
+            task = self.task(1, f'missing-{several}')
+            info, page = task.video.info, 'https://example.invalid/page'
+            high = dict(info['formats'][0], width=1920, height=1080)
+            low = dict(high, format_id='low', width=1280, height=720, url=f'http://127.0.0.1:{self.srv.port}/2.mp4')
+            info.update(id='page-1', webpage_url=page, formats=[low, dict(high, url=high['url'] + '?sign=1')])
+            task.option.streams = [('v', 0)]
+
+            def now(*formats, info=info, several=several):
+                one = dict(info, formats=[*formats])
+                return {'_type': 'playlist', 'id': 'page', 'entries': [one, dict(one, id='page-2', formats=[dict(low, url='https://example.invalid/other')])]} if several else one
+            self.data['/1.mp4?sign=2'] = self.data['/1.mp4']
+            asked = []
+
+            def refused(_ydl, name, info, *a, _dl=__import__('yt_dlp').YoutubeDL.dl, **kw):          # 原来的地址过期了
+                asked.append(info['url'].partition('?')[2])
+                if asked[-1] == 'sign=1':
+                    raise core.yt().DownloadError('ERROR: unable to download video data: HTTP Error 403: Forbidden')
+                return _dl(_ydl, name, info, *a, **kw)
+            with self.subTest(several=several), patch.object(__import__('yt_dlp').YoutubeDL, 'dl', refused):
+                with patch.object(core, 'extract', return_value=now(low)):
+                    self.manager._download(task)
+                self.assertEqual((task.status, task.error, [f['format_id'] for f in task.video.info['formats']]), (core.FAILED, core.FORMAT_GONE, ['low', 'v']), task.error_raw)
+                with patch.object(core, 'extract', return_value=now(low, dict(high, url=high['url'] + '?sign=2'))):
+                    self.manager._download(task)
+                self.assertEqual((task.status, asked[-1]), (core.DONE, 'sign=2'), task.error)
+                self.assertEqual(Path(task.filepath).read_bytes(), self.data['/1.mp4'])
+
+    def test_two_refreshes_of_one_card(self):
+        """同一张卡片的两个任务先后重新解析：先回来的多给了 1080p，卡片上列了出来，用户又挑了它；后回来的那次，同一个入口给的是 720p。1080p 那一行不能换掉。
+        原来后回来的接在它出发时的那份后面，排着队的 1080p 悄悄下成了 720p"""
+        from unittest.mock import patch
+        task = self.task(1, 'late')
+        info, fid = task.video.info, task.option.format
+
+        def one(i, side, size):
+            return dict(format_id=i, url=f'{info["webpage_url"]}{i}{side}', width=side * 16 // 9, height=side, vcodec='h265', acodec='aac', ext='mp4', filesize=size, quality=side)
+        low = one(fid, 576, 50)
+        task.option.streams = [(fid, 50)]
+        info.update(extractor_key='DouyinShare', formats=[low], vd_source_side=2160)
+        for side, size in ((1080, 300), (720, 90)):             # 后一次出发的时候，手里拿的还是最早的那份
+            with patch.object(core, 'extract', return_value=dict(info, formats=[low, one('default', side, size)])):
+                self.manager._reparse(task, info, core._Logger())
+        self.assertEqual([(f['format_id'], f['height']) for f in task.video.info['formats']], [(fid, 576), ('default', 1080)])
+        self.assertEqual([o.res for o in task.video.options if o.kind == 'video'], [1080, 576])
 
     def test_refresh_after_restart(self):
         from pathlib import Path

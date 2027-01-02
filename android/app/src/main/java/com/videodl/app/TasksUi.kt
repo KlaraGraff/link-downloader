@@ -6,11 +6,13 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -23,6 +25,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 // ================================================================ 下载进度
 
@@ -33,32 +37,51 @@ private fun taskStatus(task: DownloadTask): Pair<String, Color> =
     TaskStatus.QUEUED -> "等待中" to P.text3
     TaskStatus.RUNNING -> ("${(task.progress * 100).toInt()}%" + if (task.stage.isNotEmpty()) " · ${task.stage}" else "") to P.brand
     TaskStatus.MERGING -> ("合并音视频" + postText(task.postProgress, task.postLeft).ifEmpty { "…" }) to P.info
-    TaskStatus.CONVERTING -> ((if (task.stage in listOf("转成 GIF", "提取音轨")) task.stage else "转换为 MP4") +
+    TaskStatus.CONVERTING -> (task.conversionLabel +
         postText(task.postProgress, task.postLeft).ifEmpty { "…" }) to P.info
     TaskStatus.BURNING -> ("生成弹幕版 ${(task.progress * 100).toInt()}%" + if (task.stage.isNotEmpty()) " · ${task.stage}" else "") to P.accent
-    TaskStatus.SAVING -> "保存到下载文件夹…" to P.info
+    TaskStatus.SAVING -> "正在保存文件…" to P.info
     TaskStatus.FINISHING -> (if (task.canSkipExtras) "主文件已保存，正在处理附件…" else "正在收尾…") to P.info
     TaskStatus.DONE -> "已完成" to P.ok
     TaskStatus.CANCELLED -> "已取消" to P.text3
     TaskStatus.PAUSED -> when {
         task.waitingForNetwork -> "等待确认网络 · 可点继续重试"
         task.heldByNet -> "已暂停 · 等连上 Wi-Fi"
+        task.fanqieBook -> if (task.chapterHint.isEmpty()) "已暂停" else "已暂停，" + task.chapterHint
+        task.option.kind == "text" -> "已暂停，继续时从头下"
         else -> "已暂停"
     } to P.warn
-    else -> "下载失败" to P.err
+    else -> (if (task.chapterHint.isEmpty()) "下载失败" else "失败，重试时" + task.chapterHint) to P.err
 }
 
-/** 失败原因、下完以后的说明（如「服务器上缺了 2 小段视频」）：单独占一整行、完整显示，截断了用户就不知道该怎么办 */
+internal fun subtitleHint(folder: String, outputs: List<SavedOutput>): String {
+    val formats = outputs.filter { it.role == "subtitle" }.map { it.format.lowercase() }
+        .filter { it == "srt" || it == "vtt" }.distinct().joinToString("、") { ".$it" }
+    val suffix = if (formats.isEmpty()) "" else "（$formats）"
+    return "字幕${suffix}已存到「$folder」。用 MX Player 或 VLC 播放时，在字幕菜单中选择对应文件。"
+}
+
+/** 失败原因和下完以后的说明单独占一行。 */
 @Composable
 private fun TaskMessage(task: DownloadTask) {
     val text = when (task.status) { TaskStatus.DONE, TaskStatus.PAUSED -> task.note; TaskStatus.FAILED -> task.error; else -> "" }
     if (text.isNotEmpty()) Text(text, fontSize = 13.sp, lineHeight = 18.sp, color = if (task.status == TaskStatus.DONE) P.warn else P.text2,
         maxLines = 12, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp))
     if (task.subHint && task.status == TaskStatus.DONE) Column(Modifier.padding(top = 6.dp)) {
-        Text("字幕存在「${Storage.describeExtra(LocalContext.current, Storage.SUBS_FOLDER)}」文件夹，名字和视频一样（.srt）。用 MX Player、VLC 打开视频，在播放器的字幕菜单里选这个文件就能显示。" +
-            "手机自带的播放器大多不能显示字幕。", fontSize = 13.sp, lineHeight = 19.sp, color = P.text2)
+        Text(subtitleHint(Storage.describeExtra(LocalContext.current, task.subtitleFolder), task.outputs),
+            fontSize = 13.sp, lineHeight = 19.sp, color = P.text2)
         Text("知道了，不再提示", fontSize = 13.sp, color = P.accent, modifier = Modifier.padding(top = 4.dp)
             .clip(RoundedCornerShape(6.dp)).clickable { task.subHint = false }.padding(vertical = 4.dp))
+    }
+}
+
+/** 因为要人机验证才停下的 */
+@Composable
+private fun TaskVerify(task: DownloadTask, vm: MainViewModel) {
+    val site = task.gate ?: return
+    val verify = rememberVerify(vm)
+    OutlineButton("去验证", Modifier.padding(top = 8.dp), icon = LineIcons.User) {
+        verify(site, site.url, if (site.key == FANQIE.key) site.url else "")
     }
 }
 
@@ -110,7 +133,7 @@ internal fun TaskLine(task: DownloadTask, vm: MainViewModel) {
                 task.canSkipExtras -> TextButton(onClick = { vm.cancel(task) }) { Text("跳过附件", color = P.text3) }
                 task.cancellable -> RoundIcon(LineIcons.X, { vm.cancel(task) }, size = 32.dp, iconSize = 17.dp)
                 task.active -> Spacer(Modifier.size(32.dp))
-                task.status == TaskStatus.DONE -> RoundIcon(if (task.mime == "text/plain") LineIcons.Book else LineIcons.PlayCircle,
+                task.status == TaskStatus.DONE -> RoundIcon(if (task.option.kind == "text") LineIcons.Book else LineIcons.PlayCircle,
                     { task.savedUri?.let { openUri(ctx, it, task.mime, vm) } },
                     size = 32.dp, iconSize = 19.dp, tint = P.ok)
                 else -> RoundIcon(LineIcons.Refresh, { vm.retry(task) }, size = 32.dp, iconSize = 17.dp)
@@ -121,6 +144,7 @@ internal fun TaskLine(task: DownloadTask, vm: MainViewModel) {
             indeterminate = task.postProgress <= 0f &&
                 task.status in setOf(TaskStatus.MERGING, TaskStatus.CONVERTING, TaskStatus.SAVING, TaskStatus.FINISHING))
         TaskMessage(task)
+        TaskVerify(task, vm)
     }
 }
 
@@ -137,13 +161,29 @@ internal fun TasksScreen(vm: MainViewModel, back: () -> Unit) {
                 Text("清除已结束", color = P.text2)
             }
         }
-        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (vm.tasks.isEmpty() && vm.pan.batches.isEmpty()) item {
+        val videos = vm.tasks.toList()
+        val files = vm.pan.batches.toList()
+        val entries = remember(videos, files) { downloadEntries(videos, files) }
+        val list = rememberLazyListState()
+        // LazyColumn 默认保持当前可见项。新任务排到第一行时回到顶部，进度变化或删除记录不打断滚动。
+        val newest = entries.firstOrNull()?.addedAt
+        var previous by rememberSaveable { mutableStateOf(newest) }
+        LaunchedEffect(newest) {
+            if (newest != null && newest > (previous ?: Long.MIN_VALUE)) list.scrollToItem(0)
+            previous = newest
+        }
+        LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val later = vm.waitingCount + vm.heldCount          // 还没轮到下载的也能在这里取消
+            if (vm.tasks.isEmpty() && vm.pan.batches.isEmpty() && later == 0) item {
                 EmptyState("还没有下载任务", "在首页粘贴视频、网盘、磁力或 Telegram 链接，点「下载」；下载在后台进行，通知栏显示进度")
             }
-            items(vm.pan.batches.reversed(), key = { "b${it.id}" }) { PanBatchCard(it, vm) }
-            if (vm.tasks.any { it.unfinished || it.status == TaskStatus.FAILED }) item(key = "videoActions") { VideoActions(vm) }
-            items(vm.tasks.reversed(), key = { "t${it.id}" }) { TaskCard(it, vm) }
+            if (later > 0 || vm.tasks.any { it.unfinished || it.status == TaskStatus.FAILED }) item(key = "videoActions") { VideoActions(vm) }
+            items(entries, key = { it.listKey }) { entry ->
+                when (entry) {
+                    is DownloadTask -> TaskCard(entry, vm)
+                    is PanBatch -> PanBatchCard(entry, vm)
+                }
+            }
         }
     }
 }
@@ -153,11 +193,12 @@ internal fun TasksScreen(vm: MainViewModel, back: () -> Unit) {
 private fun VideoActions(vm: MainViewModel) {
     var ask by remember { mutableStateOf<CancelAsk?>(null) }
     Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(if (vm.tasks.any { it.platform == "Pixiv" }) "作品任务" else "视频任务", color = P.text2, fontSize = 14.sp)
+        Text(if (vm.tasks.isEmpty()) "${vm.waitingCount + vm.heldCount} 个还没开始下载" else if (vm.tasks.any { it.platform == "Pixiv" || it.fanqieBook }) "作品任务" else "视频任务",
+            color = P.text2, fontSize = 14.sp)
         FlowRow(Modifier.weight(1f), horizontalArrangement = Arrangement.End) {
             if (vm.tasks.any { it.pausable }) TextButton(onClick = { vm.pauseVideos() }) { Text("全部暂停", color = P.brand) }
             if (vm.tasks.any { it.canResume }) TextButton(onClick = { vm.resumeVideos() }) { Text("全部继续", color = P.brand) }
-            TextButton(onClick = { ask = CancelAsk(vm.tasks, vm.waitingCount) }) { Text("全部取消", color = P.text3) }
+            TextButton(onClick = { ask = CancelAsk(vm.tasks, vm.waitingCount, vm.heldCount) }) { Text("全部取消", color = P.text3) }
         }
     }
     ask?.let { a ->
@@ -175,9 +216,10 @@ private fun VideoActions(vm: MainViewModel) {
     }
 }
 
-/** 点「全部取消」时问的话，和电脑版 gui.py 的 _cancel_all 一样。[waiting]：还在解析、说好解析完自动下载的有几个 */
-internal class CancelAsk(tasks: List<DownloadTask>, waiting: Int) {
-    val todo = tasks.count { it.unfinished } + waiting
+/** 点「全部取消」时问的话，和电脑版 gui.py 的 _cancel_all 一样。[waiting]：还没解析完、说好解析完自动下载的有几个；
+ *  [held]：没查到更高的清晰度、先没下的有几个 */
+internal class CancelAsk(tasks: List<DownloadTask>, waiting: Int, held: Int = 0) {
+    val todo = tasks.count { it.unfinished } + waiting + held
     val failed = tasks.count { it.status == TaskStatus.FAILED }
     val title = if (todo > 0) "取消没下完的 $todo 个任务？" else "清掉失败的 $failed 个任务？"
     val text: String = run {
@@ -187,7 +229,8 @@ internal class CancelAsk(tasks: List<DownloadTask>, waiting: Int) {
         listOfNotNull(
             if (todo == 0) "会从列表移除，$gone" else null,
             if (what.isNotEmpty()) what.joinToString("、") { "${it.first} ${it.second} 个" } + "，都会停下并从列表移除。$gone" else null,
-            if (waiting > 0) "还在解析的 $waiting 个照常解析，解析完不再自动下载。" else null,
+            if (waiting > 0) "还没解析完的 $waiting 个，解析完不再自动下载。" else null,
+            if (held > 0) "没查到更高清晰度的 $held 个，以后查到了也不再自动下载。" else null,
             if (todo > 0 && tasks.any { it.active && !it.unfinished }) "已经下完、正在合并处理的会做完。" else null).joinToString("\n")
     }
 }
@@ -217,19 +260,41 @@ private fun ResumeVideo(task: DownloadTask, vm: MainViewModel, compact: Boolean 
         "重新下载", onConfirm = { confirm = false; vm.restartTask(task) }, onDismiss = { confirm = false })
 }
 
+/** 与标题相同的名字不重复写。保留自选的集号、格式和系统消重后的编号。 */
+internal fun distinctFileName(title: String, name: String?): String {
+    if (name.isNullOrBlank() || '/' in name || '\\' in name) return ""
+    val file = name.replace('\n', ' ').replace('\r', ' ')
+    return if (file == title || file.substringBeforeLast('.') == title) "" else file
+}
+
+@Composable
+private fun CompletedName(task: DownloadTask) {
+    val uri = task.savedUri ?: return
+    val ctx = LocalContext.current
+    // 自选目录可能来自云盘。显示完成记录时只查询系统的本地媒体和本地文档。
+    if (task.savedName == null && uri.scheme == "content" &&
+        (uri.authority == "media" || uri.authority == "com.android.externalstorage.documents")) {
+        LaunchedEffect(task, uri) {
+            task.savedName = withContext(Dispatchers.IO) { Storage.nameOf(ctx, uri) }.orEmpty()
+        }
+    }
+    val file = distinctFileName(task.title, task.savedName)
+    if (file.isNotEmpty()) FoldTitle(file, 1, 13.sp, 18.sp, P.text2, middle = true)
+}
+
 @Composable
 private fun TaskCard(task: DownloadTask, vm: MainViewModel) {
     val ctx = LocalContext.current
     CardBox(padding = 12.dp) {
         Row {
-            Box(Modifier.size(width = 96.dp, height = 54.dp).clip(RoundedCornerShape(8.dp)).background(P.subtle)) {
-                if (task.thumbnail.isNotEmpty()) AsyncImage(previewImage(task.thumbnail), null, contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize())
+            if (task.thumbnail.isNotEmpty()) {
+                Box(Modifier.size(width = 96.dp, height = 54.dp).clip(RoundedCornerShape(8.dp)).background(P.subtle)) {
+                    AsyncImage(previewImage(task.thumbnail), null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                }
+                Spacer(Modifier.width(12.dp))
             }
-            Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(task.title, maxLines = 2, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold, color = P.text,
-                    fontSize = 14.sp, lineHeight = 19.sp)
+                FoldTitle(task.title, 2, 14.sp, 19.sp, P.text, FontWeight.SemiBold)
                 Spacer(Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     PlatformTag(task.platform)
@@ -241,6 +306,7 @@ private fun TaskCard(task: DownloadTask, vm: MainViewModel) {
                 }
             }
         }
+        if (task.status == TaskStatus.DONE && task.option.kind != "gallery") CompletedName(task)
         Spacer(Modifier.height(10.dp))
         ProgressLine(if (task.status == TaskStatus.DONE) 1f else if (task.postProgress > 0f) task.postProgress else task.progress, taskBarColor(task), height = 6.dp,
             indeterminate = task.postProgress <= 0f &&
@@ -281,7 +347,7 @@ private fun TaskCard(task: DownloadTask, vm: MainViewModel) {
                 task.active -> {}
                 task.status == TaskStatus.DONE -> {
                     TextButton(onClick = { vm.removeTask(task) }) { Text("移除", color = P.text3) }
-                    PrimaryButton("打开", icon = if (task.mime == "text/plain") LineIcons.Book else LineIcons.PlayCircle) {
+                    PrimaryButton("打开", icon = if (task.option.kind == "text") LineIcons.Book else LineIcons.PlayCircle) {
                         task.savedUri?.let { openUri(ctx, it, task.mime, vm) }
                     }
                 }
@@ -292,5 +358,6 @@ private fun TaskCard(task: DownloadTask, vm: MainViewModel) {
             }
         }
         TaskMessage(task)
+        TaskVerify(task, vm)
     }
 }

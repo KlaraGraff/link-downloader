@@ -13,6 +13,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
+/** 主线程只接受当前登录发起的收藏请求。换号、清除登录后丢弃迟到的首屏。 */
+internal class FavoriteRequest {
+    private var token: Any? = null
+    fun begin(): Any = Any().also { token = it }
+    fun invalidate() { token = null }
+    fun isCurrent(candidate: Any) = token === candidate
+}
+
 internal class LoginModel(private val vm: MainViewModel) {
     var bili by mutableStateOf<BiliAccount?>(null)
 
@@ -116,7 +124,10 @@ internal class LoginModel(private val vm: MainViewModel) {
                 cookieSites = parseCookies(r)
                 val names = r.optJSONArray("imported")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty()
                 if (PIXIV.name in names || PIXIV.key in names) vm.clearPixivResults()
-                retryAfterLogin("已导入 ${if (names.size > 3) "${names.size} 个网站" else names.joinToString("、")} 的登录信息")
+                if (DOUYIN.name in names || DOUYIN.key in names) vm.closeDouyinFavorites()
+                if (FANQIE.name in names || FANQIE.key in names) vm.fanqieShelf = null
+                retryAfterLogin("已导入 ${if (names.size > 3) "${names.size} 个网站" else names.joinToString("、")} 的登录信息",
+                    r.optJSONArray("added")?.let { a -> List(a.length()) { a.getString(it) } }.orEmpty())
                 checkLogins(force = true)
             }
         }
@@ -128,6 +139,8 @@ internal class LoginModel(private val vm: MainViewModel) {
             withContext(Dispatchers.Main) {
                 r?.let { cookieSites = parseCookies(it) }
                 if (site.site == PIXIV.key) vm.clearPixivResults()
+                if (site.site == DOUYIN.key) vm.closeDouyinFavorites()
+                if (site.site == FANQIE.key) vm.fanqieShelf = null
                 // App 里网页登录留下的登录状态也清掉（下次登录从头来）
                 CookieManager.getInstance().removeAllCookies(null)
                 CookieManager.getInstance().flush()
@@ -139,17 +152,19 @@ internal class LoginModel(private val vm: MainViewModel) {
     /** 在 App 里网页登录好了。said：登录成功没有（SiteLoginActivity 问过网站了） */
     fun onSiteLoggedIn(said: String, site: String) {
         if (site == PIXIV.key) vm.clearPixivResults()
+        if (site == DOUYIN.key) vm.closeDouyinFavorites()
+        if (site == FANQIE.key) vm.fanqieShelf = null
         refreshCookies()
         loginStates.clear()
         if (checkingLogins) checkAfterSave = true else if (showCookieManager) checkLogins()
-        retryAfterLogin(said)
+        retryAfterLogin(said, listOf(site))
     }
 
-    /** 登录 / 导入好了：之前失败的链接（多半就是因为没登录）自动重新解析 */
-    private fun retryAfterLogin(said: String) {
-        val failed = vm.items.filter { it.state == "error" && !it.dead }
-        failed.forEach { vm.parse(it) }
-        val text = said + if (failed.isNotEmpty()) "，正在重新解析 ${failed.size} 个失败的链接" else ""
+    /** 登录 / 导入好了：之前失败的链接（多半就是因为没登录）自动重新解析。上次的卡片正在摆出来，就等都摆好了再挑 */
+    private fun retryAfterLogin(said: String, sites: List<String>) = vm.kept.whenShown {
+        val failed = vm.items.filter { it.afterLogin(sites) }
+        vm.lookAgain(failed)
+        val text = said + if (failed.isNotEmpty()) "，正在重新解析没成的 ${failed.size} 个链接" else ""
         if (showCookieManager) loginNote = text else vm.toast(text)
     }
 
@@ -161,6 +176,11 @@ internal class LoginModel(private val vm: MainViewModel) {
             val r = runCatching { PyBridge.biliStatus() }.getOrNull() ?: JSONObject()
             val acc = biliAccount(r)
             withContext(Dispatchers.Main) { bili = acc }
+            val vip = r.optBoolean("vip")
+            if (acc.loggedIn && !r.optBoolean("offline") && vip != vm.prefs.getBoolean("bili_vip", false)) {
+                vm.prefs.edit().putBoolean("bili_vip", vip).apply()     // 开通了大会员、到期了：能看的清晰度不一样了，以前解析的不再拿来用
+                runCatching { PyBridge.forgetParsed("bilibili.com") }
+            }
         }
     }
 
@@ -173,9 +193,12 @@ internal class LoginModel(private val vm: MainViewModel) {
     /** 登录成功后：刷新状态，并重新解析列表里的 B站视频（解锁大会员画质）。 */
     fun onBiliLoggedIn() {
         refreshBili()
-        val biliItems = vm.items.filter { it.platform.startsWith("B站") || "bilibili.com" in it.url || "b23.tv" in it.url }
-        biliItems.forEach { vm.parse(it) }
-        vm.toast("✓ B站登录成功" + if (biliItems.isNotEmpty()) "，已重新解析 ${biliItems.size} 个 B站视频" else "")
+        vm.kept.whenShown {
+            val biliItems = vm.items.filter { it.state != "paused" && !it.again &&       // 先停着的，等用户点继续
+                (it.platform.startsWith("B站") || "bilibili.com" in it.url || "b23.tv" in it.url) }
+            vm.lookAgain(biliItems, keep = true)
+            vm.toast("✓ B站登录成功" + if (biliItems.isNotEmpty()) "，已重新解析 ${biliItems.size} 个 B站视频" else "")
+        }
     }
 
     fun logoutBili() {

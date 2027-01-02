@@ -173,7 +173,8 @@ fun PrimaryButton(text: String, modifier: Modifier = Modifier, icon: ImageVector
 fun OutlineButton(text: String, modifier: Modifier = Modifier, icon: ImageVector? = null, color: Color = P.text,
                   onClick: () -> Unit) {
     Row(modifier.clip(CircleShape).border(1.dp, P.borderStrong, CircleShape).clickable(onClick = onClick)
-        .padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        .padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center) {
         if (icon != null) { LIcon(icon, color, 16.dp); Spacer(Modifier.width(5.dp)) }
         Text(text, color = color, autoSize = ButtonText, maxLines = 1)
     }
@@ -330,7 +331,7 @@ fun ToastHost(message: String, seq: Int, bottom: Dp, onDone: (Int) -> Unit) {
         AnimatedVisibility(visible, enter = fadeIn() + slideInVertically { it / 3 }, exit = fadeOut() + slideOutVertically { it / 3 }) {
             Row(Modifier.clip(RoundedCornerShape(14.dp)).background(P.tooltip).padding(horizontal = 16.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                val err = listOf("失败", "错误", "没有", "无法", "不能").any { it in shown }
+                val err = listOf("失败", "错误", "没有", "无法", "不能", "先停着").any { it in shown }
                 LIcon(if (err) LineIcons.Alert else LineIcons.CheckCircle,
                     if (err) (if (P.dark) LightPalette.err else Color(0xFFF08C78)) else (if (P.dark) LightPalette.ok else Color(0xFFA7C785)), 18.dp)
                 Spacer(Modifier.width(10.dp))

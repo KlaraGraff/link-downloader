@@ -25,6 +25,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
@@ -42,8 +43,13 @@ class MainActivity : ComponentActivity() {
         AppInit.ensure(this)
         if (!vm.shareTaken) {                       // 转屏时界面会重建，不再解析一遍
             vm.shareTaken = true
-            // 软件在后台被系统关掉过、重新打开：还是上次那个 intent。点通知安装新版本的不再来一遍，不然一打开就弹安装界面
-            if (savedInstanceState == null || intent?.action != AppUpdate.ACTION_INSTALL) handleShare(intent)
+            // 软件在后台被系统关掉过、重新打开：当时在看解析结果的，接着看。当时就没点开的上一次的，还等着用户自己点
+            val results = savedInstanceState?.getBoolean(RESULTS)
+            if (results == true) vm.kept.open(older = false)
+            // 这时还是上次那个 intent，已经处理过了。点通知安装新版本的不再来一遍，不然一打开就弹安装界面；清空了结果的也不再来
+            val old = savedInstanceState != null || (intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+            if (!old) handleShare(intent)
+            else if (intent?.action != AppUpdate.ACTION_INSTALL && results != false) handleShare(intent, again = true)
         }
         // 安卓 13+ 需要用户允许，才能在通知栏显示下载进度
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -53,17 +59,24 @@ class MainActivity : ComponentActivity() {
         setContent { App(vm, this) }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(RESULTS, vm.showingResults)
+    }
+
     override fun onResume() {
         super.onResume()
         vm.refreshBattery()       // 从系统设置回来后更新「后台不限速」状态
         vm.refreshGreeting()
         vm.refreshBiliIfOffline()
         vm.pan.keepRunning()
+        Notifier.cancelParseStopped(this)       // 页面上写着
         if (AppUpdate.onResume(this)) vm.showAppUpdate = true       // 点了通知，或者刚去手机设置里开了「允许安装应用」：接着装新版本
     }
 
     override fun onPause() {
         super.onPause()
+        vm.kept.leave()
         AppUpdate.onPause()
     }
 
@@ -73,11 +86,15 @@ class MainActivity : ComponentActivity() {
     }
 
     /** 在抖音 / B站、网盘等 App 里「分享 → 链接解析下载器」：直接开始解析。
-     *  点网页里的磁力链接、在文件管理里点种子文件（选本应用打开）：交给 BT 下载。 */
-    private fun handleShare(intent: Intent?) {
-        if (intent?.action == AppUpdate.ACTION_INSTALL) {           // 点了通知「新版本已经下好」。从最近任务里重新打开的不算
-            if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+     *  点网页里的磁力链接、在文件管理里点种子文件（选本应用打开）：交给 BT 下载。
+     *  [again]：以前就处理过的，视频不再解析一遍（结果留着），网盘、Telegram 要重新打开 */
+    private fun handleShare(intent: Intent?, again: Boolean = false) {
+        if (intent?.action == AppUpdate.ACTION_INSTALL) {           // 点了通知「新版本已经下好」
             AppUpdate.tapNotice()           // 马上就到 onResume：打开更新窗口，下好了的接着装
+            return
+        }
+        if (intent?.action == Notifier.ACTION_STOPPED) {            // 点了通知「解析先停住了」
+            if (!again) vm.showStopped()
             return
         }
         if (intent?.action == Intent.ACTION_VIEW) {
@@ -86,7 +103,7 @@ class MainActivity : ComponentActivity() {
                 data.scheme?.lowercase() in setOf("magnet", "thunder") -> vm.submit(data.toString())
                 data.scheme == "file" && data.lastPathSegment?.endsWith(".torrent", ignoreCase = true) == true ->
                     vm.openTorrentFile(data)
-                else -> vm.handleSharedFile(data, intent.type)
+                else -> vm.handleSharedFile(data, intent.type, again)
             }
             return
         }
@@ -96,20 +113,22 @@ class MainActivity : ComponentActivity() {
             val isImage = intent.type?.startsWith("image/") == true
             when {
                 // 相册里「分享 → 识别二维码」（清单里的 QrShare 别名）：识别图片里的网盘分享二维码
-                stream != null && isImage && intent.component?.className?.endsWith(".QrShare") == true -> vm.scanQrImage(stream)
+                stream != null && isImage && intent.component?.className?.endsWith(".QrShare") == true -> vm.scanQrImage(stream, again)
                 // 其它直接发给本应用的图片：打开头像编辑
                 stream != null && isImage -> vm.openAvatarImage(stream)
-                stream != null -> vm.handleSharedFile(stream, intent.type)      // 分享的是文件：登录文件先确认，否则提取里面的链接
-                text != null -> vm.submit(text)
+                stream != null -> vm.handleSharedFile(stream, intent.type, again)      // 分享的是文件：登录文件先确认，否则提取里面的链接
+                text != null -> if (again) vm.submitAgain(text) else vm.submit(text)
             }
         }
     }
+
+    private companion object { const val RESULTS = "results" }
 }
 
 fun openUri(ctx: Context, uri: Uri, mime: String, vm: MainViewModel) {
     runCatching {
         ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-    }.onFailure { vm.toast("没有能打开这个文件的应用") }
+    }.onFailure { vm.toast(if (mime == bookMime("EPUB")) "手机上没有能看 EPUB 的软件，装一个看书的软件再打开" else "没有能打开这个文件的应用") }
 }
 
 fun openWeb(ctx: Context, url: String) {
@@ -155,9 +174,16 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
     VdTheme(vm.themeMode, vm.darkOled, vm.fontScale / 100f) { CompositionLocalProvider(LocalShowTips provides vm.showTips) {
         var page by rememberSaveable { mutableStateOf("home") }
         val drawer = rememberDrawerState(DrawerValue.Closed)
+        val focusManager = LocalFocusManager.current
         LaunchedEffect(page) { if (page != "history") vm.historyModel.picker.cancel() }
         LaunchedEffect(vm.homeRequest) {
-            if (vm.homeRequest) { page = "home"; drawer.snapTo(DrawerValue.Closed); vm.homeRequest = false }
+            if (vm.homeRequest) {
+                // 刚点过「解析新链接」又从别处分享过来，键盘不应继续挡住结果。
+                focusManager.clearFocus()
+                page = "home"
+                drawer.snapTo(DrawerValue.Closed)
+                vm.homeRequest = false
+            }
         }
         val scope = rememberCoroutineScope()
         val focus = remember { FocusRequester() }
@@ -193,6 +219,7 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
             Box(Modifier.fillMaxSize().background(P.bg)) {
                 when (page) {
                     "tasks" -> TasksScreen(vm) { page = "home" }
+                    "favorites" -> FavoritesScreen(vm, goHome)
                     "history" -> HistoryScreen(vm, { page = "home" }, goHome)
                     "search" -> SearchScreen(vm, { page = "home" }, openSection, goHome)
                     "settings" -> SettingsScreen(vm, chooseAvatar) { page = "home" }
@@ -207,8 +234,10 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
         vm.avatarEdit?.let { AvatarEditorScreen(it, onCancel = { vm.avatarEdit = null }, onPickOther = chooseAvatar,
             onSave = vm::saveAvatar) }
         vm.episodeSheet?.let { EpisodeDialog(it, vm) }
+        vm.fanqieShelf?.let { FanqieShelfDialog(it, vm) }
         vm.commentJob?.takeIf { it.shown }?.let { CommentScreen(it, vm) }
         vm.duplicate?.let { (item, hit) -> DuplicateDialog(item, hit, vm) }
+        vm.stuckCard?.let { StuckCardDialog(it, vm) }
         vm.coverItem?.let { CoverDialog(it, vm) }
         vm.clipItem?.let { ClipDialog(it, vm) }
         if (vm.askBattery) BatteryDialog(vm)
@@ -219,9 +248,19 @@ fun App(vm: MainViewModel, activity: ComponentActivity) {
         vm.loginModel.pending?.let { ConfirmSharedLogin(vm.loginModel, it) }
         if (vm.helpTitle.isNotEmpty()) HelpEntryDialog(vm.helpTitle, vm) { page = "help" }
         vm.galleryItem?.let { GalleryPicker(it, vm) }
+        vm.ksSupplement?.let { KuaishouSupplementDialog(it, vm) }
         if (vm.showQrScanner) QrScanner(vm)
+        val motion = vm.motionImport
+        if (motion.message.isNotEmpty()) VdAlert("提取实况视频", motion.message, if (motion.busy) "停止" else "知道了",
+            dismiss = null, onConfirm = motion::close, onDismiss = { if (!motion.busy) motion.close() })
         vm.diagText?.let { VdAlert("弹幕版详情", it, "知道了", onConfirm = { vm.diagText = null }, onDismiss = { vm.diagText = null }) }
         vm.renaming?.let { RenameDialog(it, vm) }
+        vm.historyModel.singleDeletion?.let { plan ->
+            DownloadDeleteDialog(plan, null, onConfirm = {
+                if (drawer.isOpen) scope.launch { drawer.close() }
+                vm.historyModel.deleteSelection(plan)
+            }, onDismiss = vm.historyModel::dismissSingle)
+        }
         vm.detailsOf?.let { DetailsSheet(it, vm) }
         vm.detailsItem?.let { DetailsSheet(it, vm) }
         vm.moving?.let { MoveDialog(it, vm) }

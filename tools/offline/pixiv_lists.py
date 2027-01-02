@@ -350,7 +350,7 @@ class PixivListsTest(unittest.TestCase):
         win.rows[2].private_account = '12'
         ResultsPage._on_expanded(win, 1, col)
         ResultsPage._on_parsed(win, 2, SimpleNamespace(info={'thumbnail': 'https://i.pximg.net/image.jpg',
-                                                           'vd_pixiv_uid': '12'}))
+                                                           'vd_pixiv_uid': '12'}, cached=0))
         win._record_parse.assert_not_called()
         win.thumbs.request.assert_not_called()
         dlg = Mock(col=col)
@@ -560,7 +560,7 @@ class PixivListsTest(unittest.TestCase):
         timer.stop()
         chosen = 'https://www.pixiv.net/artworks/82'
         parent._submit_urls.assert_called_once_with([chosen], auto_download=False, from_collection=True,
-                                                   private_urls={chosen: '12'}, playlets={})
+                                                   private_urls={chosen: '12'}, playlets={}, episodes={})
         self.open.assert_called_with(parent.settings)
         self.assertFalse(col['private'] or col['entries'])
         self.assertNotIn('作品 82', str(col))

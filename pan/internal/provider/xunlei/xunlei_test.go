@@ -27,7 +27,11 @@ func testProvider(t *testing.T, respond func(Request) Result) *Provider {
 		t.Fatal(err)
 	}
 	var p *Provider
-	p = New(store, sink(func(q Request) { p.Reply(q.ID, respond(q)) }), key)
+	p = New(store, sink(func(q Request) {
+		if q.Op != "cancel" { // 叫停时没有另外的回话
+			p.Reply(q.ID, respond(q))
+		}
+	}), key)
 	return p
 }
 
@@ -94,6 +98,22 @@ func TestShareAndDownload(t *testing.T) {
 		if _, err = p.Resolve(ctx, src, false); err == nil {
 			t.Fatal("错误下载地址", href)
 		}
+	}
+}
+
+func TestShareTitle(t *testing.T) {
+	var title string
+	files := []File{{ID: "a", Kind: "drive#file", Name: "a.7z", Size: "1"}, {ID: "b", Kind: "drive#file", Name: "b.7z", Size: "1"}}
+	p := testProvider(t, func(q Request) Result { return Result{Status: "OK", Title: title, Files: files} })
+	for _, c := range [][2]string{{"a.7z等", "a.7z 等 2 项"}, {"相册", "相册"}, {"等", "等"}, {"", "a.7z"}} {
+		title = c[0]
+		if s, err := p.Open(context.Background(), share.Link{ID: "TitleTest"}, ""); err != nil || s.Title() != c[1] {
+			t.Fatal(c, err)
+		}
+	}
+	files, title = files[:1], "a.7z等"
+	if s, err := p.Open(context.Background(), share.Link{ID: "TitleTest"}, ""); err != nil || s.Title() != "a.7z" {
+		t.Fatal("只有一个的用它自己的名字", err)
 	}
 }
 

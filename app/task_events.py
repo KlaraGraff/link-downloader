@@ -26,12 +26,16 @@ def update(host, task):
                 return
         if cards.defer:
             cards.ensure(task)
+        host._follow(task)
         cards.refresh(task)
 
 
 def remove(host, task):
     if not host.manager.remove(task):
         return False
+    # 刚写完就清空已完成时，排队的刷新会忽略已移除的任务。先处理这一次完成。
+    if task.status == core.DONE and task.id in host._prev_status:
+        advance(host._prev_status, task, host._on_status_changed)
     host._prev_status.pop(task.id, None)
     host._tasks_save_timer.start()
     host._task_cards.remove(task)
@@ -46,12 +50,12 @@ def advance(previous, task, on_change):
         on_change(task, prev)
 
 
-def on_status_changed(host, task, prev, warning):
+def on_status_changed(host, task, prev, warning, *, status=None):
     pending = getattr(host, '_restored_failures', None)
     if pending is not None:
         pending.discard(task.id)
     host._tasks_save_timer.start()
-    s = task.status
+    s = task.status if status is None else status
     task.in_history = False             # 重新下的，写过的是上一次的
     if s in (core.DONE, core.EXISTS) and prev is not None and prev not in (core.DONE, core.EXISTS):
         host._first_time_hint(task)

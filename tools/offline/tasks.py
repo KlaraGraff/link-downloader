@@ -1,6 +1,8 @@
 """下载任务、文件归属、谷歌云盘和打包。"""
 import contextlib
 import hashlib
+import io
+import itertools
 import json
 import ntpath
 import os
@@ -15,7 +17,7 @@ import types
 import unittest
 from unittest import mock
 from testkit import PROGRAMS, needs, needs_program, net_drive, ROOT, unplugged
-from app import core, gdrive, task_store
+from app import core, fastdl, gdrive, task_store
 from .support import core_settings
 from . import _TMP
 
@@ -137,6 +139,9 @@ class TaskEventsTest(unittest.TestCase):
 
 class RestoreBatchTest(unittest.TestCase):
     def setUp(self):
+        from app.config import Settings
+        from app.core import manager
+        self.enterContext(mock.patch.object(manager.TaskNaming, 'capture', return_value=True))
         from app import task_events
         self.events = []
         self.host = h = mock.Mock(_prev_status={}, history=None, _batch_done=0)
@@ -153,11 +158,11 @@ class RestoreBatchTest(unittest.TestCase):
             task_events.advance(h._prev_status, task,
                                 lambda t, prev: task_events.on_status_changed(h, t, prev, 'warning'))
 
-        h.manager = core.DownloadManager(None, update, None)
+        h.manager = core.DownloadManager(Settings, update, None)
         h.manager._schedule = mock.Mock(side_effect=lambda: self.events.append('schedule'))
 
     def task(self, key, status):
-        return types.SimpleNamespace(id=key, status=status, downloaded=1, section=None,
+        return types.SimpleNamespace(id=key, status=status, downloaded=1, section=None, naming=True, novel_cache=None,
                                      video=types.SimpleNamespace(title='video'), error='offline')
 
     def test_restore_then_live_transitions(self):
@@ -413,6 +418,263 @@ class TaskStoreTest(unittest.TestCase):
 
 
 @needs('yt_dlp')
+@needs('PySide6')
+class GalleryCompressionTest(unittest.TestCase):
+    """桌面图集保存链。用真实图片和本地替身验证压缩、选页、重试、历史与实际文件。"""
+
+    def setUp(self):
+        from pathlib import Path
+        from PySide6.QtGui import QImage
+        from app.history import History
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=_TMP)))
+        self.history = History(':memory:')
+        self.addCleanup(self.history.conn.close)
+        self.manager = core.DownloadManager(core_settings, lambda _: None, lambda *_: None)
+        self.manager.placed, self.manager.places = self.history.placed, self.history.places
+        self.dest = self.root / '相册'
+        self.dest.mkdir()
+        self.asked = []
+        self.real_fetch = core.fetch_file
+        self.enterContext(mock.patch.object(core, 'fetch_file', self.fetch))
+        # PNG + 透明度，保留半透明像素。带噪点的图片压成 WebP 后会比原图小。
+        image = QImage(1800, 128, QImage.Format_RGBA8888)
+        image.bits()[:] = os.urandom(image.sizeInBytes())
+        image.bits()[:4 * 1800 * 12] = bytes(4 * 1800 * 12)
+        self.assertTrue(image.save(str(self.root / 'test.png')))
+        self.png = (self.root / 'test.png').read_bytes()
+        self.payload = {'original': self.png, 'small': b'site-image', 'movie': b'movie'}
+        self.original = dict(url='original', ext='png')
+        self.remote = dict(self.original, compressed=dict(url='small', ext='jpg', alt_urls=['mirror'],
+                           http_headers={'Referer': 'origin', 'Cookie': 'secret'}))
+
+    def fetch(self, _ydl, urls, headers, path, on_bytes, stopped):
+        from pathlib import Path
+        self.asked.append((urls, headers))
+        value = self.payload[urls[0]]
+        if isinstance(value, Exception):
+            raise value
+        Path(path).write_bytes(value)
+        on_bytes(len(value))
+        return len(value), path
+
+    def start(self, images, fmt='gallery+compressed', pick=None, **extra):
+        info = dict(id='83', title='天空', webpage_url='https://example.invalid/post', vd_gallery=images, **extra)
+        options = core.gallery_options(info)
+        option = next(o for o in options if o.format == fmt)
+        video = core.ParsedVideo('post', info, info['title'], '图文', 0, '', options)
+        task = core.DownloadTask(video, option, str(self.dest))
+        task.pick = pick
+        self.manager.add(task)
+        self.assertTrue(task._settled.wait(15))
+        return task
+
+    def check(self, task, state=core.DONE):
+        from pathlib import Path
+        self.assertEqual(task.status, state, task.error + task.error_raw)
+        if state == core.DONE:
+            self.assertEqual(task.total, sum(Path(o['path']).stat().st_size for o in task.outputs))
+        return Path(task.filepath)
+
+    def test_video_only_skips_still_pages_and_image_requests(self):
+        images = [self.original, dict(self.original, live={'url': 'movie', 'ext': 'mp4'})]
+        task = self.start(images, 'gallery+video')
+        self.check(task)
+        self.assertEqual([u[0] for u, h in self.asked], ['movie'])
+        self.assertEqual([(f['index'], f['kind']) for f in task.outputs], [(2, 'live')])
+        self.assertFalse(list(self.dest.rglob('*.png')))
+        self.assertIn('实况', self.start(images, 'gallery+video', (1,)).error)
+
+    def test_motion_combination_keeps_expected_files(self):
+        from pathlib import Path
+        images = [self.original, dict(self.original, live={'url': 'movie', 'ext': 'mp4'})]
+        def join(jpg, mp4, dest, **kw):
+            self.assertEqual(Path(mp4).read_bytes(), b'movie')
+            Path(dest).write_bytes(b'joined')
+        with mock.patch('app.motion_photo.join', side_effect=join):
+            task = self.start(images, 'gallery+image+motion')
+            self.check(task)
+            self.assertEqual([(f['index'], f['kind']) for f in task.outputs], [(1, 'image'), (2, 'image'), (2, 'motion')])
+            self.assertFalse(list(self.dest.rglob('*.mp4')))
+            self.assertEqual(len(list(self.dest.rglob('*.MP.jpg'))), 1)
+
+    def test_motion_only_does_not_remove_old_files_and_falls_back_once(self):
+        images = [self.original, dict(self.original, live={'url': 'movie', 'ext': 'mp4'})]
+        first = self.check(self.start(images, 'gallery', (2,)))
+        self.assertEqual(first.read_bytes(), self.png)
+        with mock.patch('app.motion_photo.join', side_effect=ValueError('unsupported')):
+            task = self.start(images, 'gallery+video+motion')
+            self.assertEqual(task.status, core.DONE)
+            self.assertIn('分开保存', task.note)
+        self.assertEqual(first.read_bytes(), self.png)
+        from pathlib import Path
+        self.assertEqual(len(list(Path(task.filepath).glob('*.png'))), 2)
+        self.assertEqual(len(list(Path(task.filepath).glob('*.mp4'))), 1)
+        self.assertFalse(list(self.dest.rglob('.vd-motion-*')))
+
+    def test_original_and_compressed_with_live(self):
+        from PySide6.QtGui import QImage
+        images = [self.remote, self.original, dict(self.original, live={'url': 'movie', 'ext': 'mp4'})]
+        before = self.check(self.start(images, 'gallery+live'))
+        self.assertEqual((before / '天空_03.png').read_bytes(), self.png)
+        self.asked.clear()
+        task = self.start(images, 'gallery+live+compressed', (1, 3))
+        folder = self.check(task)
+        self.assertNotEqual(before, folder)
+        self.assertEqual(folder.name.count('压缩图'), 1)
+        self.assertIn((['small', 'mirror'], self.remote['compressed']['http_headers']), self.asked)
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), ['天空_01.jpg', '天空_03.mp4', '天空_03.webp'])
+        self.assertEqual((folder / '天空_01.jpg').read_bytes(), b'site-image')
+        self.assertEqual((folder / '天空_03.mp4').read_bytes(), b'movie')
+        smaller = folder / '天空_03.webp'
+        self.assertLess(smaller.stat().st_size, len(self.png))
+        out = QImage(str(smaller))
+        self.assertEqual((out.width(), out.pixelColor(2, 2).alpha()), (1600, 0))
+        self.assertEqual((before / '天空_03.png').read_bytes(), self.png)
+        self.asked.clear()
+        self.check(self.start(images, 'gallery+compressed', (1, 3)), core.EXISTS)
+        self.assertFalse(self.asked)
+
+    def test_renew_small_and_fallback(self):
+        self.payload.update(small=OSError('HTTP Error 403: Forbidden'), fresh=b'new-site-image')
+        new = dict(self.remote, compressed={'url': 'fresh', 'ext': 'jpg'})
+        with mock.patch.object(self.manager, '_reparse', return_value={'vd_gallery': [new]}):
+            path = self.check(self.start([self.remote]))
+        self.assertEqual(path.read_bytes(), b'new-site-image')
+        self.assertEqual([u[0] for u, _ in self.asked], ['small', 'fresh'])
+        self.payload['fresh'] = OSError('HTTP Error 404: Not Found')
+        with mock.patch.object(self.manager, '_reparse', return_value={'vd_gallery': [new]}):
+            path = self.check(self.start([self.remote], extractor_key='Other'))
+        self.assertEqual(path.suffix, '.webp')
+        self.assertEqual([u[0] for u, _ in self.asked[2:]], ['small', 'fresh', 'original'])
+
+    def test_http_sources_and_real_extensions(self):
+        """实际 HTTP、文件头纠正和本机压缩。服务端小图成功时不额外请求那张的原图。"""
+        from .support import _Server
+        sent = []
+
+        def serve(handler, _n):
+            sent.append((handler.path, handler.headers.get('Referer')))
+            if handler.path == '/denied':
+                handler.send_error(403)
+                return
+            handler.send_response(200)
+            handler.send_header('Content-Type', 'image/png')
+            handler.send_header('Content-Length', str(len(self.png)))
+            handler.end_headers()
+            handler.wfile.write(self.png)
+
+        server = _Server(serve)
+        self.addCleanup(server.close)
+        url = f'http://127.0.0.1:{server.port}'
+        remote = dict(url=url + '/denied', alt_urls=[url + '/small'], ext='jpg', http_headers={'Referer': url + '/album'})
+        images = [dict(url=url + '/unused', compressed=remote), dict(url=url + '/original', ext='jpg')]
+        with mock.patch.object(core, 'fetch_file', self.real_fetch):
+            folder = self.check(self.start(images))
+        self.assertEqual((folder / '天空_01.png').read_bytes(), self.png)
+        smaller = folder / '天空_02.webp'
+        self.assertLess(smaller.stat().st_size, len(self.png))
+        self.assertEqual(len(list(folder.iterdir())), 2)
+        self.assertCountEqual([path for path, _ in sent], ['/denied', '/small', '/original'])
+        self.assertIn(('/small', url + '/album'), sent)
+
+    def test_cancel_during_encode_keeps_original(self):
+        from app import gallery_compress
+        original = self.check(self.start([self.original], 'gallery'))
+        encode = gallery_compress._smaller
+
+        def stop(*args):
+            self.manager.cancel(next(t for t in self.manager.tasks if t.compressed_gallery))
+            return encode(*args)
+
+        with mock.patch.object(gallery_compress, '_smaller', stop):
+            canceled = self.start([self.original])
+        self.assertEqual(canceled.status, core.CANCELED)
+        self.assertEqual(list(self.dest.iterdir()), [original])
+        self.assertEqual(original.read_bytes(), self.png)
+
+    def test_resume_restores_variant_and_headers(self):
+        self.payload['bad'] = self.payload['backup'] = OSError('暂时无法下载')
+        task = self.start([self.original, dict(self.remote, url='backup', compressed=dict(self.remote['compressed'], url='bad'))],
+                          vd_photo_movie=True)
+        self.assertEqual(task.status, core.FAILED)
+        with mock.patch.object(task_store, 'PATH', str(self.root / 'tasks.json')):
+            task_store.save([task])
+            resumed, = task_store.load()
+        self.assertTrue(resumed.video.info['vd_photo_movie'])
+        source = resumed.video.info['vd_gallery'][1]['compressed']
+        self.assertEqual(source['http_headers'], {'Referer': 'origin'})
+        self.assertEqual(source['alt_urls'], ['mirror'])
+        self.assertEqual(resumed.option.format, 'gallery+compressed')
+        self.manager.tasks[:] = [resumed]
+        self.payload['bad'] = self.png
+        self.asked.clear()
+        self.manager.resume(resumed)
+        self.assertTrue(resumed._settled.wait(15))
+        self.assertEqual(resumed.status, core.DONE, resumed.error)
+        self.assertEqual(self.asked, [(['bad', 'mirror'], {'Referer': 'origin'})])
+        self.assertFalse(any('.part' in p.name or '.vd-' in p.name for p in self.dest.rglob('*')))
+
+    def test_pixiv_pick_and_history(self):
+        images = [self.original, self.original]
+        with mock.patch('app.pixiv.checked_pages', side_effect=lambda _, _info, jobs: jobs):
+            for fmt in ('gallery', 'gallery+compressed'):
+                for page in (1, 2):
+                    task = self.start(images, fmt, (page,), extractor_key='Pixiv')
+                    self.check(task)
+                    self.history.add(task)
+                    self.assertEqual('压缩图' in task.tag, fmt.endswith('+compressed'))
+        rows = self.history.lookup(task.video.info)
+        self.assertEqual({r['quality'] for r in rows if r['exists']}, {'原图 · 2 张', '压缩图 · 2 张'})
+        self.assertEqual(len({r['filepath'] for r in rows}), 2)
+
+    def test_png_orientation_after_pixels(self):
+        import struct
+        import zlib
+        # PNG 允许把方向信息放到像素之后，Qt 此时会忽略，不能把没转正的图存成 WebP。
+        exif = b'eXIf' + bytes.fromhex('49492a0008000000010012010300010000000600000000000000')
+        chunk = struct.pack('>I', len(exif) - 4) + exif + struct.pack('>I', zlib.crc32(exif))
+        self.assertEqual(self.png[-8:-4], b'IEND')
+        self.payload['oriented'] = self.png[:-12] + chunk + self.png[-12:]
+        path = self.check(self.start([dict(url='oriented', ext='png')]))
+        self.assertEqual(path.suffix, '.png')
+        self.assertEqual(path.read_bytes(), self.payload['oriented'])
+
+    def test_skip_unsafe_or_smaller_originals(self):
+        import struct
+        import zlib
+        from PySide6.QtGui import QImage
+        tiny = QImage(1, 1, QImage.Format_RGB32)
+        tiny.fill(0)
+        tiny.save(str(self.root / 'tiny.webp'), 'WEBP', 1)
+        tiny_webp = (self.root / 'tiny.webp').read_bytes()
+        data = b'acTL' + struct.pack('>II', 2, 0)
+        apng = self.png[:33] + struct.pack('>I', 8) + data + struct.pack('>I', zlib.crc32(data)) + self.png[33:]
+        ihdr = b'IHDR' + struct.pack('>II', 9000, 4000) + self.png[24:29]
+        large = self.png[:12] + ihdr + struct.pack('>I', zlib.crc32(ihdr)) + self.png[33:]
+        for n, (ext, original) in enumerate([('png', apng), ('gif', b'GIF89a' + bytes(2000)), ('webp', tiny_webp),
+                                             ('webp', b'RIFF0000WEBPVP8X' + bytes(4) + b'\x02' + bytes(100)),
+                                             ('png', b'not-a-decodable-image'), ('png', large)]):
+            self.payload[str(n)] = original
+            task = self.start([dict(url=str(n), ext=ext)], extractor_key=f'Example{n}')
+            path = self.check(task)
+            self.assertEqual((path.suffix, path.read_bytes()), ('.' + ext, original))
+            self.assertIn('保留原图', task.note)
+
+    def test_exif_orientation(self):
+        from PySide6.QtGui import QImage
+        img = QImage(str(self.root / 'test.png'))
+        img.save(str(self.root / 'rotated.jpg'), 'JPEG', 98)
+        jpg = (self.root / 'rotated.jpg').read_bytes()
+        # TIFF Orientation = 6（顺时针 90°）。
+        header = bytes.fromhex('ffe1002245786966000049492a0008000000010012010300010000000600000000000000')
+        self.payload['rotated'] = jpg[:2] + header + jpg[2:]
+        path = self.check(self.start([dict(url='rotated', ext='jpg')]))
+        self.assertEqual(path.suffix, '.webp')
+        out = QImage(str(path))
+        self.assertGreater(out.height(), out.width())
+
+
+@needs('yt_dlp')
 class GalleryCancelTest(unittest.TestCase):
     """图文的图直接存进用户的文件夹：取消时只能删这个任务自己新下的"""
 
@@ -420,6 +682,7 @@ class GalleryCancelTest(unittest.TestCase):
         from pathlib import Path
         self.dest = Path(tempfile.mkdtemp(dir=_TMP))
         self.text, self.bad, self.stop_at = b'old', (), 0       # text 为空：图里写的是哪一篇的
+        self.expired = ''                                       # 哪一篇的地址过期了
         self.asked, self.gate, self.lock, self.history = [], None, threading.Lock(), None
         self.manager = core.DownloadManager(core_settings, lambda t: None, lambda *_: None)
         self.enterContext(mock.patch.object(core, 'fetch_file', self.fetch))
@@ -430,7 +693,7 @@ class GalleryCancelTest(unittest.TestCase):
         self.asked.append(i)
         if self.gate:
             self.gate.wait(20)
-        if i in self.bad:
+        if i in self.bad or post == self.expired and i > 2:
             raise OSError('HTTP Error 404: Not Found')
         if self.stop_at and i >= self.stop_at:              # 前面几张都下好了，用户这时候点了取消
             until, new = time.monotonic() + 5, 0
@@ -492,6 +755,87 @@ class GalleryCancelTest(unittest.TestCase):
         self.text, self.stop_at = b'new', 6
         self.assertEqual(self.make(overwrite=True).status, core.CANCELED)
         self.assertEqual(self.left(), {1: 'new', 3: 'new', 4: 'new', 5: 'new', 6: 'old', 7: 'old', 8: 'old'})
+
+    def test_pictures_expired(self):
+        """图片地址过期了：和视频一样重新解析一次，用新地址接着下没下好的。原来只说失败，点「重试」还是拿旧地址去下。
+        重新解析后张数变了，分不清哪张是哪张：照实说"""
+        def again(task, old, _logger):
+            parsed.append(1)
+            if not count:
+                raise OSError('抖音要求人机验证（这个网络解析得太频繁了）')
+            task.video.info = {**old, 'vd_gallery': [{'url': f'https://example.invalid/new/{i}.jpg', 'ext': 'jpg'} for i in range(1, count + 1)]}
+            return task.video.info
+        self.enterContext(mock.patch.object(self.manager, '_reparse', again))
+        self.expired, page = 'g1', {'webpage_url': 'https://example.invalid/g1'}
+        for count, want in ((8, core.DONE), (7, core.FAILED), (0, core.FAILED)):
+            with self.subTest(count=count):
+                parsed = []
+                self.asked.clear()
+                info = {'id': 'g1', 'title': f'旅行{count}', **page, 'vd_gallery': [{'url': f'https://example.invalid/g1/{i}.jpg', 'ext': 'jpg'} for i in range(1, 9)]}
+                task = self.make(info=info)
+                self.assertEqual((task.status, parsed), (want, [1]))
+                self.assertEqual(sorted(self.asked), sorted([*range(1, 9), *(range(3, 9) if count == 8 else ())]))
+        self.assertIn('6 个文件下载失败：抖音要求人机验证', task.error)             # 说的是为什么没拿到新地址
+        self.expired, parsed = '', []
+        self.bad = (5,)
+        self.assertEqual(self.make(title='没有网页地址').status, core.FAILED)
+        self.assertEqual(parsed, [])
+
+    def test_pictures_changed_since(self):
+        """重新解析以后张数变了：卡片还照原来那几张的，写着几张、菜单里列着几张对得上（原来只有图退了回去）。只要配乐的不受影响，图还是原来那几张"""
+        def post(where, n):
+            return {'id': 'g1', 'title': '旅行', 'extractor_key': 'DouyinShare', 'webpage_url': 'https://www.douyin.com/note/1',
+                    'vd_gallery': [{'url': f'https://example.invalid/{where}/{i}.jpg', 'ext': 'jpg'} for i in range(1, n + 1)],
+                    'formats': [{'format_id': 'music', 'url': f'https://example.invalid/{where}.mp3', 'ext': 'mp3', 'vcodec': 'none', 'acodec': 'mp3'}]}
+        self.expired, info = 'old', post('old', 8)
+        self.enterContext(mock.patch.object(core, 'extract', side_effect=lambda *_a, **_k: post('new', 7)))
+        task = self.make(info=info)
+        self.assertIn('图片的张数和原来不一样', task.error)
+        self.assertEqual((core.gallery_summary(task.video.info), task.video.options[0].label.count('8 张')), ('8 张图片', 1), task.video.options[0].label)
+        music = next(o for o in core.build_options(info) if o.kind == 'audio')
+        task = core.DownloadTask(core.ParsedVideo(info['webpage_url'], info, '旅行', '抖音', 0, '', core.build_options(info)), music, str(self.dest))
+        now = self.manager._reparse(task, info, core._Logger())
+        self.assertEqual((core.gallery_summary(now), now['vd_gallery'], now['formats'][0]['url']), ('8 张图片', info['vd_gallery'], 'https://example.invalid/new.mp3'))
+        self.assertIn('8 张', task.video.options[0].label)
+
+    def test_pictures_moved(self):
+        """小红书的笔记改过、图片换了先后，张数没变：带实况的是哪几张，这次写得清清楚楚，照这次的。别把原来那一段又挂到另一张上，多下一段，内容也不对。
+        抖音这次写着实况的，也照这次的"""
+        def post(site, *lives):
+            return {'id': 'g1', 'extractor_key': site, 'vd_gallery': [{'url': f'https://example.invalid/{i}.jpg', **({'live': {'url': f'https://example.invalid/{i}.mp4'}} if live else {})} for i, live in enumerate(lives)]}
+        for site, old, new, want in (('XiaoHongShu', (1, 0), (0, 1), (0, 1)), ('XiaoHongShu', (1, 0), (0, 0), (0, 0)), ('DouyinShare', (1, 1), (0, 1), (0, 1)), ('DouyinShare', (1, 0), (0, 0), (1, 0))):
+            with self.subTest(site, old=old, new=new):
+                now = post(site, *new)
+                core.keep_lives(post(site, *old), now)
+                self.assertEqual(tuple(int('live' in i) for i in now['vd_gallery']), want)
+
+    def test_lives_not_seen_again(self):
+        """图片的地址过期了，重新解析：张数一样，这次没能打开作品的网页，不知道哪几张带着实况视频。原来就知道的照旧要，下不了的照实说没下成。原来只下了图片，就写着「已完成」。手机上是 VideoRestoreTest 里同名的那条"""
+        def post(where, live):
+            return {'id': 'g1', 'title': '旅行', 'extractor_key': 'DouyinShare', 'webpage_url': 'https://www.douyin.com/note/1', 'vd_gallery': [
+                {'url': f'https://example.invalid/{where}/{i}.jpg', 'ext': 'jpg', **({'live': {'url': f'https://example.invalid/{where}/{i}.mp4'}} if live and i == 2 else {})} for i in (1, 2)],
+                'formats': [{'format_id': i, 'url': f'https://example.invalid/{where}.{ext}', 'ext': ext, 'vcodec': 'none', 'acodec': codec} for i, ext, codec in (('gallery', 'jpg', 'none'), ('music', 'mp3', 'mp3'))]}
+        for expired, want in (('', core.DONE), ('old', core.FAILED)):          # 实况视频的地址还能用；也过期了
+            info, self.expired = post('old', True), ''
+            self.enterContext(mock.patch.object(core, 'extract', side_effect=lambda *_a, **_k: post('new', False)))
+            options = core.build_options(info)
+            video = core.ParsedVideo(info['webpage_url'], info, '旅行', '抖音', 0, '', options)
+            music = core.DownloadTask(video, next(o for o in options if o.kind == 'audio'), str(self.dest))
+            self.manager._reparse(music, info, core._Logger())              # 同一张卡片的配乐先换了新的
+            task = core.DownloadTask(video, options[0], tempfile.mkdtemp(dir=self.dest))
+            self.asked.clear()
+            real = self.fetch
+
+            def fetch(ydl, urls, *a):
+                if '.mp4' in urls[0] and expired:
+                    self.asked.append(9)
+                    raise OSError('HTTP Error 403: Forbidden')
+                return real(ydl, urls, *a)
+            with self.subTest(expired=expired), mock.patch.object(core, 'fetch_file', fetch):
+                self.manager.add(task)
+                self.settle(task)
+                self.assertEqual((task.status, core.gallery_summary(task.video.info)), (want, '2 张图片 · 1 段实况'), task.error)
+                self.assertEqual(sorted(self.asked), [1, 2, 9, 9] if expired else [1, 2, 2])
 
     def test_pictures_another_task_finished_with(self):
         """两个任务存进同一个文件夹，后一个用了前一个下好的图：它下完了，这几张就归它，前一个再取消也不能删"""
@@ -994,7 +1338,6 @@ class PictureInUseTest(unittest.TestCase):
     """图片下完改成正式文件名时，被杀毒软件或者同一篇的另一个任务占着：等一会儿再试。真存不进去的，不换着地址白下"""
 
     def fetch(self, blocked, stop=None):
-        import io
         dest, asked, real = os.path.join(tempfile.mkdtemp(dir=_TMP), '图_01.jpg'), [], os.replace
 
         def urlopen(req):
@@ -1023,6 +1366,198 @@ class PictureInUseTest(unittest.TestCase):
         t0 = time.monotonic()
         self.assertEqual(self.fetch(99, lambda: True), (1, '_Stopped'))         # 等的时候点了取消，马上停
         self.assertLess(time.monotonic() - t0, 2)
+
+    def test_live_video_cannot_replace_its_photo(self):
+        from pathlib import Path
+        from yt_dlp.networking import Response
+        urls = ['https://v.example/expired.mp4', 'https://v.example/mirror.mp4']
+        good = bytes.fromhex('000000186674797069736f6d') + bytes(56)
+        for body in (b'<html>blocked</html>', bytes.fromhex('ffd8ff') + bytes(50),
+                     b'RIFF1234WEBP' + bytes(24), bytes.fromhex('00000018667479704d344120') + bytes(64)):
+            with self.subTest(error=body[:10]), tempfile.TemporaryDirectory(dir=_TMP) as folder:
+                dest = Path(folder, '图_02.mp4')
+                photo = dest.with_suffix('.jpg')
+                photo.write_bytes(b'keep')
+                seen = []
+                ydl = types.SimpleNamespace(urlopen=mock.Mock(side_effect=[
+                    Response(io.BytesIO(data), u, {'Content-Type': 'video/mp4'}, 200)
+                    for data, u in zip((body, good), urls)]))
+                _size, path = core.fetch_file(ydl, urls, {}, str(dest), on_bytes=seen.append)
+                self.assertEqual(photo.read_bytes(), b'keep')
+                self.assertEqual(path, str(dest))
+                self.assertEqual(dest.read_bytes(), good)
+                self.assertEqual(sum(seen), len(good))
+                self.assertEqual(set(Path(folder).iterdir()), {photo, dest})
+
+    def test_fallback_from_missing_or_invalid_jpeg(self):
+        """快手高清地址不一定有效。拒绝访问、丢失、伪装为图片的错误页都要继续试 WebP。"""
+        from pathlib import Path
+        from yt_dlp.networking import Response
+        from yt_dlp.networking.exceptions import HTTPError
+        good = b'RIFF' + bytes([12, 0, 0, 0]) + b'WEBPVP8 ' + bytes(4)
+        job, = core.gallery_files({'vd_gallery': [dict(url='https://p.example/atlas/p.jpg',
+                                   alt_urls=['https://p.example/atlas/p.webp'])]})
+        for status, mime, body in ((404, 'text/html', b'not found'), (403, 'text/html', b'forbidden'),
+                                   (200, 'text/html', b'<html>missing</html>'),
+                                   (200, 'image/jpeg', b'\xef\xbb\xbf \n<!doctype html>' + b'fail' * 300),
+                                   (200, 'application/octet-stream', b'{"message":"expired"}')):
+            with self.subTest(status=status, mime=mime), tempfile.TemporaryDirectory(dir=_TMP) as root:
+                bad = Response(io.BytesIO(body), job[1][0], {'Content-Type': mime}, status)
+                backup = Response(io.BytesIO(good), job[1][1], {'Content-Type': 'image/webp'})
+                ydl = mock.Mock(vd_gallery_files=True)
+                ydl.urlopen.side_effect = [HTTPError(bad) if status != 200 else bad, backup]
+                target = Path(root) / '相册_01.jpg'
+                seen = []
+                size, actual = core.fetch_file(ydl, job[1], job[2], str(target), on_bytes=seen.append)
+                self.assertTrue(bad.closed and backup.closed)
+                self.assertEqual([call.args[0].url for call in ydl.urlopen.call_args_list], job[1])
+                self.assertEqual((size, sum(seen), actual), (len(good), len(good), str(target.with_suffix('.webp'))))
+                self.assertEqual(list(Path(root).iterdir()), [Path(actual)])
+                self.assertEqual(Path(actual).read_bytes(), good)
+
+    def test_error_disguised_as_picture_keeps_existing_file(self):
+        from pathlib import Path
+        from yt_dlp.networking import Response
+        url = 'https://p.example/atlas/p.jpg'
+        with tempfile.TemporaryDirectory(dir=_TMP) as folder:
+            path = Path(folder) / 'photo.jpg'
+            path.write_bytes(b'previous')
+            ydl = mock.Mock(vd_gallery_files=True)
+            ydl.urlopen.return_value = Response(io.BytesIO(b'<html>expired'), url, {'Content-Type': 'image/jpeg'})
+            seen = []
+            with self.assertRaisesRegex(fastdl.DownloadFailed, core.DownloadManager._EXPIRED_RE):
+                core.fetch_file(ydl, [url], {}, str(path), on_bytes=seen.append)
+            self.assertEqual(sum(seen), 0)
+            self.assertEqual(path.read_bytes(), b'previous')
+            self.assertEqual(list(Path(folder).iterdir()), [path])
+
+
+@needs('yt_dlp')
+class RefererTest(unittest.TestCase):
+    """抖音的下载服务器，有的看到来源（Referer）就回 403，有的没有它才回 403（真的碰到过，WEB-59）。图文里的实况视频、只下一段、整个下载，拿着哪种请求头都要下得到；
+    一台是什么脾气，问一次就知道了。别的网站不归这里管。解析的在 DouyinEmptyPageTest"""
+    ENTRY, OLD = 'https://aweme.snssdk.com/aweme/v1/play/?video_id=v&ratio=default', {'User-Agent': 'UA', 'Referer': 'https://www.douyin.com/'}
+
+    def setUp(self):
+        from app import douyin_source
+        self.wants = self.enterContext(mock.patch.dict(douyin_source._wants, clear=True))
+        self.ydl = core.new_ydl(core.base_options(core_settings(), core._Logger()))
+        self.ydl._request_director.send = self.send
+        self.rules = {'v96-hcc': '不许带', 'v26-web': '要带', 'xhs': '过期', 'v5-d': '没了', 'v5-e': '入口不给'}         # 哪一台：给不给。没写的都给
+        self.lands, self.asked, self.refused, self.data = 'v96-hcc.douyinvod.com', [], [], b'\0\0\0\x18ftypisom' + os.urandom(3000)          # lands：播放入口转去哪一台
+
+    def send(self, req):
+        from yt_dlp.networking import Response
+        from yt_dlp.networking.exceptions import HTTPError, TransportError
+        host, sent = req.url.split('/')[2].partition('.')[0], 'Referer' in req.headers
+        self.asked.append((host, sent))
+        at = f'https://{self.lands}/9' if host in ('aweme', 'www') else req.url
+        rule = self.rules.get(at.split('/')[2].partition('.')[0])
+        if rule == '断了' and not sent:
+            raise TransportError('断了')
+        if rule == '入口不给':
+            at = req.url
+        if rule in ('过期', '断了', '没了', '入口不给', '不许带' if sent else '要带'):
+            self.refused.append(Response(io.BytesIO(b'gone'), at, {}, 404 if rule == '没了' else 403))         # 留着整个回话：没人拿着的，Python 自己会关，就看不出漏没漏关
+            raise HTTPError(self.refused[-1])
+        span = re.fullmatch(r'bytes=(\d+)-(\d+)', req.headers.get('Range') or '')
+        a, b = (int(span[1]), min(int(span[2]) + 1, len(self.data))) if span else (0, len(self.data))
+        return Response(io.BytesIO(self.data[a:b]), at, {'Content-Type': 'video/mp4', 'Content-Length': str(b - a), **({'Content-Range': f'bytes {a}-{b - 1}/{len(self.data)}'} if span else {})}, 206 if span else 200)
+
+    def fetch(self, *urls, headers=OLD):
+        """存一个小文件 → (先后问了哪一台、带没带来源, 存下来没有；没有的是为什么)"""
+        self.asked, self.refused = [], []
+        try:
+            _size, path = core.fetch_file(self.ydl, urls, headers, os.path.join(tempfile.mkdtemp(dir=_TMP), '实况_01.mp4'))
+            with open(path, 'rb') as f:
+                return self.asked, f.read() == self.data
+        except Exception as e:  # noqa: BLE001
+            return self.asked, str(e)
+
+    def test_both_kinds(self):
+        entry, bare, bad = self.ENTRY, {'User-Agent': 'UA'}, 'HTTP Error 403: Forbidden'
+        self.assertEqual(self.fetch(entry), ([('aweme', False)], True))                 # 入口一律不带
+        self.lands = 'v26-web.douyinvod.com'
+        self.assertEqual(self.fetch(entry), ([('aweme', False), ('v26-web', True)], True))          # 换一种，直接向转到的那台要，不再多问一次入口
+        self.assertEqual([r.closed for r in self.refused], [True])              # 要到了，头一次的关掉
+        self.assertEqual(self.fetch('https://www.douyin.com/aweme/v1/play/?sign=s', headers=bare), ([('www', True)], True))          # 带签名的入口没有就不给
+        self.assertEqual(self.fetch('https://v26-web.douyinvod.com/1', headers=bare), ([('v26-web', True)], True))          # 知道它的脾气了
+        self.assertEqual(self.fetch('https://v96-hcc.douyinvod.com/1'), ([('v96-hcc', False)], True))
+        self.assertEqual(self.fetch('https://v5-a.douyinvod.com/1'), ([('v5-a', True)], True))          # 没碰过的照原来写的
+        self.assertEqual(self.fetch('https://v5-b.douyinvod.com/1', headers=bare), ([('v5-b', False)], True))
+        self.rules.update({'v96-hcc': '要带', 'v5-b': '过期'})
+        self.assertEqual(self.fetch('https://v96-hcc.douyinvod.com/1'), ([('v96-hcc', False), ('v96-hcc', True)], True))          # 规矩改了，也跟着改
+        self.assertEqual(self.fetch('https://v96-hcc.douyinvod.com/1'), ([('v96-hcc', True)], True))
+        self.assertEqual(self.fetch('https://v5-b.douyinvod.com/1'), ([('v5-b', False), ('v5-b', True)], bad))          # 真过期了：两种都要过就不再要
+        self.assertEqual(self.fetch('https://v5-b.douyinvod.com/1', entry), ([('v5-b', False), ('v5-b', True), ('aweme', False), ('v26-web', True)], True))
+        self.rules['v5-c'] = '断了'
+        self.assertEqual(self.fetch('https://v5-c.douyinvod.com/1'), ([('v5-c', True), ('v5-c', False)], bad))         # 再要一次时没连上：说的还是头一次的
+        self.assertFalse(self.refused[0].closed)                # 头一次的还开着：拿到的人要读它写了什么
+        self.assertEqual(self.fetch('https://v5-d.douyinvod.com/1'), ([('v5-d', True)], 'HTTP Error 404: Not Found'))          # 不是 403 的，和来源没有关系
+        self.lands = 'v5-e.douyinvod.com'
+        self.assertEqual(self.fetch(entry), ([('aweme', False)], bad))          # 入口自己不给的，也没有关系
+        self.assertEqual(self.fetch('https://xhs.example.invalid/1', 'https://xhs.example.invalid/2'), ([('xhs', True)] * 2, bad))         # 别的网站：给什么就带什么，一个地址只要一次
+        self.lands, self.rules['odd'] = 'odd.example.invalid', '不许带'           # 入口转去没见过的地方，也记得住
+        self.assertEqual(self.fetch(entry), ([('aweme', False)], True))
+        self.assertEqual(self.fetch('https://odd.example.invalid/1'), ([('odd', False)], True))
+
+    def test_refused_both_ways(self):
+        """两种都不给的（多半是真过期了），头一次的那个交出去时还读得到服务器写了什么：内核要看那几个字才知道是为什么。原来已经关掉了，说成「数据传到一半断开」"""
+        from yt_dlp.networking import Request
+        from yt_dlp.networking.exceptions import HTTPError
+        self.rules['v5-b'] = '过期'
+        with self.assertRaises(HTTPError) as e:
+            self.ydl.urlopen(Request('https://v5-b.douyinvod.com/1', headers=self.OLD))
+        self.assertEqual((self.asked, [r.closed for r in self.refused]), ([('v5-b', True), ('v5-b', False)], [False, True]))
+        self.assertIs(e.exception.response, self.refused[0])
+        self.assertEqual(e.exception.response.read(), b'gone')
+        self.assertRaisesRegex(core.yt().DownloadError, 'HTTP Error 403', self.ydl.extract_info, 'https://v5-b.douyinvod.com/1.mp4', download=False)
+
+    def test_other_site_on_the_same_server(self):
+        """汽水音乐的歌也放在抖音的下载服务器上，要的是它自己的来源：照给的带，过期了也只要一次，不记成那台的脾气"""
+        from app import douyin_source
+        song = {'User-Agent': 'UA', 'Referer': 'https://music.douyin.com/'}
+        self.rules['v1-luna'] = '过期'
+        self.assertEqual(self.fetch('https://v1-luna.douyinvod.com/1', headers=song), ([('v1-luna', True)], 'HTTP Error 403: Forbidden'))
+        del self.rules['v1-luna']
+        self.assertEqual(self.fetch('https://v1-luna.douyinvod.com/1', headers=song), ([('v1-luna', True)], True))
+        self.assertEqual(douyin_source._wants, {})
+
+    def test_cancelled_between_the_two(self):
+        """头一次还没回话，用户就点了取消：不再要第二次"""
+        from yt_dlp.networking import Request
+        from yt_dlp.networking.exceptions import HTTPError
+        for name in ('vd_reparse_stop', 'vd_cancel_http'):
+            self.asked, self.refused = [], []
+            ydl = core.new_ydl({**core.base_options(core_settings(), core._Logger()), name: lambda: bool(self.asked)})
+            ydl._request_director.send = self.send
+            with self.subTest(name):
+                self.assertRaises((HTTPError, fastdl.Cancelled), ydl.urlopen, Request('https://v96-hcc.douyinvod.com/1', headers=self.OLD))
+                self.assertEqual(self.asked, [('v96-hcc', True)])
+
+    def test_old_headers_when_reading_a_part(self):
+        """手机只下一段：重新解析换来了新的地址，手里的请求头还是旧的，照样读得到。原来那台服务器不给，改成先下整个视频"""
+        from app import clip
+        for lands, old in itertools.product(('v96-hcc.douyinvod.com', 'v26-web.douyinvod.com'), (self.OLD, {'User-Agent': 'UA'})):
+            with self.subTest(lands, old=old):
+                self.lands, self.asked = lands, []
+                self.wants.clear()
+                r = clip.RangeReader([self.ENTRY], old, core.ydl_opener(self.ydl))
+                self.assertEqual((r.open(), r.read(1000, 2000)), (len(self.data), self.data[1000:2000]))
+                self.assertEqual([host for host, _ in self.asked].count('aweme'), 1)            # 入口只问一次，后面的直接向转到的那台要
+                self.assertLessEqual(len(self.asked), 3)
+
+    def test_whole_download(self):
+        """整个下载、下载时先核对的那几步，也都经过这一处"""
+        from app import fastdl
+        for lands, old in itertools.product(('v96-hcc.douyinvod.com', 'v26-web.douyinvod.com'), (self.OLD, {'User-Agent': 'UA'})):
+            with self.subTest(lands, old=old):
+                self.lands, self.asked = lands, []
+                self.wants.clear()
+                dest = os.path.join(tempfile.mkdtemp(dir=_TMP), 'v.mp4')
+                fastdl.FastDownloader([self.ENTRY], old, dest, core.ydl_opener(self.ydl), expected_size=len(self.data)).run()
+                with open(dest, 'rb') as f:
+                    self.assertEqual(f.read(), self.data)
 
 
 class DriveTokenTest(unittest.TestCase):

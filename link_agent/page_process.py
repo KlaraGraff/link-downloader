@@ -77,6 +77,7 @@ def launch(exe, directory, routing):
             '--disable-background-networking', '--disable-background-mode', '--disable-component-update',
             '--disable-default-apps', '--no-first-run', '--no-default-browser-check', '--no-pings',
             '--disable-quic', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+            *(['--edge-skip-compat-layer-relaunch'] if Path(exe).name.lower() == 'msedge.exe' else []),
             '--remote-debugging-pipe', f'--user-data-dir={directory}', *routing]
     with contextlib.ExitStack() as child, contextlib.ExitStack() as parent:
         incoming, write = os.pipe()
@@ -92,7 +93,9 @@ def launch(exe, directory, routing):
         info = subprocess.STARTUPINFO()
         info.lpAttributeList = {'handle_list': handles}
         args += ['--remote-debugging-io-pipes=' + ','.join(map(str, handles)), 'about:blank']
-        proc = subprocess.Popen(args, close_fds=True, cwd=directory, creationflags=NO_WINDOW, startupinfo=info,
+        # 系统给 AI 助手加的兼容性设置不传给浏览器：Edge 见到会自己重开一次，重开的那个没有这两根管道（X-192）
+        env = {k: v for k, v in os.environ.items() if k.upper() != '__COMPAT_LAYER'}
+        proc = subprocess.Popen(args, close_fds=True, cwd=directory, creationflags=NO_WINDOW, startupinfo=info, env=env,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         parent.pop_all()
         return proc, read, write
@@ -208,7 +211,8 @@ class Channel:
             self.process.wait(timeout=3)
         except subprocess.TimeoutExpired:
             self.process.kill()
-            self.process.wait(timeout=3)
+            with contextlib.suppress(subprocess.TimeoutExpired):       # 电脑很忙时，结束掉也要好几秒。网页已经读完了，不等它
+                self.process.wait(timeout=3)
         self.pump.join(timeout=1)
 
 
@@ -224,7 +228,8 @@ def open_page(runtime, executable, hosts):
             if check_local(old).stat().st_mtime < time.time() - 600:
                 shutil.rmtree(old, ignore_errors=True)
     try:
-        with tempfile.TemporaryDirectory(dir=base, prefix=PROFILE) as folder:
+        # 浏览器还占着、一时删不掉的，留给下次开网页时清
+        with tempfile.TemporaryDirectory(dir=base, prefix=PROFILE, ignore_cleanup_errors=True) as folder:
             directory = check_local(Path(folder))
             if directory.resolve().parent != base.resolve():
                 raise Problem('unsafe_path', UNAVAILABLE)

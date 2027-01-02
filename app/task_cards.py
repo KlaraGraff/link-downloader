@@ -80,7 +80,7 @@ class TaskCards:
         if row.card is None or not self.valid(row.card):
             return
         line = self.new_view(task, compact=True)
-        row.card.tasks.addWidget(line)
+        row.card.tasks.insertWidget(0, line)
         h.task_lines[task.id] = line
 
     def ensure(self, task):
@@ -106,6 +106,8 @@ class TaskCards:
             if self.pending:  # 为重试失败行保留新卡片的位置
                 self.pending[tid] = task
         h.tasks_empty.hide()
+        h.task_scroll.stop_scroll()     # 新加的任务在最上面，回到顶部才看得到
+        h.task_scroll.verticalScrollBar().setValue(0)
         token = h.task_row.get(tid)
         if token in h.rows and tid not in h.task_lines:
             self.add_line(task, h.rows[token])

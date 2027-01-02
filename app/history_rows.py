@@ -42,7 +42,7 @@ def describe_parse(rec, sections):
     bits = ['网盘分享' if rec['kind'] == PAN else '视频', rec['info'] or '',
             f'「{sec["name"]}」分区' if sec and not sec['builtin'] else '', fmt_ago(rec['ts'])]
     return RowDescription(rec['platform'] or '未知', rec['title'] or rec['url'],
-                          f'{rec["title"]}\n{rec["url"]}\n点击重新解析', '  ·  '.join(filter(None, bits)))
+                          f'{rec["title"]}\n{rec["url"]}\n点击解析', '  ·  '.join(filter(None, bits)))
 
 
 def copy_parse_link(win, rec):
@@ -57,12 +57,12 @@ def row_action_specs(win, row, downloads):
         return (
             ('play_circle', '打开', lambda row: win._open_recent(row), exists),
             ('folder', '打开所在文件夹', lambda row: win.reveal(row['filepath']), exists),
-            ('refresh', '重新解析', lambda row: win._reparse_url(row['url']), True),
+            ('refresh', '重新解析', lambda row: win._reparse_url(row['url'], renew=True), True),
             ('trash', '删除这条记录（不删文件）', lambda row: win._delete_history(row['id']), True),
             ('more', '详细信息、重命名、移至分区…', None, True),
         )
     return (
-        ('refresh', '重新解析', lambda row: win._reparse_record(row), True),
+        ('refresh', '重新解析', lambda row: win._reparse_record(row, renew=True), True),
         ('copy', '复制链接', lambda row: copy_parse_link(win, row), True),
         ('trash', '删除这条记录', lambda row: win._delete_parse(row), True),
         ('more', '重命名、移至分区…', None, True),
@@ -208,7 +208,7 @@ class HistoryRow(QWidget):
 
 
 class ParseRow(QWidget):
-    """历史记录（解析记录）里的一行：平台、标题、信息 · 时间。点一下重新解析，悬停时出现操作按钮。"""
+    """历史记录（解析记录）里的一行：平台、标题、信息 · 时间。点一下再解析，悬停时出现操作按钮。"""
 
     def __init__(self, win, rec):
         super().__init__()

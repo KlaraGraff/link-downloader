@@ -1,4 +1,5 @@
 """多连接直链和下载器接入。"""
+import contextlib
 import errno
 import hashlib
 import io
@@ -11,6 +12,7 @@ import time
 import unittest
 import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 from testkit import needs
 from app import core, fastdl, fragfix
@@ -570,7 +572,7 @@ class FastDownloadTest(unittest.TestCase):
                     fastdl.download([f'http://127.0.0.1:{srv.port}/ali'], {}, path, _urlopen, is_cancelled=stop.is_set,
                                     on_progress=lambda done, *_: stop.set() if done > len(data) // 3 else None, **kw)
                 first = sum(sent)
-                before = open(path, 'rb').read()
+                before = Path(path).read_bytes()
                 sent.clear()
                 run = lambda: fastdl.download([f'http://127.0.0.1:{srv.port}{second}'], {}, path, _urlopen, restored=True, **kw)  # noqa: E731
                 if resumes:
@@ -581,7 +583,7 @@ class FastDownloadTest(unittest.TestCase):
                 else:
                     with self.assertRaises(fastdl.ChangedPart):
                         run()
-                    self.assertEqual(open(path, 'rb').read(), before)
+                    self.assertEqual(Path(path).read_bytes(), before)
                     self.assertTrue(os.path.exists(state))
                 sent.clear()
 
@@ -1764,6 +1766,110 @@ class FastDownloadTest(unittest.TestCase):
             fastdl._set_sparse, fastdl.FRONT_CHUNK = old
             srv.close()
 
+    class _Zeros:
+        """很大的文件，内容用到时才生成"""
+        def __init__(self, size):
+            self.size = size
+
+        def __len__(self):
+            return self.size
+
+        def __getitem__(self, s):
+            return bytes(s.stop - s.start)
+
+    def _start_big(self, path, total, **kw):
+        """开始下一个很大的文件，一有数据就取消。返回 (用了几秒, 往磁盘写了多少)"""
+        import ctypes
+
+        def written():
+            box = (ctypes.c_ulonglong * 6)()        # 读几次、写几次、别的几次，再是各多少字节
+            k = ctypes.WinDLL('kernel32')
+            k.GetCurrentProcess.restype = ctypes.c_void_p
+            k.GetProcessIoCounters.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            self.assertTrue(k.GetProcessIoCounters(k.GetCurrentProcess(), box))
+            return box[4]
+        stop = threading.Event()
+        srv = self._range_server(self._Zeros(total), delay=lambda a: .01)
+        self.addCleanup(srv.close)
+        before, t = written(), time.monotonic()
+        with self.assertRaises(fastdl.Cancelled):
+            fastdl.download([f'http://127.0.0.1:{srv.port}/x'], {}, path, _urlopen, connections=4, is_cancelled=stop.is_set,
+                            on_progress=lambda done, *_: done and stop.set(), **kw)
+        self.assertEqual(os.path.getsize(path), total)
+        return time.monotonic() - t, written() - before
+
+    @unittest.skipUnless(os.name == 'nt', '别的系统撑大文件本来就不写')
+    def test_big_file_does_not_start_with_writing_zeros(self):
+        """先把文件撑到完整大小时不能真的写那么多零：保存在 NAS 上，几个 GB 要在 0% 停几十分钟，这期间点取消也不理（#81）"""
+        total = 3 << 30
+        with tempfile.TemporaryDirectory(dir=_TMP) as td:
+            _, wrote = self._start_big(os.path.join(td, 'new.part'), total)
+            self.assertLess(wrote, 64 << 20)
+            path = os.path.join(td, 'old.part')         # 单连接下了一截留下的，接着用几条连接下
+            with open(path, 'wb') as f:
+                f.write(bytes(3 << 20))
+            _, wrote = self._start_big(path, total, adopt_partial=True, state_path=path + '.vdstate', min_split=1 << 20)
+            self.assertLess(wrote, 64 << 20)
+
+    def test_no_sparse_file_goes_on_front_to_back(self):
+        """不能用稀疏文件的盘上，单连接留下的一截接着下时也要从前往后，不能一上来就写到后半截去"""
+        data, starts = os.urandom(3 * 1024 * 1024), []
+        srv = self._range_server(data, delay=lambda a: starts.append(a) or 0.1)         # 几条连接的头一次请求都到了，才有哪一条先下完
+        self.addCleanup(srv.close)
+        with mock.patch.object(fastdl, '_set_sparse', lambda f: False), mock.patch.object(fastdl, 'FRONT_CHUNK', 256 * 1024), \
+                tempfile.TemporaryDirectory(dir=_TMP) as td:
+            path = os.path.join(td, 'x.part')
+            with open(path, 'wb') as f:
+                f.write(data[:300 * 1024])
+            fastdl.download([f'http://127.0.0.1:{srv.port}/x'], {}, path, _urlopen, connections=3, state_path=path + '.vdstate',
+                            adopt_partial=True, min_split=256 * 1024)
+            with open(path, 'rb') as f:
+                self.assertEqual(f.read(), data)
+        asked = [a for a in starts if a >= 300 * 1024]
+        self.assertEqual(sorted(set(asked)), [300 * 1024] + [i * 256 * 1024 for i in range(2, 12)])
+        self.assertLess(max(asked[:3]), 5 * 256 * 1024)
+
+    @unittest.skipUnless(os.name == 'nt', '只有 Windows 换了撑大文件的办法')
+    def test_disk_too_small_is_said_at_once(self):
+        """盘里放不下：一开始就说磁盘空间不足，不等下到一半写满了才发现。网络盘报的剩余空间不一定准，不拿它来拦"""
+        data = os.urandom(3 << 20)
+        srv = self._range_server(data)
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory(dir=_TMP) as td, \
+                mock.patch.object(fastdl.shutil, 'disk_usage', lambda folder: SimpleNamespace(free=1 << 20)):
+            path = os.path.join(td, 'x.part')
+            for local in (True, False):
+                with mock.patch.object(fastdl, '_local_disk', lambda p: local), \
+                        self.assertRaises(OSError) if local else contextlib.nullcontext() as got:
+                    fastdl.download([f'http://127.0.0.1:{srv.port}/x'], {}, path, _urlopen, connections=3)
+                self.assertEqual(os.path.exists(path), not local)
+                if local:
+                    self.assertEqual(got.exception.errno, errno.ENOSPC)
+        self.assertTrue(fastdl._local_disk(_TMP))
+        self.assertFalse(fastdl._local_disk(r'\\127.0.0.1\share\x'))
+
+    @unittest.skipUnless(os.name == 'nt', '只有 Windows 换了撑大文件的办法')
+    def test_growing_when_the_share_refuses(self):
+        """有的 NAS 不认新办法：退回原来的（慢，但是能下）。说放不下、文件太大的不能再硬写"""
+        import ctypes
+        for code, falls_back in ((5, True), (50, True), (112, False), (223, False)):
+            with tempfile.TemporaryDirectory(dir=_TMP) as td, open(os.path.join(td, 'x'), 'wb') as f, \
+                    mock.patch.object(ctypes, 'WinDLL', lambda *a, **kw: mock.Mock(SetFileInformationByHandle=mock.Mock(return_value=0))), \
+                    mock.patch.object(ctypes, 'get_last_error', lambda: code), \
+                    contextlib.nullcontext() if falls_back else self.assertRaises(OSError):
+                fastdl._grow(f, 5)
+                self.assertEqual(os.fstat(f.fileno()).st_size, 5)
+
+    def test_grow_keeps_the_place(self):
+        """撑大以后，写到哪了没有变，后面都是零"""
+        with tempfile.TemporaryDirectory(dir=_TMP) as td, open(os.path.join(td, 'x'), 'wb') as f:
+            f.write(b'ab')
+            fastdl._grow(f, 5)
+            f.write(b'cd')                  # 写到哪了没有变
+            f.flush()
+            with open(f.name, 'rb') as g:
+                self.assertEqual(g.read(), b'abcd\0')
+
     def test_rank_does_not_wait_for_dead_node(self):
         """有一个节点连不上：别的测完就开始，不陪它等；画面测过的节点，声音不用再测"""
         asked, first = [], threading.Event()
@@ -1817,6 +1923,15 @@ class FastDownloadTest(unittest.TestCase):
         core._patch_urlopen(y)
         y.urlopen('http://a/page')
         self.assertEqual(seen, [None])
+
+    def test_parse_gap_is_capped(self):
+        """「批量解析间隔」以前能写到 60 秒，现在的滑块最多 30 秒：以前写得更大的按 30 秒算，两端一样"""
+        from app import config
+        with mock.patch.object(config, 'CONFIG_PATH', os.path.join(tempfile.mkdtemp(dir=_TMP), 'settings.json')):
+            for saved, want in ((0, 0), (1, 1), (13, 13), (20, 20), (21, 21), (30, 30), (31, 30), (60, 30), (-1, 0)):
+                with open(config.CONFIG_PATH, 'w', encoding='utf-8') as f:
+                    json.dump({'parse_gap': saved}, f)
+                self.assertEqual(config.Settings.load().parse_gap, want)
 
     def test_old_default_of_parallel_pieces(self):
         """分片线程以前默认 4，现在默认 8：没改过的跟着变一次，之后用户自己改成 4 的不再动"""

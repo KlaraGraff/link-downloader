@@ -69,6 +69,12 @@ data class CommentOpts(
                 j.optInt("sub_limit", 20), j.optBoolean("images", true), j.optString("image_quality", "compressed"),
                 j.optBoolean("avatars", true), "html" in f, "xlsx" in f, "csv" in f)
         }.getOrDefault(usual)
+
+        /** 抖音上次选的。[old]：2.9.8 以前存的。那时「楼中楼」默认不要，开始抓时没动过的选项也一起存了下来，不能当成是用户不要 */
+        fun forDouyin(saved: String?, old: String?): CommentOpts {
+            if (saved != null) return fromJson(saved, CommentOpts(maxMain = 200))
+            return fromJson(old, CommentOpts(maxMain = 200)).let { if (it.subMode == "none") it.copy(subMode = "all") else it }
+        }
     }
 }
 
@@ -102,7 +108,7 @@ class CommentJob(val url: String, val title: String, val count: Int) {
     val youtube = site == "youtube"
     val douyin = site == "douyin"
     val pf = if (youtube) "YouTube" else if (douyin) "抖音" else "B站"
-    val optsKey = if (douyin) "comment_opts_douyin" else "comment_opts"
+    val optsKey = if (douyin) "comment_opts_dy" else "comment_opts"
     val starting = if (douyin) "正在打开抖音网页…" else "正在获取视频信息…"
     var running by mutableStateOf(false)
     var status by mutableStateOf("")
@@ -113,6 +119,7 @@ class CommentJob(val url: String, val title: String, val count: Int) {
     var stopping by mutableStateOf(false)
     var needLogin by mutableStateOf(false)      // Python 说的：停下是因为没登录、登录过期了
     var signedIn by mutableStateOf(false)       // 在这个窗口里登录好了，还没有再抓
+    var verify by mutableStateOf("")            // 停下是因为要人机验证：是哪个网页
     var cb: CommentCallback? = null
 
     /** 要下图片，归「用移动数据时」管。YouTube 的评论里没有图片，窗口里也没有关图片的开关 */
@@ -142,6 +149,7 @@ class CommentJob(val url: String, val title: String, val count: Int) {
         } else if (mainTarget > 0 && stage == "main") parts += "主评论 $main / $mainTarget"
         else if (stage != "start" && main > 0) parts += "主评论 $main"
         if (stage in setOf("sub", "media", "export") && subTarget > 0) parts += "楼中楼 $sub / $subTarget"
+        if (stage == "sub") parts += listOf(d.optString("left")).filter { it.isNotEmpty() }
         if (stage in setOf("media", "export") && mediaTotal > 0) parts += "图片 $media / $mediaTotal"
         if (stage == "export") parts += "正在生成文件…"
         if (d.optInt("wait") > 0) parts += "$pf 说太频繁了，等 ${d.optInt("wait")} 秒再继续"
@@ -252,6 +260,7 @@ fun CommentScreen(job: CommentJob, vm: MainViewModel) {
             job.error = ""          // 上次没抓到的红字
         }
     }
+    val verify = rememberVerify(vm) { start() }           // 自己做完了：接着抓
     BackHandler { vm.closeComments() }
 
     Dialog(onDismissRequest = { vm.closeComments() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -352,6 +361,7 @@ fun CommentScreen(job: CommentJob, vm: MainViewModel) {
                         Text("在「下载/链接解析下载器/评论/${res.folder}」", fontSize = 12.sp, color = P.text3,
                             modifier = Modifier.padding(top = 4.dp, bottom = 10.dp))
                         LoginNote(job, vm) { login.launch(SiteLoginActivity.intent(ctx, DOUYIN, again = it)) }
+                        if (job.verify.isNotEmpty()) OutlineButton("去验证", Modifier.padding(bottom = 10.dp), icon = LineIcons.User) { verify(VERIFY_SITES.first(), job.url, job.verify) }
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                             res.html?.let { uri ->
                                 OutlineButton("分享", icon = LineIcons.External) { shareFile(ctx, uri, "text/html", vm) }
@@ -382,8 +392,11 @@ fun CommentScreen(job: CommentJob, vm: MainViewModel) {
                         if (job.error.isNotEmpty()) Text(job.error, fontSize = 13.sp, color = P.err, modifier = Modifier.padding(bottom = 10.dp))
                         LoginNote(job, vm) { login.launch(SiteLoginActivity.intent(ctx, DOUYIN, again = it)) }
                         val ok = o.html || o.xlsx || o.csv
-                        PrimaryButton(when { !ok -> "至少选一种导出格式"; job.error.isNotEmpty() -> "重试"; else -> "开始抓取" },
-                            Modifier.fillMaxWidth(), icon = LineIcons.Download, enabled = ok) { start() }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (job.verify.isNotEmpty()) OutlineButton("去验证", icon = LineIcons.User) { verify(VERIFY_SITES.first(), job.url, job.verify) }
+                            PrimaryButton(when { !ok -> "至少选一种导出格式"; job.error.isNotEmpty() -> "重试"; else -> "开始抓取" },
+                                Modifier.weight(1f), icon = LineIcons.Download, enabled = ok) { start() }
+                        }
                     }
                 }
             }
@@ -433,7 +446,8 @@ private fun estimate(job: CommentJob, o: CommentOpts, hasKey: Boolean): String {
     val share = if (mains > 0) want / mains else 0.0
     if (job.douyin) {            // 大约三成的评论下面有回复，点开一层、再点一次「展开更多」都要四秒
         val more = if (o.subMode == "none") 0.0 else want * 0.35 + minOf((count - mains) * share, want * 0.35 * if (o.subMode == "limit") o.subLimit.toDouble() else 99.0) / 8
-        return minutes(8 + want * 0.35 + more * 4) + "（只是估计）。" + slow
+        return minutes(8 + want * 0.35 + more * 4) + "（只是估计）。" + slow +
+            if (o.subMode == "all") "热门评论的回复可能特别多，看到那里会告诉你还要多久。" else ""
     }
     var reqs = ceil(want / 20) + 1
     if (o.subMode != "none") {
@@ -451,7 +465,12 @@ private fun estimate(job: CommentJob, o: CommentOpts, hasKey: Boolean): String {
     return minutes(sec) + "（只是估计），每页之间会停半秒左右，免得被 B站限流。"
 }
 
-private fun minutes(sec: Double) = if (sec < 60) "预计不到 1 分钟" else "预计大约 ${ceil(sec / 60).toInt()} 分钟"
+/** 一个半小时以内的按分钟说，再长的按小时说，和 Python 端 comments.about 一致 */
+private fun minutes(sec: Double) = when {
+    sec < 60 -> "预计不到 1 分钟"
+    sec < 5400 -> "预计大约 ${ceil(sec / 60).toInt()} 分钟"
+    else -> "预计大约 ${String.format(java.util.Locale.US, "%.1f", sec / 3600).removeSuffix(".0")} 小时"
+}
 
 /** 一排小胶囊（单选） */
 @OptIn(ExperimentalLayoutApi::class)

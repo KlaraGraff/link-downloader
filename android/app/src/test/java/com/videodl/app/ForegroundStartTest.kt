@@ -57,4 +57,34 @@ class ForegroundStartTest {
             DownloadRepo.tasks.remove(task)
         }
     }
+
+    /** 一个一个解析、一个一个下：两个之间没有下载任务，服务也不能停，停了锁着屏就再也开不起来 */
+    @Test fun parsingInLineKeepsTheServiceRunning() {
+        val ctx = Background()
+        try {
+            DownloadRepo.waiting = { 3 }
+            DownloadService.keepRunning(ctx)
+            assertEquals(1, ctx.attempts)
+        } finally {
+            DownloadRepo.waiting = { 0 }
+        }
+        DownloadService.keepRunning(ctx)
+        assertEquals(1, ctx.attempts)
+    }
+
+    /** 抓评论多的要一两个小时，锁着屏、切到别的软件也要接着抓 */
+    @Test fun commentsKeepTheServiceRunning() {
+        val ctx = Background()
+        try {
+            DownloadRepo.comments = { CommentJob("https://www.douyin.com/video/812", "", 0) }
+            DownloadService.keepRunning(ctx)
+            assertEquals(1, ctx.attempts)
+            assertTrue(AppUpdate.interrupts().startsWith("评论还没抓完"))
+        } finally {
+            DownloadRepo.comments = { null }
+        }
+        DownloadService.keepRunning(ctx)
+        assertEquals(1, ctx.attempts)
+        assertEquals("", AppUpdate.interrupts())
+    }
 }

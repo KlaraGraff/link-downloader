@@ -79,6 +79,19 @@ class ExfatNumbersTest(unittest.TestCase):
             self.assertEqual(f.read(), b'second')
         self.assertEqual(os.listdir(self.dir), ['out.gif'])
 
+    def test_saved_cover_and_extracted_clip(self):
+        from app import motion_export, motion_video, widgets
+        self.assertEqual(os.path.basename(widgets.save_cover_bytes(b'\xff\xd8\xffcover', self.dir, '封面图')), '封面图 [封面].jpg')
+        with mock.patch.object(motion_video, 'extract', lambda _source, out: out.write(b'clip') and 'mp4'):
+            self.assertEqual(motion_export._save('/x/照片.jpg', self.dir), '照片.mp4')
+
+        def broken(_source, out):
+            out.write(b'half')
+            raise ValueError('broken')
+        with mock.patch.object(motion_video, 'extract', broken), self.assertRaises(ValueError):
+            motion_export._save('/x/坏的.jpg', self.dir)
+        self.assertEqual(sorted(os.listdir(self.dir)), ['封面图 [封面].jpg', '照片.mp4'])
+
     def test_cancelled_render_leaves_nothing(self):
         _, work, files = self.render()
         self.write(files.reserve('out.gif'), b'half')

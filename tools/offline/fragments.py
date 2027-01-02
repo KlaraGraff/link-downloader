@@ -16,6 +16,85 @@ from . import _TMP
 
 @needs('yt_dlp')
 class SessionCancellationTest(unittest.TestCase):
+    def test_fragment_and_manifest_errors_release_connections(self):
+        """下载只看状态码。退回去重新解析时，仍能看同一个地址给出的错误页。"""
+        from yt_dlp.networking.exceptions import HTTPError
+        srv = _Server(lambda h, n: h.send_error(404))
+        self.addCleanup(srv.close)
+        url = f'http://127.0.0.1:{srv.port}/sample'
+        state = fragfix.FragState()
+        cases = [(False, 'manifest'), (False, 'fragment'), (True, 'fragment'), (False, 'page'), (True, 'page')]
+        for phone, kind in cases:
+            opts = core.base_options(core_settings(), core._Logger())
+            opts.update(vd_frag=state, vd_cancel_http=lambda: False)
+            if not phone:
+                opts.update(vd_cancel=lambda: False, vd_manifests={url} if kind == 'manifest' else set(),
+                            vd_manifest_retry=lambda *_: True)
+            active = state if kind == 'fragment' else None
+            with self.subTest(phone=phone, kind=kind), core.new_ydl(opts) as ydl:
+                with mock.patch.object(fragfix, 'requesting_fragment', return_value=active), self.assertRaises(HTTPError) as caught:
+                    ydl.urlopen(url)
+                error = caught.exception
+                self.addCleanup(error.close)
+                self.assertEqual(error.status, 404)
+                if kind == 'page':
+                    self.assertIn(b'404', error.response.read())
+                else:
+                    self.assertTrue(error.response.closed)
+        self.assertEqual(srv.count, len(cases))
+
+    def test_failed_subtitle_responses_are_closed_before_retry(self):
+        from yt_dlp.networking.exceptions import HTTPError
+        srv = _Server(lambda h, n: h.send_error(503))
+        self.addCleanup(srv.close)
+        url = f'http://127.0.0.1:{srv.port}/sub.srt'
+        for extras in (False, True):
+            opts = core.base_options(core_settings(), core._Logger())
+            opts.update(vd_cancel_http=lambda: False, writesubtitles=True, skip_download=extras)
+            with core.new_ydl(opts) as ydl:
+                with self.assertRaises(HTTPError) as caught:
+                    ydl.urlopen(url)
+                error = caught.exception
+                self.addCleanup(error.close)
+                self.assertEqual(error.status, 503)
+                if extras:
+                    self.assertTrue(error.response.closed)
+                else:
+                    self.assertIn(b'503', error.response.read())   # 别的请求仍可读取错误页
+
+    def test_pause_before_fragment_error_arrives(self):
+        """已经点了暂停，分片请求才收到错误页，等候方已退出，发请求的线程要负责关掉。"""
+        from app.core import session
+        from yt_dlp.networking import Response
+        from yt_dlp.networking.exceptions import HTTPError
+        paused, reply, closed = threading.Event(), threading.Event(), threading.Event()
+        url = 'http://127.0.0.1/part'
+        class Body(io.BytesIO):
+            def close(self):
+                super().close()
+                closed.set()
+
+        response = Response(Body(b'busy'), url, {}, 503)
+        self.addCleanup(response.close)
+
+        def delayed(_req):
+            paused.set()
+            reply.wait(5)
+            raise HTTPError(response)
+
+        state = fragfix.FragState()
+        ydl = mock.Mock(urlopen=delayed, params=dict(vd_frag=state, vd_cancel=paused.is_set))
+        session._patch_urlopen(ydl)
+        with mock.patch.object(fragfix, 'requesting_fragment', return_value=state):
+            try:
+                with self.assertRaises(fastdl.Cancelled):
+                    ydl.urlopen(url)
+                self.assertFalse(closed.is_set())
+            finally:
+                reply.set()
+            self.assertTrue(closed.wait(2))
+            self.assertTrue(response.fp.closed)
+
     def test_manifest_retry_limits(self):
         from app.core import session
         from yt_dlp.networking import Request
@@ -747,11 +826,113 @@ class FragFixTest(unittest.TestCase):
         self.assertEqual(t.status, core.FAILED)         # 不能跳过一大段还说「下载完成」
         self.assertIn('过期', t.error)
 
+    def test_original_is_not_given_this_time(self):
+        """有一片没有了，重新解析时网站临时只给低的那一档：先停下来，下好的留着，不能当场跳过那一片、当成下完了。
+        点「重试」先再要一次地址，不拿旧的去试：给了就下全；还是没给才跳过它，写明缺了多少，不能一直停在 99%"""
+        again = core.DownloadManager(lambda: core_settings(), lambda t: None, lambda *_a: None)._reparse
+        for back in (True, False):
+            self.dir, self.hits, self.bad = tempfile.mkdtemp(prefix='vd-frag-', dir=_TMP), {}, {12: 404}
+            task, asked = self.task(), []
+            high, = task.video.info['formats']
+
+            def extract(*_a, info=task.video.info, high=high, back=back, asked=asked, **_k):
+                asked.append(self.hits[12])
+                if back and len(asked) > 1:
+                    self.bad.clear()
+                return dict(info, formats=[dict(high, format_id='low'), *([] if self.bad else [high])])
+            with self.subTest(back=back), mock.patch.object(core, 'extract', extract):
+                self.run_task(task, again)
+                self.assertEqual((task.status, task.error, len(asked)), (core.FAILED, '这次没拿到原来的画质，已保留进度，请稍后重试', 1))
+                before = self.hits[12]
+                self.run_task(task, again)
+                self.assertEqual((task.status, task.note), (core.DONE, '' if back else '服务器上缺了 1 小段视频（约 2 秒），已跳过'), task.error)
+                self.assertTrue(self.content() == self.expect(() if back else {12}))
+                self.assertEqual((asked, self.hits[12] - before), ([before] * 2, 1 if back else 2))
+        # 最后一片不能跳过：先要过一次地址以后，还照旧拿手里的地址去试，它自己好了就下得全
+        self.dir, self.hits, self.bad = tempfile.mkdtemp(prefix='vd-frag-', dir=_TMP), {}, {self.SEGS: 404}
+        task = self.task()
+        info, = [task.video.info]
+        with mock.patch.object(core, 'extract', lambda *_a, **_k: dict(info, formats=[dict(info['formats'][0], format_id='low')])):
+            for _ in range(2):
+                self.run_task(task, again)
+                self.assertEqual(task.status, core.FAILED)
+            self.bad = {}
+            self.run_task(task, again)
+        self.assertEqual((task.status, task.note), (core.DONE, ''), task.error)
+        self.assertTrue(self.content() == self.expect(()))
+
+    def test_not_given_after_restart(self):
+        """没给原来那一档，停下来以后关掉软件再打开：存下来的没有地址，点「重试」要重新解析。还是没给的，再点一次还要再问，不能从此一直说「已不可用」"""
+        from app import task_store
+        again = core.DownloadManager(lambda: core_settings(), lambda t: None, lambda *_a: None)._reparse
+        self.bad, asked = {12: 404}, []
+        task = self.task()
+        info = dict(task.video.info, webpage_url='https://example.invalid/page')
+        task.video.info = info
+
+        def extract(*_a, **_k):
+            asked.append(1)
+            return dict(info, formats=[dict(info['formats'][0], format_id='low'), *([] if self.bad else info['formats'])])
+        with mock.patch.object(core, 'extract', extract), mock.patch.object(task_store, 'PATH', os.path.join(tempfile.mkdtemp(prefix='vd-frag-', dir=_TMP), 'tasks.json')):
+            self.run_task(task, again)
+            self.assertEqual((task.status, task_store.save([task])), (core.FAILED, 1), task.error)
+            task, = task_store.load()
+            for n in (2, 3):
+                self.run_task(task, again)
+                self.assertEqual((task.status, task.error, len(asked)), (core.FAILED, core.FORMAT_GONE, n))
+            self.bad = {}
+            self.run_task(task, again)
+            self.assertEqual((task.status, len(asked)), (core.DONE, 4), task.error)
+            self.assertTrue(self.content() == self.expect(()))
+            # 更早的版本存下的编号有的是数字：一样认得出来
+            self.dir = tempfile.mkdtemp(prefix='vd-frag-', dir=_TMP)
+            old = self.task()
+            old.video.info, old.refresh_source = info, True
+            old.option.streams = [(0, 0)]
+            self.run_task(old, again)
+            self.assertEqual(old.status, core.DONE, old.error)
+
+    def test_too_many_are_gone(self):
+        """服务器上缺了一大半：再点几次「重试」，说的都是缺得太多，不能说成网络不好。
+        每次点都要重新要一次地址，要到好的就下全。原来只拿旧的去试，网站好了也怎么点都下不完"""
+        for sniffed in (False, True):
+            self.dir, self.bad = tempfile.mkdtemp(prefix='vd-frag-', dir=_TMP), dict.fromkeys(range(6, 26), 404)
+            task, said, asked = self.task(sniffed), [], []
+
+            def reparse(_task, info, _log, asked=asked):
+                asked.append(1)
+                return info
+            for tap in range(3):
+                asked.clear()
+                self.run_task(task, reparse)
+                said.append((task.status, task.error))
+                self.assertIn(len(asked), (0,) if sniffed else (1,) if tap else (1, 2))         # 点一次只问一次，和手机一样
+            self.assertEqual(said, [(core.FAILED, fragfix.TOO_MANY)] * 3)
+
+            def mended(_task, info, _log):
+                self.bad = {}
+                return info
+            if sniffed:                 # 网页里找到的没法重新解析
+                self.bad = {}
+            self.run_task(task, mended)
+            self.assertEqual((task.status, task.note), (core.DONE, ''), task.error)
+            self.assertTrue(self.content() == self.expect(()))
+
     def test_first_segment_is_never_skipped(self):
         self.bad = {1: 404}
         t = self.task()
         self.run_task(t)
         self.assertEqual(t.status, core.FAILED)
+
+    def test_only_a_few_are_missing(self):
+        """是不是就差那么几片：一次只有八片在下，整批都不行也只记下八片。很长的视频能跳过 1%，不能照那个数算"""
+        for total, dead, few in ((900, range(2, 10), False), (900, (5, 6, 7), True), (60, range(2, 10), False), (60, (12,), True),
+                                 (60, (60,), False), (60, (1,), False)):
+            state = fragfix.FragState()
+            state.seen('v', total)
+            for n in dead:
+                state.failed(('v', n), 'refused')
+            self.assertEqual(state.few(), few, (total, *dead))
 
     def test_no_skip_without_network(self):
         st, asked, up = fragfix.FragState(), [], ['down']

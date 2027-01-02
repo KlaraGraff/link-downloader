@@ -199,7 +199,33 @@ else:
             douyin_posts.first("uid", ())
         with self.assertRaisesRegex(comments.CommentError, "iPhone/iPad"):
             douyin_comments.fetch(None, "https://www.douyin.com/video/1")
-        self.assertEqual(douyin_detail.higher("1", 1, 1080), [])
+        # The shared caller unpacks the answer, so check it through the caller as well.
+        self.assertEqual(douyin_detail.higher("1", 1, 1080), ([], ""))
+        from app import extractors
+        ie = next(c for c in vars(extractors).values() if isinstance(c, type) and "_page_formats" in vars(c))()
+        self.assertEqual(ie._page_formats("1", 1, 1080, (), None, {}, {}), ([], ""))
+
+    def test_link_that_only_mentions_pixiv_is_parsed_as_usual(self):
+        self._init_bridge()
+        import bridge_parse
+        self.assertIsNone(bridge_parse._pixiv_result("https://example.invalid/?u=pixiv.net", "", None))
+
+    def test_options_this_app_cannot_carry_out_are_not_listed(self):
+        self._init_bridge()
+        ab = ios_bridge._ensure_bridge()
+        url = "https://example.invalid/v.mp4"
+        info = {"id": "1", "title": "t", "extractor_key": "Generic", "webpage_url": url, "duration": 10, "formats": [
+            {"format_id": "v", "url": url, "ext": "mp4", "vcodec": "avc1.64001f", "acodec": "mp4a.40.2", "height": 720, "protocol": "https"}]}
+        kinds = [o.convert for o in ab._phone_options(info)[1]]
+        self.assertIn("m4a", kinds)
+        self.assertNotIn("mp3", kinds)
+        post = {"id": "2", "title": "p", "extractor_key": "KuaishouShare", "webpage_url": url, "vd_photo_movie": True, "duration": 5,
+                "vd_gallery": [{"url": "https://example.invalid/1.jpg", "ext": "jpg"}],
+                "formats": [{"format_id": "music", "url": "https://example.invalid/a.m4a", "ext": "m4a", "vcodec": "none",
+                             "acodec": "mp4a.40.2", "protocol": "https"}]}
+        options = ab._phone_options(post)[1]
+        self.assertEqual(options[0].kind, "gallery")
+        self.assertFalse([o.label for o in options if o.convert == "photo_movie" or o.format.endswith("+compressed")])
 
     def test_unsupported_links_get_a_plain_card(self):
         self._init_bridge()
@@ -268,7 +294,7 @@ else:
         fmt = dict(url="https://example.invalid/v", format_id="18", ext="mp4", filesize=8)
         with patch.object(ab, "_core", core), patch.object(ab, "_settings", lambda: None), \
              patch.object(clip.RangeReader, "TRIES", 1), self.assertRaises(fastdl.DownloadFailed):
-            ab._clip_reader("k", None, {}, fmt, SimpleNamespace(is_cancelled=lambda: False))
+            ab._clip_reader("k", None, {"formats": [fmt]}, fmt, SimpleNamespace(is_cancelled=lambda: False))
 
     def test_httpfd_requires_exact_body_even_without_content_length(self):
         import io
@@ -692,11 +718,13 @@ else:
             return 8, path
 
         fake_core = SimpleNamespace(
-            gallery_files=lambda _info, _live, _pick, _pref: jobs,
+            gallery_files=lambda _info, _live, _pick, _pref, **_k: jobs,
             new_ydl=lambda _opts: _Ydl(),
             base_options=lambda _s, _logger: {},
             _Logger=lambda: None,
             fetch_file=fetch_file,
+            IMAGE_EXTS=("jpg", "webp"),
+            VIDEO_EXTS=("mp4", "mov"),
             _Stopped=type("_Stopped", (Exception,), {}),
             friendly_error=lambda e, *_a: (f"{type(e).__name__}: {e}", ""),
         )
@@ -717,6 +745,9 @@ else:
                 self.assertEqual(ios_bridge._tls.standalone_numbers, [2])
                 self.assertEqual(res["files"], [photo, video, other])
                 self.assertEqual(res["numbers"], [1, 1, 2])
+                with mock.patch.object(ab, "download", lambda *_a: (ios_bridge._ios_join_motion(jobs, [photo, video, other]), json.dumps(
+                        {"files": [photo, video, other], "note": "1 组实况无法安全合成动态照片，已分开保存图片和视频。字幕下载超时"}))[1]):
+                    self.assertEqual(ios_bridge._fn_download({"key": key})["note"], "字幕下载超时")
                 self.assertTrue(all(os.path.exists(p) for p in (photo, video, other)))
         finally:
             ios_bridge._tls.live_pairs = None

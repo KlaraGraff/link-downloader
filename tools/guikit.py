@@ -59,6 +59,7 @@ APP = WIN = ENGINE = None
 TROUBLE = []            # 冒出来的毛病
 OPENED = []             # 想用别的程序打开的文件、网页（只记下来，不真的打开）
 FILES = []              # 选文件的窗口要「选中」哪些
+TITLES = []             # 人机验证的浏览器窗口现在的标题（空的 = 关掉了）
 BILI_QR = ['waiting']   # 问 B站「扫了没有」时回什么
 SEEN = set()            # 真的开过的弹窗：模块.类名
 LIST = os.path.join(ROOT, 'tools', 'gui_items.txt')         # 每个测试里应当看得见哪些字
@@ -326,6 +327,7 @@ def guard():
         (browser, 'installed', lambda: [('Edge', 'C:/x/msedge.exe'), ('Chrome', 'C:/x/chrome.exe')]),
         (browser, 'open_plain', lambda *_a, **_k: None), (browser, 'plain_open', lambda: True),
         (browser, 'close_plain', lambda *_a, **_k: None), (browser, 'read_cookies', lambda *_a, **_k: []),
+        (browser, 'plain_titles', lambda *_a: (list(TITLES), [1] if TITLES else [])),
         *[(login, name, new) for login in (bilibili.TvQrLogin, bilibili.QrLogin) for name, new in
           (('generate', lambda self: 'https://a/scan'), ('poll', lambda self: (BILI_QR[0], '')))],
         (bilibili, 'account_info', lambda *_a, **_k: {'name': '小明', 'vip': True, 'vip_label': '大会员', 'expired': False}),
@@ -373,10 +375,19 @@ INFOS = {           # https://example.com/<名字> 解析出来的样子
              'comment_count': None, 'subtitles': {}},
     'douyin': {**VIDEO, 'id': 'd', 'extractor_key': 'DouyinShare', 'webpage_url': 'https://www.douyin.com/video/812', 'comment_count': 1165,
                'subtitles': {}},
+    'unseen': {**VIDEO, 'id': 'u', 'extractor_key': 'DouyinShare', 'webpage_url': 'https://www.douyin.com/video/813', 'comment_count': 5, 'subtitles': {},
+               'vd_source_side': 2160, 'formats': [_format(720), {**_format(1080), 'vd_unconfirmed': 'verify',
+                                                                           'vd_gate': 'https://www.iesdouyin.com/share/video/813/'}]},      # 抖音的原片更清楚，这次没查到
     'live': {**VIDEO, 'id': 'l', 'is_live': True, 'live_status': 'is_live', 'duration': None, 'subtitles': {}},
 }
+_INFOS = json.dumps(INFOS)
 SNIFFED = {}            # 'static' / 'dynamic'：在网页里找到哪些视频
 MEDIA = {'dur': 60.0, 'rate': 5e6, 'vc': 'h264', 'ac': 'aac', 'w': 1920, 'h': 1080, 'fps': 30.0}       # 视频文件的参数
+
+
+def fresh_info(name):
+    """INFOS 里原来的那一个（测试改掉以后要还原时用）"""
+    return json.loads(_INFOS)[name]
 
 
 def resource(key, **k):
@@ -591,7 +602,10 @@ class FakeEngine:
     def do_tgClose(self, sessionId):
         pass
 
-    def do_tgScan(self, sessionId, kind, limit):
+    def do_tgClearCache(self):
+        pass
+
+    def do_tgScan(self, sessionId, kind, limit, force=False):
         n = 8 if kind == 'video' else 3
         items = [{'id': f'{kind}{i}', 'name': f'{kind}_{i}.mp4', 'title': f'说明 {i}', 'caption': f'说明 {i}', 'size': i << 20, 'kind': kind,
                   'msgId': i, 'thumb': data_uri(32, 18) if i < 3 else ''} for i in range(1, n + 1)]
@@ -683,10 +697,11 @@ def _working():
 
 
 def settle():
-    """等后台的活忙完：查历史库的那条线程（侧边栏、历史记录页、搜索是后台查好再画的），和软件临时开的线程"""
+    """等后台的活忙完：历史记录、收藏与解析结果的读写队列，以及软件临时开的线程"""
     for _ in range(2):
         spin()
         WIN._io.submit(lambda: None).result(20)
+        WIN._kept_io.submit(lambda: None).result(20)
         spin(lambda: not _working(), why=f'后台线程还没做完：{_working()}')
 
 
@@ -1150,7 +1165,7 @@ def tap(b):
     press(b)
 
 
-GONE = re.compile('移除|删除|清空|清除|重试|重新|取消|退出|再看一遍')       # 点了以后这一块可能就没了、重画了：留到最后点
+GONE = re.compile('移除|删除|清空|清除|重试|重新|再查|取消|退出|再看一遍')       # 点了以后这一块可能就没了、重画了：留到最后点
 
 
 def _next(root, done, skip):
@@ -1237,6 +1252,12 @@ def parsed():
     settle()
 
 
+def toggle_parse():
+    """点最上面的「暂停解析」/「继续解析」。它写着什么就做什么：刚加进来的，先让它把字换过来"""
+    WIN._do_update_res_label()
+    WIN.hold_btn.click()
+
+
 def list_row():
     """一张「列表」卡片（粘贴的是主页、收藏夹）"""
     row, = parse('video')
@@ -1249,7 +1270,7 @@ def list_row():
 def fail(row, act='', outdated=False, dead=False, site='x.com'):
     """把一张卡片变成「没解析成功」。act：下面给哪个按钮（explain 里的几种）"""
     row.state, row.error_raw, row.extra, row.outdated = 'error', 'ERROR: 原文', None, outdated
-    row.why = explain.Why('没有解析成功', '为什么、怎么办', act, site, dead=dead)
+    row.why = explain.Why('没有解析成功', '为什么、怎么办', act, site, page='https://a/verify' if act == explain.VERIFY else '', dead=dead)
     row.error = row.why.text
     WIN._render_result(row)
     spin()
@@ -1498,10 +1519,15 @@ def blank():
     所以单独跑一条、换个先后、中间加一条，看见的都一样"""
     settle()
     with WIN.history._lock:
+        WIN.history.conn.commit()           # 一下子来很多条的解析记录，过一会儿才一起写（History.add_parse 的 soon）
         _first['db'].backup(WIN.history.conn)
     for path in _files() - _first['files']:
+        if sys.platform != 'win32' and os.path.basename(path).startswith(('results.db', 'parsed.db')):
+            continue        # 软件还开着它。Windows 上删不掉，别的系统上删得掉，接着写就报「只读」
         with contextlib.suppress(OSError):          # 还开着的（日志）删不掉，没关系
             os.remove(path)
+    if WIN.favorites.links:
+        WIN.favorites.run({'op': 'load'})           # 上一条测试的收藏库已移除，内存里的星标也要清掉
     for h in WIN.findChildren(ui.SideHeader):       # 折叠起来的「视频分区」「最近下载」展开
         if not h.open:
             h.click()
@@ -1530,7 +1556,8 @@ def reset():
     """界面回到刚打开软件的样子：弹窗关掉，解析结果、任务清空，假的东西也都还原。数据不动（见 blank）"""
     for d in dialogs():
         shut(d)
-    for x in (FILES, OPENED, SNIFFED, QGuiApplication.clipboard()):
+    WIN._comment_dialogs.clear()                # 停在人机验证上的评论窗口会一直留着，等人回来接着点
+    for x in (FILES, TITLES, OPENED, SNIFFED, QGuiApplication.clipboard()):
         x.clear()
     BILI_QR[0] = 'waiting'
     WIN.settings.close_to_tray = False          # 前面的测试可能留下一个有托盘的窗口：点关闭只会缩进去，窗口就一直看不见了
@@ -1542,6 +1569,12 @@ def reset():
     WIN.expanded_sections.clear()
     WIN._set_collapsed(False)
     WIN.notice.hide()
+    WIN._kept_last, WIN._kept_older, WIN._kept_order = [], [], ()       # 上次留下来的解析结果也不要
+    WIN._forget_parsed()                        # 前面的用例解析过同一个链接，不能直接拿来用
+    WIN._busy_run.clear()                       # 前面的用例里网站说太频繁、要人机验证，不算到后面的头上
+    WIN._passed.clear()
+    WIN._stopped.clear()
+    WIN._stop_note = ''
     WIN._clear_results()
     for t in list(WIN.manager.tasks):
         t.status = core.CANCELED
@@ -1562,8 +1595,9 @@ def main():
     if SAVE_LIST and not code:
         save_list()
     if APP is not None and sys.platform == 'win32':
-        for w in (*_closed, WIN):
-            w.history.conn.close()                  # 开着的文件删不掉
+        for w in (*_closed, WIN):                   # 开着的文件删不掉
+            w.history.conn.close()
+            w._kept_stop()
         shutil.rmtree(BOX, True)
         for f in (sys.stdout, sys.stderr):
             f.flush()

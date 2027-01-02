@@ -4,8 +4,6 @@ import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Environment
 import android.provider.DocumentsContract
@@ -21,7 +19,7 @@ import java.io.File
  * 保存到手机的「下载/链接解析下载器」文件夹（Android 10+ 不需要存储权限）。网盘文件在里面的「网盘」文件夹。
  *
  * 保存位置（设置 → 下载 →「保存位置」，存在 settings 的 save_location / save_tree / save_hide）：
- *  - download（默认）：「下载/链接解析下载器」，图文在相册「图片/链接解析下载器」；
+ *  - download（默认）：「下载/链接解析下载器」，声音和小说各进自己的子目录，图文在相册「图片/链接解析下载器」；
  *  - movies：视频存「影片/链接解析下载器」（个别手机的相册不显示「下载」里的视频），其余同默认；
  *  - tree：用户自己选的文件夹（系统文件夹授权，可以选「.」开头的隐藏文件夹），视频、字幕、图文、封面都放这里；
  *    save_hide 开着时文件夹里放 .nomedia，相册不显示。
@@ -39,7 +37,7 @@ object Storage {
 
     /** 字幕文件的 (名字, 类型)：「标题.zh-CN.srt」。歌词和歌曲同名，播放器才认。有的网站只给 VTT，类型要跟着扩展名走（见 mimeOf） */
     internal fun subtitleFile(base: String, lang: String, ext: String) =
-        (if (ext == "lrc") "$base.lrc" else "$base.$lang.$ext") to mimeOf(ext)
+        (if (ext == "lrc") "$base.lrc" else "$base.${safeName(lang, 20, 20, "sub")}.$ext") to mimeOf(ext)
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences("settings", Context.MODE_PRIVATE)
     fun location(ctx: Context): String = prefs(ctx).getString("save_location", "download") ?: "download"
@@ -76,17 +74,55 @@ object Storage {
         return listOf(root, path).filter { it.isNotEmpty() }.joinToString("/").ifEmpty { "选的文件夹" }
     }
 
-    /** 视频现在存在哪（给用户看）：「下载/链接解析下载器」「影片/链接解析下载器」「内部存储/Movies/.私密」 */
-    fun describe(ctx: Context, video: Boolean = true): String = tree(ctx)?.let { treeLabel(it) } ?: folder(location(ctx), video)
-
-    /** 选了「影片」的，只有视频放那里，声音还在「下载」（见 saveMedia） */
-    internal fun folder(location: String, video: Boolean) = (if (location == "movies" && video) "影片" else "下载") + "/$FOLDER"
+    /** 设置页只展示视频的根目录。具体每个任务的提示直接使用保存时的 MediaTarget。 */
+    fun describe(ctx: Context): String = mediaTarget(location(ctx), "video", "mp4", "").describe(tree(ctx))
 
     /** 字幕、弹幕数据存在哪（给用户看，见 saveExtra） */
     fun describeExtra(ctx: Context, subfolder: String): String = (tree(ctx)?.let { treeLabel(it) } ?: "下载/$FOLDER") + "/$subfolder"
 
-    /** 图文帖的图片存在哪（给用户看） */
-    fun describePictures(ctx: Context): String = tree(ctx)?.let { treeLabel(it) } ?: "相册「$FOLDER」"
+    internal fun subpath(root: String, folder: String) = when {
+        root.isEmpty() -> folder
+        folder.isEmpty() -> root
+        else -> "$root/$folder"
+    }
+
+    internal fun describePictures(tree: Uri?, folder: String): String = if (tree != null)
+        "「${subpath(treeLabel(tree), folder)}」" else "相册「${subpath(FOLDER, folder)}」"
+
+    /** 同一份目标同时用于写入和完成提示。自选目录授权失效时，回到系统默认目录。 */
+    internal data class MediaTarget(val mime: String, val folder: String, val movies: Boolean, val pictures: Boolean) {
+        // 系统用扩展名和 MIME 的对应关系决定重名编号的位置。Android 15 上给 .webm 传 audio/webm
+        // 会存成「歌.webm (1)」，给 .mp4 传 audio/mp4 会存成「歌.mp4.m4a」。只在建文件时用系统映射。
+        fun creationMime(name: String): String = when {
+            mime == "audio/webm" && name.endsWith(".webm", true) -> systemMime("webm") ?: "video/webm"
+            mime == "audio/mp4" && name.endsWith(".mp4", true) -> systemMime("mp4") ?: "video/mp4"
+            else -> mime
+        }
+
+        fun describe(tree: Uri?): String {
+            if (pictures) return describePictures(tree, folder)
+            val root = tree?.let(::treeLabel) ?: if (movies) "影片/$FOLDER" else "下载/$FOLDER"
+            return "「${subpath(root, folder)}」"
+        }
+    }
+
+    internal fun mediaTarget(location: String, kind: String, ext: String, folders: String): MediaTarget {
+        // WebM 既能装视频也能只装声音。选「影片」不能把只有音频的 WebM 送进视频库。
+        val mime = when {
+            kind == "audio" && ext.equals("webm", true) -> "audio/webm"
+            kind == "audio" && ext.equals("mp4", true) -> "audio/mp4"
+            else -> mimeOf(ext)
+        }
+        val audio = kind == "audio" || mime.startsWith("audio/")
+        val text = kind == "text" || ext.lowercase() in listOf("txt", "epub")
+        val folder = when {
+            audio -> subpath("音频", folders)
+            text -> subpath("小说", folders)
+            else -> folders
+        }
+        return MediaTarget(mime, folder, location == "movies" && !audio && !text && mime.startsWith("video/"),
+            !audio && !text && mime.startsWith("image/"))
+    }
 
     // 同一个文档地址可以换成另一份文件。只认本软件创建且没有变过的空文件。
     private fun markerIdentity(r: ContentResolver, uri: Uri): String? =
@@ -141,14 +177,19 @@ object Storage {
         "sha256:" + hash.digest().joinToString("") { "%02x".format(it) }
 
     /** 下载好的视频、音频（主文件）：按保存位置存；GIF 是图片，存到相册（「图片/链接解析下载器」） */
-    fun saveMedia(ctx: Context, src: File, displayName: String, mime: String, tree: Uri?, isCancelled: () -> Boolean): Written {
-        if (mime.startsWith("image/")) return saveToPictures(ctx, src, "", displayName, mime, tree, isCancelled)
-        tree?.let { return writeToTree(ctx, it, "", displayName, mime) { out -> copy(src, out, isCancelled) } }
-        if (location(ctx) == "movies" && mime.startsWith("video/")) {
-            return Written(save(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "${Environment.DIRECTORY_MOVIES}/$FOLDER",
-                displayName, mime) { out -> copy(src, out, isCancelled) })
+    internal fun saveMedia(ctx: Context, src: File, displayName: String, target: MediaTarget,
+                           tree: Uri?, isCancelled: () -> Boolean): Written {
+        val mime = target.creationMime(displayName)
+        val folder = target.folder
+        if (target.pictures) return saveToPictures(ctx, src, folder, displayName, mime, tree, isCancelled)
+        tree?.let { return writeToTree(ctx, it, folder, displayName, mime) { out -> copy(src, out, isCancelled) } }
+        if (target.movies) {
+            val dir = subpath("${Environment.DIRECTORY_MOVIES}/$FOLDER", folder)
+            return Written(save(ctx, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, dir, displayName, mime) { out ->
+                copy(src, out, isCancelled)
+            })
         }
-        return Written(saveToDownloads(ctx, src, displayName, mime, isCancelled = isCancelled))
+        return Written(saveToDownloads(ctx, src, displayName, mime, folder, isCancelled))
     }
 
     // 写入前才判断实际目标。未获授权而回落到本机的文件不需要访问云端。
@@ -177,13 +218,47 @@ object Storage {
         }
     }
 
+    private const val MOTION_SUFFIX = ".MP.jpg"
+    private val motionNameLock = Any()
+    private val pendingMedia = mutableSetOf<Pair<String, String>>()
+
+    private fun fileSuffix(name: String) = if (name.endsWith(MOTION_SUFFIX)) MOTION_SUFFIX else
+        name.substringAfterLast('.', "").let { if (it.isEmpty()) it else ".$it" }
+
+    /** MediaStore 在同一秒创建同名的临时行可能返回相同 URI。写入期间预留该目录下的名字，失败也释放。 */
+    internal fun <T> withMediaName(dir: String, name: String, taken: (String) -> Boolean, write: (String) -> T): T {
+        val folder = dir.lowercase()
+        fun pending(candidate: String) = folder to candidate.lowercase() in pendingMedia
+        val reserved = synchronized(pendingMedia) {
+            // 普通文件只在另一个任务正在写同名文件时提前编号；其余沿用系统的编号规则。
+            val chosen = if (pending(name) || name.endsWith(MOTION_SUFFIX))
+                tryNames(name, fileSuffix(name), 1, { pending(it) || taken(it) }) { it }
+            else name
+            pendingMedia.add(folder to chosen.lowercase())
+            chosen
+        }
+        return try {
+            write(reserved)
+        } finally {
+            synchronized(pendingMedia) { pendingMedia.remove(folder to reserved.lowercase()) }
+        }
+    }
+
     /** 按 [name] 新建文件。重名的系统会自己加「 (1)」，但是只肯加到 31，第 33 个起报错，下好的存不进去：接着从 32 起编号。
      *  [taken]：这个名字用过了。别的 App 的、卸载重装以前的看不见，碰上了再换下一个号 */
     internal fun <T> numbered(name: String, taken: (String) -> Boolean, create: (String) -> T): T {
-        val ext = name.substringAfterLast('.', "").let { if (it.isEmpty()) it else ".$it" }
-        val more = generateSequence(32) { it + 1 }.map { "${name.removeSuffix(ext)} ($it)$ext" }.filterNot(taken).take(10)
+        // 系统只认最后的 .jpg，会把动态照片改成「图.MP (1).jpg」。查重到新建（或发布）串行，写文件内容不持锁。
+        if (name.endsWith(MOTION_SUFFIX)) return synchronized(motionNameLock) {
+            tryNames(name, MOTION_SUFFIX, 1, taken, create)
+        }
+        return tryNames(name, fileSuffix(name), 32, taken, create)
+    }
+
+    private fun <T> tryNames(name: String, ext: String, start: Int, taken: (String) -> Boolean, create: (String) -> T): T {
+        val first = if (start == 1 && taken(name)) emptySequence() else sequenceOf(name)
+        val more = generateSequence(start) { it + 1 }.map { "${name.removeSuffix(ext)} ($it)$ext" }.filterNot(taken).take(10)
         var full: Exception? = null
-        for (one in sequenceOf(name) + more) {
+        for (one in first + more) {
             try {
                 return create(one)
             } catch (e: Exception) {
@@ -194,17 +269,27 @@ object Storage {
         throw checkNotNull(full)
     }
 
+    private val treeDirLock = Any()
+
+    /** 两个任务可能同时第一次保存同一位作者的文件。只串行建目录，避免系统又建一个同名的「 (1)」。 */
+    private fun treeDir(r: ContentResolver, tree: Uri, subPath: String): String = synchronized(treeDirLock) {
+        var dirId = DocumentsContract.getTreeDocumentId(tree)
+        for (part in subPath.split('/').filter { it.isNotEmpty() }) {
+            require(part != "." && part != "..")
+            val existing = findChild(r, tree, dirId, part)
+            check(existing == null || existing.second == Document.MIME_TYPE_DIR) { "保存位置已有同名文件，不能创建文件夹「$part」" }
+            dirId = existing?.first ?: DocumentsContract.createDocument(
+                r, DocumentsContract.buildDocumentUriUsingTree(tree, dirId), Document.MIME_TYPE_DIR, part
+            )?.let { DocumentsContract.getDocumentId(it) } ?: error("没法在保存位置建文件夹「$part」")
+        }
+        dirId
+    }
+
     /** 在自选文件夹（下面的 subPath 子文件夹，没有就建）里新建文件并写入 */
     private fun writeToTree(ctx: Context, tree: Uri, subPath: String, displayName: String, mime: String,
                             write: (java.io.OutputStream) -> Unit): Written {
         val r = ctx.contentResolver
-        var dirId = DocumentsContract.getTreeDocumentId(tree)
-        for (part in subPath.split('/').filter { it.isNotEmpty() }) {
-            dirId = findChild(r, tree, dirId, part)?.takeIf { it.second == Document.MIME_TYPE_DIR }?.first
-                ?: DocumentsContract.createDocument(r, DocumentsContract.buildDocumentUriUsingTree(tree, dirId), Document.MIME_TYPE_DIR, part)
-                    ?.let { DocumentsContract.getDocumentId(it) }
-                ?: error("没法在保存位置建文件夹「$part」")
-        }
+        val dirId = treeDir(r, tree, subPath)
         val uri = numbered(displayName, { findChild(r, tree, dirId, it) != null }) {
             DocumentsContract.createDocument(r, DocumentsContract.buildDocumentUriUsingTree(tree, dirId), mime, it)
                 ?: error("没法在保存位置「${treeLabel(tree)}」新建文件")
@@ -240,7 +325,10 @@ object Storage {
         // 单独目录保留原文件名。创建不成功就停，不能复用同名的旧文件。
         val dir = File(File(cache, "cloud_upload"), java.util.UUID.randomUUID().toString())
         check(dir.mkdirs())
-        val f = File(dir, safeName(name, 120, 255))
+        // 云盘直接使用这份副本的名字。组合命名可能超过 120 个字符，另给扩展名留出字节。
+        val ext = name.substringAfterLast('.', "").takeIf { it.length in 1..16 && it.all(Char::isLetterOrDigit) }
+            ?.let { ".$it" }.orEmpty()
+        val f = File(dir, safeName(name.removeSuffix(ext), 255, 255 - ext.toByteArray().size) + ext)
         check(f.createNewFile())
         try {
             f.outputStream().use { out ->
@@ -283,19 +371,19 @@ object Storage {
 
     /** [bytes]：文件名一共只能有 255 个字节，一个汉字占 3 个。标题最多用 150，别的留给清晰度、「弹幕版」、片段的时间、语言，
      *  重名时系统加的「 (1)」，还有写的时候系统临时加在前面的「.pending-10 位数字-」：放不下的话，到最后存文件那一步才报错，前面白下 */
-    fun safeName(name: String, limit: Int = 80, bytes: Int = 150): String {
+    fun safeName(name: String, limit: Int = 80, bytes: Int = 150, fallback: String = "video"): String {
         fun cut(text: String, limit: Int, bytes: Int): String {
             var s = text.take(limit)
             while (s.toByteArray().size > bytes) s = s.dropLast(1)
             if (s.lastOrNull()?.isHighSurrogate() == true) s = s.dropLast(1)          // 表情别切成半个
-            return s.trimEnd()
+            return s.trimEnd(' ', '.')
         }
         val s = name.replace('|', '｜').replace(':', '：').replace('?', '？')      // 和电脑版一致：换成全角
             .replace(Regex("[\\\\/*\"<>\\r\\n\\t]+"), " ").replace(Regex("\\s{2,}"), " ")
-            .trim().trim('.')
+            .replace(Regex("\\p{Cc}+"), " ").trim { it.isWhitespace() || it == '.' }
         val all = cut(s, limit, bytes)
         // B站 分P 的标题是「主标题 p12 分P名」：号会被截掉的话，改成缩主标题。不然一套课全叫一个名字，系统最多还只许 32 个重名
-        val (title, part) = PART.matchEntire(s)?.destructured ?: return all.ifBlank { "video" }
+        val (title, part) = PART.matchEntire(s)?.destructured ?: return all.ifBlank { fallback }
         if (title.length + 1 + part.substringBefore(' ').length <= all.length) return all
         val tail = " " + cut(part, limit / 4, bytes / 4)
         return cut(title, limit - tail.length, bytes - tail.toByteArray().size) + tail
@@ -372,28 +460,17 @@ object Storage {
         return Written(save(ctx, collection, dir, displayName, mime) { out -> copy(src, out, isCancelled) })
     }
 
-    /** 封面存到相册（「图片/链接解析下载器」），统一转成 JPG，相册和各种 App 都能直接看。 */
-    fun saveCover(ctx: Context, src: File, displayName: String, allowWrite: (Boolean) -> Boolean,
-                  isCancelled: () -> Boolean): Written {
+    internal data class Cover(val file: Written, val format: String, val where: String)
+
+    /** 桥接层已按文件头确认格式。保留原图、动图和透明度，旧手机解不开的图也不冒充 JPG。 */
+    internal fun saveCover(ctx: Context, src: File, displayName: String, folders: String, allowWrite: (Boolean) -> Boolean,
+                           isCancelled: () -> Boolean): Cover {
         if (isCancelled()) throw java.util.concurrent.CancellationException("已跳过封面")
-        val dir = "${Environment.DIRECTORY_PICTURES}/$FOLDER"
-        val isJpeg = src.extension.lowercase() in setOf("jpg", "jpeg")
-        val bmp = if (isJpeg) null else BitmapFactory.decodeFile(src.absolutePath)
-        val write: (java.io.OutputStream) -> Unit = { out ->
-            if (bmp != null) {
-                if (isCancelled()) throw java.util.concurrent.CancellationException("已跳过封面")
-                check(bmp.compress(Bitmap.CompressFormat.JPEG, 95, out)) { "封面转换失败" }
-                if (isCancelled()) throw java.util.concurrent.CancellationException("已跳过封面")
-            } else {
-                copy(src, out, isCancelled)
-            }
-        }
-        try {
-            extraTree(ctx, allowWrite)?.let { return writeToTree(ctx, it, "", "$displayName.jpg", "image/jpeg", write) }
-            return Written(save(ctx, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, dir, "$displayName.jpg", "image/jpeg", write))
-        } finally {
-            bmp?.recycle()
-        }
+        val mime = mimeOf(src.extension)
+        require(mime.startsWith("image/"))
+        val tree = extraTree(ctx, allowWrite)
+        val file = saveToPictures(ctx, src, folders, "$displayName.${src.extension}", mime, tree, isCancelled)
+        return Cover(file, src.extension, describePictures(tree, folders))
     }
 
     private fun save(ctx: Context, collection: Uri, relativePath: String, displayName: String, mime: String,
@@ -404,30 +481,35 @@ object Storage {
             put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
+        val motion = displayName.endsWith(MOTION_SUFFIX)
+        // 动态照片在发布时再查一次。忽略尚未发布的临时行（包括自己），并发的另一张会在锁内看到先发布的成品。
+        val published = if (motion) " AND ${MediaStore.MediaColumns.IS_PENDING}=0" else ""
         val taken = { name: String ->
             resolver.query(collection, arrayOf(MediaStore.MediaColumns._ID),
-                "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?", arrayOf("$relativePath/", name), null)
+                "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?$published", arrayOf("$relativePath/", name), null)
                 ?.use { it.moveToFirst() } == true
         }
-        // 重名太多，安卓 10 在新建时报错。11 起写的时候用的是「.pending-」开头的临时名字，最后换成正式名字时才报：两处都要接着编号
-        var used = displayName
-        val uri = numbered(displayName, taken) { name ->
-            used = name
-            values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-            resolver.insert(collection, values) ?: error("无法在「$relativePath」创建文件")
+        return withMediaName(relativePath, displayName, taken) { reserved ->
+            // 安卓 10 在新建时报重名。11 起用临时名字，发布时才报：两处都要接着编号。
+            var used = reserved
+            val uri = numbered(reserved, taken) { name ->
+                used = name
+                values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                resolver.insert(collection, values) ?: error("无法在「$relativePath」创建文件")
+            }
+            publishPending(
+                write = { resolver.openOutputStream(uri)!!.use(write) },
+                publish = {
+                    numbered(used, taken) { name ->
+                        values.clear()
+                        if (motion || name != used) values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+                    }
+                },
+                discard = { resolver.delete(uri, "${MediaStore.MediaColumns.IS_PENDING} = 1", null) })
+            uri
         }
-        publishPending(
-            write = { resolver.openOutputStream(uri)!!.use(write) },
-            publish = {
-                numbered(used, taken) { name ->
-                    values.clear()
-                    if (name != used) values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    resolver.update(uri, values, null, null)
-                }
-            },
-            discard = { resolver.delete(uri, "${MediaStore.MediaColumns.IS_PENDING} = 1", null) })
-        return uri
     }
 
     internal fun publishPending(write: () -> Unit, publish: () -> Int, discard: () -> Unit) {
@@ -460,6 +542,7 @@ object Storage {
         "mov" -> "video/quicktime"
         "xml" -> "text/xml"
         "txt" -> "text/plain"
+        "epub" -> "application/epub+zip"
         "srt" -> "application/x-subrip"
         else -> systemMime(ext) ?: "application/octet-stream"
     }

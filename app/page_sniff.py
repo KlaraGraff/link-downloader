@@ -18,6 +18,7 @@ import re
 import time
 from urllib.parse import urljoin, urlparse
 
+from . import douyin_source
 from .login_check import main_domain
 from .sniffer import AD, SMALL, Resource, _addr, _ext, minor, parse_m3u8, parse_mpd, whole_page
 
@@ -294,8 +295,9 @@ def _probe(session, res, timeout=12, *, deadline=None, stopped=None):
             if r.status_code >= 400:    # 有的服务器不理 HEAD、签名只给 GET 用：回的是错误页，别当成「不是视频」。只要第一个字节再问一次
                 r = session.get(res.url, headers=dict(res.headers, Range='bytes=0-0'), timeout=remaining(), stream=True)
                 r.close()
-                if r.status_code >= 400:
-                    return True
+            res.status = r.status_code
+            if res.status >= 400:
+                return True
             n = (r.headers.get('Content-Range') or '').rpartition('/')[2] or r.headers.get('Content-Length') or ''
             if n.isdigit():
                 res.size = int(n)
@@ -307,12 +309,14 @@ def _probe(session, res, timeout=12, *, deadline=None, stopped=None):
             return True
         r = session.get(res.url, headers=res.headers, timeout=remaining(), stream=True)
         if r.status_code >= 400:
+            res.status = r.status_code
             r.close()
             return True
         body = _text(r, 2_000_000, remaining)
+        if ('#EXTM3U' not in body[:2000]) if res.kind == 'hls' else not re.search(r'<([\w.-]+:)?MPD\b', body):
+            return True                 # 地址没有后缀、配置里写着 hls：内容不像播放列表也先留着，不算要到了
+        res.status = r.status_code
         if res.kind == 'hls':
-            if '#EXTM3U' not in body[:2000]:
-                return True             # 地址没有后缀、配置里写着 hls：内容不像播放列表也先留着
             info = parse_m3u8(body, str(r.url))
             res.protected = info['protected']
             if info['master']:
@@ -410,11 +414,16 @@ def _resources(session, found, page, title, ua=UA, referer=None, stopped=None, o
         if AD.search(urlparse(u).path) or key in seen:
             continue
         seen.add(key)
-        ref = (referer or {}).get(u) or page
-        res = Resource(f'{kind}:{key}', kind, u, label, page_url=whole_page(page, opened), page_title=title,
-                       headers={'Referer': ref, 'Origin': f'{urlparse(ref).scheme}://{urlparse(ref).netloc}', 'User-Agent': ua},
-                       codec=_codec_of_hint(hint))
-        if _probe(session, res, deadline=deadline, stopped=stopped):
+        given, tries = (referer or {}).get(u), []
+        for ref in (given,) if given else ('', page) if douyin_source.media(u) else (page,):         # 抖音的下载服务器，有的看到来源就不给，有的没有就不给：先不带，不给再带上
+            res = Resource(f'{kind}:{key}', kind, u, label, page_url=whole_page(page, opened), page_title=title,
+                           headers={**({'Referer': ref, 'Origin': f'{urlparse(ref).scheme}://{urlparse(ref).netloc}'} if ref else {}), 'User-Agent': ua},
+                           codec=_codec_of_hint(hint))
+            tries.append((res, _probe(session, res, deadline=deadline, stopped=stopped)))
+            if res.status != 403:           # 过期了、没有了、问得太多的，换一种也一样
+                break
+        res, keep = tries[-1 if 0 < tries[-1][0].status < 400 else 0]           # 后一种也没给、没问成：照不带的来，下载时 douyin_source 还会两种都试。给的是网页、图片的，不是视频
+        if keep:
             res.small = res.small or minor(urlparse(u).path)
             out.append(res)
     return out

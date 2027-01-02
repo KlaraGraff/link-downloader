@@ -10,6 +10,7 @@ from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLineEdit, QLis
 from . import comments, core, icons, ui
 from .folder_dialog import FolderDialog, TextDialog
 from .history import PAN, VIDEO
+from .task_files import renumbered, signature
 from .theme import c
 from .titlebar import MAC
 from .ui import Chip, HLine
@@ -49,7 +50,7 @@ class HistoryPage:
         if h.get('section_id'):
             sub.addAction(ic('x'), '移出分区', lambda: self._move_record(h, None))
         m.addSeparator()
-        m.addAction(ic('refresh'), '重新解析', lambda: self._reparse_url(h['url']))
+        m.addAction(ic('refresh'), '重新解析', lambda: self._reparse_url(h['url'], renew=True))
         m.addAction(ic('copy'), '复制原链接', lambda: QGuiApplication.clipboard().setText(h['url']))
         if comments.supported(h['url']):
             m.addAction(ic('chat'), '抓取评论…', lambda: self.open_comments(h['url'], h.get('title') or ''))
@@ -68,7 +69,7 @@ class HistoryPage:
         """一条解析记录的菜单（历史记录、网盘分区、搜索里通用）：重新解析、重命名、移至分区……"""
         m = ui.popup_menu(self)
         ic = lambda name: icons.icon(name, c('text2'))   # noqa: E731
-        m.addAction(ic('refresh'), '重新解析', lambda: self._reparse_record(rec))
+        m.addAction(ic('refresh'), '重新解析', lambda: self._reparse_record(rec, renew=True))
         m.addAction(ic('copy'), '复制链接', lambda: QGuiApplication.clipboard().setText(rec['url']))
         if rec['kind'] != PAN and comments.supported(rec['url']):
             m.addAction(ic('chat'), '抓取评论…', lambda: self.open_comments(rec['url'], rec.get('title') or ''))
@@ -91,10 +92,10 @@ class HistoryPage:
         if after:
             after()
 
-    def _reparse_record(self, rec):
+    def _reparse_record(self, rec, renew=False):
         if self.search_panel is not None and self.search_panel.isVisible():
             self.search_panel.close_panel()
-        self._reparse_url(rec['url'])
+        self._reparse_url(rec['url'], renew)
 
     def _rename_parse(self, rec):
         what = '网盘分享' if rec['kind'] == PAN else '视频'
@@ -116,16 +117,20 @@ class HistoryPage:
         self._remove_bounded_history_id(rec['id'], 'parses')
         self._after_history_change()
 
-    def _record_parse(self, kind, pkey, title, platform, uploader, url, info='', count=0, size=0):
-        """解析成功后记一条解析记录（历史记录页；网盘分享还会放进网盘分区）。"""
+    def _record_parse(self, kind, pkey, title, platform, uploader, url, info='', count=0, size=0, soon=False):
+        """解析成功后记一条解析记录（历史记录页；网盘分享还会放进网盘分区）。soon：见 History.add_parse"""
         if not self.history or not pkey:
             return
         try:
-            self.history.add_parse(kind, pkey, title, platform, uploader, url, info, count, size)
+            self.history.add_parse(kind, pkey, title, platform, uploader, url, info, count, size, soon)
         except Exception as e:  # noqa: BLE001
             log.warning('写入解析记录失败: %s', e)
             return
         self._parse_timer.start()
+
+    def _parses_recorded(self):
+        self.history.commit()
+        self._after_history_change()
 
     def _rename_record(self, h):
         dlg = TextDialog(self, '重命名', h['title'] or '', placeholder=h.get('orig_title') or '',
@@ -328,14 +333,56 @@ class HistoryPage:
         return page
 
     # ------------------------------------------------------------ 下载历史
+    def _wait_for_history(self, video):
+        return self.history and (video.platform == 'Pixiv' or core.is_gallery(video.info))
+
     def _history_of(self, video):
         if not self.history or not video:
             return []
         try:
-            return self.history.lookup(video.info)
+            recs = self.history.lookup(video.info, video.options)
+            if core.is_gallery(video.info) and video.info.get('extractor_key') != 'Pixiv':
+                self._check_gallery(video, recs)
+            return recs
         except Exception as fallback:  # noqa: BLE001
             logging.getLogger(__name__).info('读取下载历史失败：%s', type(fallback).__name__)
             return []
+
+    def _check_gallery(self, video, recs):
+        """图文的静图和带实况两档共用下载目录、历史标签，逐页核实后才知道能否跳过。"""
+        from .core.gallery import save_parts
+        tags = {o.tag: save_parts(o.format) for o in video.options if o.kind == 'gallery'}
+        rows = [r for r in recs if r['exists'] and r['quality'] in tags]
+        if not rows:
+            return
+        images = video.info['vd_gallery']
+        total = len(images)
+        live = {i for i, img in enumerate(images, 1) if (img.get('live') or {}).get('url')}
+        metas = self.history.details(r['id'] for r in rows)
+        for r in rows:
+            meta = metas.get(r['id'], {})
+            present = {(f['kind'], f['index']) for k in ('gallery_previous', 'outputs') for f in meta.get(k, ())
+                       if (stamp := signature(f['path'])) and stamp[2] and stamp == renumbered(f['stamp'], stamp)}
+            images, videos, motion = tags[r['quality']]
+            if motion or not images:
+                # 只要视频时不要求静图。动态照片缺片段的页仍按静图保存。
+                expected = ({('image', i) for i in range(1, total + 1) if images or (motion and i not in live)}
+                            | {('motion', i) for i in live if motion} | {('live', i) for i in live if videos})
+                found = len(expected & present)
+                r['exists'] = bool(expected) and found == len(expected)
+                r['missing_live'] = not r['exists']
+                if found and not r['exists']:
+                    r['partial'] = f"{r['quality']} · {found}/{len(expected)} 个文件"
+                continue
+            pics = sum(('image', i) in present for i in range(1, total + 1))
+            clips = sum(('live', i) in present for i in live)
+            r['exists'] = pics == total
+            r['missing_live'] = clips < len(live)
+            if pics or clips:
+                if pics < total:
+                    r['partial'] = f"{r['quality']} · {pics}/{total} 张"
+                elif r['missing_live']:
+                    r['partial'] = f"{r['quality']} · 实况 {clips}/{len(live)}"
 
     def _update_badge(self, row):
         """「已下载」标记：下载记录和文件还在不在放到后台线程去查（下载目录在慢盘上时不卡界面），查完再显示。"""
@@ -355,7 +402,7 @@ class HistoryPage:
         if row is None:
             return
         row.hist = recs
-        if row.auto_download and row.video.platform == 'Pixiv' and row.state == 'ok' and row.combo is not None:
+        if row.auto_download and row.state == 'ok' and self._wait_for_history(row.video) and row.combo is not None:
             self._autodownload_ready(row)
         badge = row.badge
         if badge is None or not shiboken6.isValid(badge):
@@ -437,7 +484,7 @@ class HistoryPage:
     def _pick_count(self):
         n, total = len(self.hist_selected), len(self.hist_targets)
         self.hist_all.setText('取消全选' if n and n == total else f'全选（{total}）')
-        self.hist_send.setText(f'重新解析（{n}）' if n else '全部解析')
+        self.hist_send.setText(f'解析（{n}）' if n else '全部解析')
         self.hist_delete.setText(f'删除（{n}）' if n else '全部删除')
         self.hist_actions.setEnabled(self.hist_picking and not self.hist_submitting and bool(total))
 
@@ -462,8 +509,9 @@ class HistoryPage:
         which = '下载记录' if mode == 'downloads' else '解析记录'
         where = f'「{name}」' + (f'中搜索「{search}」的结果' if search else '')
         title = '删除' if selected else '删除全部'
+        kept = '已下载的文件' if mode == 'downloads' else '已下载的文件和有效缓存'
         if not ui.confirm(self, f'{title} {len(ids)} 条{which}？',
-                          f'只删除{where}中的这些记录，已下载的文件会保留。删除后无法恢复记录。',
+                          f'只删除{where}中的这些记录，{kept}会保留。删除后无法恢复记录。',
                           ok='删除', danger=True):
             return
         if self.page != 'history' or scope != self._history_scope() or self.hist_picking != picking:
@@ -500,7 +548,7 @@ class HistoryPage:
             return
         urls = list(dict.fromkeys(u for u in picked if u))
         if not urls:
-            self.notify('这些记录没有可以重新解析的链接', 'warning')
+            self.notify('这些记录里没有可以解析的链接', 'warning')
             return
         self.hist_submitting = True
         self._pick_history(False)
@@ -509,11 +557,9 @@ class HistoryPage:
             self.hist_submitting = False
             self.hist_pick.setEnabled(True)
             self.hist_clear_btn.setEnabled(True)
-            added, total = res or (0, 0)
-            if total and not added:
-                self._back_to_results()
-            self.notify(f'选中 {len(picked)} 条，开始解析 {added} 条，重复或已有 {len(picked) - len(urls) + total - added} 条，'
-                        f'未识别 {max(0, len(urls) - total)} 条', 'info' if total else 'error')
+            if res and res.total and not res.added:
+                self._show_results()
+            self._notify_submitted(res, len(picked), len(urls))
 
         self._submit_text('\n'.join(urls), finished, preserve=True)
 
@@ -603,7 +649,7 @@ class HistoryPage:
         elif downloads:
             t, sub = '还没有下载好的视频', '视频下载完成后会记录在这里，方便再次打开'
         else:
-            t, sub = '还没有解析记录', '解析过的视频和网盘分享会记录在这里，点一下就能重新解析'
+            t, sub = '还没有解析记录', '解析过的视频和网盘分享会记录在这里，点一下就能再解析'
         self.hist_list.insertWidget(0, self._empty_state(t, sub))
 
     def _show_bounded_history(self, show):
@@ -640,8 +686,8 @@ class HistoryPage:
         else:
             kind = None if sec else self.hist_kind
             what = {VIDEO: '视频', PAN: '网盘分享'}.get(kind, '')
-            head = (f'「{sec["name"]}」分区 {total} 个网盘分享，点一下重新解析' if sec else
-                    f'共 {total} 条{what}解析记录，点一下重新解析')
+            head = (f'「{sec["name"]}」分区 {total} 个网盘分享，点一下就解析' if sec else
+                    f'共 {total} 条{what}解析记录，点一下就解析')
         more = len(recs) > limit
         recs = recs[:limit]
         self.hist_count.setText(head + (f'；找到 {len(recs)}{"+" if more else ""} 条' if search else ''))
@@ -695,8 +741,8 @@ class HistoryPage:
         else:
             kind = None if sec else self.hist_kind
             what = {VIDEO: '视频', PAN: '网盘分享'}.get(kind, '')
-            head = (f'「{sec["name"]}」分区 {total} 个网盘分享，点一下重新解析' if sec else
-                    f'共 {total} 条{what}解析记录，点一下重新解析')
+            head = (f'「{sec["name"]}」分区 {total} 个网盘分享，点一下就解析' if sec else
+                    f'共 {total} 条{what}解析记录，点一下就解析')
         self.hist_count.setText(head + (f'；找到 {len(recs)}+ 条' if search and m.get('has_more') else
                                         f'；找到 {len(recs)} 条' if search else ''))
         self.hist_clear_btn.setText('清空下载记录' if downloads else '清空历史')
@@ -1005,25 +1051,23 @@ class HistoryPage:
         self._hist_limit += 300
         self._refresh_history()
 
-    def _reparse_url(self, url):
-        """重新解析一条记录的链接；已经在解析列表里的，直接跳到那张卡片。"""
+    def _reparse_url(self, url, renew=False):
+        """再解析一条记录的链接；已经在解析列表里的，直接跳到那张卡片。renew：点的是「重新解析」，不用以前留着的结果"""
         if not url:
             return
 
         def submitted(res):
-            if res and res[0]:
-                self.notify('已加入解析列表')
-            elif res and res[1]:
-                if self.fresh:
-                    self._back_to_results()
-                else:
-                    self._go('parse')
-                card = self._pan_last_hit or next((r.card for r in self.rows.values() if r.url == url), None)
+            if res and res.added:
+                self._notify_submitted(res)
+            elif res and res.total:
+                self._show_results()
+                share = self._pan_last_hit          # 网盘、Telegram 的分享：点标题只跳过去看，点「重新解析」才重新打开
+                card = share or next((r.card for r in self.rows.values() if r.url == url), None)
                 if card is not None and shiboken6.isValid(card):
                     QTimer.singleShot(50, lambda: shiboken6.isValid(card) and self.res_scroll.ensureWidgetVisible(card, 0, 40))
-                self.notify('已经在解析列表里了')
+                self.notify('正在重新解析' if renew and (share is None or share.state == 'opening') else '已经在解析列表里了')
 
-        self._submit_text(url, submitted)
+        self._submit_text(url, submitted, renew=renew)
 
     def _delete_history(self, row_id):
         self.history.delete(row_id)

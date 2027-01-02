@@ -3,7 +3,7 @@ import logging
 import re
 import time
 import urllib.parse
-from .. import collection, explain, login_check, core
+from .. import collection, explain, human_check, login_check, core, pacing
 
 
 _NO_LOGIN_KEY = '_vd_no_login'          # 这一次不带哪些网站的登录信息（域名）
@@ -20,8 +20,8 @@ def _site_cookies(ydl, domains):
 def _endless(ydl, info):
     """地址直接是 .flv 的（抖音这类直播间的网页里找到的就是这种）：服务器不说有多大的，是还在播的直播，不是文件"""
     from yt_dlp.networking import Request
-    fs = info.get('formats') or []
-    if info.get('is_live') or not info.get('direct') or len(fs) != 1 or fs[0].get('ext') != 'flv':
+    fs = core._listed(info)
+    if info.get('is_live') or not info.get('direct') or len(fs) != 1 or fs[0].get('ext') != 'flv' or info.get('duration') or info.get('filesize'):
         return False
     try:
         with ydl.urlopen(Request(fs[0]['url'], headers={**(fs[0].get('http_headers') or {}), 'Range': 'bytes=0-1'})) as r:
@@ -38,7 +38,7 @@ def tidy_live(info, ydl=None):
         info['is_live'] = True          # 解析器没有标明（虎牙也是）：不按直播录的话会一直下、停了也存不下来
     if info.get('is_live'):
         info['title'] = info['vd_title'] = re.sub(r' \d{4}-\d\d-\d\d \d\d:\d\d$', '', info.get('title') or '')
-        for f in info.get('formats') or []:
+        for f in core._listed(info):
             if f.get('vcodec') != 'none' and f.get('ext') in ('flv', 'fmp4', 'mp4'):
                 f['ext'] = 'ts'
     return info
@@ -104,6 +104,45 @@ def one_list(info):
     return info
 
 
+_SIGNED = re.compile(r'sign|token|expir|secret|md5|hmac|policy|credential|verify|authoriz|^auth(?!or)|^(ws|tx)?time(stamp)?$|^(sig|exp|e|t|ts|st|se|_)$|^x-(amz|goog|oss)-|^hdn', re.I)
+
+
+def _places(info):
+    """{格式的编号: (地址, 宽, 高)}。地址 ? 后面的签名、什么时候过期，每次都变，不算；别的（?video_id=）说的是哪一个视频，名字的先后不一样没关系"""
+    def at(url):
+        u = urllib.parse.urlsplit(url or '')
+        return *u[:3], *sorted((kv for kv in urllib.parse.parse_qsl(u.query, True) if not _SIGNED.search(kv[0])), key=lambda kv: kv[0])
+    return {f.get('format_id'): (at(f.get('url')), f.get('width'), f.get('height')) for f in core._listed(info)}
+
+
+def same_one(info, key, old=None, opt=None):
+    """重新解析出来的是一串（一个网页、一条推文里有好几个视频，卡片是一个视频一张）：作品编号是 key 的那一个。没有、分不清的，原样返回。
+    网站没给编号，内核照第几个、照文件名起的（〈网页〉-1、main）：网页改过以后，同一个叫法就是另一个视频、另一种清晰度了，和原来那份（old）的地址、长宽都一样才算。
+    选的那一档（opt）变了就不是它；别的几档变了的，留着原来的地址。网站自己的编号也有这样结尾的（VK 的 12345678_121）：前面不是这个网页的编号、数字又比这一串还多的，是它自己的"""
+    from ..history import video_key
+    if old and info.get('extractor_key') == 'KuaishouShare':        # 同一档，电脑网页里叫 h264-…，手机分享页里叫 avc-…，这次读到的是哪一个网页说不准
+        had = {f.get('format_id') for f in core._listed(old)} | {fid for fid, _ in (opt.streams if opt else ())}       # 重开以后的任务只记着选的是哪一档
+        for f in info.get('formats') or ():
+            codec, _, name = f['format_id'].partition('-')
+            other = {'h264': 'avc', 'avc': 'h264'}.get(codec, codec) + '-' + name
+            if f['format_id'] not in had and other in had:
+                f['format_id'] = other
+    same = [e for e in info.get('entries') or () if e and video_key(e) == key] if info.get('_type') == 'playlist' else ()
+    if len(same) != 1:
+        return info
+    nth = re.fullmatch(r'(.+)[-_](\d{1,3})', str(same[0].get('id')))
+    if same[0].get('extractor_key') == 'Generic' or nth and (nth[1] == str(info.get('id')) or int(nth[2]) <= len(info['entries'])):
+        was, now = _places(old or {}), _places(same[0])
+        others = {at for e in info['entries'] if e and e is not same[0] for at, *_ in _places(e).values()}         # 只有签名不一样的，说不清是哪一个
+        good = {i for i in was if was[i] == now.get(i) and was[i][0] not in others}
+        if not good or opt and {i for i, _ in opt.streams} & now.keys() - good:
+            return info
+        if same[0].get('formats'):
+            ours = {f.get('format_id'): f for f in core._listed(old)}
+            return {**same[0], 'formats': [f if (i := f.get('format_id')) in good else ours.get(i, f) for f in same[0]['formats']]}
+    return same[0]
+
+
 # YouTube 说「Sign in to confirm you're not a bot」：同一个代理节点、同一个视频，这一次拦、下一次又不拦。2026-12-12 量过两轮，
 # 每次有一到四成被拦，过几秒重来多半就过了。所以自动再试两次（隔几秒），不用用户自己点「重试」
 _BOT_RE = re.compile(r'not a bot', re.I)
@@ -123,6 +162,7 @@ def past_bot_check(run, again=None, log=None):
             core._bot_blocks[0] = 0
             return result
         except Exception as e:
+            pacing.check()
             if not _BOT_RE.search(str(e)):
                 raise
             now = time.monotonic()
@@ -135,7 +175,7 @@ def past_bot_check(run, again=None, log=None):
             while time.monotonic() < now + wait:
                 if again and again(f'YouTube 拦了一下，自动再试（{n}/{total}）…') is False:
                     raise
-                time.sleep(0.5)
+                pacing.wait(0.5, time.sleep)
 
 
 def extract(opts, url, cookies=(), log=None, again=None):
@@ -162,8 +202,13 @@ def _extract(opts, url, cookies, log):
                 raise core.yt().DownloadError(f'Unsupported URL: {url}')
             try:
                 info = name_hls_audio(ydl, ydl.sanitize_info(ydl.extract_info(url, download=False)))
-                return one_list(tidy_live(secure_covers(info), ydl))
+                info = human_check.strip(one_list(tidy_live(secure_covers(info), ydl)))
+                if getattr(opts.get('logger'), 'partial', False):
+                    for one in filter(None, info.get('entries') or [info]):
+                        one['vd_partial'] = True
+                return info
             except Exception as e:
+                pacing.check()
                 if had and '抖音主页' not in str(e) and not core.friendly_error(e, url)[0].startswith('网络连接失败'):
                     state['dead'] = login_check.dead_login(url, ydl, had, str(e), log)
                 raise
@@ -172,6 +217,7 @@ def _extract(opts, url, cookies, log):
     try:
         return run(opts)
     except Exception as e:
+        pacing.check()
         if state.get('login') and core._NEEDS_JS_RE.match(url) and _NO_PICTURE_RE.search(str(e)):
             if log:
                 log('warning', f'YouTube 带着登录信息解析不出视频（{str(e)[:160]}），不带登录再试一次')

@@ -26,6 +26,7 @@ object LineIcons {
     val DriveXunlei by lazy { build("drive_xunlei", listOf("M7 17.5a3.6 3.6 0 0 1-.5-7.2 5.9 5.9 0 0 1 11.4-1.1 4.2 4.2 0 0 1-.4 8.3M13.5 10l-4 5h5l-4 5"), listOf()) }
     val CloudUp by lazy { build("cloud_up", listOf("M7.2 18.5h9.9a4.1 4.1 0 0 0 .7-8.15 5.9 5.9 0 0 0-11.3 1.4A3.4 3.4 0 0 0 7.2 18.5z", "M12 16v-5.2M9.8 12.8 12 10.6l2.2 2.2"), listOf()) }
     val Settings by lazy { build("settings", listOf("M12.00,5.00L13.79,2.98L15.52,3.50L15.89,6.18L16.95,7.05L19.65,6.89L20.50,8.48L18.87,10.63L19.00,12.00L21.02,13.79L20.50,15.52L17.82,15.89L16.95,16.95L17.11,19.65L15.52,20.50L13.37,18.87L12.00,19.00L10.21,21.02L8.48,20.50L8.11,17.82L7.05,16.95L4.35,17.11L3.50,15.52L5.13,13.37L5.00,12.00L2.98,10.21L3.50,8.48L6.18,8.11L7.05,7.05L6.89,4.35L8.48,3.50L10.63,5.13Z", "M9,12a3,3 0 1,0 6,0a3,3 0 1,0 -6,0Z"), listOf()) }
+    val Sliders by lazy { build("sliders", listOf("M3 7h3.5m5 0H21M3 17h9.5m5 0H21", "M6.5,7a2.5,2.5 0 1,0 5,0a2.5,2.5 0 1,0 -5,0Z", "M12.5,17a2.5,2.5 0 1,0 5,0a2.5,2.5 0 1,0 -5,0Z"), listOf()) }
     val Search by lazy { build("search", listOf("M4.5,11a6.5,6.5 0 1,0 13,0a6.5,6.5 0 1,0 -13,0Z", "m16 16 4 4"), listOf()) }
     val ZoomIn by lazy { build("zoom_in", listOf("M4.5,11a6.5,6.5 0 1,0 13,0a6.5,6.5 0 1,0 -13,0Z", "m16 16 4 4M8.4 11h5.2M11 8.4v5.2"), listOf()) }
     val ZoomOut by lazy { build("zoom_out", listOf("M4.5,11a6.5,6.5 0 1,0 13,0a6.5,6.5 0 1,0 -13,0Z", "m16 16 4 4M8.4 11h5.2"), listOf()) }
@@ -82,6 +83,7 @@ object LineIcons {
     val Edit by lazy { build("edit", listOf("M14.5 5.5l4 4M4 20l1-4.5L15.8 4.7a2 2 0 0 1 2.9 0l.6.6a2 2 0 0 1 0 2.9L8.5 19z"), listOf()) }
     val FolderMove by lazy { build("folder_move", listOf("M3.5 7A1.5 1.5 0 0 1 5 5.5h4l2 2.2h8A1.5 1.5 0 0 1 20.5 9.2v8.8a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18z", "M9 13.5h6.5M13 11l2.5 2.5L13 16"), listOf()) }
     val FolderPlus by lazy { build("folder_plus", listOf("M3.5 7A1.5 1.5 0 0 1 5 5.5h4l2 2.2h8A1.5 1.5 0 0 1 20.5 9.2v8.8a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18z", "M12 10.5v6M9 13.5h6"), listOf()) }
+    val StarFilled by lazy { build("star_filled", listOf(), listOf("M12 3.6l2.5 5.2 5.7.8-4.1 4 1 5.7L12 16.6l-5.1 2.7 1-5.7-4.1-4 5.7-.8z")) }
     val Star by lazy { build("star", listOf("M12 3.6l2.5 5.2 5.7.8-4.1 4 1 5.7L12 16.6l-5.1 2.7 1-5.7-4.1-4 5.7-.8z"), listOf()) }
     val Music by lazy { build("music", listOf("M9 17.5V6.2l10-2.2v11.5", "M4,17.5a2.5,2.5 0 1,0 5,0a2.5,2.5 0 1,0 -5,0Z", "M14,15.5a2.5,2.5 0 1,0 5,0a2.5,2.5 0 1,0 -5,0Z"), listOf()) }
     val Game by lazy { build("game", listOf("M7.2 8h9.6a4.5 4.5 0 0 1 4.4 5.4l-.7 3.5a2.3 2.3 0 0 1-4.1 1l-1.9-2.4H9.5l-1.9 2.4a2.3 2.3 0 0 1-4.1-1l-.7-3.5A4.5 4.5 0 0 1 7.2 8z", "M7.5 10.5v3.5M5.75 12.25h3.5"), listOf("M14.45,11a1.05,1.05 0 1,0 2.1,0a1.05,1.05 0 1,0 -2.1,0Z", "M16.45,13.2a1.05,1.05 0 1,0 2.1,0a1.05,1.05 0 1,0 -2.1,0Z")) }
@@ -140,6 +142,7 @@ object LineIcons {
         "drive_xunlei" to { DriveXunlei },
         "cloud_up" to { CloudUp },
         "settings" to { Settings },
+        "sliders" to { Sliders },
         "search" to { Search },
         "zoom_in" to { ZoomIn },
         "zoom_out" to { ZoomOut },
@@ -196,6 +199,7 @@ object LineIcons {
         "edit" to { Edit },
         "folder_move" to { FolderMove },
         "folder_plus" to { FolderPlus },
+        "star_filled" to { StarFilled },
         "star" to { Star },
         "music" to { Music },
         "game" to { Game },

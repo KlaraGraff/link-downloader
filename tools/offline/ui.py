@@ -2,14 +2,47 @@
 import json
 import os
 import shutil
+import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest.mock import patch
-from testkit import needs
+from testkit import ROOT, needs
 from app import core, help_guide
 from .sites import core_pan_url
 from . import _TMP
+
+
+@needs('PySide6')
+class SavedCoverTest(unittest.TestCase):
+    def test_no_partial_or_escaped_covers(self):
+        from pathlib import Path
+        from app.widgets import save_cover_bytes
+        with tempfile.TemporaryDirectory(dir=_TMP) as home:
+            root = Path(home, 'a')
+            root.mkdir()
+            with self.assertRaises(OSError):
+                save_cover_bytes(b'broken', root, '旅行')
+            with self.assertRaises(OSError):
+                save_cover_bytes(b'\xff\xd8\xff', root, '旅行', ('..', 'b'))
+            self.assertEqual(list(Path(home).iterdir()), [root])
+            self.assertFalse(list(root.iterdir()))
+
+    def test_concurrent_cover_saves_never_overwrite_or_share_names(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from pathlib import Path
+        from app.widgets import save_cover_bytes
+        with tempfile.TemporaryDirectory(dir=_TMP) as home:
+            original = Path(home, '旅行 [封面].jpg')
+            original.write_bytes(b'keep')
+            pictures = [b'\xff\xd8\xff' + bytes([i]) for i in range(20)]
+            with ThreadPoolExecutor(6) as pool:
+                files = list(pool.map(lambda data: Path(save_cover_bytes(data, home, '旅行')), pictures))
+            self.assertEqual(original.read_bytes(), b'keep')
+            self.assertEqual(len(set(files)), len(pictures))
+            self.assertEqual([p.read_bytes() for p in files], pictures)
+            self.assertEqual(set(Path(home).iterdir()), {*files, original})
 
 
 class DetailsTest(unittest.TestCase):
@@ -264,7 +297,7 @@ class RecentDirsTest(unittest.TestCase):
             if i == 2:
                 acts[1].trigger()
             video = types.SimpleNamespace(info={'id': str(i), 'extractor': 'demo'})
-            win.rows[i] = types.SimpleNamespace(video=video, state='ok', hist=[],
+            win.rows[i] = types.SimpleNamespace(video=video, state='ok', hist=[], auto_download=False,
                                                 combo=types.SimpleNamespace(currentData=lambda: opt))
             self.assertTrue(ResultsPage._download_row(win, i, quiet=True))
             if i == 0:
@@ -362,6 +395,47 @@ class SettingsPanelTest(unittest.TestCase):
         os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
         from PySide6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_help_search_shows_title_then_excerpt_and_keeps_normal_folds(self):
+        import shiboken6
+        from PySide6.QtWidgets import QVBoxLayout, QWidget
+        from app.help_ui import HelpPage, _excerpt
+        host = QWidget()
+        self.addCleanup(shiboken6.delete, host)
+        page = HelpPage(types.SimpleNamespace(win=None), QVBoxLayout(host))
+        original = page.groups[0][1][0]
+        original.head.click()
+
+        def search(q):
+            page.search.setText(q)
+            page.timer.stop()
+            page.filter()
+            return [item for head, group in page.groups if not head.isHidden()
+                    for item in group if not item.isHidden()]
+
+        results = search('piXIv')
+        self.assertTrue(results[0].title.startswith('Pixiv'))
+        self.assertTrue(all(not it.head.open for it in results))
+        other = next(it for it in results if it.title.startswith('第一次用'))
+        self.assertIn('Pixiv', other.preview.text())
+        self.assertNotIn('**', other.preview.text())
+        self.assertLess(len(other.preview.text()), 100)
+        sentence = '网盘、Telegram、从网页里找的视频和 Pixiv 私密收藏需要重新打开。'
+        self.assertEqual(_excerpt(f'前文。{sentence}下文。', 'pixiv'), sentence)
+        self.assertLessEqual(len(_excerpt('长' * 300 + '**Pixiv** 作品', 'pixiv')), 62)
+        other.head.click()
+        self.assertTrue(other.preview.isHidden())
+        self.assertFalse(other.body.isHidden())
+        other.head.click()
+        self.assertFalse(other.preview.isHidden())
+        self.assertTrue(other.body.isHidden())
+        self.assertIn(other, search('第一次用　Pixiv'))
+        self.assertFalse(search('永远不命中的帮助词299'))
+        self.assertFalse(page.empty.isHidden())
+        self.assertIn(original, search(''))
+        self.assertTrue(original.head.open)
+        self.assertTrue(other.preview.isHidden())
+        self.assertTrue(page.empty.isHidden())
 
     def test_pan_only_recheck(self):
         import shiboken6
@@ -971,6 +1045,18 @@ class LogSafeTest(unittest.TestCase):
 class HelpGuideTest(unittest.TestCase):
     """新手帮助（长期要求：每次改功能都要同步帮助，使用文档/新手帮助.md 里有同样一份）"""
 
+    def test_xunlei_login_on_older_phones(self):
+        guide = next(e['phone'] for e in help_guide.USAGE if e['t'].startswith('网盘分享：'))
+        for tip in ('系统 WebView', '外部浏览器', 'Windows 版'):
+            self.assertTrue(tip in guide, tip)
+
+    def test_tour_explains_the_first_batch_without_changing_defaults(self):
+        for platform in ('pc', 'phone'):
+            pages = help_guide.items(help_guide.TOUR, platform)
+            text = '\n'.join(body for _, body in pages)
+            for action in ('批量画质', '不改默认', '最近下载', '新手帮助', help_guide.QQ_GROUP):
+                self.assertTrue(action in text, (platform, action))
+
     def test_current_folder_and_install_guidance(self):
         from app.config import SUBFOLDER_MODES
         doc = help_guide.markdown()
@@ -984,6 +1070,33 @@ class HelpGuideTest(unittest.TestCase):
         import gen_help
         self.assertEqual(gen_help.read_doc(), help_guide.markdown(),
                          '使用文档/新手帮助.md 不是最新的：运行 .venv\\Scripts\\python.exe tools\\gen_help.py')
+
+    def test_batch_quality(self):
+        doc = help_guide.markdown()
+        for text in ('批量画质', '原画优先', '省流优先', '分辨率上限', '不改默认', '只有原画', '不会为了省流', '解析完自动下载'):
+            self.assertTrue(text in doc, text)
+        self.assertFalse('逐档往下找普通版' in doc)
+
+    def test_help_matches_the_settings_and_the_saved_files(self):
+        for platform in ('pc', 'phone'):
+            guide = '\n'.join(text for _, text in help_guide.items(help_guide.USAGE + help_guide.FAQ, platform))
+            for phrase in ('集号', '原顺序', '1～30 秒', '暂停解析', '手动暂停', '预计少下', '.vtt'):
+                self.assertTrue(phrase in guide, (platform, phrase))
+            for outdated in ('1～20 秒', '正在解析的做完'):
+                self.assertFalse(outdated in guide, (platform, outdated))
+            if platform == 'pc':
+                for phrase in ('导入旧版数据', '完全退出', '稍后'):
+                    self.assertTrue(phrase in guide, phrase)
+            else:
+                self.assertTrue('回到顶部' in guide, '回到顶部')
+
+    def test_history_and_recent_cleanup_choices(self):
+        doc = help_guide.markdown()
+        self.assertFalse('「回到上次」' in doc)
+        self.assertTrue('「回到上次的 N 个解析结果」' in doc)
+        for tip in ('清空解析记录', '有效缓存', '长按「最近下载」', '只删除记录', '连同本机文件一起删除', '共用', '空文件夹',
+                    '更新软件或解析内核', '无法续传'):
+            self.assertTrue(tip in doc, tip)
 
     def test_doc_contents_links(self):
         """开头的目录：每一条都能跳到下面的标题，没有两个标题撞在一起"""
@@ -1285,6 +1398,124 @@ class PanSubmissionTest(unittest.TestCase):
                 call.call_args.args[2](dict(added=[dict(id='late')]), '')
                 self.assertFalse(card.queued)
                 card.win.notify.assert_not_called()
+
+
+@unittest.skipUnless(os.name == 'nt', '只有电脑版自己启动浏览器')
+class BrowserProcessTest(unittest.TestCase):
+    """启动、关闭内置浏览器：用一个真的会占住配置目录的假浏览器程序（fake_browser.py）。
+    Edge 被系统加了兼容性设置时会自己重开一次，最初那个马上退出：迅雷云盘一批文件坏一半就是这么来的（X-192）"""
+
+    def setUp(self):
+        from app import browser, stdio
+        self.b, real = browser, stdio.quiet_popen
+        self.dir = tempfile.mkdtemp(dir=_TMP)
+        self.launched, self.fake, self.killed, self.processes = [], [], [], []
+
+        def start(args, **kw):
+            self.launched.append((args, kw))
+            p = real([sys.executable, os.path.join(ROOT, 'tools', 'offline', 'fake_browser.py'), *self.fake, *args[1:]], **kw)
+            self.processes.append(p)
+            return p
+        kill = browser._kill_pid
+        self.enterContext(patch.object(stdio, 'quiet_popen', start))
+        self.enterContext(patch.object(browser, '_kill_pid', lambda pid, force=False: (self.killed.append(pid), kill(pid, force))))
+        self.enterContext(patch.object(browser, 'find_browser', lambda name='': ('msedge.exe', name or 'Edge')))
+
+    def open(self, *fake, **kw):
+        self.fake = fake
+        b = self.b.Browser(headless=True, profile=self.dir, **kw)
+        self.addCleanup(b.kill)
+        with open(os.path.join(self.dir, 'seen.json'), encoding='utf-8') as f:
+            self.seen = json.load(f)
+        return b
+
+    def busy(self):
+        return os.path.exists(os.path.join(self.dir, 'lockfile'))
+
+    def look(self, folder=''):
+        """假浏览器不叫 msedge.exe，按目录找不到：从它自己记下来的进程号里拿"""
+        self.assertEqual(folder, self.dir)
+        with open(os.path.join(self.dir, 'seen.json'), encoding='utf-8') as f:
+            return [(1, False), (json.load(f)['pid'], True)]
+
+    def test_close_waits_for_the_real_one(self):
+        """最初那个进程早就退出了，也要等真的那个退出：不然马上再开，会撞上还没关完的"""
+        for i in range(2):
+            b = self.open('--fake-relaunch', '--fake-linger=.7')
+            self.assertNotEqual(b.proc.pid, self.seen['pid'])
+            self.assertEqual((b.alive, self.busy()), (True, True))
+            b.close()
+            self.assertFalse(self.busy())
+        b = self.open()                                     # 没有重开的，和原来一样
+        self.assertIsNone(b.proc.poll())
+        b.close()
+        self.assertEqual((self.busy(), b.proc.poll(), self.killed), (False, 0, []))
+
+    def test_slow_start_after_relaunch(self):
+        """重开的那个在慢电脑上要好几秒才起来：不能三秒一到就说没启动成功"""
+        self.open('--fake-relaunch', '--fake-slow=3.6').close()
+
+    def test_real_one_does_not_quit(self):
+        """叫它关也不关的，结束真的那个，不能只看最初那个进程已经没了。要当场去认：记下来的进程号可能早就是别的程序的了"""
+        with patch.object(self.b, 'profile_processes', self.look):
+            for fake in (('--fake-relaunch', '--fake-deaf'), ('--fake-deaf',)):
+                b = self.open(*fake)
+                b.pid = 4                                   # 系统自己的进程，绝不能去结束
+                b.close(wait=.3)
+                self.assertEqual((self.killed, self.busy()), ([self.seen['pid'] if len(fake) == 2 else b.proc.pid], False))
+                self.killed.clear()
+
+    def test_folder_in_use(self):
+        """这个配置目录正开着（登录窗口、上一个没关完）：等一会儿，还开着就说清楚。不能把网址塞给它，也不能去关它"""
+        first = self.open()
+        self.launched.clear()
+        with patch.object(self.b.Browser, 'WAIT', .3), self.assertRaisesRegex(self.b.BrowserError, '还没完全关闭'):
+            self.b.Browser(headless=True, profile=self.dir)
+        self.assertEqual((self.launched, self.killed, first.alive), ([], [], True))
+        threading.Timer(.5, first.close).start()            # 一会儿就关好了的，等到了就接着开
+        self.open().close()
+
+    def test_never_ready(self):
+        """重开以后一直没有给出端口：不能把那个进程留在那里，不然以后再也开不了"""
+        self.fake = '--fake-relaunch', '--fake-slow=60'
+        wait = self.b.Browser._wait_ws
+        with patch.object(self.b, 'profile_processes', self.look), patch.object(self.b.Browser, '_wait_ws', lambda s: wait(s, 1.5)), \
+                self.assertRaisesRegex(self.b.BrowserError, '超时'):
+            self.b.Browser(headless=True, profile=self.dir)
+        self.assertEqual((len(self.killed), self.busy()), (1, False))
+
+    def test_other_errors_are_browser_errors(self):
+        """杀毒软件拦着不让启动、起来了却连不上：都说成浏览器没启动成功，用它的地方才会再试一次。起来了的那个要关掉"""
+        from unittest.mock import Mock
+        from app import stdio
+        with patch.object(stdio, 'quiet_popen', Mock(side_effect=PermissionError(13, '拒绝访问'))), \
+                self.assertRaisesRegex(self.b.BrowserError, '没有启动成功'):
+            self.b.Browser(headless=True, profile=self.dir)
+        with patch.object(self.b, 'profile_processes', self.look), patch.object(self.b, 'Cdp', Mock(side_effect=TimeoutError('timed out'))), \
+                self.assertRaisesRegex(self.b.BrowserError, '没有启动成功'):
+            self.b.Browser(headless=True, profile=self.dir)
+        self.assertEqual((len(self.killed), self.busy()), (1, False))
+        self.assertIsNotNone(self.processes[-1].returncode)
+
+    def test_window_goes_through_the_proxy(self):
+        """人机验证的窗口和解析走同一个代理，不然验证的是另一个网络。代理带着账号密码的不写进命令行：别的程序都看得见"""
+        from app import stdio
+        self.enterContext(patch.multiple(self.b, close_window=lambda: None, profile_processes=list, _make_profile=lambda _name: self.dir))
+        self.enterContext(patch.object(stdio, 'quiet_popen', self.launched.append))
+        for proxy, want in (('', []), (None, []), (' http://127.0.0.1:7890 ', ['--proxy-server=http://127.0.0.1:7890']), ('127.0.0.1:7890', ['--proxy-server=127.0.0.1:7890']),
+                            ('socks5h://127.0.0.1:1080', ['--proxy-server=socks5://127.0.0.1:1080']), ('http://me:secret@1.2.3.4:80', [])):
+            self.b.open_plain('https://a/1', app=True, proxy=self.b.proxy_arg(proxy))
+            args = self.launched.pop()
+            self.assertEqual(([a for a in args if 'proxy' in a or 'secret' in a], args[-1]), (want, '--app=https://a/1'))
+
+    def test_no_compat_layer(self):
+        """软件自己被加了兼容性设置时，不传给浏览器；Edge 再告诉它不用重开。别的浏览器不认识这个参数，不加"""
+        flag = '--edge-skip-compat-layer-relaunch'
+        with patch.dict(os.environ, {'__COMPAT_LAYER': 'RunAsInvoker'}):
+            for name in ('Edge', 'Chrome'):
+                self.open(name=name).close()
+                self.assertEqual((self.seen['layer'], flag in self.seen['args']), (None, name == 'Edge'))
+            self.assertEqual(os.environ['__COMPAT_LAYER'], 'RunAsInvoker')
 
 
 class NeutralHooksTest(unittest.TestCase):

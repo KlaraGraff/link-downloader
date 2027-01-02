@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 from testkit import PROGRAMS, needs, needs_program, BRIDGE, ROOT
 from app import core, page_sniff
-from .support import _Server, _cookie
+from .support import _Server, _cookie, core_settings
 from . import _TMP
 
 
@@ -252,12 +252,18 @@ class PageWatchTest(unittest.TestCase):
         self.assertLessEqual(len(self.asked), 20)
 
     def test_phone_retains_same_video_qualities(self):
+        """网页里找到同一个视频的三种清晰度：手机上一张卡片三行。服务器不说是什么类型的，内核只给一个地址、没有各档，也一样。原来那样的只列一行「原画质」，设了 720p 下的还是 1080p"""
         sys.path.insert(0, BRIDGE)
         import android_bridge as b
+        for name, answer in (('有各档', lambda url, **_k: {'formats': [dict(url=url, format_id='http', ext='mp4')]}), ('只有一个地址', lambda url, **_k: dict(url=url, format_id='0', ext='mp4', direct=True))):
+            with self.subTest(name):
+                self.retained(b, answer)
+
+    def retained(self, b, answer):
         hits = [(f'/stream/main.mp4?quality={n}&t={i}', '') for i, n in enumerate((360, 720, 720, 1080))]
         _, found, _ = self.look(hits)
         ydl = mock.MagicMock()
-        ydl.extract_info.side_effect = lambda url, **kw: {'formats': [dict(url=url, format_id='http', ext='mp4')]}
+        ydl.extract_info.side_effect = answer
         ydl.sanitize_info.side_effect = lambda x: x
         with mock.patch.object(b, '_core', core), mock.patch.object(core, 'new_ydl', lambda o: contextlib.nullcontext(ydl)), \
                 mock.patch.object(core, 'name_hls_audio', lambda y, x: x), mock.patch.object(core, 'tidy_live', lambda x, y: x):
@@ -271,6 +277,87 @@ class PageWatchTest(unittest.TestCase):
             self.assertEqual(len({r.stable_id() for r in equal}), 2)
         self.assertEqual([o.res for o in core.build_options(info) if o.kind == 'video'], [1080, 720, 360])
         self.assertEqual(len({f['format_id'] for f in info['formats']}), 3)
+
+    def test_douyin_server_without_a_source(self):
+        """抖音的下载服务器，有的看到来源（Referer）就不给（WEB-59）。网页组件没说是带着来源要的，就不写来源；说了的照旧，别的网站的照旧补上网页的地址。
+        原来都补上网页的地址，内核下载时又给每个请求都带着，去也去不掉"""
+        from app import douyin_source
+        from yt_dlp.networking import Request, Response
+        asked, page, cdn = [], 'https://site.com/v/1', 'https://v96-hcc.douyinvod.com/a/1.mp4'
+
+        def answer(url, headers, **_k):
+            asked.append(('Referer' in headers, 'Origin' in headers))
+            r = mock.Mock(status_code=403 if 'Referer' in headers and 'v96' in url else 200, url=url, headers={'Content-Type': 'video/mp4', 'Content-Length': '9000000'})
+            return r
+        session = types.SimpleNamespace(head=answer, get=answer)
+        self.enterContext(mock.patch.dict(douyin_source._wants, clear=True))
+        for url, referer, want, big in ((cdn, {cdn: ''}, '', 9000000), (cdn, {}, '', 9000000), (cdn, {cdn: 'https://www.douyin.com/'}, 'https://www.douyin.com/', 0), ('https://cdn.site.com/1.mp4', {}, page, 9000000)):
+            with self.subTest(url, referer=referer):
+                res, = page_sniff._resources(session, [(url, 'file', '视频', '')], page, '', referer=referer)
+                self.assertEqual((res.headers.get('Referer', ''), res.headers.get('Origin', ''), res.size or 0), (want, want and want.rstrip('/').replace('/v/1', ''), big))
+
+        def send(req):
+            asked.append('Referer' in {**ydl.params['http_headers'], **req.headers})           # 内核真正发出去时，两处的合在一起
+            if asked[-1]:
+                raise OSError('403')
+            return Response(io.BytesIO(b'x'), req.url, {}, 200)
+        res, = page_sniff._resources(session, [(cdn, 'file', '视频', '')], page, '', referer={cdn: ''})
+        ydl = core.new_ydl({**core.base_options(core_settings(), core._Logger()), 'http_headers': page_sniff.extra_for(res)['headers']})
+        ydl._request_director.send = send
+        asked.clear()
+        self.assertEqual((ydl.urlopen(Request(cdn)).status, asked), (200, [False]))
+
+    def test_douyin_server_that_wants_a_source(self):
+        """网页源码里写着的（不知道网页是怎么要的），正好是没有来源就不给的那几台：先不带、不给再带上网页的地址，才知道哪个是正片、哪个是预览；下载、剪一段时带的也是它。
+        两种都不给的，后一种没问成的，照头一种（不带）记着：下载的时候还会两种都试（douyin_source）。记成带着网页地址的就不试了，一直 403。
+        后一种给的是一个网页、一张图片的（防盗链），不是视频，不列：不然手机上把图片当成视频存下来，后面好好的那个反而没用上。
+        过期了、没有了的（410），换一种也一样，不再问：一共只有 15 秒，后面好好的那几档就轮不到了"""
+        from app import douyin_source
+        page, sizes = 'https://site.com/v/1', {'101': 250_000, '102': 9_000_000}
+        self.enterContext(mock.patch.dict(douyin_source._wants, clear=True))
+
+        def answer(url, headers, **_k):
+            asked.append(headers.get('Referer', ''))
+            if serve == '后一种没问成' and asked[-1]:
+                raise TimeoutError('时间到了')
+            if serve in ('text/html', 'image/gif') and asked[-1]:
+                return mock.Mock(status_code=200, url=url, headers={'Content-Type': serve, 'Content-Length': '42'})
+            return mock.Mock(status_code=200 if headers.get('Referer') == serve else 410 if serve == '没有了' else 403, url=url, headers={'Content-Type': 'video/mp4', 'Content-Length': str(sizes[url[-7:-4]])})
+        session = types.SimpleNamespace(head=answer, get=answer)
+        for host in ('v26-web.douyinvod.com', 'v3.365yg.com'):
+            found = [(f'https://{host}/{n}.mp4', 'file', '视频', '') for n in sizes]
+            for serve in (page, None, '谁都不给', '后一种没问成', 'text/html', 'image/gif', '没有了'):
+                asked = []
+                with self.subTest(host, serve=serve):
+                    got = page_sniff._resources(session, found, page, '')
+                    self.assertEqual([(r.headers.get('Referer'), r.size, r.small) for r in got], {page: [(page, 250_000, True), (page, 9_000_000, False)], None: [(None, 250_000, True), (None, 9_000_000, False)],
+                                                                                                     'text/html': [], 'image/gif': []}.get(serve, [(None, 0, False)] * 2))
+                    self.assertEqual(asked, {None: [''], '没有了': ['', ''], '谁都不给': ['', '', page, page]}.get(serve, ['', '', page]) * 2)
+        # 播放列表也一样：后一种给的不是播放列表的、读到一半没读完的，不算给了
+        def cut(*_a, **_k):
+            yield b'#EXTM3U\n<MPD '
+            raise TimeoutError('时间到了')
+        for kind, body in (('hls', b'#EXTM3U\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n'), ('dash', b'<?xml version="1.0"?>\n<MPD mediaPresentationDuration="PT4S"></MPD>'),
+                           ('dash', b'<dash:MPD xmlns:dash="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT4S"></dash:MPD>')):
+            for name, read, good in (('好的', lambda *_a, body=body, **_k: iter([body]), True), ('给的是网页', lambda *_a, **_k: iter([b'<html>']), False), ('没读完', cut, False)):
+                get = lambda url, headers, read=read, **_k: types.SimpleNamespace(status_code=200 if 'Referer' in headers else 403, url=url, headers={}, iter_content=read, close=lambda: None, encoding='utf-8')         # noqa: E731
+                with self.subTest(body[:9], name=name):
+                    got, = page_sniff._resources(types.SimpleNamespace(get=get), [(f'https://v26-web.douyinvod.com/a.{kind}', kind, '视频', '')], page, '')
+                    self.assertEqual((got.headers.get('Referer'), got.duration), (page, 4) if good else (None, 0))
+
+    def test_phone_keeps_a_live_stream_apart(self):
+        """同一个路径，1080p 是普通文件、720p 是正在播的直播：不能当成同一个视频的两种清晰度。原来手机上选了 720p 就一直下、停不下来"""
+        sys.path.insert(0, BRIDGE)
+        import android_bridge as b
+        _, found, _ = self.look([(f'/stream/main.mp4?quality={n}', '') for n in (1080, 720, 360)])
+        ydl = mock.MagicMock()
+        ydl.extract_info.side_effect = lambda url, **_k: dict(url=url, format_id='0', ext='mp4', direct=True)
+        ydl.sanitize_info.side_effect = lambda x: x
+        for live, want in (('720', [1080, 360]), ('1080', [1080])):
+            with self.subTest(live), mock.patch.object(b, '_core', core), mock.patch.object(core, 'new_ydl', lambda o: contextlib.nullcontext(ydl)), mock.patch.object(core, 'name_hls_audio', lambda y, x: x), \
+                    mock.patch.object(core, 'tidy_live', lambda x, y, live=live: {**x, 'is_live': True} if live in x['url'] else x):
+                info = b._first_video(found, '样本', {})
+                self.assertEqual(([f.get('height') for f in info['formats']], bool(info.get('is_live'))), (want, live == '1080'))
 
     def test_dynamic_desktop(self):
         from app import sniffer
@@ -607,6 +694,102 @@ class PageSniffScoringAndFixtureTest(unittest.TestCase):
         self.assertTrue(sn.resources[0].small)
 
 
+class FanqieVerificationTest(unittest.TestCase):
+    def test_same_site_and_session_only(self):
+        from app import login_check, secure_store, site_login
+        old = dict(name='sessionid', value='original', domain='.fanqienovel.com')
+        fresh = dict(name='verif', value='new', domain='.fanqienovel.com')
+        other = dict(fresh, domain='fanqienovel.com.example.com')
+        expired = dict(fresh, expires=123456789)
+        previous = frozenset(['original'])
+        loaded = self.enterContext(mock.patch.object(secure_store, 'load_cookies', return_value=[site_login._to_cookie(old)]))
+        save = self.enterContext(mock.patch.object(site_login, 'save', return_value=2))
+        save_guest = self.enterContext(mock.patch.object(secure_store, 'save_cookies'))
+        check = self.enterContext(mock.patch.object(site_login, 'check_fanqie_login'))
+        check.return_value.state = login_check.OK
+
+        def accept(items, before=previous, active=True):
+            return site_login.save_fanqie_verification(items, core_settings(), 'Edge', before, lambda: active)
+
+        for bad in ([], [other], [fresh], [dict(old, value='changed')], [dict(old, expires=123456789)]):
+            with self.subTest(bad), self.assertRaises(site_login.VerificationError):
+                accept(bad)
+        check.assert_not_called()
+        for state in (login_check.SAVED, login_check.BAD):
+            check.return_value.state = state
+            with self.assertRaises(site_login.VerificationError):
+                accept([old, fresh])
+        check.return_value.state = login_check.OK
+        with self.assertRaises(site_login.VerificationError):
+            accept([old, fresh], active=False)
+        save.assert_not_called()
+        save_guest.assert_not_called()
+        self.assertEqual(2, accept([old, other, fresh, expired]))
+        self.assertEqual([old, fresh], check.call_args.args[1])
+        save.assert_called_once_with(site_login.get('fanqienovel.com'), [old, fresh], 'Edge')
+        loaded.return_value = []
+        with self.assertRaises(site_login.VerificationError):
+            accept([old, fresh])
+        with mock.patch.object(site_login, 'logged_in', return_value=False):
+            self.assertEqual(1, accept([other, fresh], frozenset()))
+        self.assertEqual(['verif'], [c.name for c in save_guest.call_args.args[1]])
+        self.assertEqual(1, save.call_count)
+
+    def test_verified_task_restores_real_chapter_in_both_formats(self):
+        from app import task_store
+        from .fanqie import FanqieTest
+        pages = FanqieTest()
+        self.addCleanup(pages.doCleanups)
+        pages.setUp()
+        url = 'https://fanqienovel.com/reader/12'
+
+        def challenge(link, **kwargs):
+            if link == url:
+                return types.SimpleNamespace(status_code=200, content='<title>安全验证</title>'.encode())
+            return pages.read(link, **kwargs)
+
+        for ext in ('txt', 'epub'):
+            with self.subTest(ext):
+                task = pages.task(ext=ext)
+                with mock.patch('requests.Session.get', side_effect=challenge):
+                    pages.manager._download(task)
+                self.assertEqual(core.FAILED, task.status)
+                self.assertEqual(url, task.verify_page)
+                self.assertEqual(1, task_store.save([task]))
+                restored, = task_store.load()
+                self.assertEqual(url, restored.fanqie_gate())
+                self.assertEqual(task.novel_cache.token, restored.novel_cache.token)
+                self.assertIsNotNone(restored.novel_cache.read('100', '21'))
+                pages.urls.clear()
+                pages.resume(restored)
+                self.assertEqual('', restored.verify_page)
+                self.assertEqual([url], [u for u in pages.urls if '/reader/' in u])
+                self.assertTrue(os.path.isfile(restored.filepath))
+                self.assertTrue(restored.filepath.endswith('.' + ext))
+
+    def test_old_failure_restores_chapter_by_index_and_keeps_progress(self):
+        from app import task_store
+        from .fanqie import FanqieTest
+        pages = FanqieTest()
+        self.addCleanup(pages.doCleanups)
+        pages.setUp()
+        task = pages.task()
+        chapters = [str(309000 + n) for n in range(900)]
+        task.video.info['vd_novel'].update(chapters=chapters, count=900, total=900)
+        task.status, task.progress = core.FAILED, 835 / 900
+        task.error = '第 836 章未保存，未读到番茄小说页面，请确认网页能正常阅读，且没有登录或验证提示'
+        rows = task_store._snapshot([task])
+        rows[0].pop('verify_page', None)
+        for target in ('', 'https://fanqienovel.com.example.org/reader/666', 'https://fanqienovel.com@evil.test/reader/777'):
+            if target:
+                rows[0]['verify_page'] = target
+            with mock.patch.object(task_store.config, 'read_json', return_value=rows):
+                restored, = task_store.load()
+            self.assertEqual('https://fanqienovel.com/reader/' + chapters[835], restored.fanqie_gate())
+            self.assertEqual(task.progress, restored.progress)
+            self.assertEqual(task.novel_cache.token, restored.novel_cache.token)
+
+
 class LoginCheckTest(unittest.TestCase):
     """登录还有没有效：带着登录信息去问网站。没连上、说不准的不能说成「失效」"""
 
@@ -640,6 +823,11 @@ class LoginCheckTest(unittest.TestCase):
 
     def test_answers(self):
         for key, answer, want in (
+                ('fanqienovel.com', (200, '{"code":0,"data":{"id":"123","isVip":true}}'), ('ok', '会员')),
+                ('fanqienovel.com', (200, '{"code":0,"data":{"id":"123","isVip":false}}'), ('ok', '')),
+                ('fanqienovel.com', (200, '{"code":-1,"data":{}}'), ('bad', '')),
+                ('fanqienovel.com', (429, '{}'), ('saved', '')),
+                ('fanqienovel.com', (200, '{"code":0,"data":{"id":"123"}}', 'https://example.com/'), ('saved', '')),
                 ('youtube.com', (200, '{"LOGGED_IN":true}'), ('ok', '')), ('youtube.com', (200, '{"LOGGED_IN": false}'), ('bad', '')), ('youtube.com', (200, '请同意条款'), ('saved', '')),
                 ('x.com', (200, '{"users":[{"screen_name":"abc"}]}'), ('ok', '@abc')), ('x.com', (401, '{"errors":[{"code":32}]}'), ('bad', '')), ('x.com', (404, ''), ('saved', '')),
                 ('tiktok.com', (200, '{"data":{"user_id_str":"1","username":"abc"},"message":"success"}'), ('ok', '@abc')),
@@ -894,7 +1082,7 @@ class LoginCheckTest(unittest.TestCase):
             self.assertEqual(snapshot(), before)
             rows = json.loads(bridge.cookies_preview(raw))['choices']
             result = bridge.cookies_accept(raw, json.dumps(rows[:1]))
-            self.assertEqual(json.loads(result)['imported'], ['one.example'])
+            self.assertEqual([json.loads(result)[k] for k in ('imported', 'added')], [['one.example']] * 2)
             after = snapshot()
             self.assertIn(b'fake-new', after['one.example.bin'])
             self.assertEqual(after | {'one.example.bin': before['one.example.bin']}, before)
@@ -1248,7 +1436,9 @@ class XunleiWebLoginTest(unittest.TestCase):
             stop = threading.Event()
             stop.set()
             self.assertFalse(xunlei.login(stop))
-            self.assertIn('error', xunlei.execute({'op': 'list', 'shareId': 'sample'}, stop))
+            ask = xunlei.Ask()
+            ask.cancel()
+            self.assertIn('error', xunlei.execute({'op': 'list', 'shareId': 'sample'}, ask))
             launch.assert_not_called()
             stop.clear()
             for bad in ('../abc123', 'file?test', '', 'a' * 129):
@@ -1260,6 +1450,67 @@ class XunleiWebLoginTest(unittest.TestCase):
             with self.assertRaises(xunlei.browser.BrowserError):
                 xunlei.login(stop)
             self.assertFalse(list(Path(td).iterdir()))
+
+    def test_never_sent_or_never_again(self):
+        """浏览器没启动成、网页没打开，请求就还没发出去：可以再试，不行也要照实说。交给网页以后，不管听没听到回话都不能再发一次（X-192）"""
+        from pathlib import Path
+        from app import xunlei
+        lost, seen = xunlei.browser.BrowserError('测试'), []
+
+        class Tab:
+            closed = False
+
+            def __init__(self, step):
+                self.step = step
+
+            def call(self, method, params=None, session=None, timeout=15):
+                if method == 'Target.createTarget' and self.step == 'crash':
+                    raise lost
+                if method != 'Runtime.evaluate':
+                    return {'targetId': 't', 'sessionId': 's'}
+                if 'awaitPromise' not in params:
+                    if self.step == 'cancel':
+                        request.cancel()
+                    return {'result': {'value': self.step != 'loading'}}
+                seen.append('发出去')
+                if self.step == 'late':
+                    request.cancel()        # 已经交出去了才叫停：等它回话
+                if self.step == 'lost':
+                    raise lost
+                return {'result': {'value': {'status': 'OK'}}}
+
+        class Fake:
+            def __init__(self, **kw):
+                seen.append('启动')
+                step = steps.pop(0)
+                if step == 'busy':
+                    raise lost
+                if step == 'odd':
+                    raise OSError('测试')
+                self.cdp = Tab(step)
+
+            def close(self):
+                seen.append('关闭')
+
+        ok, unsent = {'status': 'OK'}, {'error': 'unsent'}
+        ask = {'op': 'stage', 'shareId': 'SampleShare', 'profile': 'c' * 32}
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(xunlei.browser, 'Browser', Fake), \
+                mock.patch.object(xunlei, '_managed', lambda profile: Path(td)), mock.patch.object(xunlei, '_OPEN', .6), \
+                mock.patch.object(xunlei, '_AGAIN', (0, .01, .02)):
+            for steps, want, done in (
+                    (['ok'], ok, '启动 发出去 回话 关闭'),
+                    (['busy', 'crash', 'ok'], ok, '启动 启动 关闭 启动 发出去 回话 关闭'),
+                    (['busy'] * 3, unsent, '启动 启动 启动 回话'),
+                    (['loading'], unsent, '启动 关闭 回话'),
+                    (['cancel'], unsent, '启动 回话 关闭'),
+                    (['odd'], unsent, '启动 回话'),
+                    (['late'], ok, '启动 发出去 回话 关闭'),
+                    (['lost', 'ok'], {'error': 'network'}, '启动 发出去 关闭 回话')):
+                told = []
+                request = xunlei.Ask(lambda result: (told.append(result), seen.append('回话')))
+                seen.clear()
+                with self.subTest(steps=list(steps)):
+                    self.assertEqual((xunlei.execute(ask, request), told, ' '.join(seen)), (want, [want], done))
 
     def test_profile_and_script_stay_local(self):
         from app import xunlei

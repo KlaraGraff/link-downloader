@@ -23,8 +23,9 @@ internal class CommentModel(private val vm: MainViewModel) {
     }
 
     /** 上次选的。抖音能选的少，单独记，不盖掉 B站的选择 */
-    fun optsFor(job: CommentJob) = CommentOpts.fromJson(vm.prefs.getString(job.optsKey, null),
-        if (job.douyin) CommentOpts(maxMain = 200, subMode = "none") else CommentOpts())
+    fun optsFor(job: CommentJob) = vm.prefs.getString(job.optsKey, null).let {
+        if (job.douyin) CommentOpts.forDouyin(it, vm.prefs.getString("comment_opts_douyin", null)) else CommentOpts.fromJson(it)
+    }
 
     /** 每个视频上次抓的评论（重新打开「抓取评论」时直接显示）：{视频键: 结果} */
     private fun savedComments(): JSONObject = runCatching { JSONObject(vm.prefs.getString("comment_exports", "{}") ?: "{}") }
@@ -69,11 +70,12 @@ internal class CommentModel(private val vm: MainViewModel) {
 
     fun startComments(job: CommentJob, opts: CommentOpts) {
         vm.prefs.edit().putString(job.optsKey, opts.toJson()).apply()
-        job.running = true; job.stopping = false; job.error = ""; job.result = null; job.needLogin = false; job.signedIn = false
+        job.running = true; job.stopping = false; job.error = ""; job.result = null; job.needLogin = false; job.signedIn = false; job.verify = ""
         job.status = job.starting; job.frac = 0f
         val cb = CommentCallback { d -> vm.viewModelScope.launch(Dispatchers.Main) { if (job.running) job.apply(d) } }
         job.cb = cb
         val app = vm.getApplication<Application>()
+        DownloadService.keepRunning(app)
         vm.viewModelScope.launch(Dispatchers.IO) {
             val stage = java.io.File(app.cacheDir, "comments").apply { deleteRecursively(); mkdirs() }
             val r = runCatching { PyBridge.commentsFetch(job.url, opts.toJson(), stage.absolutePath, cb, ytApiKey) }
@@ -87,6 +89,7 @@ internal class CommentModel(private val vm: MainViewModel) {
                 job.running = false
                 job.stopping = false
                 job.needLogin = r.optBoolean("need_login")
+                job.verify = r.optString("verify")
                 val res = saved?.getOrNull()
                 when {
                     res != null -> {

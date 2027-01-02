@@ -48,6 +48,7 @@ BODIES = {
     'cloud_up': '<path d="M7.2 18.5h9.9a4.1 4.1 0 0 0 .7-8.15 5.9 5.9 0 0 0-11.3 1.4A3.4 3.4 0 0 0 7.2 18.5z"/>'
                 '<path d="M12 16v-5.2M9.8 12.8 12 10.6l2.2 2.2"/>',
     'settings': _gear(),
+    'sliders': '<path d="M3 7h3.5m5 0H21M3 17h9.5m5 0H21"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/>',
     'search': '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4"/>',
     'zoom_in': '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4M8.4 11h5.2M11 8.4v5.2"/>',
     'zoom_out': '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4 4M8.4 11h5.2"/>',
@@ -126,6 +127,7 @@ BODIES = {
     'folder_plus': '<path d="M3.5 7A1.5 1.5 0 0 1 5 5.5h4l2 2.2h8A1.5 1.5 0 0 1 20.5 9.2v8.8a1.5 1.5 0 0 1-1.5 1.5H5'
                    'A1.5 1.5 0 0 1 3.5 18z"/><path d="M12 10.5v6M9 13.5h6"/>',
     # ---- 自建分区可选的图标库 ----
+    'star_filled': '<path fill="{c}" stroke="none" d="M12 3.6l2.5 5.2 5.7.8-4.1 4 1 5.7L12 16.6l-5.1 2.7 1-5.7-4.1-4 5.7-.8z"/>',
     'star': '<path d="M12 3.6l2.5 5.2 5.7.8-4.1 4 1 5.7L12 16.6l-5.1 2.7 1-5.7-4.1-4 5.7-.8z"/>',
     'music': '<path d="M9 17.5V6.2l10-2.2v11.5"/><circle cx="6.5" cy="17.5" r="2.5"/><circle cx="16.5" cy="15.5" r="2.5"/>',
     'game': '<path d="M7.2 8h9.6a4.5 4.5 0 0 1 4.4 5.4l-.7 3.5a2.3 2.3 0 0 1-4.1 1l-1.9-2.4H9.5l-1.9 2.4a2.3 2.3 0 0 1-4.1-1'
@@ -213,6 +215,19 @@ def _split(color):
 _paint_cache = {}       # (图标, 颜色, 线宽, 像素宽, 像素高) -> QPixmap
 
 
+def pixels(size, dpr):
+    """Qt 的正数 qRound 在半像素处向上取整，例如 18 × 125% 需要 23 个像素。"""
+    return max(1, int(size * dpr + .5))
+
+
+def aligned(rect, dpr):
+    """让预渲染的位图与屏幕像素一一对应，避免半像素位置的二次插值。"""
+    w, h = pixels(rect.width(), dpr), pixels(rect.height(), dpr)
+    x = math.floor(rect.center().x() * dpr - w / 2 + .5)
+    y = math.floor(rect.center().y() * dpr - h / 2 + .5)
+    return QRectF(x / dpr, y / dpr, w / dpr, h / dpr)
+
+
 def paint(painter, name, rect, color, width=1.75):
     """直接画到 painter 上（自绘控件用）。
     矢量图标每次重新渲染很慢（滚动时所有可见的条目每一帧都要重画），这里按屏幕缩放比例渲染成位图缓存起来，
@@ -220,7 +235,8 @@ def paint(painter, name, rect, color, width=1.75):
     rect = QRectF(rect)
     dev = painter.device()
     dpr = dev.devicePixelRatioF() if dev is not None else 1.0
-    w, h = max(1, round(rect.width() * dpr)), max(1, round(rect.height() * dpr))
+    rect = aligned(rect, dpr)
+    w, h = pixels(rect.width(), dpr), pixels(rect.height(), dpr)
     cname, alpha = _split(color)
     key = (name, cname, width, w, h)
     pm = _paint_cache.get(key)
@@ -251,7 +267,7 @@ def pixmap(name, color, size=18, dpr=None, width=1.75):
     key = (name, cname, alpha, size, dpr, width)
     pm = _pm_cache.get(key)
     if pm is None:
-        pm = QPixmap(round(size * dpr), round(size * dpr))
+        pm = QPixmap(pixels(size, dpr), pixels(size, dpr))
         pm.fill(Qt.transparent)
         p = QPainter(pm)
         p.setRenderHint(QPainter.Antialiasing)
@@ -264,4 +280,7 @@ def pixmap(name, color, size=18, dpr=None, width=1.75):
 
 
 def icon(name, color, size=18):
-    return QIcon(pixmap(name, color, size))
+    result = QIcon(pixmap(name, color, size))
+    # 控件在 Qt 复制 QIcon 之前取到原始绘制参数，无需从菜单文字反查图标。
+    result._glyph = (name, QColor(color), size)
+    return result

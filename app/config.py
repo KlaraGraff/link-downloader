@@ -1,5 +1,4 @@
 import base64
-import contextlib
 import json
 import logging
 import os
@@ -7,7 +6,6 @@ import shutil
 import sys
 import tempfile
 import threading
-import uuid
 from dataclasses import asdict, dataclass, field, fields
 
 from . import secure_store, fsutil
@@ -65,7 +63,7 @@ def preserve_broken(path):
         logging.getLogger(__name__).exception('保留原件失败，禁止覆盖：%s', path)
 
 
-def read_json(path, kind):
+def read_json(path, kind, *, read_only=False):
     path = os.fspath(path)
     try:
         with open(path, encoding='utf-8') as f:
@@ -80,7 +78,8 @@ def read_json(path, kind):
         return kind()
     except (ValueError, RecursionError):
         pass
-    preserve_broken(path)
+    if not read_only:
+        preserve_broken(path)
     return kind()
 
 
@@ -102,213 +101,36 @@ DATA = data_root()
 CONFIG_PATH = os.path.join(DATA, 'config.json')
 DEFAULT_DOWNLOAD_DIR = os.path.join(os.path.expanduser('~'), 'Downloads', '链接解析下载器')
 
-# 2.1 之前这些数据放在程序文件夹里
-LEGACY_ITEMS = ('config.json', 'history.db', 'history.db-wal', 'history.db-shm', 'tasks.json', 'cookies', 'avatar')
-
-
-def has_legacy_data(folder):
-    return any(os.path.isfile(os.path.join(folder, n)) for n in ('config.json', 'history.db'))
-
-
 PENDING = os.path.join(DATA, 'import_pending')
 IMPORTED = 0x494d5054     # 写在历史库的 application_id 里：刚从别处换上的，打开时要重新编号
-_READY = '.ready.json'
+MIGRATE_LOGIN_FILES = True     # 自检进程不接管旧版或新放入的明文登录文件
 
 
-def _inventory(folder, *, legacy_only=False):
-    files = {}
-    for entry in os.scandir(folder):
-        if legacy_only and entry.name not in LEGACY_ITEMS:
-            continue
-        if entry.is_dir(follow_symlinks=False):
-            files[entry.name] = _inventory(entry.path)
-        elif entry.is_file(follow_symlinks=False):
-            files[entry.name] = entry.stat().st_size
-        else:
-            raise OSError('不支持的导入文件：' + entry.path)
-    return files
-
-
-def _validate_import(folder, items):
-    if not has_legacy_data(folder) or any(isinstance(items.get(n), dict) for n in ('history.db-wal', 'history.db-shm')):
-        raise OSError('没有找到旧版的数据')
-    for name, kind in (('config.json', dict), ('tasks.json', list)):
-        if name in items:
-            try:
-                with open(os.path.join(folder, name), encoding='utf-8') as f:
-                    if not isinstance(json.load(f), kind):
-                        raise ValueError
-            except (ValueError, RecursionError) as exc:
-                raise OSError('导入文件格式错误：' + name) from exc
-    if 'history.db' in items:
-        with open(os.path.join(folder, 'history.db'), 'rb') as f:
-            if f.read(16) != b'SQLite format 3\x00':
-                raise OSError('导入文件格式错误：history.db')
-
-
-def _quarantine():
-    path = os.path.join(os.path.dirname(PENDING), 'import_quarantine-' + uuid.uuid4().hex)
-    os.rename(PENDING, path)
-    return path
-
-
-def _stage_import(src):
-    parent = os.path.dirname(PENDING)
-    os.makedirs(parent, exist_ok=True)
-    stage = tempfile.mkdtemp(dir=parent, prefix='import_stage-')
-    try:
-        expected = _inventory(src, legacy_only=True)
-        done = import_legacy(src, dest=stage)
-        files = _inventory(stage)
-        if set(done) != expected.keys() or files != expected:
-            raise OSError('旧版数据不完整')
-        _validate_import(stage, files)
-        with open(os.path.join(stage, _READY), 'x', encoding='utf-8') as f:
-            json.dump(files, f)
-        # 非空目录不能直接替换。保留未标记的旧版暂存，绝不合并两次导入。
-        previous = None
-        marked = False
-        if os.path.isdir(PENDING):
-            marked = os.path.isfile(os.path.join(PENDING, _READY))
-            previous = _quarantine()
-        try:
-            os.rename(stage, PENDING)
-        except OSError:
-            if previous and marked:
-                os.rename(previous, PENDING)
-            raise
-        if previous and marked:
-            shutil.rmtree(previous, ignore_errors=True)
-        return done
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
-
-
-def _replace_history(src, dest):
-    """在旁边备好带记号的副本，再一次换上。没换成时，现在的历史和它的编号都不变。"""
-    import sqlite3
-    new = dest + '.importing'
-    try:
-        for ext in ('', '-wal', '-shm', '-journal'):     # 上次导入中途停下时留下的
-            if os.path.exists(new + ext):
-                os.remove(new + ext)
-        for ext in ('', '-wal'):
-            if os.path.exists(src + ext):
-                shutil.copy2(src + ext, new + ext)
-                os.chmod(new + ext, 0o600)      # 原件可能是只读的（光盘、备份），历史库要能写
-        db = sqlite3.connect(new)
-        try:
-            db.execute(f'PRAGMA application_id={IMPORTED}')
-            db.execute('PRAGMA journal_mode=DELETE')        # 日志并进库里
-        except sqlite3.DatabaseError as exc:
-            # 本来就是坏的：照样换上，打开历史时会另存并新建
-            if getattr(exc, 'sqlite_errorcode', 0) & 0xff not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
-                raise OSError(f'导入历史失败：{exc}') from exc
-        except UnicodeDecodeError as exc:       # 表结构坏了，报错文字本身都读不出来
-            raise OSError('导入历史失败：文件已损坏') from exc
-        finally:
-            db.close()
-        for ext in ('-wal', '-shm', '-journal'):        # 现在这份库的日志不能留给新库
-            if os.path.exists(dest + ext):
-                os.remove(dest + ext)
-        os.replace(new, dest)
-    finally:
-        for ext in ('', '-wal', '-shm', '-journal'):
-            with contextlib.suppress(OSError):
-                os.remove(new + ext)
-
-
-def import_legacy(src, overwrite=True, dest=DATA):
-    """把旧版程序文件夹里的数据复制到数据目录（原文件保留）。返回复制了哪些。"""
-    if os.fspath(dest) == PENDING:
-        return _stage_import(src)
-    os.makedirs(dest, exist_ok=True)
-    done = []
-    for name in LEGACY_ITEMS:
-        s, d = os.path.join(src, name), os.path.join(dest, name)
-        if not os.path.exists(s) or (os.path.exists(d) and not overwrite):
-            continue
-        if dest == DATA and name in ('history.db-wal', 'history.db-shm') and 'history.db' in done:
-            continue        # 已经并进库里
-        if dest == DATA and name == 'history.db':
-            _replace_history(s, d)
-        elif os.path.isdir(s):
-            shutil.copytree(s, d, dirs_exist_ok=True)
-        else:
-            shutil.copy2(s, d)
-        done.append(name)
-    if 'history.db' in done and dest != DATA:
-        # 旧文件夹里没有 -wal / -shm 时，数据目录里残留的旧 -wal 会和新库对不上
-        for ext in ('-wal', '-shm'):
-            if not os.path.exists(os.path.join(src, 'history.db' + ext)):
-                try:
-                    os.remove(os.path.join(dest, 'history.db' + ext))
-                except OSError:
-                    pass
-    return done
-
-
-def _auto_migrate():
-    """第一次用新版：数据目录里还没有设置和历史，就从旧版的程序文件夹搬过来（取最近用过的那份，原文件保留）。"""
-    if has_legacy_data(DATA):
-        return
-    cands = [ROOT]
-    if not getattr(sys, 'frozen', False):
-        cands += [os.path.join(ROOT, 'dist', '链接解析下载器'), os.path.join(ROOT, 'dist', '视频解析下载器')]
-    cands = [c for c in cands if has_legacy_data(c)]
-    if not cands:
-        return
-
-    def mtime(c):
-        return max((os.path.getmtime(os.path.join(c, n)) for n in ('history.db', 'config.json')
-                    if os.path.isfile(os.path.join(c, n))), default=0)
-    src = max(cands, key=mtime)
-    import_legacy(src, overwrite=False)
-    try:
-        with open(os.path.join(DATA, 'migrated_from.txt'), 'w', encoding='utf-8') as f:
-            f.write(src)
-    except OSError:
-        pass
-
-
-def _apply_pending():
-    """设置里「导入旧版数据」放进来的文件：启动时（还没打开数据库）换上。"""
-    if not os.path.isdir(PENDING):
-        return
-    try:
-        if os.path.islink(PENDING):
-            raise ValueError
-        files = _inventory(PENDING)
-        if files.pop(_READY, None) is None or not files.keys() <= set(LEGACY_ITEMS):
-            raise ValueError
-        with open(os.path.join(PENDING, _READY), encoding='utf-8') as f:
-            if files != json.load(f):
-                raise ValueError
-        _validate_import(PENDING, files)
-    except (OSError, ValueError, RecursionError):
-        logging.getLogger(__name__).warning('导入数据不完整，已隔离：%s', _quarantine())
-        return
-    # 先移出自动导入路径。复制中断时保留整份供手动恢复，清理失败也不会重复导入。
-    consumed = os.path.join(os.path.dirname(PENDING), 'import_consumed-' + uuid.uuid4().hex)
-    os.rename(PENDING, consumed)
-    import_legacy(consumed, overwrite=True)
-    shutil.rmtree(consumed, ignore_errors=True)
-
-
-try:
-    os.makedirs(DATA, exist_ok=True)
-    _apply_pending()
-    _auto_migrate()
-except OSError:
-    pass
-
+FILENAME_FIELDS = {
+    'title': '标题', 'author': '作者', 'id': '作品 ID',
+    'saved': '保存日期', 'published': '发布日期', 'quality': '清晰度', 'episode': '集号',
+}
 FILENAME_TEMPLATES = {
-    'title_quality': ('标题 [清晰度]', '%(title).80s [{quality}].%(ext)s'),
-    'title': ('标题', '%(title).100s.%(ext)s'),
-    'title_id': ('标题 [视频ID]', '%(title).80s [%(id)s].%(ext)s'),
-    'uploader_title': ('作者 - 标题', '%(uploader).30s - %(title).80s.%(ext)s'),
+    'title': ('标题', ('title',)),
+    'title_quality': ('标题 [清晰度]', ('title', 'quality')),
+    'title_id': ('标题 [作品 ID]', ('title', 'id')),
+    'uploader_title': ('作者 - 标题', ('author', 'title')),
 }
 
+
+def filename_parts(template):
+    """保留旧预设和分隔符。自定义只存有序字段名，绝不把设置里的文字当成路径或 yt-dlp 模板。"""
+    if isinstance(template, str) and len(template) <= 80:
+        if template in FILENAME_TEMPLATES:
+            return FILENAME_TEMPLATES[template][1]
+        if template.startswith('custom:'):
+            keys = tuple(template[7:].split(','))
+            if len(keys) == len(set(keys)) and all(k in FILENAME_FIELDS for k in keys):
+                return keys
+    return ()
+
+
+QUALITY_PREFERENCES = {False: '原画优先', True: '省流优先'}
 CODEC_PREFERENCES = {
     'compat': '兼容优先（H.264，任何播放器都能放）',
     'quality': '体积优先（AV1/VP9/H.265，同画质文件更小）',
@@ -326,9 +148,9 @@ COOKIE_MODES = {
 }
 
 SUBFOLDER_MODES = {
-    'none': '不分文件夹（全部放在下载目录）',
-    'platform': '按平台（如 Download\\B站\\）',
-    'platform_uploader': '按平台 + 作者（如 Download\\B站\\UP主名\\）',
+    'none': '不分文件夹',
+    'platform': '按平台',
+    'platform_uploader': '按平台 + 作者',
 }
 
 SUB_LANG_MODES = {
@@ -337,6 +159,15 @@ SUB_LANG_MODES = {
     'all': '全部人工字幕',
 }
 
+MAX_PARSE_GAP = 30              # 「批量解析间隔」最多几秒，两端一样
+KEEP_PARSED = {            # 「解析结果留多久」，几分钟（parse_cache.py、result_store.expire）。两端一样
+    0: '不留',
+    5: '5 分钟',
+    60: '1 小时',
+    1440: '1 天（默认）',
+    4320: '3 天',
+    10080: '7 天',
+}
 DANMAKU_AREAS = {          # 弹幕显示范围：画面高度的百分之几（和 B站 播放器的那几档一样）
     10: '最上面一小条（10%）',
     25: '1/4 屏',
@@ -367,8 +198,13 @@ class Settings:
     max_concurrent: int = 3
     fragment_threads: int = 8     # 分片格式（HLS / DASH）同时下几片
     connections: int = 8          # 直链格式每个文件同时用几条连接（多连接下载，1 = 不用）
-    filename_template: str = 'title_quality'
+    parse_gap: int = 0            # 一次解析很多个时，同一个网站平均隔几秒解析一个（pacing.py）。0 = 自动
+    keep_parsed: int = 1440       # 解析结果留多久，几分钟（KEEP_PARSED）。0 = 不留
+    bili_vip: bool = False        # 上次查到的，登录的 B站 账号是不是大会员
+    novel_epub: bool = False      # 小说默认选 EPUB，不然选 TXT
+    filename_template: str = 'title'
     codec_preference: str = 'compat'
+    save_data: bool = False       # 同分辨率优先普通版，只有原画时不降档
     proxy: str = ''               # 空 = 跟随系统代理
     login_browser: str = ''       # 登录网站用哪个浏览器：空 = 自动（Edge 优先）/ Edge / Chrome / Brave（app/browser.py）
     cookie_mode: str = 'none'
@@ -427,10 +263,12 @@ class Settings:
         self._locked = set()
 
     @classmethod
-    def load(cls):
-        data = read_json(CONFIG_PATH, dict)
+    def load(cls, *, read_only=False):
+        data = read_json(CONFIG_PATH, dict, read_only=read_only)
         s = cls()
-        choices = dict(filename_template=FILENAME_TEMPLATES, codec_preference=CODEC_PREFERENCES,
+        if data:       # 早期设置可能没写命名格式，沿用当时的默认值
+            s.filename_template = 'title_quality'
+        choices = dict(codec_preference=CODEC_PREFERENCES,
                        sub_langs=SUB_LANG_MODES, danmaku_area=DANMAKU_AREAS, subfolder=SUBFOLDER_MODES,
                        cookie_mode=COOKIE_MODES, core_channel=('stable', 'nightly'), theme=('system', 'light', 'dark'))
         broken = False
@@ -440,11 +278,12 @@ class Settings:
                 continue
             v = data[k]
             if (type(v) is not f.type or (k in choices and v not in choices[k])
+                    or (k == 'filename_template' and not filename_parts(v))
                     or (type(v) is int and abs(v) > 2**31 - 1) or (isinstance(v, str) and '\0' in v)):
                 broken = True
                 continue
             setattr(s, k, v)
-        if broken:
+        if broken and not read_only:
             preserve_broken(CONFIG_PATH)
         s.recent_dirs = recent_folders(s.recent_dirs)
         if data and 'tour_shown' not in data:     # 从旧版升级的老用户：不弹新手引导
@@ -468,7 +307,7 @@ class Settings:
                     setattr(s, key, secure_store.unprotect(blob).decode('utf-8'))
                 except (OSError, ValueError, TypeError):
                     s._locked.add(key)   # 当前用户解不开，保存别的设置也要保留原件
-        if migrate and secure_store.available():
+        if migrate and not read_only and secure_store.available():
             try:
                 # 只替换这两个值，其他旧字段保持原样。旧版保存设置也会保留 extra。
                 out = dict(data, extra=old_extra)
@@ -479,6 +318,9 @@ class Settings:
                 logging.getLogger(__name__).warning('网络设置未能加密，保留原文件：%s', e)         # 以后用户自己改成 4 的不再动
         s.fragment_threads = min(max(int(s.fragment_threads or 8), 1), 16)
         s.connections = min(max(int(s.connections or 8), 1), 32)
+        s.parse_gap = min(max(int(s.parse_gap or 0), 0), MAX_PARSE_GAP)
+        if s.keep_parsed not in KEEP_PARSED:
+            s.keep_parsed = 1440
         return s
 
     def save(self):

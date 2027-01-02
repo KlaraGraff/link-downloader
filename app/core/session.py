@@ -6,7 +6,7 @@ import os
 import re
 import time
 import urllib.parse
-from .. import bilibili, fastdl, fragfix, core
+from .. import bilibili, douyin_source, fastdl, fragfix, human_check, core
 
 
 def ydl_opener(ydl):
@@ -45,6 +45,34 @@ def pick_fast_urls(info, format_ids, ydl, is_cancelled=None):
 page_fetch = None       # 用真的浏览器打开网页拿源码的函数（见 extractors.page_fetch），启动时由界面放进来
 
 
+WRITE_BACK = os.name == 'nt'        # Windows 上照原样写回用户选的 cookies.txt，别处只读
+
+
+def _own_file(ydl, before, stopped):
+    """用户自己选的 cookies.txt，yt-dlp 关闭时会写回去：网站换了新的，下次还能用。我们另外放进会话的（软件里的登录、网页里验证来的）、
+    这一次特意不带的，都不能动到那个文件。stopped：迟到的旧会话，不能覆盖暂停后新导入的登录"""
+    jar = ydl.cookiejar
+
+    def spots(cookies):
+        return {(c.domain, c.path, c.name): c for c in cookies}
+    now = spots(jar)
+    ours = {k for k in {*before, *now} if before.get(k) is not now.get(k)}
+
+    def save():
+        if stopped and stopped():
+            return
+        out = type(jar)(jar.filename)
+        left = ours | getattr(jar, 'ours', set())       # 解析到一半才放进来的也算（human_check.sent）
+        for c in {**spots(jar), **dict.fromkeys(left), **{k: before[k] for k in left if k in before}}.values():
+            if c is not None:
+                out.set_cookie(c)
+        try:
+            out.save()
+        except OSError as e:            # 只读的、正被别的程序占着：解析好的照样能用
+            logging.getLogger(__package__).warning('你选的 cookies.txt 写不回去：%s', type(e).__name__)
+    ydl.save_cookies = save
+
+
 def new_ydl(opts, cookies=()):
     """cookies：只给这一次用的额外 Cookie（网页嗅探到的资源，带着浏览器里那个页面的 Cookie）。"""
     y = core.yt()
@@ -56,8 +84,7 @@ def new_ydl(opts, cookies=()):
     from_browser = opts.pop(core._BROWSER_KEY, None)
     no_login = opts.pop(core._NO_LOGIN_KEY, ())
     ydl = y.YoutubeDL(opts, auto_init=False)
-    # yt-dlp 关闭时会把所有 Cookie 写回用户选的 cookies.txt，下面加进来的已保存登录就成了明文。这个文件只读不写。
-    ydl.save_cookies = lambda: None
+    before = {(c.domain, c.path, c.name): c for c in ydl.cookiejar} if opts.get('cookiefile') else None
     try:
         if hasattr(y.extractors, 'check_patch'):
             y.extractors.check_patch('urlopen')
@@ -73,6 +100,12 @@ def new_ydl(opts, cookies=()):
     if no_login:
         for c in core._site_cookies(ydl, no_login):
             ydl.cookiejar.clear(c.domain, c.path, c.name)
+    human_check.fill(ydl.cookiejar)
+    if before is not None and not WRITE_BACK:
+        # 几个会话同时写会截断文件，网站新给的登录也会以明文留在里面：只读不写
+        ydl.save_cookies = lambda: None
+    elif before is not None:
+        _own_file(ydl, before, opts.get('vd_reparse_stop'))
     return ydl
 
 
@@ -133,18 +166,19 @@ def _patch_urlopen(ydl):
     2. 下载时（有 vd_frag 参数）连接卡死：第一次 10 秒没有数据就重来，同一片再卡住才多等。一律等 20 秒的话，
     分片的视频碰上不稳的网络，进度条窜一节、停 20 秒、再窜一节。"""
     from yt_dlp.networking import Request
-    from yt_dlp.networking.exceptions import RequestError
+    from yt_dlp.networking.exceptions import HTTPError, RequestError
     send = ydl.urlopen
     if not callable(send):
         raise TypeError('urlopen 不可用')
-    send = _bili_name(send)
     asked = collections.Counter()
     downloading = ydl.params.get('vd_frag') is not None
     stop = ydl.params.get('vd_cancel')
     manifests = ydl.params.get('vd_manifests')
     stop_http = ydl.params.get('vd_cancel_http')  # 所有请求都能马上停：没有回应的服务器要等 10 到 20 秒才超时
+    extras = stop_http and ydl.params.get('skip_download') and ydl.params.get('writesubtitles')
     # 过期重解析的等待由调用方打断，旧解析器返回后不能发起后续请求。
     stop_request = ydl.params.get('vd_reparse_stop') or stop_http
+    send = douyin_source.wrap(_bili_name(send), lambda: bool(stop_request and stop_request()))
 
     def urlopen(req):
         if stop_request and stop_request():
@@ -176,19 +210,27 @@ def _patch_urlopen(ydl):
         req.extensions['legacy_ssl'] = True
         return send(req)
 
+    def open_download(req):
+        # 分片、清单和单独下载的字幕只看错误状态。暂停后等候方可能已经退出，在请求线程关闭。
+        try:
+            return urlopen(req)
+        except HTTPError as e:
+            e.close()
+            raise
+
     def interruptible(req):
         state = fragfix.requesting_fragment()
-        fragment = stop and state
+        stop_fragment = stop if state else None   # 安卓只传 vd_cancel_http，不能用这个回调判断是否正在下分片
         pace = state.pace if state else ydl.params.get('vd_pace')       # 后一种是手机剪一段（bridge_clip._clip_reader）
         req = Request(req) if isinstance(req, str) else req
-        if (manifests and not fragment and isinstance(req, Request) and req.method == 'GET' and 'Range' not in req.headers
+        if (manifests and not state and isinstance(req, Request) and req.method == 'GET' and 'Range' not in req.headers
                 and (req.url in manifests or fragfix.joining())):
-            return _read_manifest(req, urlopen, stop, ydl.params['vd_manifest_retry'])
-        if not (fragment or stop_http):
+            return _read_manifest(req, open_download, stop, ydl.params['vd_manifest_retry'])
+        if not (stop_fragment or stop_http):
             return urlopen(req)
 
         def stopped():
-            return (stop_http and stop_http()) or (fragment and stop())
+            return (stop_http and stop_http()) or (stop_fragment and stop_fragment())
         if stopped():
             raise fastdl.Cancelled()
         on_stall, began = pace and ydl.params.get('vd_on_stall'), time.monotonic()
@@ -197,10 +239,12 @@ def _patch_urlopen(ydl):
             if on_stall and pace.silent(began):
                 on_stall()
             return stopped()
-        response = fastdl.cancellable(lambda: urlopen(req), waiting, lambda r: r.close())
+
+        connect = open_download if state or extras else urlopen
+        response = fastdl.cancellable(lambda: connect(req), waiting, lambda r: r.close())
         if not isinstance(req, Request):
             return fastdl.InterruptibleResponse(response, stopped)
-        again, size = fastdl.continuation(req, response, urlopen) if pace else (None, 0)
+        again, size = fastdl.continuation(req, response, connect) if pace else (None, 0)
         if pieces := fastdl.in_pieces(req, response, urlopen):
             response, again, size = pieces, None, 0
         return fastdl.InterruptibleResponse(response, stopped, again, pace, size, on_stall)

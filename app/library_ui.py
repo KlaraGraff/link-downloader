@@ -7,6 +7,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -16,18 +17,19 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QCheckBox, QGridLayout, QLabel, QSizePolicy, QWidget
 
-from . import details, icons, ui
+from . import details, icon_motion, icons, ui
 from .config import DATA, ffmpeg_executable
 from .theme import c
-from .widgets import compose_thumb
+from .widgets import LinkPress, compose_thumb
 
 _NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 _IMAGES = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif', '.bmp')
+_BOOKS = ('.txt', '.epub')
 
 
 def probe(path):
     """从文件里读分辨率、编码、时长……（details.rows 的 media）。图文文件夹、读不出来的返回空的。"""
-    if path and os.path.splitext(path)[1].lower() == '.txt':
+    if path and path.lower().endswith(_BOOKS):
         return {}
     ff = ffmpeg_executable('ffprobe')
     if not os.path.isfile(path or '') or not os.path.isfile(ff) or os.path.splitext(path)[1].lower() in _IMAGES[:4]:
@@ -95,18 +97,31 @@ class LibraryCovers(QObject):
     def _work(self, key, rec, meta):
         img = None
         try:
-            path = os.path.join(CACHE, key + '.jpg')
-            img = QImage(path) if os.path.isfile(path) else None
-            if img is None or img.isNull():
-                raw = self._find(rec, meta)
-                img = compose_thumb(raw, COVER_W, COVER_H) if raw is not None and not raw.isNull() else None
-                if img is not None:
-                    os.makedirs(CACHE, exist_ok=True)
-                    img.convertToFormat(QImage.Format_RGB32).save(path + '.tmp', 'JPG', 88)
-                    os.replace(path + '.tmp', path)
+            img = self.read_image(key, rec, meta)
         except Exception as fallback:  # noqa: BLE001 - 没有封面就显示图标
             logging.getLogger(__name__).info('缓存视频库封面失败：%s', type(fallback).__name__)
         self._made.emit(key, img)
+
+    def read_image(self, key, rec, meta):
+        """后台共用的本地封面缓存。侧栏不传 thumb，缺少本地素材时不会请求网络。"""
+        path = os.path.join(CACHE, key + '.jpg')
+        if os.path.isfile(path):
+            cached = QImage(path)
+            if not cached.isNull():
+                return cached
+        raw = self._find(rec, meta)
+        if raw is None or raw.isNull():
+            return None
+        img = compose_thumb(raw, COVER_W, COVER_H)
+        # 视频库和侧栏可能同时请求这张图，分开写入，避免相互覆盖临时文件。
+        try:
+            os.makedirs(CACHE, exist_ok=True)
+            tmp = f'{path}.{threading.get_ident()}.tmp'
+            if img.convertToFormat(QImage.Format_RGB32).save(tmp, 'JPG', 88):
+                os.replace(tmp, path)
+        except OSError as exc:
+            logging.getLogger(__name__).info('写入封面缓存失败：%s', type(exc).__name__)
+        return img
 
     def _find(self, rec, meta):
         url, path = meta.get('thumb') or '', rec.get('filepath') or ''
@@ -119,7 +134,7 @@ class LibraryCovers(QObject):
             img = QImage(path)
             if not img.isNull():
                 return img
-        if os.path.isfile(path) and not path.lower().endswith('.txt'):
+        if os.path.isfile(path) and not path.lower().endswith(_BOOKS):
             img = self._from_video(path, meta)
             if img is not None:
                 return img
@@ -206,9 +221,12 @@ class VideoCard(QWidget):
 
     def enterEvent(self, e):
         self.more.setVisible(self.pick.isHidden())
+        if self.exists and self.pick.isHidden():
+            icon_motion.start(self, 'play_circle')
         self.update()
 
     def leaveEvent(self, e):
+        icon_motion.stop(self)
         self.more.hide()
         self.unsetCursor()
         self.update()
@@ -252,7 +270,8 @@ class VideoCard(QWidget):
             p.drawText(r, int(Qt.AlignCenter), '文件已不在原位置')
         elif self.underMouse() and self.pick.isHidden():
             p.fillRect(r, QColor(0, 0, 0, 60))
-            icons.paint(p, 'play_circle', QRectF(r.center().x() - 22, r.center().y() - 22, 44, 44), QColor(255, 255, 255, 240), 1.4)
+            icon_motion.paint(self, p, 'play_circle', QRectF(r.center().x() - 22, r.center().y() - 22, 44, 44),
+                              QColor(255, 255, 255, 240), 1.4)
         n, dur = self.rec.get('count') or 0, self.meta.get('dur') or 0
         badge = f'{n} 张' if n else details.length(dur) if dur else ''
         if badge:
@@ -399,7 +418,7 @@ class DetailsDialog(ui.Dialog):
             a.setObjectName('meta')
             a.setContentsMargins(0, 2, 0, 0)        # 字比右边的小，往下一点才齐
             self.grid.addWidget(a, i, 0, Qt.AlignTop)
-            b = _Value(value, kind == 'url')
+            b = _Value(value, kind == 'url', self.win.notify)
             b.setObjectName('rowLabel' if kind != 'long' else 'dialogText')
             self.grid.addWidget(b, i, 1)
             a.show()                # 窗口已经开着时后加的控件默认是藏着的，下面算高度会当它不存在
@@ -434,7 +453,7 @@ class _Value(QLabel):
     """详细信息里的一项内容。没有空格的长链接、长路径 QLabel 不会换行，右边会被切掉：显示时在分隔符后面、很长的一串中间
     放上零宽空格，复制时再去掉（不去掉的话，粘贴出来的路径、网址看着一样却打不开）。"""
 
-    def __init__(self, text, link=False):
+    def __init__(self, text, link=False, notify=None):
         shown = re.sub(r'([\\/?&=%_]|(?:(?![\\/?&=%_])[!-~]){24})', '\\1\u200b', text)
         super().__init__(f'<a href="{html.escape(text)}" style="color:{c("accent").name()}">{html.escape(shown)}</a>' if link else shown)
         self.value, self.link = text, link
@@ -442,7 +461,16 @@ class _Value(QLabel):
         self.setTextInteractionFlags(Qt.TextBrowserInteraction if link else Qt.TextSelectableByMouse)
         self.setWordWrap(True)
         self.setMinimumWidth(10)
-        self.linkActivated.connect(lambda url: QDesktopServices.openUrl(QUrl(url)))
+        if link:
+            self.setToolTip('点一下打开，长按或右键复制完整链接')
+            self.linkActivated.connect(lambda url: QDesktopServices.openUrl(QUrl(url)))
+
+            def copy_link():
+                self._copy(True)
+                if notify:
+                    notify('已复制链接')
+
+            LinkPress(self, copy_link, lambda: self.linkActivated.emit(self.value))
 
     def _copy(self, all_=False):
         QGuiApplication.clipboard().setText(self.value if all_ else self.selectedText().replace('\u200b', ''))

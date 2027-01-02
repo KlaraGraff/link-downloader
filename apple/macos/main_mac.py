@@ -31,6 +31,22 @@ def _prepare_core() -> None:
         core_policy.enforce_core_update_disabled(core_update)
 
 
+def _prepare_data() -> str | None:
+    """Apply a staged import before anything opens the data, as upstream `main.py` does. Returns what to tell the user."""
+    from app.legacy_data import prepare_data
+
+    try:
+        return prepare_data()
+    except OSError:
+        from PySide6.QtWidgets import QApplication, QMessageBox
+
+        from app import APP_NAME
+
+        app = QApplication(sys.argv)  # noqa: F841
+        QMessageBox.critical(None, APP_NAME, "暂时无法安全打开数据目录。请检查文件是否被占用、磁盘空间和写入权限，再重新打开软件。")
+        raise SystemExit(1) from None
+
+
 def _diagnostics(urls: list[str]) -> list[str]:
     """Keep diagnostic fields useful without echoing user URLs, titles or errors."""
     from app import config, core, core_update
@@ -163,11 +179,12 @@ def main() -> None:
     instance = MacSingleInstance()
     try:
         if instance.primary:
+            notice = _prepare_data()
             _prepare_core()
             bootstrap.install_gui_adapters()
             from app.gui import run
 
-            run(instance)
+            run(instance, startup_notice=notice)
     finally:
         instance.close()
 

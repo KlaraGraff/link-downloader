@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import queue
 import weakref
@@ -730,6 +731,43 @@ def _set_sparse(f):
     return bool(k32.DeviceIoControl(msvcrt.get_osfhandle(f.fileno()), 0x900C4, None, 0, None, 0, ctypes.byref(n), None))
 
 
+def _local_disk(path):
+    import ctypes
+    return ctypes.WinDLL('kernel32').GetDriveTypeW(os.path.splitdrive(os.path.abspath(path))[0] + os.sep) == 3
+
+
+def _check_room(path, size):
+    """盘里放不下就一开始说。稀疏文件撑多大都行，不先看的话要等下到一半、真的写满了才知道。
+    只看电脑自己的硬盘：网络盘报的剩余空间不一定准（有的报的是系统盘的），不拿它来拦"""
+    if sys.platform != 'win32' or not _local_disk(path):
+        return
+    try:
+        free = shutil.disk_usage(os.path.dirname(os.path.abspath(path))).free
+    except OSError:
+        return
+    if free < size:
+        raise OSError(errno.ENOSPC, '磁盘空间不足')
+
+
+def _grow(f, size):
+    """把文件撑到 size 这么大，后面先不写。Windows 上 Python 的 truncate 是一块一块地写零，标成稀疏的也照样写：
+    1 GB 要写二十几万次，保存在 NAS 上时几个 GB 要在 0% 停几十分钟，点取消也要等它写完（DL-97）"""
+    if sys.platform != 'win32':
+        f.truncate(size)
+        return
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    k32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    f.flush()
+    if not k32.SetFileInformationByHandle(msvcrt.get_osfhandle(f.fileno()), 6, ctypes.byref(ctypes.c_longlong(size)), 8):     # FileEndOfFileInfo
+        code = ctypes.get_last_error()
+        if code in (39, 87, 112, 223):      # 放不下、文件太大
+            raise ctypes.WinError(code)
+        f.truncate(size)                    # 有的 NAS 不认这个办法：用原来的，慢，但是能下
+
+
 def _strong_tag(resp):
     tag = _header(resp, 'ETag').strip()
     return tag if len(tag) >= 2 and tag.startswith('"') and tag.endswith('"') else ''
@@ -990,7 +1028,12 @@ class FastDownloader:
             # 单连接留下的前缀没有进度文件，先对过内容才能补齐。
             segs = [_Seg(0, self.total, size)]
             if self.adopt_partial and 0 < size < self.total and self._matches(segs):
-                os.truncate(self.path, self.total)
+                with open(self.path, 'r+b') as f:
+                    sparse = _set_sparse(f)
+                    _grow(f, self.total)
+                if not sparse:              # 和从头下的一样：从前往后一小段一小段地下
+                    cut = min((size // FRONT_CHUNK + 1) * FRONT_CHUNK, self.total)
+                    segs = [_Seg(0, cut, size)] + [_Seg(a, min(a + FRONT_CHUNK, self.total)) for a in range(cut, self.total, FRONT_CHUNK)]
                 return segs
             return None
         try:
@@ -1127,10 +1170,11 @@ class FastDownloader:
             if self.state_path and (os.path.lexists(self.state_path) or
                                     (os.path.lexists(self.path) and (os.path.islink(self.path) or os.path.getsize(self.path)))):
                 park_partial(self.path, self.state_path)
+            _check_room(self.path, total)
             with open(self.path, 'xb' if self.bind_part else 'wb') as f:
                 self.check_part(f, create=True)
                 sparse = _set_sparse(f)
-                f.truncate(total)
+                _grow(f, total)
             n = max(1, min(self.connections, total // self.min_split or 1))
             part = total // n
             if not sparse and part > FRONT_CHUNK:       # 往后面写之前系统要把中间全填上零：从前往后一小段一小段地下，就不用填

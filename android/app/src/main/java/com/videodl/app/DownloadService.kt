@@ -23,7 +23,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-/** 前台服务：有下载任务（视频、网盘、软件的新版安装包）时保持运行（切到后台、锁屏都继续下载），通知栏显示汇总进度。 */
+/** 前台服务：有下载任务（视频、网盘、软件的新版安装包）、在抓评论时保持运行（切到后台、锁屏都继续下载），通知栏显示汇总进度。 */
 class DownloadService : Service() {
     companion object {
         private const val ONGOING_ID = 1
@@ -51,7 +51,8 @@ class DownloadService : Service() {
         }
 
         private fun working(video: Boolean) =
-            video || PanEngine.activeCount > 0 || PanEngine.retrying || CloudKeepAlive.active || AppUpdate.active
+            video || DownloadRepo.waiting() > 0 || DownloadRepo.comments() != null ||
+                PanEngine.activeCount > 0 || PanEngine.retrying || CloudKeepAlive.active || AppUpdate.active
 
         fun keepRunning(ctx: Context) {
             if (!running && (working(DownloadRepo.tasks.any { it.active }) || NetGuard.holding)) start(ctx)
@@ -162,7 +163,10 @@ object Notifier {
         if (active.isEmpty() && pan.isEmpty() && AppUpdate.active) return updateProgress(ctx)
         if (active.isEmpty() && pan.isEmpty() && CloudKeepAlive.active) return cloudProgress(ctx)
         if (active.isEmpty() && pan.isEmpty() && NetGuard.holding) return heldProgress(ctx)
+        val parsing = if (active.isEmpty() && pan.isEmpty() && !PanEngine.retrying) DownloadRepo.waiting() else 0
+        if (active.isEmpty() && pan.isEmpty() && !PanEngine.retrying && parsing == 0) DownloadRepo.comments()?.let { return commentProgress(ctx, it) }
         val title = when {
+            parsing > 0 -> "正在解析，还有 $parsing 个"
             active.isEmpty() && pan.isEmpty() -> if (PanEngine.retrying) "下载断了，等一下自己再试" else "准备下载…"
             pan.isEmpty() && active.size == 1 -> active[0].title
             pan.isEmpty() -> "正在下载 ${active.size} 个视频"
@@ -171,12 +175,15 @@ object Notifier {
             else -> "正在下载 ${active.size} 个视频、${pan.size} 个网盘文件"
         }
         val one = if (pan.isEmpty()) active.singleOrNull() else null
+        val book = one?.takeIf { it.option.kind == "text" && it.status == TaskStatus.RUNNING }       // 小说没有大小，写读到第几章
         val text = when {
+            parsing > 0 -> "隔一会儿解析一个，免得被网站拦住"
+            book != null -> book.stage.ifEmpty { "正在连接…" }
             one?.status == TaskStatus.MERGING -> "合并音视频" + postText(one.postProgress, one.postLeft).ifEmpty { "…" }
-            one?.status == TaskStatus.CONVERTING -> (if (one.stage == "转成 GIF") "转成 GIF" else "转换为 MP4") +
+            one?.status == TaskStatus.CONVERTING -> one.conversionLabel +
                 postText(one.postProgress, one.postLeft).ifEmpty { "…" }
             one?.status == TaskStatus.BURNING -> "生成弹幕版 ${(one.progress * 100).toInt()}%"
-            one?.status == TaskStatus.SAVING -> "保存到下载文件夹…"
+            one?.status == TaskStatus.SAVING -> "正在保存文件…"
             one?.status == TaskStatus.FINISHING -> "正在收尾…"
             else -> listOfNotNull(
                 if (total > 0) doneOf(done, total) else if (done > 0) "已下 ${fmtSize(done)}" else null,
@@ -184,13 +191,13 @@ object Notifier {
                 active.count { it.status == TaskStatus.BURNING }.takeIf { it > 0 }?.let { "$it 个正在生成弹幕版" },
             ).joinToString("  ·  ").ifEmpty { "等待中" }
         }
-        val pct = if (one?.status == TaskStatus.BURNING) (one.progress * 100).toInt()
+        val pct = if (one != null && (book != null || one.status == TaskStatus.BURNING)) (one.progress * 100).toInt()
                   else if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else 0
         return NotificationCompat.Builder(ctx, CH_PROGRESS)
             .setSmallIcon(R.drawable.ic_stat_download)
             .setContentTitle(title)
             .setContentText(text)
-            .setProgress(100, pct, total <= 0)
+            .setProgress(100, pct, total <= 0 && book == null)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
@@ -255,6 +262,18 @@ object Notifier {
             .build()
     }
 
+    /** 只在抓评论时的通知 */
+    private fun commentProgress(ctx: Context, job: CommentJob): Notification = NotificationCompat.Builder(ctx, CH_PROGRESS)
+        .setSmallIcon(R.drawable.ic_stat_download)
+        .setContentTitle(("正在抓评论 · " + job.title).removeSuffix(" · "))
+        .setContentText(job.status)
+        .setProgress(100, (job.frac * 100).toInt(), false)
+        .setOngoing(true)
+        .setOnlyAlertOnce(true)
+        .setSilent(true)
+        .setContentIntent(openApp(ctx))
+        .build()
+
     /** 只在下载软件的新版安装包时的通知 */
     private fun updateProgress(ctx: Context): Notification {
         val u = AppUpdate
@@ -275,6 +294,9 @@ object Notifier {
     }
 
     private const val UPDATE_ID = 9002
+    private const val STOP_ID = 9003
+    private const val STOP_TAG = "stop "        // 后面接着是哪个网站：各说各的。网盘、云盘下完的通知，编号可能正好也是 9003，回到软件里要收的不是它
+    const val ACTION_STOPPED = "com.videodl.app.PARSE_STOPPED"
 
     private fun openUpdate(ctx: Context): PendingIntent = PendingIntent.getActivity(
         ctx, UPDATE_ID, Intent(ctx, MainActivity::class.java).setAction(AppUpdate.ACTION_INSTALL).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
@@ -296,6 +318,30 @@ object Notifier {
         .setAutoCancel(true))
 
     fun cancelUpdateReady(ctx: Context) = NotificationManagerCompat.from(ctx).cancel(UPDATE_ID)
+
+    /** 一次解析很多个，[site] 要人机验证、说太频繁，后面的都先停着了。正看着 App 的不用发，页面上写着 */
+    fun parseStopped(ctx: Context, site: String, text: String, news: Boolean) {
+        val shown = NotificationManagerCompat.from(ctx)
+        val tag = STOP_TAG + site
+        if (!news && shown.activeNotifications.none { it.tag == tag }) return       // 只是停住的个数变了，用户已经把通知划掉了
+        val now = android.app.ActivityManager.RunningAppProcessInfo().also(android.app.ActivityManager::getMyMemoryState)
+        if (now.importance <= android.app.ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) return
+        ensureChannels(ctx)         // 装好以后还没下载过东西的，还没有建
+        notify(ctx, STOP_ID, tag, NotificationCompat.Builder(ctx, CH_RESULT)
+            .setSmallIcon(R.drawable.ic_stat_download)
+            .setContentTitle("解析先停住了")
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentIntent(PendingIntent.getActivity(
+                ctx, STOP_ID, Intent(ctx, MainActivity::class.java).setAction(ACTION_STOPPED).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+            .setOnlyAlertOnce(!news)
+            .setAutoCancel(true))
+    }
+
+    fun cancelParseStopped(ctx: Context) = NotificationManagerCompat.from(ctx).run {
+        activeNotifications.forEach { n -> n.tag?.takeIf { it.startsWith(STOP_TAG) }?.let { cancel(it, STOP_ID) } }
+    }
 
     /** 只在上传到谷歌云盘（或者等着在浏览器里授权登录）时的通知 */
     private fun cloudProgress(ctx: Context): Notification {
@@ -355,10 +401,12 @@ object Notifier {
 
     private fun post(ctx: Context, task: DownloadTask, b: NotificationCompat.Builder) = notify(ctx, 1000 + task.id.toInt(), b)
 
-    private fun notify(ctx: Context, id: Int, b: NotificationCompat.Builder) {
+    private fun notify(ctx: Context, id: Int, b: NotificationCompat.Builder) = notify(ctx, id, null, b)
+
+    private fun notify(ctx: Context, id: Int, tag: String?, b: NotificationCompat.Builder) {
         if (!NotificationManagerCompat.from(ctx).areNotificationsEnabled()) return
         try {
-            NotificationManagerCompat.from(ctx).notify(id, b.build())
+            NotificationManagerCompat.from(ctx).notify(tag, id, b.build())
         } catch (_: SecurityException) {
             // 用户没给通知权限：不提醒，不影响下载
         }

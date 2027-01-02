@@ -118,6 +118,11 @@ def fmt_bytes(n):
     return ''
 
 
+def batch_title(title, names):
+    """一次加进去好几个的，写「名字 等 N 项」。分享的名字自己就是「名字 等 5 项」的，那一段换掉，不写两遍"""
+    return f'{re.sub(" 等 [0-9]+ 项$", "", title or "") or names[0]} 等 {len(names)} 项'
+
+
 def error_code(error):
     """仅兼容上一个版本的引擎和没有编号的旧回复。未知的新编号也不能按文字猜。"""
     if code := getattr(error, 'code', ''):
@@ -198,7 +203,7 @@ class Engine(QObject):
             os.makedirs(DATA_DIR, exist_ok=True)
             added = extra_env() if extra_env else None
             env = {**os.environ, **added} if added else None
-            self.proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 [exe, '-data', DATA_DIR, '-download', download_dir, '-app-version', APP_VERSION],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -207,10 +212,28 @@ class Engine(QObject):
             return
         self._stopping = False
         self.error = ''
-        self._outgoing = queue.SimpleQueue()
-        threading.Thread(target=self._write_stdin, args=(self.proc, self._outgoing), daemon=True, name='pan-in').start()
-        threading.Thread(target=self._read_stdout, args=(self.proc,), daemon=True, name='pan-out').start()
-        threading.Thread(target=self._read_stderr, args=(self.proc,), daemon=True, name='pan-log').start()
+        outgoing = queue.SimpleQueue()
+        with self._lock:
+            # 进程刚退出就点重试时，旧读线程可能还没读完。先叫醒原来的写线程。
+            if self._outgoing is not None:
+                self._disconnect_locked()
+            self.proc, self._outgoing = proc, outgoing
+
+        def worker(name, pipe, action, *args):
+            def run():
+                try:
+                    action(proc, *args)
+                finally:
+                    # 在用管道的线程里关，避免界面线程等待读写。
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            threading.Thread(target=run, daemon=True, name=name).start()
+
+        worker('pan-in', proc.stdin, self._write_stdin, outgoing)
+        worker('pan-out', proc.stdout, self._read_stdout)
+        worker('pan-log', proc.stderr, self._read_stderr)
 
     def retry(self, download_dir):
         if self._stopping:
@@ -225,12 +248,13 @@ class Engine(QObject):
         self.start(download_dir)
 
     def stop(self, timeout=7.5):
-        """引擎约 6 秒收尾。发命令、等进程和回收都共用同一个时限。"""
+        """引擎约 6 秒收尾。发命令、等进程和回收都共用同一个时限。
+        迅雷的网页由引擎来叫停：正在转存的那个文件到底发出去没有，它要听到了才能记下来。"""
         self._stopping = True
-        self._cancel_web_reads()
         self.alive = False
         p = self.proc
         if p is None or p.poll() is not None:
+            self._cancel_web_reads()
             return
         end = time.monotonic() + timeout
         try:
@@ -243,6 +267,8 @@ class Engine(QObject):
             log.warning('网盘解析组件未及时退出')
             p.kill()
             p.wait(timeout=max(0, end - time.monotonic()))
+        finally:
+            self._cancel_web_reads()
 
     def _clear_progress(self):
         self.alive = self.tasks_loaded = False
@@ -332,18 +358,19 @@ class Engine(QObject):
         self._send({'id': 0, 'method': 'cancel', 'params': {'request': rid}})
 
     def _send(self, msg):
-        p, outgoing = self.proc, self._outgoing
-        if p is None or outgoing is None or p.poll() is not None:
-            return False
-        timeout = REQUEST_TIMEOUT.get(msg['method'], 90)
-        check_callback = False
-        if msg['method'] == 'saveMagnet':
-            # 与安卓一致，五秒只限制接单。写管道本身卡住时，由引擎拒绝迟到的保存指令。
-            timeout = min(5, timeout)
-            msg['sendBy'] = int((time.time() + timeout) * 1000)
-            check_callback = self.waiting(msg['id'])
-        outgoing.put((msg, time.monotonic() + timeout, check_callback))
-        return True
+        with self._lock:
+            p, outgoing = self.proc, self._outgoing
+            if p is None or outgoing is None or p.poll() is not None:
+                return False
+            timeout = REQUEST_TIMEOUT.get(msg['method'], 90)
+            check_callback = False
+            if msg['method'] == 'saveMagnet':
+                # 与安卓一致，五秒只限制接单。写管道本身卡住时，由引擎拒绝迟到的保存指令。
+                timeout = min(5, timeout)
+                msg['sendBy'] = int((time.time() + timeout) * 1000)
+                check_callback = self.waiting(msg['id'])
+            outgoing.put((msg, time.monotonic() + timeout, check_callback))
+            return True
 
     def _write_stdin(self, proc, outgoing):
         """每次启动独立的一条队列。按顺序写入，卡住时界面仍能超时、退出。"""
@@ -367,16 +394,18 @@ class Engine(QObject):
                 if msg['id']:
                     self._message.emit({'_proc': proc, 'id': msg['id'], 'error': '发送给网盘解析组件失败'})
 
-    def _wake_waiters(self):
-        with self._lock:
-            for ev, box in self._waiters.values():
-                if not ev.is_set():
-                    box['error'] = '网盘解析组件已退出'
-                    ev.set()
+    def _disconnect_locked(self):
+        """持有 _lock 时断开队列，唤醒等答复的线程。已经收到的答复要保留。"""
+        if self._outgoing is not None:
+            self._outgoing.put(None)
+            self._outgoing = None
+        for ev, box in self._waiters.values():
+            if not ev.is_set():
+                box['error'] = '网盘解析组件已退出'
+                ev.set()
 
     # ---------------------------------------------------------------- 读取（后台线程）
     def _read_stdout(self, proc):
-        outgoing = self._outgoing
         try:
             for line in proc.stdout:
                 if proc is not self.proc:
@@ -395,16 +424,19 @@ class Engine(QObject):
                             waiter[1].update(msg)
                             waiter[0].set()
                             continue
+                if msg.get('event') == 'xunleiWeb':
+                    self._web(proc, msg.get('data'))
+                    continue
                 msg['_proc'] = proc
                 self._message.emit(msg)
         except (OSError, ValueError):
             log.exception('读取网盘解析组件输出失败')
         finally:
-            if proc is self.proc:
-                if outgoing is not None:
-                    outgoing.put(None)
-                self._outgoing = None
-                self._wake_waiters()
+            with self._lock:
+                current = proc is self.proc
+                if current:
+                    self._disconnect_locked()
+            if current:
                 if not self._stopping and proc.poll() is None:
                     # 管道断了但进程还活着，不能让旧引擎和重启的引擎争用同一个任务目录。
                     try:
@@ -413,6 +445,24 @@ class Engine(QObject):
                     except (OSError, subprocess.TimeoutExpired) as exc:
                         log.warning('关闭失去联系的网盘解析组件失败: %s', exc)
                 self._message.emit({'event': '_exit', 'data': proc.poll(), '_proc': proc})
+
+    def _web(self, proc, data):
+        """迅雷的网页操作。在读线程里直接办，不经过界面线程：退出时界面在等引擎收尾，这时叫停、回话也要走得通，
+        不然正在转存的那个文件下次永远停在「结果未确认」（X-192）"""
+        if not isinstance(data, dict) or not data.get('id'):
+            return
+        from . import xunlei
+        key = data['id']
+
+        def tell(result):
+            if proc is self.proc:
+                self.call('xunleiWebReply', {'id': key, 'webResult': result})
+            self._web_reads.pop(key, None)      # 先回话再摘掉：反过来的话，正好这时来叫停，会抢在前面说「没有发出去」
+        if data.get('op') == 'cancel':
+            (self._web_reads.get(key) or xunlei.Ask(tell)).cancel()
+        elif not self._stopping:                # 正在退出就不开始了，引擎马上会来叫停
+            ask = self._web_reads[key] = xunlei.Ask(tell)
+            threading.Thread(target=xunlei.execute, args=(data, ask), name='xunlei-web', daemon=True).start()
 
     def _read_stderr(self, proc):
         for line in proc.stderr:
@@ -474,29 +524,6 @@ class Engine(QObject):
             self.tg_scan_progress.emit(data)
         elif ev == 'tgAuthLost':
             self.tg_auth_lost.emit()
-        elif ev == 'xunleiWeb' and isinstance(data, dict) and data.get('id'):
-            from . import xunlei
-            if data.get('op') == 'cancel':
-                stop = self._web_reads.pop(data['id'], None)
-                if stop:
-                    stop.set()
-                return
-            if self._stopping:
-                return
-            stop = self._web_reads[data['id']] = threading.Event()
-            proc = self.proc
-
-            def read():
-                result = xunlei.execute(data, stop)
-                try:
-                    self._message.emit({'_proc': proc, 'event': '_xunleiReply',
-                                        'data': {'id': data['id'], 'webResult': result}})
-                except RuntimeError:     # 退出时窗口已销毁
-                    pass
-            threading.Thread(target=read, name='xunlei-web', daemon=True).start()
-        elif ev == '_xunleiReply':
-            if self._web_reads.pop(data['id'], None) is not None:
-                self.call('xunleiWebReply', {'id': data['id'], 'webResult': data['webResult']})
         elif ev == 'cleanupWarning' and isinstance(data, dict):
             self.cleanup_warning.emit(data)
         elif ev == 'captcha':
@@ -532,9 +559,8 @@ class Engine(QObject):
         self.tasks_changed.emit(list(self.tasks.values()), [])
 
     def _cancel_web_reads(self):
-        for stop in self._web_reads.values():
-            stop.set()
-        self._web_reads.clear()
+        for ask in list(self._web_reads.values()):
+            ask.cancel()
 
     def _on_exit(self, code):
         self._cancel_web_reads()
@@ -542,7 +568,8 @@ class Engine(QObject):
             self._restarts = 0
         self._ready_since = None
         self._clear_progress()
-        self._wake_waiters()
+        with self._lock:
+            self._disconnect_locked()
         for rid in list(self._callbacks):
             cb = self._take(rid)
             if cb is not None:

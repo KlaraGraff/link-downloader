@@ -62,8 +62,11 @@ from .sidebar_widgets import _NavFilter, AccountButton, _SideGrip
 from .update_mixin import UpdateMixin
 from .bili_mixin import BiliMixin
 from .history_page import HistoryPage
+from .favorites import Favorites
+from .favorites_ui import FavoritesPage
 from .sidebar import SidebarMixin
 from .results_page import ResultsPage, PRESETS, AUDIO_PRESETS, PRESET_BY_KEY
+from .kept_results import KeptResults, ParseCache, ResultStore
 
 
 _themed_buttons = ui_kit._themed_buttons
@@ -77,9 +80,6 @@ greeting = greetings.greeting       # 首页问候语：按时间、星期、节
 
 class Bridge(QObject):
     """后台线程 → 界面线程。"""
-    parsed = Signal(int, object)
-    parse_failed = Signal(int, object, str)      # (卡片, explain.Why, 原始报错)
-    expanded = Signal(int, object)
     task_updated = Signal(object)
     log = Signal(str, str)
     collection_loaded = Signal(int, object, str)
@@ -87,7 +87,6 @@ class Bridge(QObject):
     core_ready = Signal(str)             # 新内核已经下载好，重启后生效
     core_latest = Signal()               # 查过了，内核已经是最新版本
     core_retry = Signal(str)             # 「更新内核后重试」下载完成（参数是错误信息，空 = 成功）
-    parse_status = Signal(int, str)      # 解析前的准备工作（如下载 YouTube 组件）显示在卡片上
     ui_call = Signal(object)             # 后台线程干完活，把一个函数交回界面线程执行
     app_update = Signal(object)
 
@@ -98,7 +97,7 @@ def _page_fetch(url, marks):
     return webpage.fetch(url, marks)
 
 
-class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMixin, HistoryPage, SidebarMixin, ResultsPage, QMainWindow):
+class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMixin, HistoryPage, SidebarMixin, KeptResults, ResultsPage, QMainWindow):
     def __init__(self, instance=None):
         super().__init__()
         # 在各页实际构建时才赋值。这里仅声明，不提前改变 hasattr 或 getattr 的结果。
@@ -128,6 +127,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.nav_new: NavItem
         self.nav_search: NavItem
         self.nav_tasks: NavItem
+        self.nav_favorites: NavItem
         self.nav_hist: NavItem
         self.navs: dict
         self.side_lists: QWidget
@@ -144,8 +144,10 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
 
         # 解析、输入和剪贴板
         self.res_label: ElidedLabel
-        self.parse_status: QLabel
+        self.parse_status: ShrinkLabel
         self.retry_btn: QPushButton
+        self.hold_btn: QPushButton
+        self.batch_quality_btn: QPushButton
         self.download_all_btn: QPushButton
         self.parse_head: QWidget
         self.parse_stack: QStackedWidget
@@ -153,6 +155,28 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.greeting: QLabel
         self.hero_slot: QVBoxLayout
         self.back_chip: Chip
+        self.kept_btn: Chip
+        self.kept_bar: QWidget
+        self._kept: ResultStore
+        self.favorites: Favorites
+        self._parsed: ParseCache
+        self._kept_io: ThreadPoolExecutor
+        self._kept_order: tuple | None
+        self._kept_bad: set
+        self._kept_again: float
+        self._kept_opening: list
+        self._kept_done: bool
+        self._repicked: set
+        self._parse_gate: threading.Lock
+        self._kept_last: list
+        self._kept_older: list
+        self._kept_heads: dict
+        self._asked: int
+        self._busy_run: dict
+        self._passed: dict
+        self._stopped: dict
+        self._stop_note: str
+        self._one: object
         self.res_list: QVBoxLayout
         self.res_scroll: ui.SmoothScrollArea
         self.dock_slot: QVBoxLayout
@@ -173,6 +197,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
 
         # 下载和历史
         self.tasks_status: ElidedLabel
+        self.task_scroll: ui.SmoothScrollArea
         self.task_list: QVBoxLayout
         self.tasks_empty: QWidget
         self.hist_count: QLabel
@@ -202,6 +227,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.tg_status: dict
         self._tg_proxy: str
         self._tg_picker: ui.Modal | None
+        self._dy_fav_loading: object | None = None
+        self._dy_fav_dialog: ui.Modal | None = None
         self.cloud: object | None
         self.cloud_drive: object | None
         self.chip_cloud: Chip | None
@@ -238,6 +265,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._direct_request = 0    # 只接受最近一次复制直链的核验结果
         self._comment_dialogs = []  # 开着的、转到后台还在抓的「抓取评论」窗口
         self._next_token = 1
+        self._latest_submission = None
         self.task_views = {}        # task.id -> TaskView（下载页）
         self.task_lines = {}        # task.id -> TaskView（解析结果卡片里）
         self.task_row = {}          # task.id -> 解析结果 token
@@ -267,6 +295,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._hist_gen = 0               # 历史页 / 侧边栏的数据在后台查：只用最后一次查询的结果
         self._side_gen = 0
         self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ui-io')    # 查数据库、看文件在不在
+        self._ks_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix='ks-live')
+        self._ks_epoch = 0  # 改过补全授权后，之前提交的作品不能发往新接口
         self._stale_views = set()        # 页面不可见时跳过刷新的任务：切回来时补一次
         self._task_cards = TaskCards(self, TaskView, shiboken6.isValid, defer=defer_hidden(MAC))
         self._render_queue = []          # 等着画内容的解析卡片（一次加入很多链接时分批画）
@@ -277,6 +307,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._failed_seen = set()       # 失败了、用户也看过了的任务：任务栏图标不再为它们变红
         self.page = 'parse'
         self.fresh = False               # 点了「解析新链接」：显示首页，之前的结果暂时收起
+        self.bridge.ui_call.connect(lambda fn: fn())        # 要在下一行之前：它在后台清完上次留下来的，会叫回界面
+        self._kept_init()
         self.settings_panel = None
         self.library_covers = None
         self.search_panel = None
@@ -296,9 +328,6 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             self.history = None
             log.warning('打开下载历史失败: %s', e)
 
-        self.bridge.parsed.connect(self._on_parsed)
-        self.bridge.parse_failed.connect(self._on_parse_failed)
-        self.bridge.expanded.connect(self._on_expanded)
         self.bridge.task_updated.connect(self._on_task_updated)
         self.bridge.log.connect(self._append_log)
         self.bridge.collection_loaded.connect(self._on_collection_loaded)
@@ -306,8 +335,6 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.bridge.core_ready.connect(self._on_core_ready)
         self.bridge.core_latest.connect(self._on_core_latest)
         self.bridge.core_retry.connect(self._on_core_retry)
-        self.bridge.parse_status.connect(self._on_parse_status)
-        self.bridge.ui_call.connect(lambda fn: fn())
         runtime_update.log = self.bridge.log.emit
         self.bridge.app_update.connect(self._on_app_update)
 
@@ -318,7 +345,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._cloud_init()
         self._sniff_init()
         self._parse_timer = QTimer(self, singleShot=True, interval=400)     # 一次解析很多链接时合并刷新
-        self._parse_timer.timeout.connect(self._after_history_change)
+        self._parse_timer.timeout.connect(self._parses_recorded)
         self._side_timer = QTimer(self, singleShot=True)                    # 侧边栏刷新：短时间内的多次合并成一次
         self._side_timer.timeout.connect(self._load_sidebar)
         self._render_timer = QTimer(self, singleShot=True)
@@ -402,7 +429,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         right.addWidget(self.stack, 1)
         root.addLayout(right, 1)
         self.pages = {'parse': self._build_parse_page(), 'tasks': self._build_tasks_page(),
-                      'history': self._build_history_page(), 'log': self._build_log_page()}
+                      'favorites': FavoritesPage(self), 'history': self._build_history_page(), 'log': self._build_log_page()}
         for w in self.pages.values():
             self.stack.addWidget(w)
         self.setCentralWidget(central)
@@ -425,9 +452,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._refresh_sidebar()
         self._go('parse')
 
-    def _bg(self, work, done=None, what=''):
+    def _bg(self, work, done=None, what='', *, pool=None):
         """work() 放到后台线程里跑（查数据库、看文件还在不在、写历史——这些碰到慢盘会卡住界面），
-        跑完把结果交回界面线程：done(结果)。后台只有一条线程，先来的先做。"""
+        跑完把结果交回界面线程：done(结果)。同一个队列里先来的先做。"""
         if getattr(self, '_shutting_down', False):      # 退出时后台线程已经收了，侧边栏的定时刷新还会来一次
             return
 
@@ -439,7 +466,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
                 return
             if done is not None:
                 self.bridge.ui_call.emit(lambda: done(res))
-        self._io.submit(run)
+        (pool or self._io).submit(run)
 
     SIDE_W, SIDE_MIN, SIDE_MAX = 260, 200, 520
 
@@ -452,6 +479,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.stack.setCurrentWidget(self.pages[page])
         for key, n in self.navs.items():
             n.setChecked(key == page)
+        if page == 'favorites':
+            self.pages[page].request('list')
         if page == 'history':
             self._refresh_history()
         self._task_cards.flush()
@@ -555,7 +584,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self.task_list.addWidget(self.tasks_empty)
         self.task_list.addStretch(1)
         lane = ui.SCROLL_LANE           # 和上面的标题左右对齐（见解析结果页的说明）
-        area = scroll_area(centered(col, COLUMN, (24 - lane, 0, 24 - lane, 0)), bar='fluent_center')
+        area = self.task_scroll = scroll_area(centered(col, COLUMN, (24 - lane, 0, 24 - lane, 0)), bar='fluent_center')
         v.addWidget(area, 1)
         if self._task_cards.defer:
             from .task_viewport import TaskViewport
@@ -614,6 +643,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
 
     # ------------------------------------------------------------ 外观
     def notify(self, text, kind='info'):
+        self._latest_submission = None
         self._place_toast()
         self.toast.show_message(text, kind)
 
@@ -729,6 +759,13 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         e.acceptProposedAction()
         self._go('parse')
         self._submit_torrent_files(paths)
+
+    def _insert_download_view(self, view):
+        # 只在新加任务时回到顶部。进度刷新、切换页面时保留用户的阅读位置。
+        self.task_list.insertWidget(0, view)
+        self.tasks_empty.hide()
+        self.task_scroll.stop_scroll()
+        self.task_scroll.verticalScrollBar().setValue(0)
 
     def _add_task_line(self, task, row):
         self._task_cards.add_line(task, row)
@@ -864,7 +901,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
                 todo.append(b)
             elif st['failed']:
                 failed.append(b)
-        return (todo, failed, [r for r in self.rows.values() if r.auto_download and r.state == 'parsing'],
+        return (todo, failed, [r for r in self.rows.values() if r.auto_download and r.state in ('parsing', 'ok')],      # ok：没查到更清楚的，先没下
                 [a for a in self.pan_adding if self.pan.waiting(a.req) and not a.drop])
 
     def _count_unfinished(self, items):
@@ -888,8 +925,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
                 text += '\n图文下到一半的，这次存下的几张也会删掉。'
             if adding:
                 text += f'\n正在添加的 {len(adding)} 批网盘文件不再添加。'
-            if waiting:
-                text += f'\n还在解析的 {len(waiting)} 个照常解析，解析完不再自动下载。'
+            parsing = sum(r.state == 'parsing' for r in waiting)
+            if parsing:
+                text += f'\n还没解析完的 {parsing} 个，解析完不再自动下载。'
+            if len(waiting) > parsing:
+                text += f'\n没查到更高清晰度的 {len(waiting) - parsing} 个，以后查到了也不再自动下载。'
             if any(t.live and t.status == core.RUNNING for t in self.manager.tasks):
                 text += '\n正在录的直播不会停，要停就点它的「结束录制」。'
             if any(t.status == core.MERGING for t in self.manager.tasks):
@@ -903,7 +943,12 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             return
         todo, failed, waiting, adding = self._unfinished()  # 问的时候还在下：按现在的样子重新挑，刚下完的不算
         for row in self.rows.values():                      # 没解析成功的也算：以后点「重试」只解析，不下载
-            row.auto_download = False
+            row.auto_first = False                          # 一条推文里还有没解析出来的视频：出来了也不自己下
+            if row.auto_download:
+                row.auto_download = False
+                if row.state == 'ok':                       # 卡片上写着「查到了再下」
+                    self._render_result(row)
+        self._update_res_label()
         picked = todo + failed * (answer == 'both')
         n = sum(self._count_unfinished(picked)) + len(waiting) + len(adding)
         self._batch_done = whole = stuck = 0    # 剩下的不是下完的，别说「全部下载完成」
@@ -940,7 +985,8 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         self._pan_clear_finished()
 
     def _on_status_changed(self, task, prev):
-        task_events.on_status_changed(self, task, prev, QSystemTrayIcon.Warning)
+        # 按 advance 刚记下的状态处理，下载线程可能已推进到下一步。
+        task_events.on_status_changed(self, task, prev, QSystemTrayIcon.Warning, status=self._prev_status[task.id])
 
     def _first_time_hint(self, task):
         """第一次下到弹幕版（原视频没留）、第一次下到字幕：在任务下面说明一下，以后不再提。一次只说一件，弹幕版先说"""
@@ -958,25 +1004,34 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         key = video_key(task.video.info)
         for r in self.rows.values():
             if r.video and video_key(r.video.info) == key:
-                if r.video is task.video and r.combo is not None and core.is_novel(r.video.info) and r.combo.currentData() != task.option:
-                    self._render_result(r)          # 能看的章数和解析时不一样了：不重画的话，和刚写的记录对不上
-                else:
-                    self._update_badge(r)
+                self._update_badge(r)
         self._refresh_sidebar(300)          # 一批任务同时完成：合并成一次刷新
         if self.page == 'history':
             self._refresh_history()
 
     def _check_all_done(self):
-        if any(t.status in (core.QUEUED, core.RUNNING, core.MERGING) for t in self.manager.tasks):
-            return
         if not self._batch_done:
             return
+        failed = 0
+        for task in reversed(self.manager.tasks):
+            status = task.status
+            if status in (core.QUEUED, core.RUNNING, core.MERGING):
+                return
+            # 多个任务能在同一次界面刷新前写完，等最后一条完成消息也计入总数。
+            if status == core.DONE and self._prev_status.get(task.id) != core.DONE:
+                return
+            failed += status == core.FAILED
+        waiting = [r for r in self.rows.values() if r.auto_download and r.state in ('parsing', 'ok')]
+        stopped = sum(r.held for r in waiting)
+        if any(r.state == 'parsing' and not r.held or r.state == 'ok' and not self._held(r) for r in waiting):     # 排着队一个一个解析、一个一个下：后面还有
+            return
         n, self._batch_done = self._batch_done, 0
-        failed = sum(1 for t in self.manager.tasks if t.status == core.FAILED)
-        msg = f'全部下载完成，共 {n} 个' + (f'，{failed} 个失败' if failed else '')
+        msg = (f'下载完成 {n} 个，列表中还有 {failed} 个失败' if failed else f'全部下载完成，共 {n} 个') + (
+            f'，还有 {len(waiting) - stopped} 个没查到更高的清晰度，先没下' if len(waiting) > stopped else '') + (
+            f'，还有 {stopped} 个先停着，没解析' if stopped else '')
         self.notify(msg, 'ok')
         if self.settings.notify_done and not self.isActiveWindow() and n > 1:
-            self._tray_message('全部下载完成', msg)
+            self._tray_message('下载完成' if failed else '全部下载完成', msg)
         if self.settings.notify_sound:
             try:
                 import winsound
@@ -1146,15 +1201,14 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             self.chip_hdr.setChecked(s.show_hdr)
             self.chip_hdr.blockSignals(False)
             self.chip_hdr.update()
-        if key in ('codec_preference', 'show_hdr'):
+        if key in ('codec_preference', 'show_hdr', 'sub_langs'):
             for row in self.rows.values():
-                if row.state == 'ok':
-                    row.video.options = core.build_options(row.video.info, s.codec_preference, hdr=s.show_hdr)
-                    self._render_result(row)
-        elif key == 'sub_langs':
-            for row in self.rows.values():
+                video = row.before or row.state == 'ok' and row.video           # 正在「再查一次」的，原来的那一份也要重新列：没查成还要用
+                if video and key != 'sub_langs':
+                    core.relist(video, s)
                 if row.state == 'ok':
                     self._render_result(row)
+            self._update_res_label()            # 重画时也许才看到下载那边已经查全了（见 _render_video）：提示条、存着的跟着变
         elif key in ('save_cover', 'save_danmaku', 'save_subs') or (key == 'cloud_upload' and self.chip_cloud):
             chip = {'save_cover': self.chip_cover, 'save_danmaku': self.chip_dm, 'save_subs': self.chip_sub,
                     'cloud_upload': self.chip_cloud}[key]
@@ -1166,6 +1220,11 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
                 self._sync_danmaku()
         elif key in ('burn_danmaku', 'keep_original'):
             self._sync_danmaku()
+        elif key == 'keep_parsed':
+            self._clean_parsed()
+        elif key in ('cookie_mode', 'cookie_browser', 'cookie_file'):      # 换了登录信息的来源，哪些网站变了说不准
+            self.drop_douyin_favorites()
+            self._forget_parsed()
         elif key == 'max_concurrent':
             self.manager._schedule()
         elif key == 'hotkey':
@@ -1189,6 +1248,24 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
                 self.settings_panel.refresh_sites()
         elif key == 'douyin_live':
             core.page_fetch = _page_fetch if s.douyin_live else None
+            if s.douyin_live:                   # 关着的时候解析的，没去找 1440p、4K 和实况图
+                self._forget_parsed('douyin.com')
+        elif key == 'save_data':
+            self._repicked.add('quality')
+            for row in self.rows.values():
+                video = row.video or row.before
+                if self._video_choice(video, row.picked):
+                    row.picked = None
+                if row.state == 'ok' and self._can_set_quality(row):
+                    self._apply_preset(row)
+            self._update_res_label()
+        elif key == 'novel_epub':
+            self._repicked.add('text')
+            for row in self.rows.values():
+                if row.picked in ('txt', 'epub'):       # 正在重新解析的也是
+                    row.picked = None
+                if row.state == 'ok' and core.is_novel(row.video.info):
+                    self._apply_preset(row)
         elif key == 'avatar':
             self._update_account()
             if self.settings_panel is not None:
@@ -1209,6 +1286,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         gap, self._last_tick = now - self._last_tick, now
         if gap > 180:
             self._on_system_resume()
+        self._clean_parsed()
         self._periodic_checks()
 
     def _on_system_resume(self):
@@ -1272,7 +1350,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             if res is not None:
                 self._notify_submitted(res)
 
-        self._submit_text(text, submitted)
+        self._submit_text(text, submitted, homepage=True)  # 用户明确点击首页提示条里的「解析」
 
     def _hide_clip_bar(self):
         self.clip_bar.hide()
@@ -1327,7 +1405,9 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         paused += pc['paused']
         speed += self.pan.total_speed or 0
         now = time.monotonic()
-        if now - self._awake_at > 20 and (speed or any(t.status == core.MERGING for t in running)):
+        # 抓评论、一个一个解析没有速度，也常常要很久
+        if now - self._awake_at > 20 and (speed or any(t.status == core.MERGING for t in running) or self._talks()
+                                          or any(r.state == 'parsing' and not r.held for r in self.rows.values())):
             self._awake_at = now
             proc_job.stay_awake()
         active = n_run + processing + queued
@@ -1360,7 +1440,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         if now - self._greet_checked >= 60:      # 问候语：时段变了才换，一分钟看一次就够
             self._greet_checked = now
             self._refresh_greeting()
-        self.parse_status.setText(summary)
+        self.parse_status.set_full_text(summary)
 
     def _refresh_taskbar(self):
         """任务栏图标上的进度：有在下的就显示总进度；没有了，刚出过错变红，只剩暂停的变黄，都没有就清掉"""
@@ -1422,12 +1502,17 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         active = [t for t in self.manager.tasks if t.status in (core.RUNNING, core.MERGING, core.QUEUED)]
         pc = self._pan_counts()
         n_own, n_ai, talks = len(active) + pc['running'] + pc['queued'], self.ai.pending(), self._talks()
-        if (n_own or n_ai or talks) and not self._force_quit:
+        later = [r for r in self.rows.values() if r.auto_download and r.state == 'parsing']
+        waiting = sum(map(self._stays, later))
+        if (n_own or n_ai or talks or later) and not self._force_quit:
             what = '重启' if self._restart_pending else '退出'
             notes = (['已下载的部分会保留：视频下次下载同一清晰度时自动续传，网盘文件下次打开软件自动继续。' + self._live_note(active)] * bool(n_own)
+                     + [f'还没解析完的 {waiting} 个会留着：下次打开先点首页的「回到上次的解析结果」，再点「继续解析」，解析完照样自动下载。'] * bool(waiting)
+                     + [f'还没解析完的 {len(later) - waiting} 个不会留着：从网页里找到的、Pixiv 私密收藏里的、链接里带着密码的都不存，下次要重新加。'] * (len(later) > waiting)
                      + ['AI 工具让下的会中断，要回到那边让它重试，从头下。'] * bool(n_ai)
                      + ['正在抓的评论会停下，已经抓到的先存好。'] * bool(talks))
-            head = f'还有 {n_own + n_ai} 个任务没下完' if n_own + n_ai else '评论还没抓完'
+            left = n_own + n_ai + len(later)
+            head = f'还有 {left} 个任务没下完' if left else '评论还没抓完'
             front = [d for d in self._comment_dialogs if d.isVisible()]     # 总在主窗口前面，会把这一问盖住：先收起来
             for d in front:
                 d.hide()
@@ -1454,7 +1539,7 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
             self.tray.hide()
         self.hotkey.unregister()
         self.manager.pause_for_exit()
-        for pool in (self.parser.pool, self.parser.slow, self._io, self.thumbs.pool,
+        for pool in (self.parser.pool, self.parser.slow, self.parser.quick, self._io, self._ks_pool, self.thumbs.pool,
                      self.gallery_images.pool, self.library_covers.pool if self.library_covers else None):
             if pool is not None:
                 pool.shutdown(wait=False, cancel_futures=True)
@@ -1479,11 +1564,17 @@ class MainWindow(CloudMixin, PanMixin, TgMixin, SniffMixin, UpdateMixin, BiliMix
         threads = [threading.Thread(target=finish, args=(fn,), daemon=True, name='shutdown') for fn in jobs]
         for thread in threads:
             thread.start()
+        finish(lambda: self._sync_kept(last=True))
+        thread = threading.Thread(target=finish, args=(self._kept_stop,), daemon=True, name='shutdown')
+        thread.start()
+        threads.append(thread)
         finish(self._save_tasks)
         # 保存任务时等过下载线程了。文件在慢盘上也不能拖住退出，和上面的一起等到截止时间
         threads.append(threading.Thread(target=finish, args=(lambda: task_events.record_finished(self),), daemon=True, name='shutdown'))
         threads[-1].start()
         finish(self._save_settings)
+        if self.history:
+            finish(self.history.commit)
         for thread in threads:
             thread.join(max(0, deadline - time.monotonic()))
         if self._restart_pending:
@@ -1594,7 +1685,7 @@ def _drop_old():
         log.warning('旧版程序文件没有删成', exc_info=True)
 
 
-def run(instance=None):
+def run(instance=None, *, startup_notice=None):
     _setup_logging()
     if sys.platform == 'win32':
         try:
@@ -1636,6 +1727,8 @@ def run(instance=None):
     if MAC:
         from apple.macos.mac_native import translate_menu
         QTimer.singleShot(0, translate_menu)
+    if startup_notice:
+        QTimer.singleShot(300, lambda: ui.alert(win, '旧版数据未导入', startup_notice))
     if instance is not None:
         def poll():
             if instance.activation_requested():

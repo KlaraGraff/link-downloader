@@ -6,7 +6,9 @@ Link Downloader is a free, open-source app for Windows and Android. Paste a shar
 
 > The [KlaraGraff fork](https://github.com/KlaraGraff/link-downloader), an unofficial version for Apple devices, syncs upstream updates every week. Its iPhone and iPad version did not pass Apple's review and will not be submitted for public testing again, so there will be no public TestFlight link. You can install it through AltStore or SideStore, or sign the unsigned IPA yourself.
 
-The interface is in Chinese. This guide pairs the labels you see with their English meanings. See [what changed in 2.9.8](#whats-new-in-298) or read the [full release notes in Chinese](../发布说明/2.9.8.md).
+The interface is in Chinese. This guide pairs the labels you see with their English meanings. See [what changed in 2.9.9](#whats-new-in-299) or read the [full release notes in Chinese](../发布说明/2.9.9.md).
+
+The [releases page](https://github.com/MoyerZhang-Claude/link-downloader/releases) lists the available builds. Back up important data before upgrading. On Android, you cannot install 2.9.8 directly over 2.9.9.
 
 Use the app only for content you own or have explicit permission to download. Read the [terms and disclaimer](../README.md#使用条款与免责声明) before using it. DRM-protected content and material your account cannot access are unsupported.
 
@@ -48,17 +50,54 @@ If you changed the destination, check **设置 → 下载** (Settings → Downlo
 - **External downloaders.** **其他应用打开** sends a magnet link to another app. On Windows, use the default app or choose an installed download client's `.exe` for this link only. On Android, pick an app from the system list.
 - **Telegram.** Sign in within the app, including for public channels. Private messages and groups require access through your own account. Attachments in channels, groups and bot chats can be downloaded whenever your account can view them. In one-to-one chats, if the other person has protected the whole chat, the app says it cannot be saved. If only some messages are protected, those are marked **受保护**: you can see the details but not save them. Messages set to auto-delete are not listed.
 
+## Fanqie novels
+
+Paste a book or chapter link from Fanqie. To select multiple books, open **+ → 我的番茄书架** and sign in. Choose TXT for plain text or EPUB for a table of contents and inline illustrations. Only chapters available to your account on the website can be saved. Keep the original task and parsing history to resume after an interruption.
+
 ## Pixiv
 
 Paste a Pixiv link on Windows or Android. Follow the sign-in prompt, finish verification on the Pixiv page and select **完成** (Done). After switching accounts, paste the link again. Open **详细信息** (Details) on a work's card to see its tags and description when available.
 
 **Browse a creator's profile.** In **选择作品** (Choose works), switch between **插画·漫画** (illustrations and manga), **精选** (the creator's picks), **小说** (novels), **公开画作收藏** (public artwork bookmarks) and **公开小说收藏** (public novel bookmarks). The creator's novels list groups chapters by series. Bookmarks keep the individual story or chapter. Select **继续读** to load another page or **读取剩余全部** to load the rest. Search by title among the loaded works. **全选** selects the current matches. Your selections carry over between public lists.
 
-**Choose whole works or individual pages.** Public lists default to **解析完自动下载** (download automatically). With this on, **加入解析** starts downloading the selected works as soon as they are ready. To pick pages, turn it off first. Then open the thumbnail strip on each result card. Each artwork gets its own `Title [Pixiv ID]` folder, even for a single image. File names retain the original page numbers, so page 7 might be `007.png`. Only originals your account can view are supported. Animated works are skipped.
+**Choose whole works or individual pages.** Public lists default to **解析完自动下载** (download automatically). With this on, **解析并下载** downloads the selected works as soon as they are ready. To pick pages, turn it off and select **加入解析** (parse only). Then open the thumbnail strip on each result card. Each artwork gets its own `Title [Pixiv ID]` folder, even for a single image. File names retain the original page numbers, so page 7 might be `007.png`. Only originals your account can view are supported. Animated works are skipped.
 
 **Private bookmarks.** Open your own profile to see **我的私密画作收藏** (My private artwork bookmarks) and **我的私密小说收藏** (My private novel bookmarks). Entering, switching between or leaving these lists clears the current selection. Automatic downloads are off by default here. Switching accounts clears the previous account's private lists.
 
-**Novels.** A work link saves one story or one chapter. For a full series, select **解析整本** (Load full series) on a chapter card or paste the series link. On the series card choose **下载** on Windows or **下载 TXT** on Android. The app combines the published chapters in reading order into one UTF-8 text file. It includes the tags and description when available and uses markers or links for illustrations. Only free, public text is supported. Chapters your account cannot open (private, friends-only or hidden R-18 works) are skipped. The card shows how many, and the text file marks where they belong. A lost connection, an expired sign-in or a changed chapter list stops the download without saving an incomplete book.
+**Novels.** A work link saves one story or one chapter. For a full series, select **解析整本** (Load full series) on a chapter card or paste the series link. On the series card select **下载**. The app combines the published chapters in reading order into one file, with the tags and description when available. Pick the format on the card: **TXT** is plain UTF-8 text with markers or links where the illustrations go, and **EPUB（带插图）** is an e-book with a cover, a table of contents and the illustrations in place. To make EPUB the default, turn on **小说默认存成 EPUB** in Settings. Only free, public text is supported. Chapters your account cannot open (private, friends-only or hidden R-18 works) are skipped. The card shows how many, and the saved book marks where they belong. A lost connection, an expired sign-in or a changed chapter list stops the download without saving an incomplete book.
+
+## What's new in 2.9.9
+
+- **Image quality.** Choose **原图** for the best file the site provides or **压缩图** for a separate, compressed copy. When the site offers no compressed copy, the app tries to create a smaller WebP locally. Animated images are kept intact.
+- **Kuaishou photo posts.** For a single photo with a supported soundtrack, select **配乐视频** to combine them into an MP4. You can also save the photo or audio separately.
+- **Motion photos (Preview 5).** Combine **图片** (still images), **视频** (individual clips) and **动态照片** (motion photos). For video wallpapers select only **视频**. Pages without clips are skipped in video-only mode and kept as stills in motion-photo mode. If a photo and video cannot be combined, they are saved separately. Choose **作品视频** for a separate full-length video when available. Use **+ → 提取实况视频** to extract MP4 or MOV files from local motion photos.
+- **Kuaishou lookup and privacy.** When you submit Kuaishou photo posts on the home screen, missing clips are looked up by default via [BugPk](https://api.bugpk.com/doc-ksjx.html). This includes ordinary stills and batches. The service sees your IP address and the cleaned post link. Account cookies are omitted. History, restored cards and download retries do not trigger a lookup. A transient failure gets one retry and you can still download the images.
+  - Under **快手实况补全**, disable lookup, clear the endpoint or use a custom HTTPS endpoint. Find it in **设置 → 网络与登录** on Windows or **设置 → 下载** on Android. The built-in provider checks this project's GitHub configuration in the background without sending post links. Address changes apply on the next full restart. Your custom endpoint stays unchanged. You can also paste JSON to match clips locally.
+- **Downloads (Preview 5).** New downloads appear at the top. On Android, media downloads and cloud file batches share one list ordered by when you added them. Progress updates leave the order unchanged.
+- **Windows links (Preview 5).** Hold a failed link to copy it, or use its copy button. In the details panel, click the original URL to open it or hold to copy.
+- **Android links and sign-in.** Desktop sign-in pages fit the screen and support pinch zoom. Long-press the URL on a failed result to copy it. In the details panel, tap **原链接** to open the link or long-press to copy it.
+
+- **Favorites.** Tap the star beside a result to save the link locally. Tap it again to remove it. Open **收藏夹** between Downloads and History to search, rename or move links into categories. Deleting a category returns its links to **未分类** (Uncategorized). **清理缓存** clears cached results and keeps the links. The separate 100 MB cache respects expiration dates. When no limit is known, it keeps results for up to 30 days.
+- **File names.** Under **设置 → 下载**, arrange the title, author, work ID, save date, publication date, resolution and **集号** (episode number). Picking episodes 2 and 5 from a playlist preserves their original numbers. New installations start with the title. Upgrading keeps your existing format. Custom names use underscores and skip missing fields. Both platforms can group files by site and author. On Android, audio and novels have their own folders.
+- **Finding a saved video on Android.** If two videos share a title, open **下载** (Downloads) to check the number added to each file name. Tap a shortened title or file name to see it in full. Tap again to collapse it.
+- **Android audio and sign-in.** Select **转为 MP3** to convert locally, including when the site offers only a video with sound. You can enable **默认选 MP3** under **仅音频**. Sign-in pages open in desktop mode. For Xiaohongshu, sign in and tap **完成** (Done).
+
+- **Batch quality.** Select **批量画质** beside **全部下载** (Download all). Choose a resolution limit, check the counts and estimated size, then select **应用** (Apply). This changes only the video cards currently shown. You can still adjust individual cards. Your defaults stay the same.
+- **Original or data saver.** Under **设置 → 下载 → 画质偏好**, choose **原画优先** (Prefer original, the default) or **省流优先** (Prefer the regular version). The app picks the highest available resolution within the limit first. If 1080p is only available as an original, Data saver keeps that 1080p version. A warning shows how many videos have no version within the limit.
+- **History and cache.** Clearing the parse history keeps valid cached results. Reopening the app counts each restorable result once. When you submit a mix of new and cached links, the status shows the two counts separately.
+- **Recent downloads on Android.** Tap **最近下载** to view records or long-press it to select several. Delete selected records or all records. **只删除记录** (Remove records only) is the default. **连同本机文件一起删除** also removes verified local files and empty Pixiv comic folders. Files shared with other records and cloud copies stay in place.
+
+- **Verification pages.** When Douyin or Kuaishou asks for a human check, select **去验证** (Verify) and complete it yourself on the site's own page. The app then carries on with the links, downloads or comments that were waiting. It never completes the check for you, and the result only lasts until you close the app.
+- **Large batches.** Use **暂停解析** (Pause) and **继续解析** (Resume) for a single link or the whole batch, including work already in progress. Resuming or retrying a link puts it at the back of any active queue for that site. The **批量解析间隔** (Batch interval) slider defaults to automatic pacing for large Douyin batches. You can set a per-site average of 1 to 30 seconds. Cached results skip the wait. A site verification request pauses the affected queue.
+- **Instant repeats.** Paste a link you have parsed before, or select it in History, and the card appears at once without asking the site again. Such cards are marked **缓存** (Cached). Select **重新解析** (Parse again) on the card to look for changes. Results are kept for one day by default, and less for some: one hour for anything posted within the last day, six hours for Xiaohongshu. Under **设置 → 下载 → 解析结果留多久** you can choose 5 minutes to 7 days, keep nothing, or clear ordinary cached results with **清空**.
+- **Default quality** now includes 2160p and 1440p.
+- **Results survive a restart.** After reopening the app, bring back the last set of parsed links from the home screen without fetching them again. After more than a day, only the titles and links are left.
+- **Pixiv novels** can be saved as an illustrated EPUB. See [Pixiv](#pixiv).
+- **Douyin quality.** Some videos never offered 720p or the original upload, because one of Douyin's download servers refused the app's requests. They do now. **原画未确认** (original not confirmed) means the app could not check for something better this time. **抖音只给到这档** (this is all Douyin offers) means there is nothing higher.
+- **Paid episodes in Douyin dramas** are marked **付费** (Paid) in the episode list and cannot be selected: the app can only get an encrypted copy, and paying or watching an ad in Douyin does not change that. The free episodes download as usual. The paid ones used to fail with a misleading 404.
+- **Android** opens nested replies in Douyin comments, resumes unfinished Douyin downloads after the app is closed, and can download from sites that offer only one version of a video.
+- **Network drives and slow disks.** Large files no longer sit at 0% before the download starts.
+- **Xunlei Cloud** batches no longer fail partway when the browser restarts itself.
 
 ## What's new in 2.9.8
 
@@ -92,6 +131,8 @@ Only share links and text you are comfortable sending to your AI tool. Use the m
 | **去登录** (sign in) | Sign in to the provider inside the app. An existing browser session may be separate. Check whether your account can access the requested quality or file. |
 | A video stopped after a restart | Open **下载** and resume the task. On Android check your Wi-Fi and mobile data settings. |
 | A Windows error mentions FFmpeg | Check that the portable archive was completely extracted, including `ffmpeg` and its supporting files. Try a fresh copy from the release page and keep the exact error text if it happens again. |
+
+In **新手帮助** (Help), separate search terms with spaces. Entries with all the terms in the title come first, followed by short excerpts from matching articles. Select a title to read the full answer. Clearing the search restores the entries you had open.
 
 For more help, see the [Chinese FAQ](新手帮助.md#常见问题) or [open an issue](https://github.com/MoyerZhang-Claude/link-downloader/issues). Include the OS, app version from **设置 → 关于** (Settings → About), reproduction steps, expected result and exact error. Use a public example if possible. Remove account details, cookies, private links, QR codes and extraction codes from screenshots and logs.
 

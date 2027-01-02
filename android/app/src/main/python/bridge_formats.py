@@ -19,11 +19,16 @@ def _is_opus(a):
     return (a.get('acodec') or '').lower().startswith('opus')
 
 
+def _formats(info):
+    """各档。整个网站只给一个地址的，内核不另外列出来：它自己就是一档，不写出来，下载时就说「没有找到视频格式」"""
+    return info.get('formats') or [{k: v for k, v in f.items() if k == 'http_headers' or not isinstance(v, (dict, list))} for f in bridge._core._listed(info)]
+
+
 def _phone_formats(info):
     """去掉这台手机合并不了 / 播放不了的 AV1、VP9 视频流，其余标上合并成哪种文件。
     VP9 只能合并成 WebM（配 Opus 音频），在 _phone_options 里另外列出。"""
     core = bridge._core
-    formats = info.get('formats') or []
+    formats = _formats(info)
     has_opus = any(_is_opus(f) and f.get('vcodec') == 'none' for f in formats)
     cache, keep = {}, []
     for f in formats:
@@ -43,20 +48,22 @@ def _phone_formats(info):
             f[bridge._CONTAINER] = c
         keep.append(f)
 
-    return {**info, 'formats': keep}
+    # vd_single：只有这一个地址，编号是内核凑的。下次换成了别的清晰度也还叫这个，重新解析时要核对（_refresh_info）
+    return {**info, 'formats': keep, **({'vd_single': True} if keep and not info.get('formats') else {})}
 
 
-def _vp9_first(main, vp9):
-    """同一个清晰度既有 MP4 能装的格式 main，又有 VP9（只能存成 WebM）时，按编码偏好该不该选 VP9。"""
-    if bridge._codec_pref == 'best':
+def _vp9_first(main, vp9, codec):
+    """同一个清晰度既有 MP4 能装的格式 main，又有 VP9（只能存成 WebM）时，按编码偏好 codec 该不该选 VP9。"""
+    if codec == 'best':
         return bridge._core._fair_rate(vp9) > bridge._core._fair_rate(main) > 0
-    if bridge._codec_pref == 'quality':         # 体积优先：VP9 比 H.264 小，和 H.265 / AV1 差不多
+    if codec == 'quality':         # 体积优先：VP9 比 H.264 小，和 H.265 / AV1 差不多
         return bridge._core.codec_family(main.get('vcodec')) in ('h264', None)
-    return bridge._codec_pref == 'vp9'
+    return codec == 'vp9'
 
 
-def _phone_options(info):
-    """手机版的清晰度列表：VP9（WebM）的选项把音频换成 Opus，其余和电脑版一样配 AAC。"""
+def _phone_options(info, hdr=None, codec=None):
+    """手机版的清晰度列表：VP9（WebM）的选项把音频换成 Opus，其余和电脑版一样配 AAC。hdr 列不列 HDR 的、codec 偏好哪种编码，不写照设置里的"""
+    hdr, codec = bridge._show_hdr if hdr is None else hdr, codec or bridge._codec_pref
     core = bridge._core
     if core.is_novel(info):
         return info, core.build_options(info)
@@ -66,17 +73,18 @@ def _phone_options(info):
     main = [f for f in formats if f.get(bridge._CONTAINER) != 'webm']
     # MP4 只能装 AAC：合并视频只用 AAC 音轨；没有 AAC 时不限制（如单文件视频的网站）
     aac_only = _is_aac if any(_is_aac(f) and f.get('vcodec') == 'none' for f in formats) else None
-    options = core.build_options({**info, 'formats': main}, bridge._codec_pref, merge_audio=aac_only, hdr=bridge._show_hdr)
+    options = core.build_options({**info, 'formats': main}, codec, merge_audio=aac_only, hdr=hdr)
     # VP9（WebM）另列：2K / 4K 和 AV1 并列给用户选（VP9 码率更高、文件更大）；
     # 1080p 及以下已有 H.264，只在这一档没有别的选择、或者编码偏好该选 VP9 时才列
     vp9_formats = _only_audio([f for f in formats if f.get(bridge._CONTAINER) == 'webm' or f.get('vcodec') == 'none'], _is_opus)
-    vp9 = [o for o in core.build_options({**info, 'formats': vp9_formats}, bridge._codec_pref, hdr=bridge._show_hdr)
-           if o.kind == 'video' and len(o.streams) == 2]
+    vp9 = [o for o in core.build_options({**info, 'formats': vp9_formats}, codec, hdr=hdr)
+           if o.kind == 'video' and not o.convert and len(o.streams) == 2]
     fmts = {f.get('format_id'): f for f in formats}
     for o in vp9:
-        same = [i for i, x in enumerate(options) if x.kind == 'video' and x.tag == o.tag]
+        same = [i for i, x in enumerate(options) if x.kind == 'video' and x.tag == o.tag
+                and (x.original, x.premium) == (o.original, o.premium)]
         if same:
-            if _vp9_first(fmts.get(options[same[0]].streams[0][0]) or {}, fmts.get(o.streams[0][0]) or {}):
+            if _vp9_first(fmts.get(options[same[0]].streams[0][0]) or {}, fmts.get(o.streams[0][0]) or {}, codec):
                 options.insert(same[0], o)
             elif o.res >= 1440:
                 options.insert(same[-1] + 1, o)
@@ -100,31 +108,49 @@ def _phone_options(info):
         rate = (v.get('tbr') or v.get('vbr') or 0) + (best_opus.get('abr') or best_opus.get('tbr') or 0)
         o.label = ' · '.join(parts[:2] + ([core.fmt_rate(rate)] if rate else [])
                              + [core.fmt_size(o.size) if o.size else '大小未知', 'WebM'])
-    if options and options[0].format == 'gallery+live':     # 实况图：手机相册认得「动态照片」，多给一种存法
-        imgs = info['vd_gallery']
-        n = sum(1 for i in imgs if i.get('live'))
-        if n:
-            label = f'全部 {len(imgs)} 张图片 · 其中 {n} 张存成动态照片（相册里长按会动）' if len(imgs) > 1 else '存成动态照片（相册里长按会动）'
-            options.insert(1, core.QualityOption(label=label, tag=core.GALLERY_TAG, format='gallery+motion', kind='gallery',
-                                                 streams=[('gallery', 0)]))
-    # 无损音轨：手机上的 FFmpeg 只在合并和转 MP4 时用，这里不转存 .flac，原样保存（MP4 容器里的 FLAC，存成 .m4a，播放器都能放）
+    # 两端共用图集存法。保留安卓原有的「图片 + 视频」历史标签，避免与纯图片混淆。
+    imgs = info.get('vd_gallery') or []
+    n = sum(1 for i in imgs if (i.get('live') or {}).get('url'))
+    if n:
+        from app.core.gallery import save_parts
+        # 补全前可能已保存过部分实况，不能因此跳过新增的片段。原来的档位名称不变。
+        count = f'（{n} 段）' if info.get('vd_ks_supplemented') else ''
+        for o in options:
+            if o.kind == 'gallery' and any(save_parts(o.format)[1:]):
+                if o.format.removesuffix('+compressed') == 'gallery+live':
+                    o.tag += ' · 实况视频'
+                o.tag += count
+    # 无损音轨：这里不转存 .flac，原样保存（MP4 容器里的 FLAC，存成 .m4a，播放器都能放）
     for o in options:
+        if o.convert == 'mp3':
+            source = fmts.get(o.streams[0][0]) or {}
+            if core._is_video(source):
+                size = core.fmt_size(o.size) if o.size else '大小未知'
+                o.label += ' · 需下载视频 ' + size
         if o.convert == 'flac':
             o.convert = ''
             o.label = o.label.replace(' · FLAC · ', ' · M4A · ')
     return info, [o for o in options if _usable(info, o)]
 
 
-# 图文的几种存法（选图片的页面上也能换）
-_GALLERY_SAVE = {'gallery+live': '图片 + 视频', 'gallery+motion': '动态照片', 'gallery': '只要图片'}
+def _option_rows(info, options):
+    """卡片上列出来给人选的几项"""
+    from app.core import direct_media, gallery
+    from parse_results import _choice
+    return [{'choice': _choice(o), 'label': o.label, 'tag': o.tag, 'kind': o.kind, 'size': o.size, 'res': o.res,
+             'original': o.original, 'premium': o.premium, 'convertMp3': o.convert == 'mp3',
+             'preview': o.preview, 'streams': len(o.streams), 'direct': direct_media.candidate(info, o),
+             'compressed': o.kind == 'gallery' and o.format.endswith('+compressed'),
+             'save': gallery.save_label(o.format) if o.kind == 'gallery' else ''}
+            for o in options]
 
 
 def _usable(info, opt):
-    """手机端能处理的选项：不需要 ffmpeg 转换（转 GIF 由 Kotlin 的 GifMaker 做），且两条流都能被系统合并。"""
+    """手机端能处理的选项：允许本机提取声音、转 MP3 和生成 GIF，双流需要能合并。"""
     if opt.convert:
-        return opt.convert in ('gif', 'm4a')
-    if len(opt.streams) == 1:
-        return True
+        return opt.convert in ('gif', 'm4a', 'mp3', 'photo_movie')
+    if len(opt.streams) < 2:
+        return bool(opt.streams)
     fmts = {f.get('format_id'): f for f in info.get('formats') or []}
     v = fmts.get(opt.streams[0][0]) or {}
     a = fmts.get(opt.streams[1][0]) or {}

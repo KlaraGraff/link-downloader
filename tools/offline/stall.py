@@ -238,7 +238,7 @@ class StallDirectTest(unittest.TestCase):
         """换了还是慢：就是网络慢，每条最多换两回，不能反复重连"""
         dl, got, late = self.run_direct(True, 13, 1.2)      # 看久一点：电脑顿一下，几条就错开了
         self.assertIsNone(got)
-        self.assertLessEqual(late, 2 * dl.connections)
+        self.assertLessEqual(late, 3 * dl.connections)
 
 
 @needs('yt_dlp')

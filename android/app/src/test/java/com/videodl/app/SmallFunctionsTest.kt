@@ -1,6 +1,7 @@
 package com.videodl.app
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -12,6 +13,17 @@ import org.junit.Test
 
 /** 一张表逐行比：错了会说是哪一行 */
 private fun <A, B> table(vararg rows: Pair<A, B>, what: (A) -> B) = rows.forEach { (input, want) -> assertEquals("$input", want, what(input)) }
+
+class FanqieGateTest {
+    @Test fun opensOnlyAnOfficialBookOrChapter() {
+        val chapter = "https://fanqienovel.com/reader/123"
+        assertEquals(chapter, fanqieGate(chapter)?.url)
+        assertEquals(FANQIE.key, fanqieGate("https://fanqienovel.com/page/12")?.key)
+        for (invalid in listOf("", "http://fanqienovel.com/reader/12", chapter + "?next=abc",
+                chapter + "/abc", "https://fanqienovel.com.example.org/reader/123"))
+            assertEquals(null, fanqieGate(invalid))
+    }
+}
 
 class StorageTest {
     @Test
@@ -61,6 +73,62 @@ class StorageTest {
         return mine
     }
 
+    @Test fun motionPhotosKeepTheWholeSuffixAcrossMediaStoreAndSafCollisions() {
+        val name = "图集.第 2 张.MP.jpg"
+        assertEquals(List(60) { if (it == 0) name else "图集.第 2 张 ($it).MP.jpg" }, save60(name))
+        // 自选目录里可能已有同名文件夹，系统仅按最后一段后缀编号会破坏 .MP.jpg。
+        val existing = setOf(name, "图集.第 2 张 (1).MP.jpg", "图集.第 2 张 (3).MP.jpg")
+        assertEquals("图集.第 2 张 (2).MP.jpg", Storage.numbered(name, existing::contains) { it })
+    }
+
+    @Test fun concurrentMotionSavesRecheckPublishedNamesAndKeepExistingEntries() {
+        val name = "图集.MP.jpg"
+        val used = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+        used.add(name)
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(4)
+        try {
+            val jobs = (1..8).map {
+                workers.submit<String> {
+                    Storage.numbered(name, used::contains) { candidate ->
+                        check(used.add(candidate))
+                        candidate
+                    }
+                }
+            }
+            assertEquals((1..8).map { "图集 ($it).MP.jpg" }.toSet(), jobs.map { it.get() }.toSet())
+            assertTrue(name in used)
+        } finally {
+            workers.shutdownNow()
+        }
+    }
+
+    @Test fun pendingMediaRowIsReservedUntilPublicationOrFailureOnlyInItsOwnFolder() {
+        val name = "图集.MP.jpg"
+        val error = runCatching {
+            Storage.withMediaName("Pictures/a", name, { false }) { first ->
+                assertEquals(name, first)
+                // 写完前 IS_PENDING 行可能查不到，第二次 insert 同名会拿到第一行的 URI。
+                assertEquals("图集 (1).MP.jpg", Storage.withMediaName("Pictures/a", name, { false }) { it })
+                assertEquals(name, Storage.withMediaName("Pictures/b", name, { false }) { it })
+                error("写入中断")
+            }
+        }.exceptionOrNull()
+        assertEquals("写入中断", error?.message)
+        assertEquals(name, Storage.withMediaName("Pictures/a", name, { false }) { it })
+    }
+
+    @Test fun ordinaryConcurrentFilesDoNotShareAPendingRowButLeaveSystemNumberingAlone() {
+        for (ext in listOf("mp4", "webp", "mp3")) {
+            val name = "影片.$ext"
+            Storage.withMediaName("Pictures/a", name, { error("无并发仍让系统编号") }) {
+                assertEquals(name, it)
+                val other = Storage.withMediaName("Pictures/a", name, { candidate -> candidate == "影片 (1).$ext" }) { new -> new }
+                assertEquals("影片 (2).$ext", other)
+            }
+            assertEquals(name, Storage.withMediaName("Pictures/a", name, { true }) { it })
+        }
+    }
+
     /** 重名的超过 32 个，系统不给存了，自己接着编号：Instagram 上同一个作者的视频常常全叫一个名字 */
     @Test
     fun manySameNames() {
@@ -105,9 +173,9 @@ class StorageTest {
 
     @Test
     fun whereFilesGo() {
-        assertEquals("影片/链接解析下载器", Storage.folder("movies", true))
-        assertEquals("下载/链接解析下载器", Storage.folder("movies", false))         // 选了「影片」，声音还是在「下载」
-        assertEquals("下载/链接解析下载器", Storage.folder("download", true))
+        assertEquals("「影片/链接解析下载器」", Storage.mediaTarget("movies", "video", "mp4", "").describe(null))
+        assertEquals("「下载/链接解析下载器/音频」", Storage.mediaTarget("movies", "audio", "webm", "").describe(null))
+        assertEquals("「下载/链接解析下载器」", Storage.mediaTarget("download", "video", "mp4", "").describe(null))
     }
 
     @Test
@@ -189,6 +257,18 @@ class CommentJobTest {
         ("https://youtu.be/abcdefghi_1" to true) to false,
     ) { (url, images) -> job(url).hasPics(CommentOpts(images = images)) }
 
+    /** 抖音默认每层的回复都要。以前默认不要、又把没动过的也存了下来：那个「不要」不算，别的选择都留着 */
+    @Test
+    fun douyinReplies() {
+        val usual = CommentOpts(maxMain = 200)
+        assertEquals("all", usual.subMode)
+        assertEquals(usual, CommentOpts.forDouyin(null, null))
+        val old = CommentOpts(maxMain = 50, subMode = "none", images = false, xlsx = true)
+        assertEquals(old.copy(subMode = "all"), CommentOpts.forDouyin(null, old.toJson()))
+        assertEquals("limit", CommentOpts.forDouyin(null, old.copy(subMode = "limit").toJson()).subMode)
+        assertEquals(old, CommentOpts.forDouyin(old.toJson(), null))                 // 这一版里自己选的「不要」照旧
+    }
+
     /** 存储满了要直说，和 Python 那边写网页时满了说的一样（tools/offline/comments.py 的 test_phone_is_full） */
     @Test
     fun saving() = table(
@@ -214,12 +294,23 @@ class CommentJobTest {
     ) { picsNote(it) }
 }
 
-/** 登录页要不要像「桌面版网站」那样打开：只有抖音 */
+/** 登录用电脑版，网站的人机验证页仍可单独要求手机版。 */
 class LoginSiteTest {
     @Test
-    fun desktopOnes() {
-        assertEquals(listOf(DOUYIN), LOGIN_SITES.filter { it.desktop })
+    fun desktopForAllLogins() {
+        assertTrue(LoginSite("demo.org", "demo.org", "https://demo.org/login", listOf("demo.org")).desktop)
+        LOGIN_SITES.forEach { assertTrue(it.key, it.desktop) }
         assertEquals(LOGIN_SITES.size, LOGIN_SITES.map { it.key }.toSet().size)
+    }
+
+    @Test
+    fun redNoteLinksUseTheDesktopHome() {
+        for (host in listOf("xiaohongshu.com", "m.xiaohongshu.com", "xhslink.cn", "xhslink.com", "rednote.com")) {
+            val site = LOGIN_SITES.single { it.key == siteKey(host) }
+            assertEquals("https://www.xiaohongshu.com/explore", site.url)
+            assertEquals(listOf("xiaohongshu.com"), site.domains)
+            assertEquals(listOf("web_session"), site.names)
+        }
     }
 }
 
@@ -265,6 +356,8 @@ class AppUpdateTest {
     /** a 比 b 新吗 */
     @Test
     fun newer() = table(
+        ("2.9.9.2-preview.1" to "2.9.9.1") to true, ("2.9.9.1" to "2.9.9.2-preview.1") to false,
+        ("2.9.9.2" to "2.9.9.2-preview.1") to true, ("2.9.9.2-preview.1" to "2.9.9.2") to false,
         ("2.9.8-preview.1" to "2.9.7") to true, ("2.9.7" to "2.9.8-preview.1") to false,
         ("2.9.8" to "2.9.8-preview.1") to true, ("2.9.8-preview.1" to "2.9.8") to false,
         ("2.9.8-preview.10" to "2.9.8-preview.2") to true, ("2.9.8-preview.1" to "2.9.8-preview.1") to false,
@@ -332,6 +425,19 @@ class NetGuardTest {
         NetGuard.blocked
     }
 
+    /** 换了网络没有：同一路上信号、带宽变了也会来报一次，不算。开着 VPN，底下从 Wi-Fi 换成流量也算 */
+    @Test
+    fun route() {
+        val route = NetGuard.Route()
+        val seen = listOf("100 WIFI", "100 WIFI", "101 WIFI", "101 WIFI VPN", "101 CELLULAR VPN", "101 CELLULAR VPN", "100 WIFI")
+        assertEquals(listOf(false, false, true, true, true, false, true), seen.map(route::moved))
+        route.lost("101")                        // 上一路迟到的回调，不影响新网络
+        assertFalse(route.moved("100 WIFI"))
+        route.lost("100")
+        assertTrue(route.moved("100 WIFI"))     // 断了以后又连回同一网络，只重置一次
+        assertFalse(route.moved("100 WIFI"))
+    }
+
     /** 这三个状态外面改不了（private set），测试里绕过去 */
     private fun set(how: String, value: Any) =
         NetGuard::class.java.declaredMethods.first { it.name == how }.apply { isAccessible = true }.invoke(NetGuard, value)
@@ -366,5 +472,8 @@ class PickByResTest {
         assertEquals("只有音频", 0, pickByRes(opts("audio" to 0), 1080))
         assertEquals("动图、图文：默认的存法", 0, pickByRes(opts("image" to 0, "video" to 720), 720))
         assertEquals("网站没说多高的，不当成合适的", 1, pickByRes(opts("video" to 0, "video" to 720), 1080))
+        // 都比要的高：最低那一档里最普通的那一行，不是最大的原画、60 帧、HDR
+        table(720 to 2, 360 to 2, 1080 to 1) { pickByRes(opts("video" to 2160, "video" to 1080, "video" to 1080, "audio" to 0), it) }
+        assertEquals(1, pickByRes(opts("video" to 0, "video" to 0, "audio" to 0), 720))
     }
 }

@@ -35,6 +35,7 @@ def retain_result(key):
 
 
 def release_result(key):
+    col = None
     with _lock:
         if key not in _users:
             return
@@ -42,7 +43,10 @@ def release_result(key):
         if not _users[key]:
             del _users[key]
             _infos.pop(key, None)
-            _cols.pop(key, None)
+            col = _cols.pop(key, None)
+    if col and col.get('platform') == '抖音' and col.get('private'):
+        from app import douyin_lists
+        douyin_lists.close(col)
 
 
 def publishing(func):
@@ -60,6 +64,14 @@ def publishing(func):
         finally:
             _pending.keys = previous
     return run
+
+
+def file_info(info):
+    """保存时取原解析里的命名信息。旧卡片、重启续传和只下一段也走这里，任务快照不必再存一份。"""
+    from app.details import publication_date
+    work = str(info.get('id') or '')
+    return {'author': info.get('uploader') or info.get('channel') or info.get('creator') or '',
+            'workId': work if '://' not in work else '', 'published': publication_date(info)}
 
 
 def _choice(opt):

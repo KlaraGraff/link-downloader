@@ -2,13 +2,13 @@
 
 Machine-checked counterpart: [patches.json](patches.json), enforced by [check_upstream_boundary.py](check_upstream_boundary.py).
 
-Any modification to files that exist in the synced upstream tag (`base_ref` in `patches.json`, now `v2.9.8`; bump it with each sync) **must** be registered here. New files outside `apple/` / `ios/` must be listed under a patch too. All Apple-specific code belongs under `apple/` or `ios/`.
+Any modification to files that exist in the synced upstream tag (`base_ref` in `patches.json`, now `v2.9.9.3`; bump it with each sync) **must** be registered here. New files outside `apple/` / `ios/` must be listed under a patch too. All Apple-specific code belongs under `apple/` or `ios/`.
 
-## Registered Patches (base v2.9.8)
+## Registered Patches (base v2.9.9.3)
 
 | ID | Category | Upstream Files | Budget (lines) | Conflict Risk | Upstream PR Status | Removal Condition |
 | :-: | :-: | --- | ---: | :-: | :-: | --- |
-| **P01** | `b_upstream_pr` | `app/core/manager.py`, `tools/testkit.py`, `tools/offline/media.py` | 275 | low | prepared locally (`upstream-prs/`) | Merged upstream |
+| **P01** | `b_upstream_pr` | `app/core/manager.py`, `tools/testkit.py`, `tools/offline/media.py` | 285 | low | prepared locally (`upstream-prs/`) | Merged upstream |
 | **P02** | `b_upstream_pr` | `pan/internal/provider/torrent/torrent.go` | 14 | low | prepared locally (`upstream-prs/`) | Merged upstream (`pan/` → 0 diff) |
 | **P04** | `b_upstream_pr` | `app/core/errors.py`, `app/runtime_update.py`, `app/theme.py`, `tools/offline/errors.py` | 52 | medium | prepared locally (`upstream-prs/`) | Hooks merged upstream |
 | **P05** | `b_upstream_pr` | `app/browser.py` | 39 | medium | prepared locally, plus `launch_allowed` for plain and CDP launches | Hook merged upstream |
@@ -20,15 +20,15 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P12** | `b_upstream_pr` | `pan/internal/fsutil/rename_other.go`, new `rename_darwin.go` + `rename_darwin_test.go` | 1020 | low | not prepared yet | Merged upstream |
 | **P13** | `b_upstream_pr` | `app/page_sniff.py`, `app/sniffer.py`, `tools/offline/login.py` | 200 | medium | not prepared yet (upstream PR candidate: platform-neutral sniff fixes) | Merged upstream |
 | **P14** | `b_upstream_pr` | new `app/danmaku_seg.py`, `android/app/src/main/python/bridge_extras.py`, `android/app/build.gradle.kts`, `tools/offline/render.py`, new `tools/offline/fixtures/bili_dm_seg.b64` | 530 | low | not prepared yet (upstream PR candidate: full Bilibili danmaku via seg.so) | Merged upstream |
-| **P15** | `b_upstream_pr` | `app/config.py`, `tools/test_gui_smoke.py` | 280 | low | upstream PR candidate (A03, publish only complete desktop imports); case for the kernel note | Merged upstream |
+| **P15** | `b_upstream_pr` | `app/config.py`, `app/legacy_data.py`, `tools/test_gui_smoke.py` | 150 | low | upstream PR candidate (new numbers for an imported history, refuse an unreadable one) | Merged upstream |
 | **P16** | `b_upstream_pr` | `app/core/gallery.py`, `app/core/tasks.py`, `tools/offline/pixiv_works.py` | 190 | low | upstream PR candidate (A02 desktop gallery collisions) | Merged upstream |
-| **P17** | `b_upstream_pr` | `android/app/src/main/python/bridge_download.py` | 12 | low | upstream PR candidate for media identity checks on URL refresh | Merged upstream |
-| **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 315 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
-| **P19** | `b_upstream_pr` | `app/task_store.py`, `tools/offline/boundaries.py` | 150 | low | desktop task snapshot batching, estimated sizes in saved lists; test for P38 | Merged upstream |
+| **P17** | `b_upstream_pr` | `android/app/src/main/python/bridge_download.py` | 16 | low | upstream PR candidate for media identity checks on URL refresh | Merged upstream |
+| **P18** | `b_upstream_pr` | `app/task_events.py`, `tools/guikit.py`, `tools/offline/tasks.py` | 330 | low | desktop restore batching (manager index in P01, GUI wiring in P07) | Merged upstream |
+| **P19** | `b_upstream_pr` | `app/task_store.py`, `tools/offline/boundaries.py` | 180 | low | desktop task snapshot batching, estimated sizes in saved lists; test for P38 | Merged upstream |
 | **P20** | `c_local_only` | `.github/workflows/ci.yml` | 4 | low | none (P25 offscreen test) | Equivalent Apple-owned workflow |
 | **P22** | `b_upstream_pr` | `app/fastdl.py`, `app/clip.py`, `android/app/src/main/python/bridge_clip.py` | 110 | low | upstream PR candidate for strict iOS range validation and clips whose clock does not start at zero | Merged upstream |
 | **P23** | `b_upstream_pr` | `pan/internal/queue/manager.go`, `pan/internal/queue/manager_test.go`, `pan/internal/queue/types.go`, new `pan/internal/queue/system_pause_test.go` | 385 | low | system-owned mobile pauses (A14, plus A18 publication retries) | Merged upstream |
-| **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py`, `app/results_page.py` | 245 | medium | on by default on macOS, `LD_DEFER_TASK_CARDS=0` restores the old list (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
+| **P24** | `c_local_only` | new `app/task_cards.py`, `app/pan_ui.py`, `app/task_views.py`, `app/widgets.py`, `app/results_page.py` | 260 | medium | on by default on macOS, `LD_DEFER_TASK_CARDS=0` restores the old list (GUI wiring in P07, event dispatch in P18) | Native macOS task list or upstream equivalent |
 | **P25** | `c_local_only` | new `app/task_viewport.py` | 280 | medium | macOS viewport, on by default with P24 (integration in P07 and P24) | Native macOS list or upstream equivalent |
 | **P26** | `b_upstream_pr` | `app/task_files.py`, `app/fastfd.py`, `app/ffdl.py`, `app/ffprog.py`, `app/fragfix.py`, `pan/internal/fsutil/publish_other.go` | 770 | low | A18 exclusive publication on unsupported volumes, plus saved file identities that follow a renumbered volume and finished files flushed before their final name and moves undone after a disk error and temporary files found again after a kill and pieces paused at their very end fetched again (start and stop hooks in P01, exit wait in P19) | Merged upstream |
 | **P27** | `b_upstream_pr` | `pan/internal/engine/types.go`, `pan/internal/provider/torrent/workfiles.go`, `pan/internal/queue/torrent_files.go`, `pan/internal/queue/torrent_legacy_test.go` | 130 | low | A18 verified torrent identities | Merged upstream |
@@ -45,13 +45,14 @@ Any modification to files that exist in the synced upstream tag (`base_ref` in `
 | **P39** | `b_upstream_pr` | `app/render_files.py` | 40 | low | not prepared yet (own GIF and danmaku output recognized on ExFAT and FAT; one more line in P26) | Merged upstream |
 | **P40** | `b_upstream_pr` | `app/core_update.py`, `tools/offline/updates.py` | 190 | low | none (stop the startup update check from breaking the yt-dlp preload, keep a restored kernel, one kernel update at a time; call sites in P07 and P09) | Merged upstream |
 | **P41** | `b_upstream_pr` | `tools/offline/ffmpeg.py`, `tools/offline/fast.py`, `tools/offline/stall.py`, `tools/offline/comments.py` | 120 | low | not prepared yet (offline section and timing tests on macOS and Linux; the fix is in P26) | Merged upstream |
-| **P42** | `b_upstream_pr` | `app/core/session.py`, `app/core/redaction.py` | 20 | low | not prepared yet (the chosen cookies.txt is only read, macOS account name masked in logs) | Merged upstream |
+| **P42** | `b_upstream_pr` | `app/core/session.py`, `app/core/redaction.py`, `app/kept_results.py`, `tools/offline/verify.py` | 30 | low | not prepared yet (the chosen cookies.txt is only read, macOS account name masked in logs) | Merged upstream |
 | **P43** | `b_upstream_pr` | `app/core/extractors_api.py`, `app/extractors.py` | 12 | low | not prepared yet (pasted playlists read up to 1000 entries) | Merged upstream |
 | **P44** | `b_upstream_pr` | `pan/internal/queue/load.go`, new `pan/internal/queue/torrent_pause_kill_test.go`, new `pan/internal/engine/wrong_answer_test.go` | 560 | low | not prepared yet (torrent progress after a kill, wrong answers from a download server; the other lines are in P23, P27 and P37) | Merged upstream |
 | **P45** | `b_upstream_pr` | `app/comments.py` | 34 | low | not prepared yet (comments read before an error are kept, half emoji dropped, expired Bilibili login reported) | Merged upstream |
 | **P46** | `b_upstream_pr` | `app/gdrive.py` | 15 | low | not prepared yet (queued Drive uploads and uploaded marks follow a renumbered volume) | Merged upstream |
 | **P47** | `b_upstream_pr` | new `pan/internal/queue/journal.go`, new `pan/internal/queue/journal_test.go` | 570 | low | not prepared yet (changed Pan tasks are appended to a journal instead of rewriting a long list; calls in P23 and P44) | Merged upstream |
 | **P48** | `b_upstream_pr` | `tools/agent_tests/test_mcp.py` | 25 | low | not prepared yet (AI assistant tests wait for Windows to let go of a stopped process's database) | Merged upstream |
+| **P49** | `b_upstream_pr` | `app/gallery_compress.py`, `app/motion_export.py` | 16 | low | not prepared yet (extracted clips on ExFAT, compressed pictures never overwrite) | Merged upstream |
 
 ### P30 notes
 
@@ -63,7 +64,8 @@ The desktop manager reserves a name before starting gallery workers, checks post
 
 ### P15 notes
 
-- The checker assigns each file to one patch. P15 includes the existing P01 executable suffix in `app/config.py`. Return that file to P01 if the import fix lands first.
+- Since v2.9.9.3 upstream's `app/legacy_data.py` copies, checks and applies an import. `apple/macos/main_mac.py` calls it before the window opens, as upstream's `main.py` does.
+- The checker assigns each file to one patch. P15 includes the existing P01 executable suffix in `app/config.py`.
 
 ### P14 notes
 
@@ -83,4 +85,5 @@ The desktop manager reserves a name before starting gallery workers, checks post
 - Upstream split `app/gui.py`: the sidebar margins and collapsed width (P07) are in `app/sidebar.py`, the `.app` relaunch in `app/update_mixin.py`. The macOS quit handling (`_QuitFilter`, `os._exit(0)` after `_shutdown()` for a system quit) stays in `app/gui.py`.
 - `apple/macos/bootstrap.py` patches `APP_VERSION` in `app/update_mixin.py` and `reveal_in_explorer` in every module listed in `REVEAL_MODULES`; `apple/macos/tests/test_mac_port_contracts.py` fails if upstream binds either name somewhere new.
 - v2.9.8 took over the executable names outside the task manager (P01), the iOS device label (P02), the R2 workflow guard (P03) and the transfer lifecycle test (P21). P29 is gone because the base version now matches.
+- v2.9.9.3: the iOS bridge keeps its own Live Photo pairing (`_ios_join_motion`) and drops upstream's note about pairs it could not merge. macOS cannot read the title of another app's window without a permission, so the human check window is followed only by being open or closed (`app/browser.py`, P05).
 - The upstream AI assistant (`link_agent/`) needs a Windows helper. `app/ai_assistant.py` offers a stand-in elsewhere (P09, wiring in P07), and the Mac package leaves the helper out.

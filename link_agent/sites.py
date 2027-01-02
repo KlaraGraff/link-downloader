@@ -112,11 +112,15 @@ def candidates(fmt):
 
 
 def checked_formats(inspector, info, ref, playback=None):
+    from app.explain import PAID
+
     streams, seen = [], set()
     last = None
     entries = info.get('formats') or [info]
     truncated = len(entries) > 256
     bili = ref == 'https://www.bilibili.com/'
+    if any(isinstance(f, dict) and 'm3u8' in str(f.get('protocol')) for f in entries):
+        inspector.net.whole_until = 0           # 另有苹果清单的（X），各档从那里就认得出，不用去取整个文件的长目录
     # 先看高分辨率、独立音轨，再看其他候选。对过多同类编码先各取一种。
     def rank(f):
         def number(field):
@@ -159,6 +163,8 @@ def checked_formats(inspector, info, ref, playback=None):
             except Problem as exc:
                 if exc.code == 'privacy' or 'HTTP 429' in str(exc):
                     raise
+                if info.get('vd_paid') and exc.code == 'protected':      # 抖音的付费内容，放的是加了密的：每一档都一样，不用一个个去要
+                    raise Problem('access', PAID) from None
                 issue = exc
                 continue
             return values, issue
@@ -208,7 +214,7 @@ def checked_formats(inspector, info, ref, playback=None):
                     stream['format_id'] = str(len(streams) + 1)
                     streams.append(stream)
     if not streams and last and not info.get('vd_gallery'):
-        raise last
+        raise Problem('access', PAID) if info.get('vd_paid') else last
     if (last or truncated or len(streams) > MAX_TRACKS) and LIMITED not in inspector.warnings:
         inspector.warnings.append(LIMITED)
     return streams[:MAX_TRACKS]
@@ -369,6 +375,8 @@ def extract(inspector, url, depth=0, *, allow_login=False):
                 and f' p{int(part[1]):02d} ' in str(info.get('title'))):
             inspector.warnings.append(PARTS.format(part[1]))
         multiple = info.get('_type') in ('multi_video', 'playlist')
+        if multiple:
+            inspector.net.whole_until = 0       # 好几个作品分着用一份额度、一份时间
         entries = info.get('entries', []) if multiple else [info]
         last = None
         for entry in itertools.islice(entries, MAX_ITEMS):

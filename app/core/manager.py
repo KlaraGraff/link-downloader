@@ -10,16 +10,18 @@ import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from .. import danmaku, danmaku_seg, fastdl, ffprog, fragfix, fsutil, core
+from .. import danmaku, danmaku_seg, explain, fastdl, ffprog, fragfix, fsutil, human_check, core
 from ..config import ffmpeg_executable
 from ..fsutil import clean_text
 from ..history import video_key
+from ..task_files import TaskNaming, literal_template
 from .redaction import redact
 
 
 LIVE_CUT = '直播断开了（对方下播，或者网络断了），录到的已经存好'
 LIVE_REFUSED = '刚录了几秒服务器就断开了：可能正好下播，也可能这个网站不让别的软件录（虎牙、斗鱼就是这样）'
 _EMBED_EXTS = {'mp4', 'm4a', 'm4v', 'mov', 'mp3', 'mkv', 'mka', 'ogg', 'opus', 'flac'}
+NOT_GIVEN = 'Requested format is not available'        # 重新解析成了，网站这次没给选的那一档（_reparse）
 
 # 重新解析后要沿用原来的：这些决定了文件名（标题、作者、ID）和它是哪个视频（下载记录、分区）。
 # 文件名一变，已经下了一半的 .part 就续不上了，只能从头下（比如 YouTube 给同一个视频轮流试几个标题）
@@ -214,6 +216,7 @@ class DownloadManager:
         self.on_update = on_update      # 回调(task)，在下载线程中调用
         self.log = log
         self.places = lambda stem: []       # 这个标题的图文以前存在哪、各归哪个作品（界面打开历史库以后换成查历史）
+        self.reparsed = lambda url: None    # 地址过期，又问了一次网站：早先留着的解析结果（parse_cache）对不上了，不要了
         self.placed = lambda key, path: None        # 这个作品的图文存在这里
         self._naming = threading.Lock()
         self.tasks = []
@@ -240,6 +243,7 @@ class DownloadManager:
             return self._tasks_by_id.get(task.id) is task
 
     def add(self, task):
+        task.naming = TaskNaming.capture(task.video, self.get_settings())
         if not task.downloaded:
             task.total = task.estimated_size()
         self._register(task)
@@ -248,6 +252,8 @@ class DownloadManager:
 
     def register_restored(self, task, previous=None):
         """登记上次未完成的任务，不触发界面回调。"""
+        if not task.naming:      # 旧版任务没有存命名规则，用打开软件时的设置
+            task.naming = TaskNaming.capture(task.video, self.get_settings())
         if task.section and not task.downloaded:
             task.total = task.estimated_size()
         self._register(task, previous)
@@ -295,7 +301,7 @@ class DownloadManager:
         with self._lock:
             if task.status not in (core.PAUSED, core.FAILED, core.CANCELED) or not task._settled.is_set():
                 return
-            self._transition(task, core.QUEUED, _stop=None, error='', error_raw='')
+            self._transition(task, core.QUEUED, _stop=None, error='', error_raw='', verify_page='')
         self.on_update(task)
         self._schedule()
 
@@ -322,11 +328,13 @@ class DownloadManager:
 
     def remove(self, task):
         with self._lock:
-            if self.contains(task) and task.status not in (core.RUNNING, core.MERGING):
-                self.tasks.remove(task)
-                del self._tasks_by_id[task.id]
-                return True
-        return False
+            if not self.contains(task) or task.status in (core.RUNNING, core.MERGING):
+                return False
+            self.tasks.remove(task)
+            del self._tasks_by_id[task.id]
+        if task.novel_cache:
+            task.novel_cache.clear()
+        return True
 
     def _schedule(self):
         limit = self.get_settings().max_concurrent
@@ -543,22 +551,26 @@ class DownloadManager:
             self._transition(task, _stop=None, stage='正在保存', ended=True)
         return True
 
-    # 下载地址过期（403 / 404 / expired）就用原网址重新解析、接着下。几十 GB 的 8K 视频要下好几个小时，
+    # 下载地址过期（多半是 403 / 404，也有回 400、401 的）就用原网址重新解析、接着下。几十 GB 的 8K 视频要下好几个小时，
     # YouTube 的地址几个小时就失效，一次下载里会遇到好几回：中间下到了新数据就不算次数；
     # 一直下不动的话最多连着重新解析 2 次，一个任务总共最多 20 次
     REPARSE_IDLE, REPARSE_MAX = 2, 20
     CUT_GAP = 3         # 剪一段没有下全：隔几秒从头再剪，第二次再多隔这么久
-    _EXPIRED_RE = re.compile(r'HTTP Error 4(?:03|04|10)|(?<!certificate has )expired|Requested format|'
-                             + re.escape(fastdl.PAGE_TEXT) + '|' + re.escape(fragfix.CHANGED), re.I)
+    _EXPIRED_RE = re.compile(r'HTTP Error 4(?!08|16|29)\d\d|(?<!certificate has )expired|Requested format|'       # 超时、续传的位置不对、太频繁的不是
+                             + '|'.join(map(re.escape, (fastdl.PAGE_TEXT, fragfix.CHANGED, fragfix.TOO_MANY))), re.I)
     # 最后一种是 ffmpeg 碰上了：它不说是被占用，只说没有权限
     _LOCKED_RE = re.compile(r'WinError 32|being used by another process|另一个程序正在使用此文件|processing:.*Permission denied', re.I)
 
     @staticmethod
-    def _source(task):
+    def _source(task, old=False):
+        """下的是哪个作品的哪一种：下完以后只差处理的，重试时靠它核对。old：2.9.8 的算法"""
         import hashlib
         import json
         info = task.video.info
-        key = [task.video.url, info.get('id'), info.get('vd_source_id'), info.get('webpage_url'),
+        again = info.get('vd_source_id')
+        if not old and str(again) == str(info.get('id')):      # 同一张卡片的别的任务重新解析过，就多了这一项。作品没有变
+            again = None
+        key = [task.video.url, info.get('id'), again, info.get('webpage_url'),
                task.option.selection, task.pick, task.section]
         return hashlib.sha256(json.dumps(key, default=str).encode()).hexdigest()
 
@@ -608,7 +620,7 @@ class DownloadManager:
         """返回 True：留下的文件不能用了，要重新下载。"""
         rec = task.recovery
         try:
-            if rec['source'] != self._source(task):
+            if rec['source'] not in (self._source(task), self._source(task, old=True)):
                 raise OSError('来源或选择已变化，已保留原文件，请重新解析')
             files = [p for p in (rec['path'], rec['burned'], rec['xml'], *rec['attachments']) if p]
             try:
@@ -657,8 +669,11 @@ class DownloadManager:
         except OSError:
             if not task._stop:
                 raise
-            self._stopped(task)         # 等网络盘回话的时候点了暂停、取消
+            if self._stopped(task) and task.novel_cache:  # 等网络盘回话的时候点了取消
+                task.novel_cache.clear()
             return
+        if task.option.convert == 'photo_movie':
+            return self._download_photo_movie(task)
         if task.option.kind == 'gallery':
             return self._download_gallery(task)
         if task.option.kind == 'text' or core.is_novel(task.video.info):
@@ -685,6 +700,7 @@ class DownloadManager:
                 return
             task.refresh_source = False
         reparsed = idle = locked = stuck = 0
+        renew = task._frag.can_skip() and task._frag.waited
         mark = -1
         first_name = remux = ''
         # 「已存在」只认第一次尝试、而且之前没下过：接着下 / 重试时 yt-dlp 说「已经下载过」的，是这个任务自己
@@ -714,8 +730,11 @@ class DownloadManager:
             staged = False
             task.filepath = task.burned_path = task.danmaku_xml = ''
             task.extras, task.attachments, task.subs_embedded = [], {}, False
-            task._frag.next_round()      # 上一轮一直下不下来的分片，这一轮再不行就跳过（见 fragfix.py）
             try:
+                if renew:
+                    renew = ''
+                    raise y.DownloadError(task._frag.waited)        # 上次停下来就是因为它：不拿旧的地址去试，先重新要
+                task._frag.next_round()      # 上一轮一直下不下来的分片，这一轮再不行就跳过（见 fragfix.py）
                 with core.new_ydl(self._build_opts(task, logger)) as ydl:
                     if not (task.live or task.section) and '+' in (task.option.format or ''):
                         ffprog.prepare_merge(ydl, lambda seconds: self._wait(task, seconds))
@@ -734,6 +753,11 @@ class DownloadManager:
                         if os.path.lexists(remux):
                             remux = ''
                     job = copy.deepcopy(info)
+                    if task.section or task.live:           # 由 ffmpeg 自己去下，Cookie 会写在它的启动参数里，别的程序看得到：用核实过的直接地址，访客编号不交给它
+                        for f in job.get('formats') or ():
+                            if f.get('vd_verified_url'):
+                                f['url'] = f['vd_verified_url']
+                        human_check.leave(ydl.cookiejar)
                     for host in core.pick_fast_urls(job, [fid for fid, _ in task.option.streams], ydl, lambda: bool(task._stop)):
                         self.log('info', f'[任务{task.id}] 已选用较快的下载节点 {host}')
                     try:
@@ -852,10 +876,10 @@ class DownloadManager:
                     # 网页里找到的地址：webpage_url 是网页本身，拿它重新解析没有用，要回到网页重新找一次
                     # （只是某几片没有的话，先跳过它们试试：下面的 can_skip）
                     if not task._frag.can_skip():
-                        self._fail_task(task, error='下载地址可能已经过期：回到网页重新找一次视频（重新嗅探）',
+                        self._fail_task(task, error=fragfix.TOO_MANY if task._frag.over else '下载地址可能已经过期：回到网页重新找一次视频（重新嗅探）',
                                          error_raw=text, speed=0, eta=None)
                         return
-                elif idle < self.REPARSE_IDLE and reparsed < self.REPARSE_MAX:
+                elif idle < (1 if task._frag.over else self.REPARSE_IDLE) and reparsed < self.REPARSE_MAX:      # 缺得太多：新地址也不行，就不再问了
                     if not self._network_again(task):
                         break
                     idle += 1
@@ -868,6 +892,10 @@ class DownloadManager:
                         error = e
                         if task._stop:
                             break
+                        if str(e) == NOT_GIVEN and task._frag.can_skip() and not task._frag.waited:         # 就差几片，原来那一档过一会儿也许又有了：先停一回，不马上跳过它们（和手机版一样）
+                            task._frag.waited = text
+                            self._fail_task(task, error='这次没拿到原来的画质，已保留进度，请稍后重试', error_raw=text, retry='', speed=0, eta=None)
+                            return
                     else:
                         if task._stop:
                             break
@@ -893,15 +921,111 @@ class DownloadManager:
             self._transition(task, core.CANCELED if canceled else core.PAUSED, speed=0, eta=None)
             return canceled
 
+    def _download_photo_movie(self, task):
+        """快手配乐照片没有视频流。原图和作品音轨都下完才合成，时长由这段声音决定。"""
+        from ..ffmpeg_runner import run_ffmpeg
+        info, settings = task.video.info, self.get_settings()
+        logger = core._Logger(self.log, f'[任务{task.id}] ')
+
+        def stopped():
+            return bool(task._stop)
+
+        def progress(amount):
+            task.downloaded += amount
+            self.on_update(task)
+
+        try:
+            task.files.cleanup()
+            if task.section:
+                raise ValueError('配乐照片暂不支持截取片段')
+            if stopped():
+                raise InterruptedError()
+            core.site_cookies_fresh(info.get('webpage_url') or task.video.url, self.log)
+            with core.new_ydl(dict(core.base_options(settings, logger), vd_cancel_http=stopped)) as ydl:
+                ydl.vd_gallery_files = True
+                name = ydl.prepare_filename({**info, 'ext': 'mp4'}, outtmpl=self._outtmpl(task, settings))
+                temp = task.files.temp(name)
+                folder = os.path.dirname(temp)
+                for retry in (False, True):
+                    if retry or task.refresh_source:
+                        info = self._reparse(task, info, logger)
+                        task.refresh_source = False
+                    if not info.get('vd_photo_movie') or len(info.get('vd_gallery') or []) != 1:
+                        raise ValueError('作品已变更，请重新解析后选择下载格式')
+                    audio = next((f for f in info.get('formats') or [] if f.get('format_id') == 'music'), None)
+                    if not audio or not audio.get('url'):
+                        raise ValueError('没有拿到这张照片的配乐，请重新解析')
+                    picture = core.gallery_files(info, False)[0]
+                    task.downloaded, task.total, task.progress = 0, 0, 0.0
+                    sources = []
+                    try:
+                        for stage, urls, headers, ext in (
+                                ('下载照片', picture[1], picture[2], 'jpg'),
+                                ('下载配乐', audio.get('url_candidates') or [audio['url']], audio.get('http_headers'), 'm4a')):
+                            if stopped():
+                                raise InterruptedError()
+                            task.stage = stage
+                            path = os.path.join(folder, uuid.uuid4().hex + '.' + ext)
+                            _, path = core.fetch_file(ydl, urls, headers, path, progress, stopped)
+                            task.files.finished(path)
+                            sources.append(path)
+                        break
+                    except Exception as exc:
+                        if stopped() or retry or not self._EXPIRED_RE.search(str(exc)):
+                            raise
+            if stopped():
+                raise InterruptedError()
+            self._local_merge(task)
+            self._transition(task, core.MERGING, stage='合成配乐视频', speed=0, eta=None)
+            self.on_update(task)
+            for source in sources:
+                task.files.check(source)
+            # 仅解码本地静图。限制画面长短边，不放大，H.264 需要偶数宽高。
+            vf = ("scale='min(iw,if(gte(iw,ih),1920,1080))':'min(ih,if(gte(iw,ih),1080,1920))':"
+                  "force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1")
+            try:
+                run_ffmpeg([ffmpeg_executable(), '-nostdin', '-v', 'error', '-n', '-xerror', '-abort_on', 'empty_output_stream',
+                            '-f', 'image2', '-pattern_type', 'none', '-framerate', '10', '-loop', '1', '-i', sources[0],
+                            '-f', 'mov', '-i', sources[1], '-map', '0:v:0', '-map', '1:a:0', '-map_metadata', '-1',
+                            '-vf', vf, '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'veryfast', '-crf', '17',
+                            '-tune', 'stillimage,zerolatency', '-c:a', 'copy', '-shortest', '-movflags', '+faststart', temp],
+                           should_stop=stopped)
+            finally:
+                task.files.remember(temp)
+            if stopped():
+                raise InterruptedError()
+            task.files.finished(temp)
+            task.filepath = temp
+            task.files.publish(task, temp)
+        except Exception as exc:
+            task.filepath = ''
+            task.files.cleanup()
+            if stopped():
+                self._stopped(task)
+            else:
+                hint, raw = core.friendly_error(exc, task.video.url)
+                if task.stage == '合成配乐视频':
+                    hint = '合成配乐视频失败，请检查可用空间，或单独保存照片和声音'
+                self._fail_task(task, error=hint, error_raw=raw)
+            return
+        self._finish(task)
+
     def _download_novel(self, task):
         """整本只发布一个校验过目录的成品。不把未完成的正文交给历史、转码或上传。"""
-        from .. import pixiv, pixiv_novel
-        settings, info = self.get_settings(), task.video.info
+        from functools import partial
+        from .. import fanqie, pixiv, pixiv_novel
+        settings, info, ext = self.get_settings(), task.video.info, task.option.format
         temp = ''
 
-        def progress(done, total):
-            task.progress, task.downloaded = done / total, stream.tell()
-            task.stage = f'正在保存小说 · {done}/{total} 章'
+        def progress(done, total, more=''):
+            if not task.novel_cache or done or not more or more.startswith('正在修复'):
+                task.progress, task.downloaded = done / total, stream.tell()
+            elif task.progress:
+                done = round(task.progress * total)
+            if task.novel_cache and more.startswith(('正在生成', '正在修复')):
+                task.stage = more
+            else:
+                task.stage = f'正在保存小说 · {int(done)}/{total} 章' + (more and f' · {more}')
             self.on_update(task)
 
         try:
@@ -909,28 +1033,37 @@ class DownloadManager:
                 raise pixiv.PixivError('小说任务缺少书目信息，请重新解析')
             if task._stop:
                 raise InterruptedError
-            # 整本每次重读，先清理退出时登记且未变动的半成品。保留外部修改的文件。
+            # 每次重新生成成品。番茄的章节断点独立保留到发布成功。
             task.files.cleanup()
-            task.progress, task.downloaded, task.total = 0.0, 0, 0
-            task.stage = '正在核对小说和登录账号'
+            if not task.novel_cache:
+                task.progress, task.downloaded, task.total = 0.0, 0, 0
+            is_fanqie = info['extractor_key'] == 'FanqieNovel'
+            task.stage = '正在核对番茄小说目录和阅读权限' if is_fanqie else '正在核对小说和登录账号'
             self.on_update(task)
             core.site_cookies_fresh(task.video.url, self.log)
-            with pixiv.PixivClient(settings, should_stop=lambda: bool(task._stop)) as client:
-                if client.uid != info.get('vd_pixiv_uid'):
-                    raise pixiv.PixivLoginRequired('Pixiv 登录账号已更换，请重新解析')
+            with contextlib.ExitStack() as stack:
+                if is_fanqie:
+                    # 只借用文件名处理，避免加载浏览器或其他站点的登录信息。
+                    ydl = stack.enter_context(core.yt().YoutubeDL({'quiet': True, 'windowsfilenames': True}, auto_init=False))
+                    save = partial(fanqie.save, settings, cache=task.novel_cache)
+                else:
+                    client = stack.enter_context(pixiv.PixivClient(settings, should_stop=lambda: bool(task._stop)))
+                    if client.uid != info.get('vd_pixiv_uid'):
+                        raise pixiv.PixivLoginRequired('Pixiv 登录账号已更换，请重新解析')
+                    ydl = client.ydl
+                    save = partial(pixiv_novel.save, client)
                 if task._stop:
                     raise InterruptedError
 
                 def stem():
-                    name = client.ydl.prepare_filename({**info, 'ext': 'txt'}, outtmpl=self._outtmpl(task, settings))
+                    name = ydl.prepare_filename({**info, 'ext': ext}, outtmpl=self._outtmpl(task, settings))
                     return os.path.splitext(name)[0]
-                temp = task.files.temp(stem() + '.txt')
+                temp = task.files.temp(f'{stem()}.{ext}')
                 stamp = None
                 try:
                     with open(temp, 'xb') as stream:
                         stamp = os.fstat(stream.fileno())
-                        skipped = pixiv_novel.write_txt(client, info, stream, progress=progress,
-                                                        should_stop=lambda: bool(task._stop))
+                        skipped, note = save(info, stream, ext, progress=progress, should_stop=lambda: bool(task._stop))
                         stream.flush()
                         os.fsync(stream.fileno())
                 finally:
@@ -941,25 +1074,32 @@ class DownloadManager:
                         task.files.finished(temp, changed=True)
                 # 和解析时看到的可能差几章：文件名、卡片和记录都按这一次实际存下的写
                 info = core.novel_saved(info, skipped)
-                task.option, = options = core.build_options(info)
+                options = core.build_options(info)
+                task.option = next(o for o in options if o.format == ext)
                 if info is not task.video.info:
                     task.video.info, task.video.options = info, options
                 name = os.path.basename(stem())
             if task._stop:
                 raise InterruptedError
-            task.note = pixiv_novel.skip_note(skipped)
+            task.note = note
             task.filepath = temp
             task.files.publish(task, temp, name)
+            if task.novel_cache:
+                task.novel_cache.clear()
         except Exception as exc:
-            task.progress, task.downloaded, task.total = 0.0, 0, 0
+            if not task.novel_cache:
+                task.progress, task.downloaded, task.total = 0.0, 0, 0
             if temp:
                 task.filepath = ''
                 task.files.cleanup()
             if task._stop:
-                self._stopped(task)
+                if self._stopped(task):
+                    self._cleanup_partial(task)
             else:
-                msg, raw = (str(exc), '') if isinstance(exc, pixiv.PixivError) else core.friendly_error(exc, task.video.url)
-                self._fail_task(task, error=msg, error_raw=raw)
+                known = isinstance(exc, (fanqie.FanqieError, pixiv.PixivError))
+                msg, raw = (str(exc), '') if known else core.friendly_error(exc, task.video.url)
+                page = exc.verify_page if isinstance(exc, fanqie.FanqieError) else ''
+                self._fail_task(task, error=msg, error_raw=raw, verify_page=page)
             return
         self._finish(task)
 
@@ -1023,41 +1163,93 @@ class DownloadManager:
         info = task.video.info
         s = self.get_settings()
         logger = core._Logger(self.log, f'[任务{task.id}] ')
-        jobs = core.gallery_files(info, task.option.format == 'gallery+live', task.pick, s.codec_preference)
+        compressed = task.compressed_gallery
+        pixiv_gallery = info.get('extractor_key') == 'Pixiv'
+        from .gallery import save_parts
+        try:
+            images, clips, motion = save_parts(task.option.format)
+        except KeyError:
+            self._fail_task(task, error='图集保存选项已失效，请重新解析', error_raw='')
+            return
+        jobs = core.gallery_files(info, clips or motion, task.pick, s.codec_preference, compressed=compressed and not pixiv_gallery)
+        if clips and not images and not motion:
+            jobs = [j for j in jobs if j[4]]
+            if not jobs:
+                self._fail_task(task, error='所选图片没有实况视频，请重新选图', error_raw='')
+                return
         if not jobs:
             self._fail_task(task, error='这个图文里没有找到图片', error_raw='')
             return
         core.site_cookies_fresh(info.get('webpage_url') or task.video.url, self.log)
         lock = threading.Lock()
-        got = {'bytes': 0, 'done': 0, 'new': 0, 'last': 0.0}
+        got = {'bytes': 0, 'done': 0, 'new': 0, 'last': 0.0, 'kept': 0}
         created, errors, pending, saved = [], [], [], []
-        outputs = {}
+        outputs, parts, temporary, photos = {}, {}, {}, {}
+        paired = {j[0] for j in jobs if motion and j[4]}
+        fallback = 0
+        ready_photos = set()
 
         def record(job, path, existing=False):
             index, live = job[0], job[4]
-            outputs[index, live] = task.files.output(path, 'live' if live else 'image', index, existing)
+            parts[index, live] = path
+            if (index, live) not in temporary:
+                outputs[index, live] = task.files.output(path, 'live' if live else 'image', index, existing)
 
         t0 = time.monotonic()
         try:
-            with core.new_ydl(dict(core.base_options(s, logger), vd_cancel_http=lambda: bool(task._stop))) as ydl:
-                if info.get('extractor_key') == 'Pixiv':
+            with contextlib.ExitStack() as stack, core.new_ydl(dict(
+                    core.base_options(s, logger), vd_cancel_http=lambda: bool(task._stop))) as ydl:
+                if pixiv_gallery:
                     from .. import pixiv
                     jobs = pixiv.checked_pages(ydl, info, jobs)
-                paths = self._gallery_place(task, *core.gallery_paths(ydl, info, task.video.title, self._outtmpl(task, s), jobs))
+                named = {**info, '_vd_compressed': True} if compressed else info
+                paths = self._gallery_place(task, *core.gallery_paths(ydl, named, task.video.title, self._outtmpl(task, s), jobs))
                 if task.overwrite and task.gallery_old is None:
                     # 重新下载时只换掉开始时就在那里的那张。只记一次：途中出现或改过的，暂停、重试以后也不动
-                    there = ((path, core.existing_variant(path, video=job[4])) for job, path in zip(jobs, paths))
+                    there = [(path, core.existing_variant(path, video=job[4])) for job, path in zip(jobs, paths)]
+                    there += [(dest, dest) for dest in {os.path.splitext(path)[0] + '.MP.jpg' for job, path in zip(jobs, paths) if job[0] in paired}
+                              if os.path.lexists(dest)]
                     task.gallery_old = {path: [old, signature(old), False] for path, old in there if old}
                     task.files.unsaved = True       # 这份名单要尽快存盘
                 ydl.vd_gallery_files, ydl.vd_gallery_replace = True, {}
-                for job, path in zip(jobs, paths):
+
+                def earlier(path):
+                    """重新下载时：(这次已经重新下好的, 可以换掉的那一份)"""
+                    old, stamp, new = (task.gallery_old or {}).get(path, ('', None, False))
+                    now = signature(old) if old else None
+                    if not now or now != renumbered(stamp, now):
+                        return '', None
+                    return (old, None) if new else ('', (old, now))
+
+                def settled(path, final):
                     if task.overwrite:
-                        old, stamp, new = task.gallery_old.get(path, ('', None, False))
-                        now = signature(old) if old else None
-                        same = bool(now) and now == renumbered(stamp, now)
-                        have = old if new and same else ''          # 暂停以前已经重新下好的
-                        if same and not new:
-                            ydl.vd_gallery_replace[path] = old, now
+                        task.gallery_old = {**task.gallery_old, path: [final, signature(final), True]}
+                task.files.makedirs(os.path.dirname(paths[0]))
+                if paired:
+                    import tempfile
+                    folder = stack.enter_context(tempfile.TemporaryDirectory(dir=os.path.dirname(paths[0]), prefix='.vd-motion-'))
+                for job, path in zip(jobs, paths):
+                    index, live = job[0], job[4]
+                    if index in paired:
+                        dest = os.path.splitext(path)[0] + '.MP.jpg'
+                        photos[index] = dest
+                        done, replace = earlier(dest) if task.overwrite else (dest, None)
+                        if replace:
+                            ydl.vd_gallery_replace[dest] = replace
+                        if done and _file_size(done):
+                            photos[index] = done
+                            ready_photos.add(index)
+                        # 未勾选的源文件仅用于合成，不放到成品目录，不清理用户以前保存的同名文件。
+                        if not (clips if live else images):
+                            if index in ready_photos:
+                                got['done'] += 1
+                                continue
+                            temporary[index, live] = path
+                            path = os.path.join(folder, os.path.basename(path))
+                    if task.overwrite:
+                        have, replace = earlier(path)
+                        if replace:
+                            ydl.vd_gallery_replace[path] = replace
                     else:
                         have = core.existing_variant(path, video=job[4])
                     if have:
@@ -1067,7 +1259,6 @@ class DownloadManager:
                         got['done'] += 1
                     else:
                         pending.append((job, path))
-                task.files.makedirs(os.path.dirname(paths[0]))
 
                 def report(force=False):
                     now = time.monotonic()
@@ -1088,33 +1279,103 @@ class DownloadManager:
                         got['new'] += k
                     report()
 
-                def one(job, path):
-                    _i, urls, headers, _ext, live = job
+                def one(job, path, originals, retry_expired):
+                    index, urls, headers, _ext, live = job
                     old = ydl.vd_gallery_replace.get(path, ('',))[0]
                     mine = not old or task.files.owns(old)
-                    _n, final = core.fetch_file(ydl, urls, headers, path, on_bytes, lambda: bool(task._stop))
+                    if compressed and not live:
+                        from ..gallery_compress import fetch_smaller
+                        n, final, kept = fetch_smaller(ydl, job, originals[index], path, on_bytes, lambda: bool(task._stop), retry_expired)
+                        delta = _file_size(final) - n
+                    else:
+                        _n, final = core.fetch_file(ydl, urls, headers, path, on_bytes, lambda: bool(task._stop))
+                        delta, kept = 0, False
                     with lock:
+                        got['kept'] += kept
+                        got['bytes'] += delta  # 速度按网络流量，成品大小按压缩后的实际字节数
                         got['done'] += 1
-                        created.append(final)
-                        saved.append(final)
                         record(job, final)
-                        if task.overwrite:
-                            task.gallery_old = {**task.gallery_old, path: [final, signature(final), True]}
-                        if mine or final != old:
-                            task.files.remember(final)
+                        if (index, live) not in temporary:
+                            created.append(final)
+                            saved.append(final)
+                            settled(path, final)
+                            if mine or final != old:
+                                task.files.remember(final)
                     report()
 
-                report(force=True)
-                if pending:
+                def rest(todo, source, fresh=False):
+                    """下这几个。返回没下成的：[(哪个文件, 存到哪, 为什么)]"""
+                    left = []
+                    originals = {}
+                    if compressed:
+                        # Pixiv 必须使用 checked_pages 核验过的原图和请求头，不能从未核验的网址回退。
+                        safe = jobs if pixiv_gallery else core.gallery_files(source, False, task.pick)
+                        originals = {j[0]: j for j in safe if not j[4]}
+                    retry = self._EXPIRED_RE if not fresh and not pixiv_gallery and source.get('webpage_url') and not _sniffed(source) else None
                     with ThreadPoolExecutor(max_workers=self.GALLERY_WORKERS, thread_name_prefix=f'gal-{task.id}') as pool:
-                        futures = [pool.submit(one, job, path) for job, path in pending]
-                        for fut in futures:
+                        for fut, x in [(pool.submit(one, *x, originals, retry), x) for x in todo]:
                             try:
                                 fut.result()
                             except _Stopped:
                                 pass
                             except Exception as e:  # noqa: BLE001 - 一张失败不影响别的，最后一起报
-                                errors.append(e)
+                                left.append((*x, e))
+                    return left
+
+                report(force=True)
+                left = rest(pending, info) if pending else []
+                if again := self._fresh_pictures(task, info, left, logger):
+                    left = rest(*again, fresh=True)
+                errors += [e for *_, e in left]
+                if photos and not errors and not task._stop:
+                    from ..gallery_compress import join_photo
+                    from .gallery import _publish
+
+                    def place(source, path):
+                        """和别的图一样：只换掉重新下载开始时就在那里、后来没动过的，别的文件不盖"""
+                        final = _publish(source, path, lambda: bool(task._stop), earlier(path)[1] if task.overwrite else None)
+                        settled(path, final)
+                        return final
+                    task.stage = '正在合成动态照片'
+                    self.on_update(task)
+                    for index, dest in photos.items():
+                        if task._stop:
+                            break
+                        old = os.path.lexists(dest)
+                        if index in ready_photos and not _file_size(dest):
+                            raise OSError('动态照片已移动，请重试')
+                        if index not in ready_photos and (not old or task.overwrite or not _file_size(dest)):
+                            try:
+                                joined = os.path.join(folder, os.path.basename(dest))
+                                join_photo(parts[index, False], parts[index, True], joined, folder, lambda: bool(task._stop))
+                            except (ImportError, OSError, MemoryError, RuntimeError, ValueError):
+                                if task._stop:
+                                    break
+                                # 源格式不支持时仍保留真实短片和照片。已选为独立成品的文件不重复写。
+                                fallback += 1
+                                for live in (False, True):
+                                    target = temporary.get((index, live))
+                                    if not target:
+                                        continue
+                                    src = parts[index, live]
+                                    target = os.path.splitext(target)[0] + os.path.splitext(src)[1]
+                                    have = core.existing_variant(target, video=live)
+                                    if have and not task.overwrite:
+                                        saved.append(have)
+                                        continue
+                                    target = place(src, target)
+                                    if target != have or task.files.owns(target):
+                                        task.files.remember(target)
+                                    saved.append(target)
+                                    outputs[index, live] = task.files.output(target, 'live' if live else 'image', index)
+                                continue
+                            final = place(joined, dest)
+                            if not old or final != dest:
+                                task.files.remember(final)
+                            dest, old = final, False
+                        saved.append(dest)
+                        outputs[index, 2] = task.files.output(dest, 'motion', index, old and not task.overwrite)
+                    got['bytes'] = sum(_file_size(path) for path in saved)
         except Exception as e:  # noqa: BLE001
             errors.append(e)
         task.speed, task.eta = 0, None
@@ -1142,14 +1403,35 @@ class DownloadManager:
         task.progress, task.stage = 1.0, ''
         task.downloaded = task.total = got['bytes']
         task.gallery_old = None
+        if got['kept']:
+            task.note = f'{got["kept"]} 张图片保留原图，压缩后没有更小或无法安全转换'
+        if fallback:
+            task.note = (task.note + f' {fallback} 张无法合成动态照片，已分开保存图片和视频').strip()
         self._transition(task, core.DONE if got['new'] or not got['done'] else core.EXISTS)
-        self.log('info', f'[任务{task.id}] 图文已保存 {len(jobs)} 个文件 → {task.filepath}')
+        self.log('info', f'[任务{task.id}] 图文已保存 {len(saved)} 个文件 → {task.filepath}')
+
+    def _fresh_pictures(self, task, info, left, logger):
+        """图片的地址过期了：和视频一样重新解析一次。left：没下成的 [(哪个文件, 存到哪, 为什么)]，
+        没能换成新地址的，为什么改成重新解析时的原因。返回要重试的 [(哪个文件, 存到哪)] 和新图集。"""
+        if (task._stop or info.get('extractor_key') == 'Pixiv' or not info.get('webpage_url') or _sniffed(info)
+                or not any(self._EXPIRED_RE.search(str(e)) for *_, e in left) or not self._network_again(task)):
+            return []
+        self.log('warning', f'[任务{task.id}] 有 {len(left)} 个文件的地址可能已经过期，重新解析后再下')
+        try:
+            new = self._reparse(task, info, logger)
+            jobs = core.renewed_files(info, new, [job for job, *_ in left], self.get_settings().codec_preference,
+                                      compressed=task.compressed_gallery)
+        except Exception as e:  # noqa: BLE001
+            left[:] = [(job, path, e) for job, path, _ in left]
+            return []
+        return [(job, path) for job, (_, path, _e) in zip(jobs, left)], new
 
     def _reparse(self, task, old, logger):
         """直链过期：用原网址重新解析，换上新的下载地址。标题、作者、ID 这些沿用原来的（见 _IDENTITY_KEYS）：
         文件名不变，才能接着已经下了一半的 .part 下。新地址也给字幕、弹幕、封面用。"""
         y = core.yt()
         url = old['webpage_url']
+        expected = old.get('vd_source_id') or old.get('id')
         settings = self.get_settings()
         # 解析器可能卡在站点响应里。暂停后立即继续会清掉 task._stop，旧解析仍必须失效。
         retired = threading.Event()
@@ -1171,44 +1453,57 @@ class DownloadManager:
             core.ensure_js_runtime(url, settings, None, self.log)
             # 不能沿用下载器的 on_retry，迟到的提示会改动下一次尝试的进度。
             opts = core.base_options(settings, core._Logger(self.log, getattr(logger, 'prefix', '')))
-            opts.update(writesubtitles=True, vd_reparse_stop=stopped, vd_want=[fid for fid, _ in task.option.streams])
+            opts.update(writesubtitles=True, vd_reparse_stop=stopped, vd_want=core.wanted(old, task.option))
             if stopped():
                 raise fastdl.Cancelled()
             return core.extract(opts, url, log=self.log, again=again)
 
         try:
             result = fastdl.cancellable(extract, stopped)
+        except Exception as e:
+            msg, raw = core.friendly_error(e, url)
+            if not stopped() and not explain.passing(explain.Why(msg), raw):
+                self.reparsed(url)
+            raise
         finally:
             retired.set()
         if task._stop:
             raise fastdl.Cancelled()
-        expected = old.get('vd_source_id') or old.get('id')
-        # 一条推文里有好几个视频：找回原来那个。「网页名-2」只是第几个，网页改了就不是它了，不能认
-        if result.get('_type') == 'playlist' and expected is not None and not re.search(r'[-_]\d+$', str(expected)):
-            result = next((e for e in result.get('entries') or [] if e and str(e.get('id')) == str(expected)), result)
-        new = clean_text(y.YoutubeDL.sanitize_info(result, True))
+        self.reparsed(url)
+        new = clean_text(y.YoutubeDL.sanitize_info(core.same_one(result, video_key(old), old, task.option), True))
         if new.get('_type') == 'playlist' or not (new.get('formats') or new.get('url')):
             raise y.DownloadError(f'重新解析 {url} 没有拿到下载地址')
         douyin = old.get('extractor_key') == 'DouyinShare'
-        if (task.refresh_source or douyin) and expected is not None and str(new.get('id')) != str(expected):
+        movie = task.option.convert == 'photo_movie'
+        if movie and (not new.get('vd_photo_movie') or len(new.get('vd_gallery') or ()) != 1):
+            raise y.DownloadError('这次没有拿到同一张配乐照片，请重新解析')
+        if (task.refresh_source or douyin or movie) and expected is not None and str(new.get('id')) != str(expected):
             raise y.DownloadError('重新解析得到的作品与原任务不同，已保留旧文件，请重新选择')
-        if douyin:
-            def streams(info):
-                return {f.get('format_id'): tuple(f.get(k) for k in ('width', 'height', 'vcodec', 'acodec', 'filesize'))
-                        for f in info.get('formats') or []}
-            before, after = streams(old), streams(new)
-            # 2.9.0 存下的失败任务没有画质记录（before 里查不到这一档）：只核对作品和格式编号，不然永远重试不了。
-            # 有记录的照旧逐项比对。
-            if new.get('extractor_key') != 'DouyinShare' or any(
-                    fid not in after or (fid in before and after[fid] != before[fid]) for fid, _ in task.option.streams):
-                raise y.DownloadError('这次没拿到原来的抖音画质，已保留进度，请稍后重试')
         same_song(old, new)
-        new['vd_source_id'] = new.get('id')  # 文件名仍用原 ID，续传核对这次真正解析出的 ID
-        new.update({k: old[k] for k in _IDENTITY_KEYS if k in old})
         with self._lock:
+            now = task.video.info           # 等着解析的时候，同一张卡片的别的任务也许先换过了，用户又从新列出来的里面挑了一档：接在现在这份后面，不接出发时那份
+            if core.is_gallery(now) and len(new.get('vd_gallery') or ()) != len(now['vd_gallery']):
+                if task.option.kind == 'gallery':
+                    core.renewed_files(now, new, ())        # 分不清哪张是哪张：照实说，卡片还照原来的
+                new['vd_gallery'] = now['vd_gallery']       # 只要声音的不受影响
+            elif core.is_gallery(now):
+                core.keep_lives(now, new)
+            # 2.9.0 存下的失败任务没有画质记录：这次给的都算多出来的，只核对作品和格式编号，不然永远重试不了
+            if douyin and (new.get('extractor_key') != 'DouyinShare' or not {fid for fid, _ in task.option.streams} <= core.renewed_formats(now, new)):
+                core.need_verify(new)
+                raise y.DownloadError('这次没拿到原来的抖音画质，已保留进度，请稍后重试')
+            had, have = ({str(f.get('format_id')) for f in core._listed(i)} for i in (now, new))
+            mine = {str(fid) for fid, _ in task.option.streams if fid is not None}      # 更早的版本存下的编号有的是数字
+            # 这次没给选的那一档：卡片还照原来的，点「重试」再问一次。换成没有它的，以后就一次也不问了。重开以后的（refresh_source）没存着原来有哪几档，有编号的就是有
+            if not douyin and (mine - {'best'} if task.refresh_source and new.get('formats') else mine & had) - have:
+                raise y.DownloadError(NOT_GIVEN)
+            new['vd_source_id'] = new.get('id')  # 文件名仍用原 ID，续传核对这次真正解析出的 ID
+            new.update({k: now[k] for k in _IDENTITY_KEYS if k in now})
             if task._stop:
                 raise fastdl.Cancelled()
             task.video.info = new
+            if douyin:                  # 这次也许查到了更高的清晰度：列着的也跟着变（卡片见 results_page._follow）
+                core.relist(task.video, settings)
         return new
 
     @staticmethod
@@ -1317,7 +1612,7 @@ class DownloadManager:
             'subtitleslangs': langs,
             'subtitlesformat': 'srt/best', 'ignoreerrors': True, 'overwrites': True,
             'format': task.option.format,
-            'outtmpl': {'default': base.replace('%', '%%') + '.%(ext)s'},
+            'outtmpl': {'default': literal_template(base) + '.%(ext)s'},
         })
         source = full_dm = None
         try:
@@ -1786,6 +2081,9 @@ class DownloadManager:
     @staticmethod
     def _cleanup_partial(task):
         task.files.cleanup()
+        if task.novel_cache:
+            task.novel_cache.clear()
+            task.progress, task.downloaded = 0.0, 0
         task.recovery = {}
 
     def _drop_old_partials(self, task, old_name):

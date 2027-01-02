@@ -79,6 +79,7 @@ class FragState:
         self.known = {}         # 前几轮下不下来的片：这一轮再不行就跳过
         self.dead = {}          # 这一轮下不下来的片
         self.over = False       # 要跳过的太多，不再试
+        self.waited = ''        # 差这几片，重新解析时网站又没给原来那一档，停下过一回：当时是怎么下不下来的。再来的时候先重新要一次地址，还是没给才跳过它们
         self.reconnect = None   # 只有探测也连不上才保存，内存中临时使用
         self.offline = False    # 这一轮是因为断网停下的，不怪哪一片
         self._tries = {}
@@ -107,6 +108,17 @@ class FragState:
         with self._lock:
             return (not self.over and not self.offline and any(k not in self.known for k in self.dead)
                     and all(n > 1 for _s, n in self.dead))
+
+    def few(self):
+        """就差那么几片，而且都跳得过去。can_skip 不管有几片：地址过期了成批下不下来的，它也说再来一轮。
+        不照 _most 算：同时在下的才八片，整批都不行也只记下八片，很长的视频会当成只差几片"""
+        with self._lock:
+            lost = {*self.missing, *self.dead}
+            return all(1 < n < self.total.get(s, 0) and sum(t == s for t, _n in lost) <= 3 for s, n in lost)
+
+    def _most(self, stream):
+        """这一路最多跳过几片"""
+        return max(3, math.ceil(self.total.get(stream, 0) * 0.01))
 
     def dump(self):
         """跳过了哪几片，存进任务里；没有跳过的返回 None"""
@@ -244,7 +256,7 @@ class FragState:
             self.dead[key] = why
             return 'stop'
         self.missing[key] = why
-        if sum(1 for s, _n in self.missing if s == stream) > max(3, math.ceil(self.total.get(stream, 0) * 0.01)):
+        if sum(1 for s, _n in self.missing if s == stream) > self._most(stream):
             self.over = True
             return 'many'
         return 'skip'
@@ -398,8 +410,8 @@ def install(target):
             return one(self, ctx, frag_url, info_dict, headers, request_data)
         n = ctx.get('fragment_index') or 0
         key = (str(ctx.get('filename') or ''), n)
-        if state.stopping(key):
-            raise DownloadError(f'unable to download video data: 前面有分片下不下来（分片 {n} 没有下）')
+        if state.stopping(key):         # 早就决定跳过的那几片，下不下来 yt-dlp 不当成失败，报上去的是这一句：缺得太多的要照实说
+            raise DownloadError(f'{TOO_MANY if state.over else "unable to download video data: 前面有分片下不下来"}（分片 {n} 没有下）')
         name = f'{ctx["tmpfilename"]}-Frag{n}'
         had = os.path.isfile(name)          # 上次就下好了、还没合并：yt-dlp 不联网，直接算下成了
         _now.frag = (state, key)

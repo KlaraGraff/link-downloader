@@ -1,12 +1,17 @@
 """下载任务与状态。保留原构造顺序、按对象区分任务的语义和不展开私有内容的显示方式。"""
+import re
 import threading
 import time
 import uuid
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from .. import clip, fragfix
 from .parser import ParsedVideo
 from .quality import QualityOption
-from ..task_files import TaskFiles
+from ..task_files import TaskFiles, TaskNaming
+
+if TYPE_CHECKING:
+    from ..fanqie import ChapterCache
 
 
 QUEUED, RUNNING, MERGING, PAUSED, DONE, EXISTS, FAILED, CANCELED = (
@@ -26,6 +31,7 @@ class DownloadTask:
     video: ParsedVideo
     option: QualityOption
     out_dir: str
+    naming: TaskNaming | None
     save_cover: bool
     id: int
     status: str
@@ -66,6 +72,8 @@ class DownloadTask:
     ended: bool  # 直播：用户点了「结束录制」（不是对方下播、断网）
     began: str  # 直播：什么时候开始录的（写进文件名）
     files: TaskFiles
+    novel_cache: 'ChapterCache | None'
+    verify_page: str
     _settled: threading.Event
     outputs: list | None
     attachments: dict
@@ -84,6 +92,7 @@ class DownloadTask:
         self.video = video
         self.option = option
         self.out_dir = out_dir
+        self.naming = None
         self.status = QUEUED
         self.progress = 0.0
         self.speed = 0
@@ -124,6 +133,11 @@ class DownloadTask:
         self.ended = False
         self.began = ''
         self.files = TaskFiles(out_dir)
+        self.verify_page = ''
+        self.novel_cache = None
+        if video.info.get('extractor_key') == 'FanqieNovel' and video.info.get('vd_novel', {}).get('kind') == 'series':
+            from ..fanqie import ChapterCache
+            self.novel_cache = ChapterCache()
         self._settled = threading.Event()
         self._settled.set()
         self.outputs = None
@@ -131,10 +145,34 @@ class DownloadTask:
         self.cloud = False
         self.cloud_account = ''
 
+    def fanqie_gate(self):
+        """失败的任务只打开官网书页或章节页。旧记录只有错误文字，按目录找到当时没存下的章节。"""
+        if self.status != FAILED or self.video.info.get('extractor_key') != 'FanqieNovel':
+            return ''
+        from .. import fanqie
+        source = fanqie.match(self.video.url)
+        if not source:
+            return ''
+        page = fanqie.match(self.verify_page)
+        if not page:
+            if not any(word in self.error for word in ('安全验证', '人机验证', '验证码', '缺少网页数据', '未读到番茄小说页面')):
+                return ''
+            page = source
+            chapters = self.video.info.get('vd_novel', {}).get('chapters') or []
+            index = re.search(r'第\s*([0-9]{1,6})\s*章', self.error)
+            if index and 0 < int(index[1]) <= len(chapters):
+                number = chapters[int(index[1]) - 1]
+                page = fanqie.match(f'https://{fanqie.DOMAIN}/reader/{number}') or source
+        return f'https://{fanqie.DOMAIN}/{page[0]}/{page[1]}'
+
     @property
     def live(self):
         """正在直播的：没有总大小，一直录到点「结束录制」或者下播；不能暂停了再接着录"""
         return bool(self.video.info.get('is_live'))
+
+    @property
+    def compressed_gallery(self):
+        return self.option.kind == 'gallery' and self.option.format.endswith('+compressed')
 
     @property
     def tag(self):
@@ -142,7 +180,7 @@ class DownloadTask:
         再下一份精确的是另一个文件，名字一样的话会被当成「已存在」，同时下还会互相覆盖"""
         if self.pick and self.option.kind == 'gallery' and self.video.info.get('extractor_key') == 'Pixiv':
             from ..history import pixiv_gallery_tag
-            return pixiv_gallery_tag(len(set(self.pick)), len(self.video.info['vd_gallery']))
+            return pixiv_gallery_tag(len(set(self.pick)), len(self.video.info['vd_gallery']), self.compressed_gallery)
         if not self.section:
             return self.option.tag
         return f'{self.option.tag}] [片段 {clip.label(self.section)}' + (' 精确' if self.precise else '')

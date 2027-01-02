@@ -79,6 +79,10 @@ class PanNode(val entry: JSONObject, val depth: Int, val parent: PanNode?) {
     }
 }
 
+/** 一次加进去好几个的，写「名字 等 N 项」。分享的名字自己就是「名字 等 5 项」的，那一段换掉，不写两遍 */
+internal fun batchTitle(title: String, names: List<String>) =
+    "${title.replace(Regex(" 等 [0-9]+ 项$"), "").ifEmpty { names[0] }} 等 ${names.size} 项"
+
 /** 搜索或收起上级目录会隐藏预览，但不能绕过下载前检查。 */
 internal fun incompleteSelection(nodes: List<PanNode>): String? {
     for (n in nodes) {
@@ -165,6 +169,7 @@ class PanShare(val seq: Long, val link: JSONObject, override val batch: Int, pre
 
     val linkId: String = link.optString("id")
     var state by mutableStateOf("opening")
+    internal var retry by mutableStateOf(false)
     var error by mutableStateOf("")
     var pwd by mutableStateOf(link.optString("pwd"))
     var pwdLabel by mutableStateOf("提取码")
@@ -222,7 +227,7 @@ internal fun panFilePage(tasks: List<PanTask>, page: Int): List<PanTask> {
 
 /** 一次「下载」= 一个批次（网盘引擎里的一批任务）。 */
 class PanBatch(val id: Long, val provider: String, title: String, url: String, saveDir: String,
-               taskIds: List<String>, val ts: Long, state: String) {
+               taskIds: List<String>, val ts: Long, state: String, override val addedAt: Long = ts) : DownloadEntry {
     var title by mutableStateOf(title)
         private set
     var url by mutableStateOf(url)
@@ -251,12 +256,12 @@ class PanBatch(val id: Long, val provider: String, title: String, url: String, s
     }
 
     fun toJson(): JSONObject = JSONObject().put("id", id).put("provider", provider).put("title", title).put("url", url)
-        .put("saveDir", saveDir).put("taskIds", JSONArray(taskIds)).put("ts", ts).put("state", state)
+        .put("saveDir", saveDir).put("taskIds", JSONArray(taskIds)).put("ts", ts).put("state", state).put("addedAt", addedAt)
 
     companion object {
         fun from(o: JSONObject) = PanBatch(o.getLong("id"), o.optString("provider"), o.optString("title"), o.optString("url"),
             o.optString("saveDir"), o.optJSONArray("taskIds")?.let { a -> List(a.length()) { a.getString(it) } } ?: emptyList(),
-            o.optLong("ts"), o.optString("state", "active"))
+            o.optLong("ts"), o.optString("state", "active"), o.optLong("addedAt", o.optLong("ts")))
     }
 }
 
@@ -424,13 +429,16 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
 
     // ---------------------------------------------------------------- 首页：分享卡片
     /** 加入识别到的分享（已经在列表里的不重复加，上次没打开的再打开一次），返回开始解析的个数 */
-    fun addShares(links: List<JSONObject>, batch: Int): Int {
+    fun addShares(links: List<JSONObject>, batch: Int, renew: Boolean = false): Int {
         var n = 0
         var again = 0
         for (link in links) {
             val old = shares.firstOrNull { it.key == linkKey(link) }
             if (old != null) {
-                if (old.state in setOf("error", "password")) { open(old, link.optString("pwd").ifEmpty { old.pwd }); again++ }
+                if (old.state in setOf("error", "password") || renew && old.state == "list") {
+                    open(old, link.optString("pwd").ifEmpty { old.pwd })
+                    again++
+                }
                 continue
             }
             val s = PanShare(seq.getAndIncrement(), link, batch, preferXunlei = xunleiMagnetFirst)
@@ -452,6 +460,7 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
         s.repeatBatch = ""
         PanEngine.retryIfNeeded()
         s.pwd = pwd
+        s.retry = s.state == "error"
         s.state = "opening"
         s.title = s.link.optString("url")
         s.error = ""
@@ -807,7 +816,7 @@ class PanModel(private val vm: MainViewModel, private val app: Application) {
         s.addNote = "正在添加…"
         // BT：一个种子一个任务，标题就是种子名（下下来就是这个名字的文件夹）
         val title = if (s.provider == "torrent") s.title.ifEmpty { picked[0].name }
-            else if (picked.size == 1) picked[0].name else "${s.title.ifEmpty { picked[0].name }} 等 ${picked.size} 项"
+            else if (picked.size == 1) picked[0].name else batchTitle(s.title, picked.map { it.name })
         val owner = vm.cloud.wantedAccount
         val entries = JSONArray(picked.map { it.entry })
         val addedBatch = transfers.Addition(s.provider, title, s.shareUrl(), dir.path, owner)

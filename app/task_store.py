@@ -16,21 +16,22 @@ from dataclasses import asdict, fields
 
 from . import config, core, fsutil, logsafe
 from .config import DATA, SUB_LANG_MODES
+from .task_files import TaskNaming
 
 PATH = os.path.join(DATA, 'tasks.json')
 UNFINISHED = (core.QUEUED, core.RUNNING, core.MERGING, core.PAUSED, core.FAILED)
 
 # 续传要用的身份、命名、媒体格式、分片和附件。其他站点私有字段不落盘。
 _MEDIA = set("""
-    url url_candidates ext protocol manifest_url manifest_stream_number fragment_base_url fragments path duration
+    url url_candidates vd_verified_url ext protocol manifest_url manifest_stream_number fragment_base_url fragments path duration
     fragment_count fragment_index filesize filesize_approx http_headers format format_id format_note
     language language_preference quality preference source_preference abr vbr tbr asr fps audio_channels
     width height resolution vcodec acodec dynamic_range aspect_ratio container has_drm is_from_start
     downloader_options hls_media_playlist_data extra_param_to_segment_url extra_param_to_key_url
-    is_dash_periods needs_testing name data h264 alt_urls live vd_kind vd_source_id
+    is_dash_periods needs_testing name data h264 alt_urls live compressed vd_kind vd_source_id
 """.split())
 _INFO = _MEDIA | set(core._IDENTITY_KEYS) | set("""
-    _type ie_key thumbnail thumbnails subtitles automatic_captions vd_gallery vd_gif vd_no_login
+    _type ie_key thumbnail thumbnails subtitles automatic_captions vd_gallery vd_gif vd_no_login vd_photo_movie
     is_live was_live live_status timestamp release_timestamp upload_date description tags
     channel_url uploader_url view_count like_count playlist playlist_id playlist_index playlist_title
     season_number episode_number track artist album chapter_number section_start section_end
@@ -69,6 +70,10 @@ def slim_info(info, option):
             out['vd_pixiv_uid'] = info['vd_pixiv_uid']
         if core.is_novel(info):
             out['vd_novel'] = _clean(info['vd_novel'], _BOOK)
+    elif info.get('extractor_key') == 'FanqieNovel' and core.is_novel(info):
+        book = info['vd_novel']
+        out['vd_novel'] = _clean(book, _BOOK)
+        out['vd_novel']['chapters'] = [n for n in book.get('chapters', []) if isinstance(n, str) and n.isdecimal()]
     ids = {fid for fid, _ in option.streams or []}
     formats = info.get('formats') or []
     keep = [f for f in formats if f.get('format_id') in ids] or formats
@@ -103,7 +108,7 @@ def _snapshot(tasks):
                     f.get('url') == info['webpage_url'] for f in info.get('formats', ())):
                 info = {k: info[k] for k in (*core._IDENTITY_KEYS, 'vd_source_id', 'ext', 'duration') if k in info}
                 if info.get('extractor_key') == 'DouyinShare':
-                    keys = ('format_id', 'width', 'height', 'vcodec', 'acodec', 'filesize')
+                    keys = ('format_id', 'width', 'height', 'vcodec', 'acodec', 'filesize', 'fps', 'dynamic_range')
                     info['formats'] = [{k: f[k] for k in keys if k in f} for f in slim[1].get('formats', [])]
                 refresh = True
         listed = t.gallery_old
@@ -120,9 +125,12 @@ def _snapshot(tasks):
                       'duration': v.duration, 'uploader': v.uploader, 'locked': v.locked},
             'option': asdict(t.option),
             'out_dir': t.out_dir, 'save_cover': t.save_cover, 'save_subs': t.save_subs,
+            'naming': asdict(t.naming) if t.naming else None,
             'save_danmaku': t.save_danmaku, 'overwrite': t.overwrite, 'section': t.section, 'precise': t.precise,
             'cloud': t.cloud, 'cloud_account': t.cloud_account if t.cloud else '',
             'expected_name': t._expected_name, 'files': t.files.dump(),
+            **({'novel_cache': t.novel_cache.token} if t.novel_cache else {}),
+            **({'verify_page': page} if (page := t.fanqie_gate()) else {}),
             'pick': list(t.pick) if t.pick else None, 'gallery_old': listed,
             'progress': t.progress, 'downloaded': t.downloaded, 'total': t.total,
             'skipped': t._frag.dump(),              # 跳过了哪几片：下完以后要告诉用户缺了多少
@@ -322,6 +330,11 @@ def load():
             option.streams = [tuple(stream) for stream in option.streams]
             video.options = [option]
             t = core.DownloadTask(video, option, it['out_dir'], save_cover=get(it, 'save_cover', False))
+            if it.get('naming') is not None:
+                try:
+                    t.naming = TaskNaming.restore(it['naming'])
+                except (TypeError, ValueError):
+                    broken = True  # 命名设置坏了也保留任务
             for k in ('save_subs', 'save_danmaku', 'overwrite', 'precise', 'cloud', 'cloud_account', 'progress'):
                 setattr(t, k, get(it, k, getattr(t, k)))
             for k in ('downloaded', 'total'):       # 2.9.2 存的总大小会带小数
@@ -346,8 +359,13 @@ def load():
             elif t.overwrite and t._expected_name:      # 已经开始过，却没有记下当时有哪些：一张也不换，另存
                 t.gallery_old = {}
             t.files.restore(it.get('files'))
+            if t.novel_cache and it.get('novel_cache'):
+                from .fanqie import ChapterCache
+                t.novel_cache = ChapterCache(get(it, 'novel_cache', ''))
             if get(it, 'canceled', False):
                 t.files.cleanup()
+                if t.novel_cache:
+                    t.novel_cache.clear()
                 continue
             t._frag.load(it.get('skipped'))
             # 在单条任务的保护范围里试做快照，避免加载成功后阻断整批保存。
@@ -359,6 +377,9 @@ def load():
                 t.status = core.FAILED
                 t.error = logsafe.redact(get(it, 'error', '')) or '上次未完成，请重试'
                 t.error_raw = logsafe.redact(get(it, 'detail', ''))
+                if info.get('extractor_key') == 'FanqieNovel':
+                    t.verify_page = get(it, 'verify_page', '')
+                    t.verify_page = t.fanqie_gate()
             rec = it.get('recovery')
             if rec:
                 if (not isinstance(rec, dict) or rec.get('step') not in ('fix', 'gif', 'extras', 'burn', 'embed', 'publish')

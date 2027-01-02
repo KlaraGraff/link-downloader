@@ -2,7 +2,7 @@
 import os
 import threading
 import time
-from .. import bilibili, secure_store, core
+from .. import bilibili, config, login_check, secure_store, core
 from ..config import DATA
 
 
@@ -70,10 +70,25 @@ def folder_cookies():
     """cookies 文件夹里保存的网站登录信息（加密的 .bin：内置浏览器登录的、导入的 cookies.txt）和 B站扫码登录都自动生效。
     只解密到内存里。浏览器登录得到的（文件名就是网站域名）比手动导入的新，后加载、同名时以它为准。"""
     cookies = list(bilibili.load_cookies())     # B站扫码登录（保存在用户数据目录）
-    _encrypt_plain_cookies()
+    if config.MIGRATE_LOGIN_FILES:
+        _encrypt_plain_cookies()
     for name in cookie_file_names():
         cookies.extend(secure_store.load_cookies(os.path.join(core.COOKIE_DIR, name + '.bin')))
     return cookies
+
+
+def login_marks(settings):
+    """现在登录着哪些网站、各是哪一份（login_check.marks）。解析时会带上的都算：软件里登录的、放进 cookies 文件夹的、从浏览器读的、自己选的 cookies.txt"""
+    cookies = core.folder_cookies()
+    if settings.cookie_mode == 'browser' and settings.cookie_browser:
+        cookies += core.browser_mode_cookies(settings.cookie_browser)
+    elif settings.cookie_mode == 'file' and settings.cookie_file:
+        try:
+            with open(settings.cookie_file, encoding='utf-8-sig', errors='replace') as f:
+                cookies += secure_store.parse_cookies(f.read())
+        except OSError:
+            pass
+    return login_check.marks(cookies)
 
 
 def cookie_file_names():
