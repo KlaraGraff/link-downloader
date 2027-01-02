@@ -167,6 +167,12 @@ struct HomeView: View {
                     .presentationCornerRadius(24)
                 }
             }
+            .sheet(isPresented: $viewModel.isBatchQualityPresented) {
+                BatchQualitySheet(viewModel: viewModel) { router.showToast($0) }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(24)
+            }
             .sheet(isPresented: episodeSheetBinding) {
                 if let sheet = viewModel.activeEpisodeSheet {
                     EpisodePickerSheet(
@@ -328,6 +334,8 @@ struct HomeView: View {
                     resultHeaderBar
                         .id("results-header")
 
+                    if viewModel.canSetBatchQuality { batchActionRow }
+
                     ForEach(viewModel.cards) { card in
                         ResultCardView(
                             card: card,
@@ -471,33 +479,54 @@ struct HomeView: View {
             .buttonStyle(ClaudePressButtonStyle())
             .accessibilityLabel("清空结果列表")
 
-            Button {
-                Task {
-                    guard let result = await viewModel.enqueueAllReady() else { return }
-                    if result.enqueued > 0 {
-                        await refreshActiveTaskBadge()
-                    }
-                    if result.failed > 0 {
-                        router.showToast("\(result.failed) 个视频加入下载失败，请重试")
-                    } else if result.enqueued > 0 {
-                        router.showToast("已将 \(result.enqueued) 个视频加入下载队列")
-                    } else if result.skipped > 0 {
-                        router.showToast("这些视频都已经在下载或下载好了")
-                    }
-                }
-            } label: {
-                Label("全部下载", systemImage: "arrow.down.circle.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(viewModel.readyVideoCount > 0 ? palette.onPrimary : palette.textTertiary)
-            }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.capsule)
-            .controlSize(.small)
-            .tint(palette.primary)
-            .disabled(viewModel.readyVideoCount == 0)
+            if !viewModel.canSetBatchQuality { downloadAllButton }
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 4)
+    }
+
+    private var batchActionRow: some View {
+        HStack(spacing: 10) {
+            Spacer()
+            Button {
+                viewModel.isBatchQualityPresented = true
+            } label: {
+                Label("批量画质", systemImage: "film")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            downloadAllButton
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private var downloadAllButton: some View {
+        Button {
+            Task {
+                guard let result = await viewModel.enqueueAllReady() else { return }
+                if result.enqueued > 0 {
+                    await refreshActiveTaskBadge()
+                }
+                if result.failed > 0 {
+                    router.showToast("\(result.failed) 个视频加入下载失败，请重试")
+                } else if result.enqueued > 0 {
+                    router.showToast("已将 \(result.enqueued) 个视频加入下载队列")
+                } else if result.skipped > 0 {
+                    router.showToast("这些视频都已经在下载或下载好了")
+                }
+            }
+        } label: {
+            Label("全部下载", systemImage: "arrow.down.circle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(viewModel.readyVideoCount > 0 ? palette.onPrimary : palette.textTertiary)
+        }
+        .buttonStyle(.borderedProminent)
+        .buttonBorderShape(.capsule)
+        .controlSize(.small)
+        .tint(palette.primary)
+        .disabled(viewModel.readyVideoCount == 0)
     }
 
     private var resultSummaryLine: String {

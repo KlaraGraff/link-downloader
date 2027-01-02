@@ -226,21 +226,21 @@ enum HomeFormatting {
             || lowerURL.contains("youtu.be/")
     }
 
-    /// Selects the closest video option matching `maxResolution` (`0` = highest available video option).
-    static func bestOptionIndex(in options: [MediaOption], maxResolution: Int) -> Int {
-        guard !options.isEmpty else { return 0 }
-        let videoOptions = options.enumerated().filter { $0.element.kind == .video }
-        let candidates = videoOptions.isEmpty ? Array(options.enumerated()) : videoOptions
-
-        if maxResolution <= 0 {
-            return candidates.max(by: { $0.element.resolution < $1.element.resolution })?.offset ?? 0
+    /// Same as `pickByRes` on Android. `0` = no limit. Short previews are never chosen.
+    static func bestOptionIndex(in options: [MediaOption], maxResolution: Int, saveData: Bool = false) -> Int {
+        guard options.first?.isVideo == true else { return 0 }
+        let videos = options.indices.filter { options[$0].isVideo && options[$0].preview != true }
+        guard let first = videos.first else { return 0 }
+        if maxResolution <= 0 && options[first].resolution == 0 { return first }
+        let known = videos.filter { options[$0].resolution > 0 }
+        let fitting = known.filter { maxResolution <= 0 || options[$0].resolution <= maxResolution }
+        guard let highest = fitting.map({ options[$0].resolution }).max() else {
+            // All are above the limit: the last row of the lowest one. Live streams without a size keep the site's order.
+            return known.reversed().min { options[$0].resolution < options[$1].resolution }
+                ?? (maxResolution > 0 ? videos.last ?? first : first)
         }
-
-        let withinCap = candidates.filter { $0.element.resolution > 0 && $0.element.resolution <= maxResolution }
-        if let bestUnderCap = withinCap.max(by: { $0.element.resolution < $1.element.resolution }) {
-            return bestUnderCap.offset
-        }
-        return candidates.min(by: { $0.element.resolution < $1.element.resolution })?.offset ?? 0
+        let tier = fitting.filter { options[$0].resolution == highest }
+        return tier.first { options[$0].isHighBitrate != saveData } ?? tier[0]
     }
 
     static func optionDisplayLabel(option: MediaOption, media: ParsedMedia, pickedImages: Set<Int>?) -> String {
@@ -336,6 +336,7 @@ final class HomeViewModel {
     private var batchCounter: Int = 0
     private var activeParseBatches: Int = 0
     private var isEnqueuingAll = false
+    var isBatchQualityPresented = false
     private(set) var savedNotice: SavedNotice?
 
     /// Maximum number of concurrent video parse tasks per batch (PLAN.md §6).

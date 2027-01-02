@@ -291,7 +291,7 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
             let streams = PythonBridgeJSON.intValue(opt["streams"]) ?? 1
             let save = (opt["save"] as? String) ?? ""
             let container = inferContainer(label: label, kind: kind)
-            return MediaOption(
+            var option = MediaOption(
                 id: idx,
                 label: label,
                 container: container,
@@ -302,6 +302,11 @@ public final class PythonParseService: ParseService, @unchecked Sendable {
                 streamCount: streams,
                 gallerySaveLabel: save
             )
+            option.original = PythonBridgeJSON.boolValue(opt["original"])
+            option.premium = PythonBridgeJSON.boolValue(opt["premium"])
+            option.preview = PythonBridgeJSON.boolValue(opt["preview"])
+            if MediaOptionKind(rawValue: kindRaw) == nil { option.isOtherKind = true }
+            return option
         }
 
         let locked = (dict["locked"] as? String) ?? ""
