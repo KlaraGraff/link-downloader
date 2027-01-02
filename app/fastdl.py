@@ -33,6 +33,7 @@ KB = 1024
 MB = 1024 * KB
 RETRY_STEP = 0.5            # 一条连接断了：第几次连着断，就隔几个这么多秒再连（最多 6 个）
 GOT_SOME = 16 * KB          # 一条连接断之前至少收到这么多，才算有进展（每次只给几个字节就断的，不能一直试下去）
+SAMPLE = 64 * KB            # 版本没变时，每个下好的区间抽查三处，每处这么多
 
 
 class Cancelled(Exception):
@@ -730,9 +731,6 @@ def _set_sparse(f):
                                     wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID]
     n = wintypes.DWORD()
     return bool(k32.DeviceIoControl(msvcrt.get_osfhandle(f.fileno()), 0x900C4, None, 0, None, 0, ctypes.byref(n), None))
-
-
-SAMPLE = 64 * KB            # 版本没变时，每个下好的区间抽查三处，每处这么多
 
 
 def _strong_tag(resp):

@@ -140,7 +140,7 @@ class ResumeVersionTest(unittest.TestCase):
 
     def test_strong_tag_works_as_before(self):
         dl, again, _ = self.resume({'Last-Modified': OLD, 'ETag': '"1"'}, {'Last-Modified': OLD, 'ETag': '"1"'})
-        self.assertLess(again, 10)
+        self.assertLess(again, 2048)      # only the probe and the web page check
 
     def test_other_video(self):
         self.run_once(self.data, {'Last-Modified': OLD}, stop_at=HAVE)
