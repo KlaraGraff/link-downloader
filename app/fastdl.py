@@ -21,6 +21,7 @@ import weakref
 import threading
 import time
 import uuid
+from email.utils import parsedate_to_datetime
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import suppress
 from urllib.parse import urlsplit
@@ -735,6 +736,18 @@ def _strong_tag(resp):
     return tag if len(tag) >= 2 and tag.startswith('"') and tag.endswith('"') else ''
 
 
+def _dated(resp):
+    """没有 ETag 时的修改时间。至少比服务器现在的时间早一分钟才算数（RFC 9110 8.8.2.2）：刚改过的，同一秒里可能又改了一次。"""
+    if _header(resp, 'ETag'):
+        return ''
+    modified = _header(resp, 'Last-Modified').strip()
+    try:
+        age = (parsedate_to_datetime(_header(resp, 'Date')) - parsedate_to_datetime(modified)).total_seconds()
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return ''
+    return modified if age >= 60 else ''
+
+
 _MD5_TAG = re.compile(r'"[0-9A-Fa-f]{32}"')
 
 
@@ -789,7 +802,7 @@ class FastDownloader:
         self.on_verify = on_verify
         self.media = media              # 下的是画面、声音：给一句出错的话也不收
         self.expected_size = expected_size  # 只传已由同档实际响应核实的精确大小
-        self.etag = ''
+        self.etag = self.modified = ''
         self.adopt_partial = adopt_partial
         # 各连接从前几个候选地址轮流开始（0 = 全部候选地址轮流；1 = 都从第一个开始，适合已经测速排好序的地址）
         self.spread = int(spread or 0)
@@ -882,7 +895,7 @@ class FastDownloader:
                     # 能用的地址放最前面；有跳转（如抖音播放接口 → CDN）时直接用跳转后的地址，省掉每块一次跳转
                     self.urls.pop(i)
                     self.urls[:0] = [final] if final == url else [final, url]
-                    self.etag = _strong_tag(resp)
+                    self.etag, self.modified = _strong_tag(resp), _dated(resp)
                     return {'ranges': True, 'total': int(m.group(1)), 'url': final}
                 # 收到响应头后，识别登录网页用的开头几个字节也可能一直不来。
                 resp = InterruptibleResponse(resp, self.is_cancelled)
@@ -929,7 +942,7 @@ class FastDownloader:
             raise Cancelled()
 
     # ---------------------------------------------------------- 续传进度文件
-    def _matches(self, segs):
+    def _matches(self, segs, dated=False):
         """进度记的是还没下的洞。只核对洞之间真正写过的区间，不能拿稀疏文件的零来比。"""
         cursor = 0
         with open(self.path, 'rb') as f:
@@ -939,7 +952,10 @@ class FastDownloader:
                 if start > cursor:
                     length = start - cursor
                     # 电脑端传了资源标识或安装包摘要。没有可靠的共同校验标记时，已写过的全部重读。
-                    if self.expected_digest or (self.resource and (not self.bind_part or self.restored)):
+                    if dated:   # 修改时间没变：每段只抽查开头、中间、结尾各 64 KB
+                        size = min(length, 64 * KB)
+                        ranges = [(p, size) for p in sorted({cursor, (cursor + start - size) // 2, start - size})]
+                    elif self.expected_digest or (self.resource and (not self.bind_part or self.restored)):
                         window = min(self.max_request or 4 * MB, 4 * MB)
                         ranges = ((p, min(window, start - p)) for p in range(cursor, start, window))
                     else:  # 手机同一次运行期间的普通重连仍然只抽样
@@ -1026,10 +1042,13 @@ class FastDownloader:
             return segs
         if self.restored and self.on_verify:
             self.on_verify()
-        return segs if self._matches(segs) else None
+        # 电脑版，没有 ETag 但修改时间可靠而且没变：抽查就够。手机和安装包照旧
+        dated = bool(not self.bind_part and not self.restored and not self.expected_digest and self.modified
+                     and self.resource and self.resource == st.get('resource') and self.modified == st.get('modified'))
+        return segs if self._matches(segs, dated) else None
 
     def progress_data(self, total, segments):
-        return {'version': 1, 'resource': self.resource, 'etag': self.etag, 'digest': self.expected_digest,
+        return {'version': 1, 'resource': self.resource, 'etag': self.etag, 'modified': self.modified, 'digest': self.expected_digest,
                 **({'file': part_identity(self.path), 'mtime_ns': os.stat(self.path).st_mtime_ns} if self.bind_part else {}),
                 'total': total, 'segments': segments}
 
@@ -1575,6 +1594,8 @@ class FastDownloader:
             self._answered = time.monotonic()
             if self.etag and _strong_tag(resp) and not _same_tag(_strong_tag(resp), self.etag):
                 raise DownloadFailed('服务器上的文件和刚才的不一样')
+            if self.modified and _dated(resp) != self.modified:
+                self.modified = ''      # 换了节点或换了文件：下次续传要全部核对
             if STRICT_RANGES:
                 body = bytearray()
                 while len(body) < end - start:

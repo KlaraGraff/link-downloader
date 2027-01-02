@@ -400,6 +400,68 @@ class OwnershipTest(Case):
             self.assertIsNone(new._load_state())
             self.assertEqual(part.read_bytes(), b'orig....')
 
+    def test_unchanged_date_checks_samples_only(self):
+        """没有 ETag：修改时间可靠而且没变才只抽查，其余的一律把已经下好的重读一遍。"""
+        size, half = 2 * 1024 * 1024, 1024 * 1024
+        data = os.urandom(size)
+        other = os.urandom(size)
+        tail = data[:half - 100] + os.urandom(size - half + 100)
+        old, new, now = 'Mon, 01 Jan 2024 00:00:00 GMT', 'Tue, 02 Jan 2024 00:00:00 GMT', 'Wed, 03 Jan 2024 00:00:00 GMT'
+        plain = {'Last-Modified': old, 'Date': now}
+        for name, saved, headers, updated, quick in (
+                ('same', old, plain, data, True), ('sample differs', old, plain, tail, False), ('other file', old, plain, other, False),
+                ('changed', old, {'Last-Modified': new, 'Date': now}, data, False), ('old state', None, plain, data, False),
+                ('no server date', old, {'Last-Modified': old}, data, False), ('bad date', 'x', {'Last-Modified': 'x', 'Date': now}, data, False),
+                ('just changed', old, {'Last-Modified': old, 'Date': old}, data, False),
+                ('weak tag', old, {**plain, 'ETag': 'W/"1"'}, data, False)):
+            with self.subTest(name):
+                part = self.put(name + '.part', data[:half] + bytes(half))
+                state = Path(str(part) + '.vdstate')
+                calls = []
+
+                def serve(url, sent):
+                    a, b = map(int, sent['Range'].split('=')[1].split('-'))
+                    calls.append((a, b))
+                    r = io.BytesIO(updated[a:b + 1])
+                    r.status, r.headers = 206, {'Content-Range': f'bytes {a}-{b}/{size}', **headers}
+                    return r
+
+                def downloader():
+                    return fastdl.FastDownloader(['https://example.invalid/v'], {}, str(part), serve, connections=1,
+                                                 state_path=str(state), resource=('site', '1', '2'))
+                first = downloader()
+                first.total, first.done, first.modified, first._segs = size, half, saved or '', [fastdl._Seg(0, size, half)]
+                first._save_state(True)
+                if saved is None:
+                    st = json.loads(state.read_text())
+                    del st['modified']
+                    state.write_text(json.dumps(st))
+                dl = downloader()
+                dl.run()
+                self.assertEqual(part.read_bytes(), updated)
+                reread = sum(min(b + 1, half) - a for a, b in calls if a < half)
+                if quick:
+                    self.assertLess(reread, half // 4)
+                else:
+                    self.assertGreaterEqual(reread, half)
+
+    def test_another_date_on_the_way_is_not_trusted(self):
+        size = 64 * 1024
+        part = self.put('mixed.part', b'')
+        dates = iter(['Mon, 01 Jan 2024 00:00:00 GMT', 'Tue, 02 Jan 2024 00:00:00 GMT'])
+
+        def serve(url, sent):
+            a, b = map(int, sent['Range'].split('=')[1].split('-'))
+            r = io.BytesIO(bytes(b + 1 - a))
+            r.status = 206
+            r.headers = {'Content-Range': f'bytes {a}-{b}/{size}', 'Date': 'Wed, 03 Jan 2024 00:00:00 GMT',
+                         'Last-Modified': next(dates, 'Tue, 02 Jan 2024 00:00:00 GMT')}
+            return r
+        dl = fastdl.FastDownloader(['https://example.invalid/v'], {}, str(part), serve, connections=1,
+                                   state_path=str(part) + '.vdstate', resource=('site', '1', '2'))
+        dl.run()
+        self.assertEqual(dl.modified, '')
+
     def test_same_length_changed_or_unsigned(self):
         before = b'ABCD' * 1000
         other = self.put('neighbor.part', b'other')
